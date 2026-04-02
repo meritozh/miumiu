@@ -1,0 +1,11 @@
+{
+  "name": "@miumiu/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@miumiu/runtime-core": "*",
+    "@miumiu/service": "*",
+    "commander": "^14.0.1"
+  }
+}
