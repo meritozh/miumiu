@@ -1,0 +1,21 @@
+{
+  "name": "miumiu",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc --project tsconfig.base.json --noEmit",
+    "test": "vitest run",
+    "dev:cli": "tsx ./apps/cli/src/main.ts",
+    "dev:daemon": "tsx ./apps/daemon/src/main.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.6.0",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}
