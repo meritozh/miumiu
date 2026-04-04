@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { MemoryAuditType } from '../src/audit.js';
+import type { MemoryAuditDetail, MemoryAuditType } from '../src/audit.js';
 import { createMemoryStore } from '../src/store.js';
 
 const require = createRequire(import.meta.url);
@@ -81,7 +81,12 @@ describe('createMemoryStore', () => {
       turnId: 'turn-1',
       auditType: 'memory_read' as MemoryAuditType,
       memoryId: 'mem-1',
-      detailJson: '{"selected":true}',
+      detail: {
+        auditType: 'memory_read',
+        memoryId: 'mem-1',
+        tier: 'long',
+        retrievalReason: 'selected for response planning'
+      } satisfies MemoryAuditDetail,
       createdAtTs: 4
     };
     const relatedRecordRow = {
@@ -347,7 +352,12 @@ describe('createMemoryStore', () => {
       turnId: 'turn-1',
       auditType: 'memory_read' as MemoryAuditType,
       memoryId: 'mem-1',
-      detailJson: '{"selected":true}',
+      detail: {
+        auditType: 'memory_read',
+        memoryId: 'mem-1',
+        tier: 'long',
+        retrievalReason: 'selected for current turn'
+      } satisfies MemoryAuditDetail,
       createdAtTs: 9
     };
     const auditForOtherTurn = {
@@ -356,7 +366,12 @@ describe('createMemoryStore', () => {
       turnId: 'turn-2',
       auditType: 'memory_written' as MemoryAuditType,
       memoryId: 'mem-2',
-      detailJson: '{"selected":false}',
+      detail: {
+        auditType: 'memory_written',
+        memoryId: 'mem-2',
+        tier: 'middle',
+        reason: 'captured after conversation'
+      } satisfies MemoryAuditDetail,
       createdAtTs: 10
     };
     store.audit.append(auditForTargetTurn);
@@ -406,5 +421,23 @@ describe('createMemoryStore', () => {
     `).all();
 
     expect(matches).toEqual([{ memory_id: 'mem-fts' }]);
+  });
+
+  it('enforces foreign keys for structural relations', () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    expect(() => {
+      store.usage.append({
+        usageId: 'usage-missing-memory',
+        memoryId: 'missing-memory',
+        sessionId: 'session-1',
+        taskId: 'task-1',
+        usedInTurn: 1,
+        retrievalReason: 'response_planning',
+        outcome: 'used',
+        createdAtTs: 1
+      });
+    }).toThrow(/FOREIGN KEY constraint failed/);
   });
 });

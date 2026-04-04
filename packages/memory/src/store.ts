@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import type { MemoryAuditType } from './audit.js';
+import type { MemoryAuditDetail, MemoryAuditType } from './audit.js';
 import { initializeMemorySchema } from './schema.js';
 
 const require = createRequire(import.meta.url);
@@ -83,7 +83,27 @@ export interface MemoryAuditRow {
   turnId: string | null;
   auditType: MemoryAuditType;
   memoryId: string | null;
-  detailJson: string | null;
+  detail: MemoryAuditDetail;
+  createdAtTs: number;
+}
+
+interface StoredMemoryAuditRow {
+  auditId: string;
+  sessionId: string;
+  turnId: string | null;
+  auditType: MemoryAuditType;
+  memoryId: string | null;
+  detailJson: string;
+  createdAtTs: number;
+}
+
+interface StoredMemoryAuditInsert {
+  auditId: string;
+  sessionId: string;
+  turnId: string | null;
+  auditType: MemoryAuditType;
+  memoryId: string | null;
+  detailJson: string;
   createdAtTs: number;
 }
 
@@ -114,6 +134,7 @@ export function createMemoryStore(dbPath: string): MemoryStore {
   mkdirSync(path.dirname(dbPath), { recursive: true });
 
   const db = new Database(dbPath);
+  db.exec('PRAGMA foreign_keys = ON');
 
   initializeMemorySchema(db);
 
@@ -318,7 +339,7 @@ export function createMemoryStore(dbPath: string): MemoryStore {
     ORDER BY created_at_ts ASC, link_id ASC
   `);
 
-  const appendAuditStatement = db.prepare<void, MemoryAuditRow>(`
+  const appendAuditStatement = db.prepare<void, StoredMemoryAuditInsert>(`
     INSERT INTO memory_audit (
       audit_id,
       session_id,
@@ -337,7 +358,7 @@ export function createMemoryStore(dbPath: string): MemoryStore {
       @createdAtTs
     )
   `);
-  const listAuditForTurnStatement = db.prepare<MemoryAuditRow, { turnId: string }>(`
+  const listAuditForTurnStatement = db.prepare<StoredMemoryAuditRow, { turnId: string }>(`
     SELECT
       audit_id AS auditId,
       session_id AS sessionId,
@@ -386,10 +407,21 @@ export function createMemoryStore(dbPath: string): MemoryStore {
     },
     audit: {
       append(row: MemoryAuditRow): void {
-        appendAuditStatement.run(row);
+        appendAuditStatement.run({
+          ...row,
+          detailJson: JSON.stringify(row.detail)
+        });
       },
       listForTurn(turnId: string): MemoryAuditRow[] {
-        return listAuditForTurnStatement.all({ turnId });
+        return listAuditForTurnStatement.all({ turnId }).map((row) => ({
+          auditId: row.auditId,
+          sessionId: row.sessionId,
+          turnId: row.turnId,
+          auditType: row.auditType,
+          memoryId: row.memoryId,
+          detail: JSON.parse(row.detailJson) as MemoryAuditDetail,
+          createdAtTs: row.createdAtTs,
+        }));
       }
     }
   };
