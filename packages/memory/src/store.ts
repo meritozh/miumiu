@@ -1,49 +1,113 @@
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { memoriesTableSql } from './schema.js';
+import type { MemoryAuditType } from './audit.js';
+import { initializeMemorySchema } from './schema.js';
 
 const require = createRequire(import.meta.url);
 
-interface Statement<TRow = unknown> {
-  run(params: MemoryRow): void;
-  all(): TRow[];
+interface Statement<TRow = unknown, TParams = Record<string, unknown>> {
+  run(params: TParams): void;
+  all(params?: TParams): TRow[];
 }
 
 interface DatabaseInstance {
   exec(sql: string): void;
-  prepare(sql: string): Statement;
+  prepare<TRow = unknown, TParams = Record<string, unknown>>(sql: string): Statement<TRow, TParams>;
 }
 
 type DatabaseConstructor = new (filename: string) => DatabaseInstance;
 
 const Database = require('better-sqlite3') as DatabaseConstructor;
 
-export interface MemoryRow {
+export interface MemoryEventRow {
+  eventId: string;
+  sessionId: string;
+  taskId: string | null;
+  agentId: string | null;
+  eventType: string;
+  sourceType: string;
+  content: string;
+  rawPayloadJson: string | null;
+  createdAtTs: number;
+  createdAtIso: string;
+  eventDate: string;
+  importanceHint: number | null;
+  confidenceHint: number | null;
+}
+
+export interface MemoryRecordRow {
   memoryId: string;
-  content: string;
-  tier: string;
   kind: string;
+  content: string;
+  summary: string | null;
+  tier: 'short' | 'middle' | 'long';
+  status: string;
+  sourceType: string;
   importanceScore: number;
+  coreIdentityScore: number;
   mentionCount: number;
+  reuseCount: number;
   confidence: number;
-  status: string;
+  stabilityScore: number;
+  contradictionRisk: number;
+  firstSeenAtTs: number;
+  lastSeenAtTs: number;
+  lastUsedAtTs: number | null;
+  originEventId: string | null;
 }
 
-interface MemoryStore {
-  upsertMemory(row: MemoryRow): void;
-  listActiveMemories(): MemoryRow[];
+export interface MemoryUsageRow {
+  usageId: string;
+  memoryId: string;
+  sessionId: string;
+  taskId: string | null;
+  usedInTurn: number;
+  retrievalReason: string;
+  outcome: string;
+  createdAtTs: number;
 }
 
-interface StoredMemoryRow {
-  memory_id: string;
-  content: string;
-  tier: string;
-  kind: string;
-  importance_score: number;
-  mention_count: number;
-  confidence: number;
-  status: string;
+export interface MemoryLinkRow {
+  linkId: string;
+  fromMemoryId: string;
+  toMemoryId: string;
+  linkType: string;
+  strength: number;
+  createdAtTs: number;
+}
+
+export interface MemoryAuditRow {
+  auditId: string;
+  sessionId: string;
+  turnId: string | null;
+  auditType: MemoryAuditType;
+  memoryId: string | null;
+  detailJson: string | null;
+  createdAtTs: number;
+}
+
+export interface MemoryStore {
+  events: {
+    append(row: MemoryEventRow): void;
+    listByDate(eventDate: string): MemoryEventRow[];
+  };
+  records: {
+    upsert(row: MemoryRecordRow): void;
+    listActive(): MemoryRecordRow[];
+  };
+  usage: {
+    append(row: MemoryUsageRow): void;
+    listForMemory(memoryId: string): MemoryUsageRow[];
+  };
+  links: {
+    append(row: MemoryLinkRow): void;
+    listForMemory(memoryId: string): MemoryLinkRow[];
+  };
+  audit: {
+    append(row: MemoryAuditRow): void;
+    listForTurn(turnId: string): MemoryAuditRow[];
+  };
 }
 
 export function createMemoryStore(dbPath: string): MemoryStore {
@@ -51,72 +115,282 @@ export function createMemoryStore(dbPath: string): MemoryStore {
 
   const db = new Database(dbPath);
 
-  db.exec(memoriesTableSql);
+  initializeMemorySchema(db);
 
-  const upsertStatement = db.prepare(`
-    INSERT INTO memories (
-      memory_id,
+  const appendEventStatement = db.prepare<void, MemoryEventRow>(`
+    INSERT INTO memory_events (
+      event_id,
+      session_id,
+      task_id,
+      agent_id,
+      event_type,
+      source_type,
       content,
-      tier,
-      kind,
-      importance_score,
-      mention_count,
-      confidence,
-      status
+      raw_payload_json,
+      created_at_ts,
+      created_at_iso,
+      event_date,
+      importance_hint,
+      confidence_hint
     ) VALUES (
-      @memoryId,
+      @eventId,
+      @sessionId,
+      @taskId,
+      @agentId,
+      @eventType,
+      @sourceType,
       @content,
-      @tier,
-      @kind,
-      @importanceScore,
-      @mentionCount,
-      @confidence,
-      @status
+      @rawPayloadJson,
+      @createdAtTs,
+      @createdAtIso,
+      @eventDate,
+      @importanceHint,
+      @confidenceHint
     )
-    ON CONFLICT(memory_id) DO UPDATE SET
-      content = excluded.content,
-      tier = excluded.tier,
-      kind = excluded.kind,
-      importance_score = excluded.importance_score,
-      mention_count = excluded.mention_count,
-      confidence = excluded.confidence,
-      status = excluded.status
+  `);
+  const listEventsByDateStatement = db.prepare<MemoryEventRow, { eventDate: string }>(`
+    SELECT
+      event_id AS eventId,
+      session_id AS sessionId,
+      task_id AS taskId,
+      agent_id AS agentId,
+      event_type AS eventType,
+      source_type AS sourceType,
+      content AS content,
+      raw_payload_json AS rawPayloadJson,
+      created_at_ts AS createdAtTs,
+      created_at_iso AS createdAtIso,
+      event_date AS eventDate,
+      importance_hint AS importanceHint,
+      confidence_hint AS confidenceHint
+    FROM memory_events
+    WHERE event_date = @eventDate
+    ORDER BY created_at_ts ASC, event_id ASC
   `);
 
-  const listActiveStatement = db.prepare(`
-    SELECT
+  const upsertRecordStatement = db.prepare<void, MemoryRecordRow>(`
+    INSERT INTO memory_records (
       memory_id,
-      content,
-      tier,
       kind,
+      content,
+      summary,
+      tier,
+      status,
+      source_type,
       importance_score,
+      core_identity_score,
       mention_count,
+      reuse_count,
       confidence,
-      status
-    FROM memories
+      stability_score,
+      contradiction_risk,
+      first_seen_at_ts,
+      last_seen_at_ts,
+      last_used_at_ts,
+      origin_event_id
+    ) VALUES (
+      @memoryId,
+      @kind,
+      @content,
+      @summary,
+      @tier,
+      @status,
+      @sourceType,
+      @importanceScore,
+      @coreIdentityScore,
+      @mentionCount,
+      @reuseCount,
+      @confidence,
+      @stabilityScore,
+      @contradictionRisk,
+      @firstSeenAtTs,
+      @lastSeenAtTs,
+      @lastUsedAtTs,
+      @originEventId
+    )
+    ON CONFLICT(memory_id) DO UPDATE SET
+      kind = excluded.kind,
+      content = excluded.content,
+      summary = excluded.summary,
+      tier = excluded.tier,
+      status = excluded.status,
+      source_type = excluded.source_type,
+      importance_score = excluded.importance_score,
+      core_identity_score = excluded.core_identity_score,
+      mention_count = excluded.mention_count,
+      reuse_count = excluded.reuse_count,
+      confidence = excluded.confidence,
+      stability_score = excluded.stability_score,
+      contradiction_risk = excluded.contradiction_risk,
+      first_seen_at_ts = excluded.first_seen_at_ts,
+      last_seen_at_ts = excluded.last_seen_at_ts,
+      last_used_at_ts = excluded.last_used_at_ts,
+      origin_event_id = excluded.origin_event_id
+  `);
+  const listActiveRecordsStatement = db.prepare<MemoryRecordRow>(`
+    SELECT
+      memory_id AS memoryId,
+      kind AS kind,
+      content AS content,
+      summary AS summary,
+      tier AS tier,
+      status AS status,
+      source_type AS sourceType,
+      importance_score AS importanceScore,
+      core_identity_score AS coreIdentityScore,
+      mention_count AS mentionCount,
+      reuse_count AS reuseCount,
+      confidence AS confidence,
+      stability_score AS stabilityScore,
+      contradiction_risk AS contradictionRisk,
+      first_seen_at_ts AS firstSeenAtTs,
+      last_seen_at_ts AS lastSeenAtTs,
+      last_used_at_ts AS lastUsedAtTs,
+      origin_event_id AS originEventId
+    FROM memory_records
     WHERE status = 'active'
-    ORDER BY importance_score DESC
-  `) as Statement<StoredMemoryRow>;
+    ORDER BY importance_score DESC, memory_id ASC
+  `);
+
+  const appendUsageStatement = db.prepare<void, MemoryUsageRow>(`
+    INSERT INTO memory_usage (
+      usage_id,
+      memory_id,
+      session_id,
+      task_id,
+      used_in_turn,
+      retrieval_reason,
+      outcome,
+      created_at_ts
+    ) VALUES (
+      @usageId,
+      @memoryId,
+      @sessionId,
+      @taskId,
+      @usedInTurn,
+      @retrievalReason,
+      @outcome,
+      @createdAtTs
+    )
+  `);
+  const listUsageForMemoryStatement = db.prepare<MemoryUsageRow, { memoryId: string }>(`
+    SELECT
+      usage_id AS usageId,
+      memory_id AS memoryId,
+      session_id AS sessionId,
+      task_id AS taskId,
+      used_in_turn AS usedInTurn,
+      retrieval_reason AS retrievalReason,
+      outcome AS outcome,
+      created_at_ts AS createdAtTs
+    FROM memory_usage
+    WHERE memory_id = @memoryId
+    ORDER BY created_at_ts ASC, usage_id ASC
+  `);
+
+  const appendLinkStatement = db.prepare<void, MemoryLinkRow>(`
+    INSERT INTO memory_links (
+      link_id,
+      from_memory_id,
+      to_memory_id,
+      link_type,
+      strength,
+      created_at_ts
+    ) VALUES (
+      @linkId,
+      @fromMemoryId,
+      @toMemoryId,
+      @linkType,
+      @strength,
+      @createdAtTs
+    )
+  `);
+  const listLinksForMemoryStatement = db.prepare<MemoryLinkRow, { memoryId: string }>(`
+    SELECT
+      link_id AS linkId,
+      from_memory_id AS fromMemoryId,
+      to_memory_id AS toMemoryId,
+      link_type AS linkType,
+      strength AS strength,
+      created_at_ts AS createdAtTs
+    FROM memory_links
+    WHERE from_memory_id = @memoryId OR to_memory_id = @memoryId
+    ORDER BY created_at_ts ASC, link_id ASC
+  `);
+
+  const appendAuditStatement = db.prepare<void, MemoryAuditRow>(`
+    INSERT INTO memory_audit (
+      audit_id,
+      session_id,
+      turn_id,
+      audit_type,
+      memory_id,
+      detail_json,
+      created_at_ts
+    ) VALUES (
+      @auditId,
+      @sessionId,
+      @turnId,
+      @auditType,
+      @memoryId,
+      @detailJson,
+      @createdAtTs
+    )
+  `);
+  const listAuditForTurnStatement = db.prepare<MemoryAuditRow, { turnId: string }>(`
+    SELECT
+      audit_id AS auditId,
+      session_id AS sessionId,
+      turn_id AS turnId,
+      audit_type AS auditType,
+      memory_id AS memoryId,
+      detail_json AS detailJson,
+      created_at_ts AS createdAtTs
+    FROM memory_audit
+    WHERE turn_id = @turnId
+    ORDER BY created_at_ts ASC, audit_id ASC
+  `);
 
   return {
-    upsertMemory(row: MemoryRow): void {
-      upsertStatement.run(row);
+    events: {
+      append(row: MemoryEventRow): void {
+        appendEventStatement.run(row);
+      },
+      listByDate(eventDate: string): MemoryEventRow[] {
+        return listEventsByDateStatement.all({ eventDate });
+      }
     },
-    listActiveMemories(): MemoryRow[] {
-      return listActiveStatement.all().map((row) => mapRow(row));
+    records: {
+      upsert(row: MemoryRecordRow): void {
+        upsertRecordStatement.run(row);
+      },
+      listActive(): MemoryRecordRow[] {
+        return listActiveRecordsStatement.all();
+      }
+    },
+    usage: {
+      append(row: MemoryUsageRow): void {
+        appendUsageStatement.run(row);
+      },
+      listForMemory(memoryId: string): MemoryUsageRow[] {
+        return listUsageForMemoryStatement.all({ memoryId });
+      }
+    },
+    links: {
+      append(row: MemoryLinkRow): void {
+        appendLinkStatement.run(row);
+      },
+      listForMemory(memoryId: string): MemoryLinkRow[] {
+        return listLinksForMemoryStatement.all({ memoryId });
+      }
+    },
+    audit: {
+      append(row: MemoryAuditRow): void {
+        appendAuditStatement.run(row);
+      },
+      listForTurn(turnId: string): MemoryAuditRow[] {
+        return listAuditForTurnStatement.all({ turnId });
+      }
     }
-  };
-}
-
-function mapRow(row: StoredMemoryRow): MemoryRow {
-  return {
-    memoryId: row.memory_id,
-    content: row.content,
-    tier: row.tier,
-    kind: row.kind,
-    importanceScore: row.importance_score,
-    mentionCount: row.mention_count,
-    confidence: row.confidence,
-    status: row.status
   };
 }

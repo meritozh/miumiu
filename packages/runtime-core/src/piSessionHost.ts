@@ -3,6 +3,7 @@ import type { NormalizedInput } from './slashCommandRouter.js';
 import type { MemoryAuditEntry } from '@miumiu/memory/audit';
 import { extractMemoryCandidate } from '@miumiu/memory/extractor';
 import { stubMemoryJudge } from '@miumiu/memory/judge';
+import type { RetrievableMemory } from '@miumiu/memory/retriever';
 import { rankMemoriesForTurn } from '@miumiu/memory/retriever';
 
 export type SessionRequest = NormalizedInput & {
@@ -36,17 +37,28 @@ function buildFallbackMemoryAudit(request: SessionRequest): MemoryAuditEntry[] {
 
   const candidate = extractMemoryCandidate(requestText);
   const judgment = stubMemoryJudge({ content: candidate.content });
-  const ranked = rankMemoriesForTurn(requestText, [
-    {
-      memoryId: `request:${request.kind}`,
-      content: candidate.content,
-      tier: 'short',
-      importanceScore: judgment.importanceScore,
-      mentionCount: candidate.mentionCount,
-      confidence: Math.max(judgment.coreIdentityScore, 0.5),
-      contradictionRisk: judgment.contradictionRisk
-    }
-  ]);
+  const now = Date.now();
+  const fallbackMemory: RetrievableMemory = {
+    memoryId: `request:${request.kind}`,
+    kind: candidate.kind,
+    content: candidate.content,
+    summary: null,
+    tier: 'short',
+    status: 'active',
+    sourceType: 'runtime-fallback',
+    importanceScore: judgment.importanceScore,
+    coreIdentityScore: judgment.coreIdentityScore,
+    mentionCount: candidate.mentionCount,
+    reuseCount: candidate.reuseCount,
+    confidence: Math.max(judgment.coreIdentityScore, 0.5),
+    stabilityScore: judgment.coreIdentityScore,
+    contradictionRisk: judgment.contradictionRisk,
+    firstSeenAtTs: now,
+    lastSeenAtTs: now,
+    lastUsedAtTs: null,
+    originEventId: null
+  };
+  const ranked = rankMemoriesForTurn({ text: requestText }, [fallbackMemory]);
 
   return ranked.map(({ memoryId, retrievalReason, tier }) => ({
     memoryId,

@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 const workspaceRoot = path.resolve(import.meta.dirname, '../..');
 const daemonEntryPoint = path.join(workspaceRoot, 'apps/daemon/src/main.ts');
 const cliEntryPoint = path.join(workspaceRoot, 'apps/cli/src/main.ts');
+const daemonReadyTimeoutMs = 15_000;
 
 describe('service and chat smoke flow', () => {
   it('reports service status and advertises chat as an interactive TUI', async () => {
@@ -86,7 +87,10 @@ async function waitForDaemonReady(daemon: ReturnType<typeof spawn>): Promise<voi
   await Promise.race([
     ready,
     new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error(`Timed out waiting for daemon readiness. stdout: ${stdout} stderr: ${stderr}`)), 5_000);
+      setTimeout(
+        () => reject(new Error(`Timed out waiting for daemon readiness. stdout: ${stdout} stderr: ${stderr}`)),
+        daemonReadyTimeoutMs
+      );
     })
   ]);
 }

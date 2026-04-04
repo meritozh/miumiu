@@ -7,9 +7,11 @@
     ".": "./src/store.ts",
     "./audit": "./src/audit.ts",
     "./extractor": "./src/extractor.ts",
+    "./fts": "./src/fts.ts",
     "./judge": "./src/judge.ts",
     "./retriever": "./src/retriever.ts",
-    "./schema": "./src/schema.ts"
+    "./schema": "./src/schema.ts",
+    "./vector": "./src/vector.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.8.1"

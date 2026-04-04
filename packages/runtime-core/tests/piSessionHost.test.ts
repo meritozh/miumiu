@@ -3,17 +3,19 @@ import { describe, expect, it } from 'vitest';
 import { runPiTurn } from '../src/piSessionHost.js';
 
 describe('runPiTurn', () => {
-  it('generates a fallback memory audit when callers do not provide one', () => {
+  it('generates a fallback audit for skill requests through the retriever query object API', () => {
     const response = runPiTurn({
-      kind: 'chat',
-      text: 'Please remember that I prefer concise updates.'
+      kind: 'skill',
+      name: 'remember',
+      args: ['Please', 'call', 'the', 'user', 'Mina']
     });
 
+    expect(response.text).toBe('skill:remember Please call the user Mina');
     expect(response.audit).toHaveLength(1);
     expect(response.audit[0]).toEqual({
-      memoryId: 'request:chat',
+      memoryId: 'request:skill',
       tier: 'short',
-      retrievalReason: 'recent contextual memory'
+      retrievalReason: 'high-importance identity memory'
     });
   });
 });
