@@ -9,6 +9,12 @@ export function createProgram({ launchChatTui, readServiceStatus }: CreateProgra
   const program = new Command();
 
   program.name('miumiu');
+  program.configureOutput({
+    writeErr: () => {
+      // The main entrypoint catches Commander errors and renders them.
+      // Suppress the library-level stderr write here to avoid duplicate noise.
+    }
+  });
   program.exitOverride();
 
   program
