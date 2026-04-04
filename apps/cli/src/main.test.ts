@@ -21,6 +21,7 @@ describe('createProgram', () => {
       launchChatTui,
       readServiceStatus: () => 'stopped'
     });
+    const stderrWrite = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
     await expect(program.parseAsync(['node', 'miumiu', 'chat', 'hello'])).rejects.toMatchObject({
       code: 'commander.excessArguments',
@@ -28,6 +29,9 @@ describe('createProgram', () => {
     });
 
     expect(launchChatTui).not.toHaveBeenCalled();
+    expect(stderrWrite).not.toHaveBeenCalled();
+
+    stderrWrite.mockRestore();
   });
 
   it('describes chat as an interactive-only TUI command with no input arguments', () => {

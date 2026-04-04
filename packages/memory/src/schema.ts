@@ -5,7 +5,7 @@ export interface SchemaDatabase {
   };
 }
 
-const CURRENT_SCHEMA_VERSION = 1;
+const CURRENT_SCHEMA_VERSION = 3;
 
 export const memorySchemaSql = `
   CREATE TABLE IF NOT EXISTS memory_events (
@@ -108,6 +108,23 @@ export const memorySchemaSql = `
     FOREIGN KEY (memory_id) REFERENCES memory_records(memory_id)
   );
 
+  CREATE TABLE IF NOT EXISTS memory_evolution_actions (
+    action_id TEXT PRIMARY KEY,
+    action_type TEXT NOT NULL,
+    memory_id TEXT,
+    session_id TEXT,
+    detail_json TEXT NOT NULL,
+    created_at_ts INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS memory_dream_runs (
+    dream_run_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    batch_size INTEGER NOT NULL,
+    started_at_ts INTEGER NOT NULL,
+    completed_at_ts INTEGER
+  );
+
   CREATE INDEX IF NOT EXISTS idx_memory_events_event_date
     ON memory_events(event_date);
 
@@ -119,18 +136,32 @@ export const memorySchemaSql = `
 
   CREATE INDEX IF NOT EXISTS idx_memory_usage_memory_created
     ON memory_usage(memory_id, created_at_ts);
+
+  CREATE INDEX IF NOT EXISTS idx_memory_evolution_actions_created
+    ON memory_evolution_actions(created_at_ts DESC);
 `;
 
 export function initializeMemorySchema(db: SchemaDatabase): void {
   db.exec(memorySchemaSql);
   const userVersion = getUserVersion(db);
+  let shouldRebuildFts = false;
+
+  if (userVersion < 2) {
+    migrateLegacyMemoriesTable(db);
+    shouldRebuildFts = hasUnindexedMemoryRecords(db);
+  }
+
+  if (userVersion < 3) {
+    migrateMemoryEvolutionActionsTableToNullable(db);
+  }
 
   if (userVersion < CURRENT_SCHEMA_VERSION) {
-    migrateLegacyMemoriesTable(db);
     db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
   }
 
-  db.exec("INSERT INTO memory_records_fts(memory_records_fts) VALUES('rebuild');");
+  if (shouldRebuildFts) {
+    db.exec("INSERT INTO memory_records_fts(memory_records_fts) VALUES('rebuild');");
+  }
 }
 
 function getUserVersion(db: SchemaDatabase): number {
@@ -194,5 +225,71 @@ function migrateLegacyMemoriesTable(db: SchemaDatabase): void {
       NULL,
       NULL
     FROM memories;
+  `);
+}
+
+function hasUnindexedMemoryRecords(db: SchemaDatabase): boolean {
+  return db.prepare(`
+    SELECT memory_records.rowid
+    FROM memory_records
+    LEFT JOIN memory_records_fts ON memory_records_fts.rowid = memory_records.rowid
+    WHERE memory_records_fts.rowid IS NULL
+    LIMIT 1
+  `).all().length > 0;
+}
+
+function migrateMemoryEvolutionActionsTableToNullable(db: SchemaDatabase): void {
+  const tableInfo = db.prepare('PRAGMA table_info(memory_evolution_actions);').all() as Array<{
+    name?: string;
+    notnull?: number;
+  }>;
+
+  const requiresMigration = tableInfo.some((column) => {
+    if (column.name !== 'memory_id' && column.name !== 'session_id') {
+      return false;
+    }
+
+    return Number(column.notnull ?? 0) === 1;
+  });
+
+  if (!requiresMigration) {
+    return;
+  }
+
+  db.exec(`
+    DROP INDEX IF EXISTS idx_memory_evolution_actions_created;
+
+    ALTER TABLE memory_evolution_actions RENAME TO memory_evolution_actions_legacy;
+
+    CREATE TABLE memory_evolution_actions (
+      action_id TEXT PRIMARY KEY,
+      action_type TEXT NOT NULL,
+      memory_id TEXT,
+      session_id TEXT,
+      detail_json TEXT NOT NULL,
+      created_at_ts INTEGER NOT NULL
+    );
+
+    INSERT INTO memory_evolution_actions (
+      action_id,
+      action_type,
+      memory_id,
+      session_id,
+      detail_json,
+      created_at_ts
+    )
+    SELECT
+      action_id,
+      action_type,
+      memory_id,
+      session_id,
+      detail_json,
+      created_at_ts
+    FROM memory_evolution_actions_legacy;
+
+    DROP TABLE memory_evolution_actions_legacy;
+
+    CREATE INDEX IF NOT EXISTS idx_memory_evolution_actions_created
+      ON memory_evolution_actions(created_at_ts DESC);
   `);
 }

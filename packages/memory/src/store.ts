@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { MemoryAuditDetail, MemoryAuditType } from './audit.js';
+import type { MemoryDreamRunRecord, MemoryEvolutionActionRecord } from './evolution-types.js';
 import { initializeMemorySchema } from './schema.js';
 
 const require = createRequire(import.meta.url);
@@ -87,6 +88,10 @@ export interface MemoryAuditRow {
   createdAtTs: number;
 }
 
+export type MemoryEvolutionActionRow = MemoryEvolutionActionRecord;
+
+export type MemoryDreamRunRow = MemoryDreamRunRecord;
+
 interface StoredMemoryAuditRow {
   auditId: string;
   sessionId: string;
@@ -106,6 +111,8 @@ interface StoredMemoryAuditInsert {
   detailJson: string;
   createdAtTs: number;
 }
+
+const DEFAULT_RECENT_EVOLUTION_ACTION_LIMIT = 100;
 
 export interface MemoryStore {
   events: {
@@ -127,6 +134,12 @@ export interface MemoryStore {
   audit: {
     append(row: MemoryAuditRow): void;
     listForTurn(turnId: string): MemoryAuditRow[];
+  };
+  evolution: {
+    appendAction(row: MemoryEvolutionActionRow): void;
+    listRecentActions(limit?: number): MemoryEvolutionActionRow[];
+    appendDreamRun(row: MemoryDreamRunRow): void;
+    listRecentDreamRuns(): MemoryDreamRunRow[];
   };
 }
 
@@ -371,6 +384,65 @@ export function createMemoryStore(dbPath: string): MemoryStore {
     WHERE turn_id = @turnId
     ORDER BY created_at_ts ASC, audit_id ASC
   `);
+  const appendEvolutionActionStatement = db.prepare<void, MemoryEvolutionActionRow>(`
+    INSERT INTO memory_evolution_actions (
+      action_id,
+      action_type,
+      memory_id,
+      session_id,
+      detail_json,
+      created_at_ts
+    ) VALUES (
+      @actionId,
+      @actionType,
+      @memoryId,
+      @sessionId,
+      @detailJson,
+      @createdAtTs
+    )
+  `);
+  const listRecentActionsStatement = db.prepare<MemoryEvolutionActionRow, { limit: number }>(`
+    SELECT
+      action_id AS actionId,
+      action_type AS actionType,
+      memory_id AS memoryId,
+      session_id AS sessionId,
+      detail_json AS detailJson,
+      created_at_ts AS createdAtTs
+    FROM memory_evolution_actions
+    ORDER BY created_at_ts DESC, action_id DESC
+    LIMIT @limit
+  `);
+  const appendDreamRunStatement = db.prepare<void, MemoryDreamRunRow>(`
+    INSERT INTO memory_dream_runs (
+      dream_run_id,
+      status,
+      batch_size,
+      started_at_ts,
+      completed_at_ts
+    ) VALUES (
+      @dreamRunId,
+      @status,
+      @batchSize,
+      @startedAtTs,
+      @completedAtTs
+    )
+    ON CONFLICT(dream_run_id) DO UPDATE SET
+      status = excluded.status,
+      batch_size = excluded.batch_size,
+      started_at_ts = excluded.started_at_ts,
+      completed_at_ts = excluded.completed_at_ts
+  `);
+  const listRecentDreamRunsStatement = db.prepare<MemoryDreamRunRow>(`
+    SELECT
+      dream_run_id AS dreamRunId,
+      status AS status,
+      batch_size AS batchSize,
+      started_at_ts AS startedAtTs,
+      completed_at_ts AS completedAtTs
+    FROM memory_dream_runs
+    ORDER BY started_at_ts DESC, dream_run_id DESC
+  `);
 
   return {
     events: {
@@ -422,6 +494,24 @@ export function createMemoryStore(dbPath: string): MemoryStore {
           detail: JSON.parse(row.detailJson) as MemoryAuditDetail,
           createdAtTs: row.createdAtTs,
         }));
+      }
+    },
+    evolution: {
+      appendAction(row: MemoryEvolutionActionRow): void {
+        appendEvolutionActionStatement.run(row);
+      },
+      listRecentActions(limit = DEFAULT_RECENT_EVOLUTION_ACTION_LIMIT): MemoryEvolutionActionRow[] {
+        const normalizedLimit = Number.isFinite(limit) && limit > 0
+          ? Math.floor(limit)
+          : DEFAULT_RECENT_EVOLUTION_ACTION_LIMIT;
+
+        return listRecentActionsStatement.all({ limit: normalizedLimit });
+      },
+      appendDreamRun(row: MemoryDreamRunRow): void {
+        appendDreamRunStatement.run(row);
+      },
+      listRecentDreamRuns(): MemoryDreamRunRow[] {
+        return listRecentDreamRunsStatement.all();
       }
     }
   };

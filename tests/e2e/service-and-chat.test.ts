@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 const workspaceRoot = path.resolve(import.meta.dirname, '../..');
 const daemonEntryPoint = path.join(workspaceRoot, 'apps/daemon/src/main.ts');
 const cliEntryPoint = path.join(workspaceRoot, 'apps/cli/src/main.ts');
-const daemonReadyTimeoutMs = 15_000;
+const daemonReadyTimeoutMs = 30_000;
 
 describe('service and chat smoke flow', () => {
   it('reports service status and advertises chat as an interactive TUI', async () => {

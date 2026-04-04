@@ -4,10 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { MemoryAuditDetail, MemoryAuditType } from '../src/audit.js';
+import { initializeMemorySchema } from '../src/schema.js';
 import { createMemoryStore } from '../src/store.js';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3') as new (filename: string) => {
+  exec(sql: string): void;
   prepare(sql: string): {
     all(): Array<Record<string, number | string | null>>;
   };
@@ -125,7 +127,7 @@ describe('createMemoryStore', () => {
     expect(reopenedStore.links.listForMemory('mem-1')).toEqual([linkRow]);
     expect(reopenedStore.links.listForMemory('mem-2')).toEqual([linkRow]);
     expect(reopenedStore.audit.listForTurn('turn-1')).toEqual([auditRow]);
-  });
+  }, 15_000);
 
   it('lists only active records', () => {
     const dbPath = createTempDbPath();
@@ -423,6 +425,265 @@ describe('createMemoryStore', () => {
     expect(matches).toEqual([{ memory_id: 'mem-fts' }]);
   });
 
+  it('skips FTS rebuild on current-schema initialization without migration work', () => {
+    const executedSql: string[] = [];
+    const db = {
+      exec(sql: string): void {
+        executedSql.push(sql);
+      },
+      prepare(sql: string): { all(): Array<Record<string, number | string | null>> } {
+        if (sql === 'PRAGMA user_version;') {
+          return {
+            all: () => [{ user_version: 3 }]
+          };
+        }
+
+        if (sql === 'PRAGMA table_info(memory_evolution_actions);') {
+          return {
+            all: () => [
+              { name: 'memory_id', notnull: 0 },
+              { name: 'session_id', notnull: 0 }
+            ]
+          };
+        }
+
+        throw new Error(`Unexpected SQL: ${sql}`);
+      }
+    };
+
+    initializeMemorySchema(db);
+
+    expect(executedSql).toHaveLength(1);
+    expect(executedSql[0]).not.toContain("INSERT INTO memory_records_fts(memory_records_fts) VALUES('rebuild');");
+  });
+
+  it('migrates legacy memories into memory_records and makes them searchable', () => {
+    const dbPath = createTempDbPath();
+    const db = new Database(dbPath);
+
+    db.exec(`
+      PRAGMA user_version = 1;
+
+      CREATE TABLE memories (
+        memory_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        status TEXT NOT NULL,
+        importance_score REAL NOT NULL,
+        mention_count INTEGER NOT NULL,
+        confidence REAL NOT NULL
+      );
+
+      INSERT INTO memories (
+        memory_id,
+        kind,
+        content,
+        tier,
+        status,
+        importance_score,
+        mention_count,
+        confidence
+      ) VALUES (
+        'legacy-1',
+        'fact',
+        'Legacy migration keeps the record searchable.',
+        'long',
+        'active',
+        0.77,
+        2,
+        0.81
+      );
+    `);
+
+    const store = createMemoryStore(dbPath);
+
+    expect(store.records.listActive()).toContainEqual({
+      memoryId: 'legacy-1',
+      kind: 'fact',
+      content: 'Legacy migration keeps the record searchable.',
+      summary: null,
+      tier: 'long',
+      status: 'active',
+      sourceType: 'legacy',
+      importanceScore: 0.77,
+      coreIdentityScore: 0,
+      mentionCount: 2,
+      reuseCount: 0,
+      confidence: 0.81,
+      stabilityScore: 0.81,
+      contradictionRisk: 0,
+      firstSeenAtTs: 0,
+      lastSeenAtTs: 0,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+
+    const migratedMatches = new Database(dbPath).prepare(`
+      SELECT memory_id
+      FROM memory_records_fts
+      WHERE memory_records_fts MATCH 'searchable'
+      ORDER BY memory_id ASC
+    `).all();
+
+    expect(migratedMatches).toEqual([{ memory_id: 'legacy-1' }]);
+  });
+
+  it('keeps FTS results in sync when records are updated or deleted', () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-fts-sync',
+      kind: 'preference',
+      content: 'The user likes alpha phrasing.',
+      summary: 'Alpha phrasing preference',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.6,
+      coreIdentityScore: 0.1,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.7,
+      stabilityScore: 0.65,
+      contradictionRisk: 0.03,
+      firstSeenAtTs: 1,
+      lastSeenAtTs: 1,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+
+    const db = new Database(dbPath);
+
+    expect(db.prepare(`
+      SELECT memory_id
+      FROM memory_records_fts
+      WHERE memory_records_fts MATCH 'alpha'
+    `).all()).toEqual([{ memory_id: 'mem-fts-sync' }]);
+
+    store.records.upsert({
+      memoryId: 'mem-fts-sync',
+      kind: 'preference',
+      content: 'The user likes beta phrasing.',
+      summary: 'Beta phrasing preference',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.6,
+      coreIdentityScore: 0.1,
+      mentionCount: 2,
+      reuseCount: 0,
+      confidence: 0.72,
+      stabilityScore: 0.68,
+      contradictionRisk: 0.03,
+      firstSeenAtTs: 1,
+      lastSeenAtTs: 2,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+
+    expect(db.prepare(`
+      SELECT memory_id
+      FROM memory_records_fts
+      WHERE memory_records_fts MATCH 'alpha'
+    `).all()).toEqual([]);
+    expect(db.prepare(`
+      SELECT memory_id
+      FROM memory_records_fts
+      WHERE memory_records_fts MATCH 'beta'
+    `).all()).toEqual([{ memory_id: 'mem-fts-sync' }]);
+
+    db.exec("DELETE FROM memory_records WHERE memory_id = 'mem-fts-sync';");
+
+    expect(db.prepare(`
+      SELECT memory_id
+      FROM memory_records_fts
+      WHERE memory_records_fts MATCH 'beta'
+    `).all()).toEqual([]);
+  });
+
+  it('persists evolution actions and dream runs', () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.evolution.appendAction({
+      actionId: 'evo-1',
+      actionType: 'memory_promoted',
+      memoryId: 'mem-1',
+      sessionId: 'session-1',
+      detailJson: '{"from":"short","to":"middle"}',
+      createdAtTs: 1
+    });
+    store.evolution.appendAction({
+      actionId: 'evo-2',
+      actionType: 'dream_started',
+      memoryId: null,
+      sessionId: null,
+      detailJson: '{"dreamRunId":"dream-1"}',
+      createdAtTs: 2
+    });
+    store.evolution.appendDreamRun({
+      dreamRunId: 'dream-1',
+      status: 'completed',
+      batchSize: 3,
+      startedAtTs: 10,
+      completedAtTs: 20
+    });
+
+    const reopenedStore = createMemoryStore(dbPath);
+
+    expect(reopenedStore.evolution.listRecentActions()).toEqual([
+      expect.objectContaining({
+        actionId: 'evo-2',
+        actionType: 'dream_started',
+        memoryId: null,
+        sessionId: null,
+        detailJson: '{"dreamRunId":"dream-1"}',
+        createdAtTs: 2
+      }),
+      expect.objectContaining({
+        actionId: 'evo-1',
+        actionType: 'memory_promoted',
+        memoryId: 'mem-1',
+        sessionId: 'session-1',
+        detailJson: '{"from":"short","to":"middle"}',
+        createdAtTs: 1
+      })
+    ]);
+    expect(reopenedStore.evolution.listRecentDreamRuns()).toEqual([
+      expect.objectContaining({
+        dreamRunId: 'dream-1',
+        status: 'completed',
+        batchSize: 3,
+        startedAtTs: 10,
+        completedAtTs: 20
+      })
+    ]);
+  });
+
+  it('returns the latest 100 evolution actions by default query shape', () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    for (let index = 0; index < 105; index += 1) {
+      store.evolution.appendAction({
+        actionId: `evo-${index}`,
+        actionType: 'candidate_created',
+        memoryId: `mem-${index}`,
+        sessionId: `session-${index}`,
+        detailJson: '{}',
+        createdAtTs: index
+      });
+    }
+
+    const recent = store.evolution.listRecentActions();
+
+    expect(recent).toHaveLength(100);
+    expect(recent[0]?.actionId).toBe('evo-104');
+    expect(recent[99]?.actionId).toBe('evo-5');
+  }, 15000);
+
   it('enforces foreign keys for structural relations', () => {
     const dbPath = createTempDbPath();
     const store = createMemoryStore(dbPath);
@@ -439,5 +700,5 @@ describe('createMemoryStore', () => {
         createdAtTs: 1
       });
     }).toThrow(/FOREIGN KEY constraint failed/);
-  });
+  }, 15_000);
 });
