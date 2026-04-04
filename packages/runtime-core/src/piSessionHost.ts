@@ -1,4 +1,5 @@
 import type { NormalizedInput } from './slashCommandRouter.js';
+import { createSessionEvolutionHooks, type SessionEvolutionDeps } from './evolutionRuntime.js';
 
 import type { MemoryAuditEntry } from '@miumiu/memory/audit';
 import { extractMemoryCandidate } from '@miumiu/memory/extractor';
@@ -8,10 +9,26 @@ import { rankMemoriesForTurn } from '@miumiu/memory/retriever';
 
 export type SessionRequest = NormalizedInput & {
   memoryAudit?: MemoryAuditEntry[];
+  appendForegroundEvent?: SessionEvolutionDeps['appendForegroundEvent'];
+  evolutionStore?: SessionEvolutionDeps['evolutionStore'];
+  foregroundEvolutionNow?: SessionEvolutionDeps['now'];
+  foregroundEvolutionActionId?: SessionEvolutionDeps['createActionId'];
 };
 
 export function runPiTurn(request: SessionRequest): { text: string; audit: MemoryAuditEntry[] } {
   const audit = request.memoryAudit ?? buildFallbackMemoryAudit(request);
+  const evolutionHooks = createSessionEvolutionHooks({
+    appendForegroundEvent: request.appendForegroundEvent,
+    evolutionStore: request.evolutionStore,
+    now: request.foregroundEvolutionNow,
+    createActionId: request.foregroundEvolutionActionId
+  });
+
+  try {
+    evolutionHooks.onTurnCompleted(request);
+  } catch {
+    // Foreground evolution should never block the live interaction path.
+  }
 
   if (request.kind === 'skill') {
     const suffix = request.args.length > 0 ? ` ${request.args.join(' ')}` : '';
