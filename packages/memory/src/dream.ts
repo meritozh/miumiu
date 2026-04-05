@@ -1,9 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
 import type { MemoryAuditDetail } from './audit.js';
-import { createMemorySplitDecisionDetail, type MemorySplitDecisionDetail } from './evolution-types.js';
+import {
+  createMemoryMergeDecisionDetail,
+  createMemorySplitDecisionDetail,
+  type MemorySplitDecisionDetail
+} from './evolution-types.js';
 import { decideDreamEvolutionAction } from './evolution-policy.js';
 import { computeEvolutionSignals } from './evolution-scoring.js';
+import { classifyDreamNearDuplicatePair } from './internal/dream-near-duplicate.js';
 import type { MemoryRecordRow, MemoryStore } from './store.js';
 
 export interface DreamBatchInput {
@@ -48,6 +53,23 @@ interface DreamSplitPlan {
   retainedClauses: string[];
   allowContentFallback?: boolean;
 }
+
+const DREAM_IDENTITY_HEAVY_EQUIVALENCE_THRESHOLD = 0.7;
+
+type DreamEquivalenceDecision =
+  | {
+      decision: 'equivalent_merge';
+      duplicateMemoryId: string;
+      canonicalMemoryId: string;
+      sourceNormalizedContent: string;
+      targetNormalizedContent: string;
+      reasonCodes: string[];
+      overlapScore: number;
+      sharedTokenCount: number;
+    }
+  | {
+      decision: 'no_match';
+    };
 
 export async function runDreamBatch(input: DreamBatchInput): Promise<DreamBatchResult> {
   const now = input.now ?? Date.now;
@@ -197,9 +219,21 @@ async function applyDreamDecisions({
     nowTs,
     createActionId
   });
+  const equivalenceMergedMemoryIds = mergeEquivalentRecords({
+    memoryStore,
+    processed,
+    excludedMemoryIds: structurallyHandledMemoryIds,
+    activeRecordsById,
+    appliedMemoryIds,
+    dreamRunId,
+    sessionId,
+    nowTs,
+    createActionId
+  });
   const supersededMemoryIds = supersedeNearDuplicateRecords({
     memoryStore,
     processed,
+    excludedMemoryIds: new Set([...structurallyHandledMemoryIds, ...equivalenceMergedMemoryIds]),
     activeRecordsById,
     appliedMemoryIds,
     dreamRunId,
@@ -210,7 +244,7 @@ async function applyDreamDecisions({
   const splitMemoryIds = splitCompoundRecords({
     memoryStore,
     processed,
-    excludedMemoryIds: new Set([...structurallyHandledMemoryIds, ...supersededMemoryIds]),
+    excludedMemoryIds: new Set([...structurallyHandledMemoryIds, ...equivalenceMergedMemoryIds, ...supersededMemoryIds]),
     activeRecordsById,
     appliedMemoryIds,
     dreamRunId,
@@ -221,7 +255,10 @@ async function applyDreamDecisions({
   });
 
   for (const memoryId of processed) {
-    if (structurallyHandledMemoryIds.has(memoryId) || supersededMemoryIds.has(memoryId) || splitMemoryIds.has(memoryId)) {
+    if (structurallyHandledMemoryIds.has(memoryId)
+      || equivalenceMergedMemoryIds.has(memoryId)
+      || supersededMemoryIds.has(memoryId)
+      || splitMemoryIds.has(memoryId)) {
       continue;
     }
 
@@ -487,6 +524,15 @@ function mergeExactDuplicateRecords({
 
       const actionId = createActionId();
       const mergedRecord = mergeDreamRecords(mergedCanonical, duplicateRecord);
+      const mergeDetail = createMemoryMergeDecisionDetail({
+        mergedIntoMemoryId: canonicalRecord.memoryId,
+        mergedIntoSummary: mergedRecord.summary,
+        reason: 'dream merged exact duplicate memories',
+        matchCategory: 'exact_duplicate_merge',
+        sourceNormalizedContent: normalizeDreamContent(duplicateRecord.content),
+        targetNormalizedContent: normalizeDreamContent(mergedCanonical.content),
+        reasonCodes: ['exact_content_match']
+      });
 
       memoryStore.transaction(() => {
         memoryStore.records.upsert(mergedRecord);
@@ -511,9 +557,7 @@ function mergeExactDuplicateRecords({
           detail: {
             auditType: 'memory_merged',
             memoryId: duplicateRecord.memoryId,
-            mergedIntoMemoryId: canonicalRecord.memoryId,
-            mergedIntoSummary: mergedRecord.summary,
-            reason: 'dream merged exact duplicate memories'
+            ...mergeDetail
           },
           createdAtTs: nowTs
         });
@@ -524,9 +568,7 @@ function mergeExactDuplicateRecords({
           sessionId,
           detailJson: JSON.stringify({
             dreamRunId,
-            mergedIntoMemoryId: canonicalRecord.memoryId,
-            mergedIntoSummary: mergedRecord.summary,
-            reason: 'dream merged exact duplicate memories'
+            ...mergeDetail
           }),
           createdAtTs: nowTs
         });
@@ -551,9 +593,10 @@ function mergeExactDuplicateRecords({
   return handledMemoryIds;
 }
 
-function supersedeNearDuplicateRecords({
+function mergeEquivalentRecords({
   memoryStore,
   processed,
+  excludedMemoryIds,
   activeRecordsById,
   appliedMemoryIds,
   dreamRunId,
@@ -563,6 +606,141 @@ function supersedeNearDuplicateRecords({
 }: {
   memoryStore: Pick<MemoryStore, 'transaction' | 'records' | 'links' | 'audit' | 'evolution'>;
   processed: string[];
+  excludedMemoryIds: Set<string>;
+  activeRecordsById: Map<string, MemoryRecordRow>;
+  appliedMemoryIds: string[];
+  dreamRunId: string;
+  sessionId: string | null;
+  nowTs: number;
+  createActionId: () => string;
+}): Set<string> {
+  const handledMemoryIds = new Set<string>();
+  const laterStageExcludedMemoryIds = new Set<string>();
+
+  for (const processedMemoryId of processed) {
+    if (excludedMemoryIds.has(processedMemoryId) || handledMemoryIds.has(processedMemoryId)) {
+      continue;
+    }
+
+    const processedRecord = activeRecordsById.get(processedMemoryId);
+
+    if (!processedRecord || processedRecord.status !== 'active') {
+      continue;
+    }
+
+    let matchDecision: DreamEquivalenceDecision = { decision: 'no_match' };
+
+    for (const candidate of activeRecordsById.values()) {
+      if (candidate.memoryId === processedRecord.memoryId
+        || candidate.status !== 'active'
+        || excludedMemoryIds.has(candidate.memoryId)
+        || handledMemoryIds.has(candidate.memoryId)) {
+        continue;
+      }
+
+      const decision = decideDreamEquivalenceAction(processedRecord, candidate);
+
+      if (decision.decision === 'equivalent_merge' && isBetterDreamEquivalenceMatch(decision, matchDecision)) {
+        matchDecision = decision;
+      }
+    }
+
+    if (matchDecision.decision !== 'equivalent_merge') {
+      continue;
+    }
+
+    const duplicateRecord = activeRecordsById.get(matchDecision.duplicateMemoryId);
+    const canonicalRecord = activeRecordsById.get(matchDecision.canonicalMemoryId);
+
+    if (!duplicateRecord || !canonicalRecord || duplicateRecord.status !== 'active' || canonicalRecord.status !== 'active') {
+      continue;
+    }
+
+    const actionId = createActionId();
+    const mergedRecord = mergeDreamRecords(canonicalRecord, duplicateRecord);
+    const mergeDetail = createMemoryMergeDecisionDetail({
+      mergedIntoMemoryId: canonicalRecord.memoryId,
+      mergedIntoSummary: mergedRecord.summary,
+      reason: 'dream merged equivalent near-duplicate memories',
+      matchCategory: 'near_duplicate_merge',
+      sourceNormalizedContent: matchDecision.sourceNormalizedContent,
+      targetNormalizedContent: matchDecision.targetNormalizedContent,
+      reasonCodes: matchDecision.reasonCodes
+    });
+
+    memoryStore.transaction(() => {
+      memoryStore.records.upsert(mergedRecord);
+      memoryStore.records.upsert({
+        ...duplicateRecord,
+        status: 'merged'
+      });
+      memoryStore.links.append({
+        linkId: `dream-link:${actionId}`,
+        fromMemoryId: duplicateRecord.memoryId,
+        toMemoryId: canonicalRecord.memoryId,
+        linkType: 'merged_into',
+        strength: 1,
+        createdAtTs: nowTs
+      });
+      memoryStore.audit.append({
+        auditId: `dream-audit:${actionId}`,
+        sessionId: sessionId ?? 'dream',
+        turnId: dreamRunId,
+        auditType: 'memory_merged',
+        memoryId: duplicateRecord.memoryId,
+        detail: {
+          auditType: 'memory_merged',
+          memoryId: duplicateRecord.memoryId,
+          ...mergeDetail
+        },
+        createdAtTs: nowTs
+      });
+      memoryStore.evolution.appendAction({
+        actionId,
+        actionType: 'memory_merged',
+        memoryId: duplicateRecord.memoryId,
+        sessionId,
+        detailJson: JSON.stringify({
+          dreamRunId,
+          ...mergeDetail
+        }),
+        createdAtTs: nowTs
+      });
+    });
+
+    activeRecordsById.set(canonicalRecord.memoryId, mergedRecord);
+    activeRecordsById.set(duplicateRecord.memoryId, {
+      ...duplicateRecord,
+      status: 'merged'
+    });
+
+    handledMemoryIds.add(duplicateRecord.memoryId);
+    laterStageExcludedMemoryIds.add(duplicateRecord.memoryId);
+    laterStageExcludedMemoryIds.add(canonicalRecord.memoryId);
+    pushUnique(appliedMemoryIds, duplicateRecord.memoryId);
+
+    if (processed.includes(canonicalRecord.memoryId)) {
+      pushUnique(appliedMemoryIds, canonicalRecord.memoryId);
+    }
+  }
+
+  return laterStageExcludedMemoryIds;
+}
+
+function supersedeNearDuplicateRecords({
+  memoryStore,
+  processed,
+  excludedMemoryIds,
+  activeRecordsById,
+  appliedMemoryIds,
+  dreamRunId,
+  sessionId,
+  nowTs,
+  createActionId
+}: {
+  memoryStore: Pick<MemoryStore, 'transaction' | 'records' | 'links' | 'audit' | 'evolution'>;
+  processed: string[];
+  excludedMemoryIds: Set<string>;
   activeRecordsById: Map<string, MemoryRecordRow>;
   appliedMemoryIds: string[];
   dreamRunId: string;
@@ -573,7 +751,7 @@ function supersedeNearDuplicateRecords({
   const handledMemoryIds = new Set<string>();
 
   for (const processedMemoryId of processed) {
-    if (handledMemoryIds.has(processedMemoryId)) {
+    if (excludedMemoryIds.has(processedMemoryId) || handledMemoryIds.has(processedMemoryId)) {
       continue;
     }
 
@@ -584,7 +762,9 @@ function supersedeNearDuplicateRecords({
     }
 
     const richerRecord = [...activeRecordsById.values()].find((candidate) => {
-      if (candidate.memoryId === processedRecord.memoryId || candidate.status !== 'active') {
+      if (candidate.memoryId === processedRecord.memoryId
+        || candidate.status !== 'active'
+        || handledMemoryIds.has(candidate.memoryId)) {
         return false;
       }
 
@@ -906,6 +1086,180 @@ function canDreamSupersede({
   return richerContent.includes(olderContent)
     && richerContent.length > olderContent.length
     && isRicherSupersedingRecord(richerRecord, olderRecord);
+}
+
+function decideDreamEquivalenceAction(leftRecord: MemoryRecordRow, rightRecord: MemoryRecordRow): DreamEquivalenceDecision {
+  if (leftRecord.kind !== rightRecord.kind || leftRecord.sourceType !== rightRecord.sourceType) {
+    return { decision: 'no_match' };
+  }
+
+  if (isIdentityHeavyDreamEquivalenceRecord(leftRecord) || isIdentityHeavyDreamEquivalenceRecord(rightRecord)) {
+    return { decision: 'no_match' };
+  }
+
+  const classification = classifyDreamNearDuplicatePair(leftRecord, rightRecord);
+
+  if (classification.isNearDuplicate && classification.canonicalMemoryId) {
+    if (classification.canonicalMemoryId === leftRecord.memoryId) {
+      return {
+        decision: 'equivalent_merge',
+        duplicateMemoryId: rightRecord.memoryId,
+        canonicalMemoryId: leftRecord.memoryId,
+        sourceNormalizedContent: classification.targetNormalizedContent,
+        targetNormalizedContent: classification.sourceNormalizedContent,
+        reasonCodes: buildDreamNearDuplicateReasonCodes({
+          sourceNormalizedContent: classification.targetNormalizedContent,
+          targetNormalizedContent: classification.sourceNormalizedContent,
+          reasonCodes: classification.reasonCodes
+        }),
+        overlapScore: classification.overlapScore,
+        sharedTokenCount: classification.sharedTokenCount
+      };
+    }
+
+    if (classification.canonicalMemoryId === rightRecord.memoryId) {
+      return {
+        decision: 'equivalent_merge',
+        duplicateMemoryId: leftRecord.memoryId,
+        canonicalMemoryId: rightRecord.memoryId,
+        sourceNormalizedContent: classification.sourceNormalizedContent,
+        targetNormalizedContent: classification.targetNormalizedContent,
+        reasonCodes: buildDreamNearDuplicateReasonCodes({
+          sourceNormalizedContent: classification.sourceNormalizedContent,
+          targetNormalizedContent: classification.targetNormalizedContent,
+          reasonCodes: classification.reasonCodes
+        }),
+        overlapScore: classification.overlapScore,
+        sharedTokenCount: classification.sharedTokenCount
+      };
+    }
+  }
+
+  const factualEquivalence = classifyShortFactualDreamEquivalence(leftRecord, rightRecord);
+
+  if (factualEquivalence) {
+    const canonicalRecord = factualEquivalence.canonicalMemoryId === leftRecord.memoryId ? leftRecord : rightRecord;
+    const duplicateRecord = canonicalRecord.memoryId === leftRecord.memoryId ? rightRecord : leftRecord;
+
+    return {
+      decision: 'equivalent_merge',
+      duplicateMemoryId: duplicateRecord.memoryId,
+      canonicalMemoryId: canonicalRecord.memoryId,
+      sourceNormalizedContent: factualEquivalence.sourceNormalizedContent,
+      targetNormalizedContent: factualEquivalence.targetNormalizedContent,
+      reasonCodes: buildDreamNearDuplicateReasonCodes({
+        sourceNormalizedContent: factualEquivalence.sourceNormalizedContent,
+        targetNormalizedContent: factualEquivalence.targetNormalizedContent,
+        reasonCodes: factualEquivalence.reasonCodes
+      }),
+      overlapScore: factualEquivalence.overlapScore,
+      sharedTokenCount: factualEquivalence.sharedTokenCount
+    };
+  }
+
+  return { decision: 'no_match' };
+}
+
+function isIdentityHeavyDreamEquivalenceRecord(record: MemoryRecordRow): boolean {
+  return record.coreIdentityScore >= DREAM_IDENTITY_HEAVY_EQUIVALENCE_THRESHOLD;
+}
+
+function classifyShortFactualDreamEquivalence(
+  leftRecord: MemoryRecordRow,
+  rightRecord: MemoryRecordRow
+): {
+  canonicalMemoryId: string;
+  sourceNormalizedContent: string;
+  targetNormalizedContent: string;
+  reasonCodes: string[];
+  overlapScore: number;
+  sharedTokenCount: number;
+} | null {
+  const leftNormalizedContent = normalizeShortFactualDreamContent(leftRecord.content);
+  const rightNormalizedContent = normalizeShortFactualDreamContent(rightRecord.content);
+
+  if (!leftNormalizedContent || !rightNormalizedContent || leftNormalizedContent !== rightNormalizedContent) {
+    return null;
+  }
+
+  const leftTokens = leftNormalizedContent.split(' ').filter((token) => token.length > 0);
+  const rightTokens = rightNormalizedContent.split(' ').filter((token) => token.length > 0);
+
+  if (leftTokens.length === 0 || rightTokens.length === 0 || leftTokens.length > 3 || rightTokens.length > 3) {
+    return null;
+  }
+
+  const canonicalRecord = chooseCanonicalDreamRecord([leftRecord, rightRecord]);
+  const duplicateRecord = canonicalRecord.memoryId === leftRecord.memoryId ? rightRecord : leftRecord;
+
+  return {
+    canonicalMemoryId: canonicalRecord.memoryId,
+    sourceNormalizedContent: duplicateRecord.memoryId === leftRecord.memoryId ? leftNormalizedContent : rightNormalizedContent,
+    targetNormalizedContent: canonicalRecord.memoryId === leftRecord.memoryId ? leftNormalizedContent : rightNormalizedContent,
+    reasonCodes: ['semantic_overlap', 'short_factual_equivalence'],
+    overlapScore: 1,
+    sharedTokenCount: new Set(leftTokens).size
+  };
+}
+
+function normalizeShortFactualDreamContent(content: string): string {
+  const normalizedContent = normalizeDreamContent(content)
+    .replace(/\b(?:is\s+)?based in\b/g, 'located')
+    .replace(/\blives in\b/g, 'located')
+    .replace(/\blocated in\b/g, 'located');
+
+  if (/\b(?:prefer|like|want|need|value|enjoy|avoid|dislike|hate)\b/.test(normalizedContent)) {
+    return '';
+  }
+
+  return normalizedContent
+    .replace(/^the user\s+/g, '')
+    .replace(/^user\s+/g, '')
+    .replace(/\bis\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isBetterDreamEquivalenceMatch(nextDecision: DreamEquivalenceDecision, currentDecision: DreamEquivalenceDecision): boolean {
+  if (nextDecision.decision !== 'equivalent_merge') {
+    return false;
+  }
+
+  if (currentDecision.decision !== 'equivalent_merge') {
+    return true;
+  }
+
+  if (nextDecision.sharedTokenCount !== currentDecision.sharedTokenCount) {
+    return nextDecision.sharedTokenCount > currentDecision.sharedTokenCount;
+  }
+
+  if (nextDecision.overlapScore !== currentDecision.overlapScore) {
+    return nextDecision.overlapScore > currentDecision.overlapScore;
+  }
+
+  return nextDecision.targetNormalizedContent.length > currentDecision.targetNormalizedContent.length;
+}
+
+function buildDreamNearDuplicateReasonCodes({
+  sourceNormalizedContent,
+  targetNormalizedContent,
+  reasonCodes
+}: {
+  sourceNormalizedContent: string;
+  targetNormalizedContent: string;
+  reasonCodes: string[];
+}): string[] {
+  const detailReasonCodes = [...reasonCodes];
+
+  if (targetNormalizedContent.includes(sourceNormalizedContent)) {
+    detailReasonCodes.push('target_contains_source');
+  }
+
+  if (sourceNormalizedContent.includes(targetNormalizedContent)) {
+    detailReasonCodes.push('source_contains_target');
+  }
+
+  return detailReasonCodes.filter((reasonCode, index) => detailReasonCodes.indexOf(reasonCode) === index);
 }
 
 function looksCompoundForDreamSplit(content: string): boolean {

@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
+import type { MemoryAuditDetail } from '../src/audit.js';
 import { runDreamBatch } from '../src/dream.js';
-import { createMemorySplitDecisionDetail } from '../src/evolution-types.js';
+import { createMemoryMergeDecisionDetail, createMemorySplitDecisionDetail } from '../src/evolution-types.js';
+import { classifyDreamNearDuplicatePair } from '../src/internal/dream-near-duplicate.js';
 import { createMemoryStore } from '../src/store.js';
 
 describe('runDreamBatch', () => {
@@ -31,6 +33,328 @@ describe('runDreamBatch', () => {
       decision: 'split_all',
       reason: 'dream split compound memory into focused parts'
     })).toThrow('split detail requires aligned splitMemoryIds and splitClauses lengths');
+  });
+
+  it('throws when near-duplicate merge detail omits reason codes', () => {
+    expect(() => createMemoryMergeDecisionDetail({
+      mergedIntoMemoryId: 'mem-richer',
+      mergedIntoSummary: 'Prefers concise bullet-point updates',
+      reason: 'dream superseded lower-fidelity near-duplicate memory',
+      matchCategory: 'near_duplicate_merge',
+      sourceNormalizedContent: 'the user prefers concise updates',
+      targetNormalizedContent: 'the user prefers concise updates in bullet points'
+    } as Parameters<typeof createMemoryMergeDecisionDetail>[0])).toThrow(
+      'merge detail requires at least one reason code'
+    );
+  });
+
+  it('throws when merge detail normalized content is blank', () => {
+    expect(() => createMemoryMergeDecisionDetail({
+      mergedIntoMemoryId: 'mem-richer',
+      mergedIntoSummary: 'Prefers concise bullet-point updates',
+      reason: 'dream superseded lower-fidelity near-duplicate memory',
+      matchCategory: 'near_duplicate_merge',
+      sourceNormalizedContent: '   ',
+      targetNormalizedContent: 'the user prefers concise updates in bullet points',
+      reasonCodes: ['semantic_overlap']
+    })).toThrow('merge detail requires non-blank normalized content');
+  });
+
+  it('throws when merge detail includes blank reason codes', () => {
+    expect(() => createMemoryMergeDecisionDetail({
+      mergedIntoMemoryId: 'mem-richer',
+      mergedIntoSummary: 'Prefers concise bullet-point updates',
+      reason: 'dream superseded lower-fidelity near-duplicate memory',
+      matchCategory: 'near_duplicate_merge',
+      sourceNormalizedContent: 'the user prefers concise updates',
+      targetNormalizedContent: 'the user prefers concise updates in bullet points',
+      reasonCodes: ['semantic_overlap', '   ']
+    })).toThrow('merge detail reason codes must be non-blank');
+  });
+
+  it('records near-duplicate merge detail shape consistently', () => {
+    const mergeDetail = createMemoryMergeDecisionDetail({
+      mergedIntoMemoryId: 'mem-richer',
+      mergedIntoSummary: 'Prefers concise bullet-point updates',
+      reason: 'dream superseded lower-fidelity near-duplicate memory',
+      matchCategory: 'near_duplicate_merge',
+      sourceNormalizedContent: 'the user prefers concise updates',
+      targetNormalizedContent: 'the user prefers concise updates in bullet points',
+      reasonCodes: ['semantic_overlap', 'target_contains_source']
+    });
+    const auditDetail = {
+      auditType: 'memory_merged',
+      memoryId: 'mem-older',
+      ...mergeDetail
+    } satisfies MemoryAuditDetail;
+
+    expect(auditDetail).toEqual({
+      auditType: 'memory_merged',
+      memoryId: 'mem-older',
+      mergedIntoMemoryId: 'mem-richer',
+      mergedIntoSummary: 'Prefers concise bullet-point updates',
+      reason: 'dream superseded lower-fidelity near-duplicate memory',
+      matchCategory: 'near_duplicate_merge',
+      sourceNormalizedContent: 'the user prefers concise updates',
+      targetNormalizedContent: 'the user prefers concise updates in bullet points',
+      reasonCodes: ['semantic_overlap', 'target_contains_source']
+    });
+  });
+
+  it('keeps near-duplicate helper out of the package-facing dream module surface', async () => {
+    const dreamModule = await import('../src/dream.js');
+
+    expect('classifyDreamNearDuplicatePair' in dreamModule).toBe(false);
+  });
+
+  it('canonical-merges reworded preference memories as near duplicates', () => {
+    const match = classifyDreamNearDuplicatePair({
+      memoryId: 'mem-brief',
+      content: 'The user likes brief bullet-point status updates.',
+      summary: 'Brief bullet updates',
+      tier: 'short',
+      importanceScore: 0.4,
+      mentionCount: 1
+    }, {
+      memoryId: 'mem-rich',
+      content: 'The user prefers concise bullet point updates during project check-ins.',
+      summary: 'Concise bullet-point updates preference',
+      tier: 'middle',
+      importanceScore: 0.7,
+      mentionCount: 2
+    });
+
+    expect(match).toEqual(expect.objectContaining({
+      isNearDuplicate: true,
+      canonicalMemoryId: 'mem-rich',
+      reasonCodes: expect.arrayContaining(['semantic_overlap', 'preference_direction_aligned'])
+    }));
+    expect(match.overlapScore).toBeGreaterThanOrEqual(0.75);
+    expect(match.sourceNormalizedContent).toContain('concise bulletpoint update');
+    expect(match.targetNormalizedContent).toContain('concise bulletpoint update');
+  });
+
+  it('does not collapse stronger verbs into prefer-equivalent near duplicates', () => {
+    for (const [verb, memoryId] of [
+      ['needs', 'mem-needs'],
+      ['values', 'mem-values'],
+      ['enjoys', 'mem-enjoys']
+    ] as const) {
+      const match = classifyDreamNearDuplicatePair({
+        memoryId,
+        content: `The user ${verb} concise bullet-point status updates.`,
+        summary: `${verb[0]?.toUpperCase() ?? ''}${verb.slice(1)} concise bullet updates`,
+        tier: 'short',
+        importanceScore: 0.4,
+        mentionCount: 1
+      }, {
+        memoryId: 'mem-prefer',
+        content: 'The user prefers concise bullet point updates during project check-ins.',
+        summary: 'Concise bullet-point updates preference',
+        tier: 'middle',
+        importanceScore: 0.7,
+        mentionCount: 2
+      });
+
+      expect(match.isNearDuplicate).toBe(false);
+      expect(match.canonicalMemoryId).toBeNull();
+      expect(match.sourceNormalizedContent).not.toContain('prefer');
+    }
+  });
+
+  it('does not merge opposite preference direction despite token overlap', () => {
+    const match = classifyDreamNearDuplicatePair({
+      memoryId: 'mem-positive',
+      content: 'The user prefers concise updates.',
+      summary: 'Prefers concise updates',
+      tier: 'short',
+      importanceScore: 0.4,
+      mentionCount: 1
+    }, {
+      memoryId: 'mem-negative',
+      content: 'The user dislikes concise updates.',
+      summary: 'Dislikes concise updates',
+      tier: 'middle',
+      importanceScore: 0.6,
+      mentionCount: 2
+    });
+
+    expect(match.isNearDuplicate).toBe(false);
+    expect(match.reasonCodes).toContain('preference_direction_conflict');
+    expect(match.overlapScore).toBeGreaterThanOrEqual(0.66);
+    expect(match.canonicalMemoryId).toBeNull();
+  });
+
+  it('canonical-merges equivalent short factual statements', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-fact-canonical',
+      kind: 'user',
+      content: 'The user is based in Seattle.',
+      summary: 'Based in Seattle',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 1,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 30,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-fact-short',
+      kind: 'user',
+      content: 'The user lives in Seattle.',
+      summary: 'Lives in Seattle',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.45,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.65,
+      stabilityScore: 0.45,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 11,
+      lastSeenAtTs: 21,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 2,
+      candidates: ['mem-fact-canonical', 'mem-fact-short'],
+      dreamRunId: 'dream-short-factual-merge',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-merged', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-fact-canonical',
+        status: 'active',
+        tier: 'middle',
+        mentionCount: 3,
+        reuseCount: 1,
+        summary: 'Based in Seattle / Lives in Seattle'
+      })
+    ]);
+    expect(store.audit.listForTurn('dream-short-factual-merge')).toEqual([
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-fact-short',
+        detail: expect.objectContaining({
+          mergedIntoMemoryId: 'mem-fact-canonical',
+          matchCategory: 'near_duplicate_merge',
+          reason: 'dream merged equivalent near-duplicate memories'
+        })
+      })
+    ]);
+    expect(store.evolution.listRecentActions(3)).toEqual([
+      expect.objectContaining({ actionId: 'dream-completed', actionType: 'dream_completed' }),
+      expect.objectContaining({ actionId: 'memory-merged', actionType: 'memory_merged', memoryId: 'mem-fact-short' }),
+      expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
+    ]);
+  });
+
+  it('does not run near-duplicate merge on identity-heavy records', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-identity-left',
+      kind: 'user',
+      content: 'The user\'s legal name is Alice Example.',
+      summary: 'Legal name Alice Example',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.9,
+      coreIdentityScore: 0.75,
+      mentionCount: 2,
+      reuseCount: 0,
+      confidence: 0.9,
+      stabilityScore: 0.7,
+      contradictionRisk: 0.1,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 20,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-identity-right',
+      kind: 'user',
+      content: 'The user\'s full legal name is Alice Example.',
+      summary: 'Full legal name Alice Example',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.92,
+      coreIdentityScore: 0.75,
+      mentionCount: 3,
+      reuseCount: 0,
+      confidence: 0.92,
+      stabilityScore: 0.74,
+      contradictionRisk: 0.1,
+      firstSeenAtTs: 30,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 2,
+      candidates: ['mem-identity-left', 'mem-identity-right'],
+      dreamRunId: 'dream-identity-heavy-no-merge',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-mutation-1', 'memory-mutation-2', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ memoryId: 'mem-identity-left', status: 'active' }),
+      expect.objectContaining({ memoryId: 'mem-identity-right', status: 'active' })
+    ]));
+    expect(store.audit.listForTurn('dream-identity-heavy-no-merge')).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ auditType: 'memory_merged' })
+    ]));
+    expect(store.links.listForMemory('mem-identity-left')).toEqual([]);
+    expect(store.links.listForMemory('mem-identity-right')).toEqual([]);
+    expect(store.evolution.listRecentActions(4)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_merged' })
+    ]));
   });
 
   it('processes a bounded batch when idle', async () => {
@@ -626,13 +950,13 @@ describe('runDreamBatch', () => {
       expect.objectContaining({
         auditType: 'memory_merged',
         memoryId: 'mem-duplicate',
-        detail: {
+        detail: expect.objectContaining({
           auditType: 'memory_merged',
           memoryId: 'mem-duplicate',
           mergedIntoMemoryId: 'mem-primary',
           reason: 'dream merged exact duplicate memories',
           mergedIntoSummary: 'Concise updates preference / Prefers bullet points'
-        }
+        })
       })
     ]);
     expect(store.links.listForMemory('mem-duplicate')).toEqual([
@@ -651,11 +975,105 @@ describe('runDreamBatch', () => {
       }),
       expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
     ]);
-    expectActionDetail(store.evolution.listRecentActions(3)[1], {
+    expect(JSON.parse(store.evolution.listRecentActions(3)[1]?.detailJson ?? '{}')).toMatchObject({
       dreamRunId: 'dream-merge',
       mergedIntoMemoryId: 'mem-primary',
       mergedIntoSummary: 'Concise updates preference / Prefers bullet points',
       reason: 'dream merged exact duplicate memories'
+    });
+  });
+
+  it('records exact duplicate merge detail as exact_duplicate_merge', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-primary-exact',
+      kind: 'user',
+      content: 'The user prefers concise updates.',
+      summary: 'Concise updates preference',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 1,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.1,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 30,
+      lastUsedAtTs: 40,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-duplicate-exact',
+      kind: 'user',
+      content: '  The user prefers concise updates.  ',
+      summary: 'Prefers bullet points',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.5,
+      coreIdentityScore: 0.1,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.6,
+      stabilityScore: 0.4,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 20,
+      lastSeenAtTs: 35,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 2,
+      candidates: ['mem-primary-exact', 'mem-duplicate-exact'],
+      dreamRunId: 'dream-merge-exact-detail',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-merged-exact', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })()
+    });
+
+    expect(store.audit.listForTurn('dream-merge-exact-detail')).toEqual([
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-duplicate-exact',
+        detail: {
+          auditType: 'memory_merged',
+          memoryId: 'mem-duplicate-exact',
+          mergedIntoMemoryId: 'mem-primary-exact',
+          mergedIntoSummary: 'Concise updates preference / Prefers bullet points',
+          reason: 'dream merged exact duplicate memories',
+          matchCategory: 'exact_duplicate_merge',
+          sourceNormalizedContent: 'the user prefers concise updates',
+          targetNormalizedContent: 'the user prefers concise updates',
+          reasonCodes: ['exact_content_match']
+        }
+      })
+    ]);
+    expectActionDetail(findActionByType(store.evolution.listRecentActions(3), 'memory_merged'), {
+      dreamRunId: 'dream-merge-exact-detail',
+      mergedIntoMemoryId: 'mem-primary-exact',
+      mergedIntoSummary: 'Concise updates preference / Prefers bullet points',
+      reason: 'dream merged exact duplicate memories',
+      matchCategory: 'exact_duplicate_merge',
+      sourceNormalizedContent: 'the user prefers concise updates',
+      targetNormalizedContent: 'the user prefers concise updates',
+      reasonCodes: ['exact_content_match']
     });
   });
 
@@ -751,6 +1169,468 @@ describe('runDreamBatch', () => {
         mentionCount: 4
       })
     ]);
+  });
+
+  it('collapses three equivalent records onto one canonical during the same dream run', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-equivalent-canonical',
+      kind: 'user',
+      content: 'The user prefers concise bullet point updates during project check-ins.',
+      summary: 'Concise bullet-point updates during check-ins',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 1,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-equivalent-short-1',
+      kind: 'user',
+      content: 'The user likes brief bullet-point status updates.',
+      summary: 'Brief bullet updates',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.4,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.6,
+      stabilityScore: 0.4,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 11,
+      lastSeenAtTs: 21,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-equivalent-short-2',
+      kind: 'user',
+      content: 'The user prefers concise bullet point updates.',
+      summary: 'Prefers concise updates',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.45,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.65,
+      stabilityScore: 0.45,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 12,
+      lastSeenAtTs: 22,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 3,
+      candidates: ['mem-equivalent-canonical', 'mem-equivalent-short-1', 'mem-equivalent-short-2'],
+      dreamRunId: 'dream-equivalence-three-way',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-merged-1', 'memory-merged-2', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-equivalent-canonical',
+        status: 'active',
+        mentionCount: 4,
+        reuseCount: 1,
+        summary: 'Concise bullet-point updates during check-ins / Prefers concise updates / Brief bullet updates'
+      })
+    ]);
+    expect(store.audit.listForTurn('dream-equivalence-three-way')).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-equivalent-short-1',
+        detail: expect.objectContaining({
+          mergedIntoMemoryId: 'mem-equivalent-canonical',
+          matchCategory: 'near_duplicate_merge'
+        })
+      }),
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-equivalent-short-2',
+        detail: expect.objectContaining({
+          mergedIntoMemoryId: 'mem-equivalent-canonical',
+          matchCategory: 'near_duplicate_merge'
+        })
+      })
+    ]));
+    expect(store.evolution.listRecentActions(4)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionId: 'dream-completed', actionType: 'dream_completed' }),
+      expect.objectContaining({ actionId: 'memory-merged-2', actionType: 'memory_merged', memoryId: 'mem-equivalent-short-1' }),
+      expect.objectContaining({ actionId: 'memory-merged-1', actionType: 'memory_merged', memoryId: 'mem-equivalent-short-2' }),
+      expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
+    ]));
+  });
+
+  it('keeps an equivalence-updated canonical available as a later supersede target in the same run', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-equivalent-canonical',
+      kind: 'user',
+      content: 'The user prefers dark mode in editor themes.',
+      summary: 'Prefers dark mode in editor themes',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.75,
+      coreIdentityScore: 0.2,
+      mentionCount: 3,
+      reuseCount: 1,
+      confidence: 0.82,
+      stabilityScore: 0.62,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 30,
+      lastSeenAtTs: 41,
+      lastUsedAtTs: 46,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-equivalent-duplicate',
+      kind: 'user',
+      content: 'The user likes dark editor themes.',
+      summary: 'Likes dark editor themes',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.45,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.6,
+      stabilityScore: 0.4,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 11,
+      lastSeenAtTs: 21,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-contained-short',
+      kind: 'user',
+      content: 'The user prefers dark mode.',
+      summary: 'Dark mode baseline preference note',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.4,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.55,
+      stabilityScore: 0.35,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 20,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 3,
+      candidates: ['mem-equivalent-canonical', 'mem-equivalent-duplicate', 'mem-contained-short'],
+      dreamRunId: 'dream-equivalence-then-supersede',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-merged', 'memory-superseded', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-equivalent-canonical',
+        status: 'active',
+        mentionCount: 5,
+        reuseCount: 1,
+        summary: 'Prefers dark mode in editor themes / Likes dark editor themes'
+      })
+    ]);
+    expect(store.audit.listForTurn('dream-equivalence-then-supersede')).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-equivalent-duplicate',
+        detail: expect.objectContaining({ mergedIntoMemoryId: 'mem-equivalent-canonical' })
+      }),
+      expect.objectContaining({
+        auditType: 'memory_superseded',
+        memoryId: 'mem-contained-short',
+        detail: expect.objectContaining({
+          supersededByMemoryId: 'mem-equivalent-canonical',
+          supersededBySummary: 'Prefers dark mode in editor themes / Likes dark editor themes'
+        })
+      })
+    ]));
+    expect(store.evolution.listRecentActions(4)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionId: 'dream-completed', actionType: 'dream_completed' }),
+      expect.objectContaining({ actionId: 'memory-superseded', actionType: 'memory_superseded', memoryId: 'mem-contained-short' }),
+      expect.objectContaining({ actionId: 'memory-merged', actionType: 'memory_merged', memoryId: 'mem-equivalent-duplicate' }),
+      expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
+    ]));
+  });
+
+  it('runs equivalence merge before containment supersede and split planning', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-equivalent-short',
+      kind: 'user',
+      content: 'The user likes brief bullet-point status updates.',
+      summary: 'Brief bullet updates',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.4,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.6,
+      stabilityScore: 0.4,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 20,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-equivalent-rich',
+      kind: 'user',
+      content: 'The user prefers concise bullet point updates and short summaries.',
+      summary: 'Prefers concise bullet-point updates / Prefers short summaries',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 1,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 30,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-contained-short',
+      kind: 'user',
+      content: 'The user prefers dark mode.',
+      summary: 'Prefers dark mode',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.45,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.55,
+      stabilityScore: 0.35,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 11,
+      lastSeenAtTs: 21,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-contained-rich',
+      kind: 'user',
+      content: 'The user prefers dark mode in editor themes.',
+      summary: 'Prefers dark mode in editor themes',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.75,
+      coreIdentityScore: 0.2,
+      mentionCount: 3,
+      reuseCount: 1,
+      confidence: 0.82,
+      stabilityScore: 0.62,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 31,
+      lastSeenAtTs: 41,
+      lastUsedAtTs: 46,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-split-independent',
+      kind: 'user',
+      content: 'The user prefers weekly digests and keyboard shortcuts.',
+      summary: 'Prefers weekly digests / Prefers keyboard shortcuts',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.6,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.75,
+      stabilityScore: 0.55,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 12,
+      lastSeenAtTs: 42,
+      lastUsedAtTs: 47,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 5,
+      candidates: [
+        'mem-equivalent-short',
+        'mem-equivalent-rich',
+        'mem-contained-short',
+        'mem-contained-rich',
+        'mem-split-independent'
+      ],
+      dreamRunId: 'dream-equivalence-ordering',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = [
+          'dream-started',
+          'memory-merged-equivalent',
+          'memory-merged-contained',
+          'memory-split',
+          'dream-completed'
+        ];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = [
+          'mem-split-a-1',
+          'mem-split-a-2',
+          'mem-split-b-1',
+          'mem-split-b-2',
+          'mem-split-c-1',
+          'mem-split-c-2'
+        ];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        memoryId: 'mem-equivalent-rich',
+        status: 'active',
+        summary: 'Prefers concise bullet-point updates / Prefers short summaries / Brief bullet updates',
+        mentionCount: 3,
+        reuseCount: 1
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-contained-rich',
+        status: 'active',
+        summary: 'Prefers dark mode in editor themes / Prefers dark mode',
+        mentionCount: 4,
+        reuseCount: 1
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-split-a-1',
+        content: 'Prefers weekly digests',
+        status: 'active'
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-split-a-2',
+        content: 'Prefers keyboard shortcuts',
+        status: 'active'
+      })
+    ]));
+    expect(store.records.listActive()).toHaveLength(4);
+    expect(store.audit.listForTurn('dream-equivalence-ordering')).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-equivalent-short',
+        detail: expect.objectContaining({
+          auditType: 'memory_merged',
+          memoryId: 'mem-equivalent-short',
+          mergedIntoMemoryId: 'mem-equivalent-rich',
+          matchCategory: 'near_duplicate_merge'
+        })
+      }),
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-contained-short',
+        detail: expect.objectContaining({
+          auditType: 'memory_merged',
+          memoryId: 'mem-contained-short',
+          mergedIntoMemoryId: 'mem-contained-rich',
+          matchCategory: 'near_duplicate_merge'
+        })
+      }),
+      expect.objectContaining({
+        auditType: 'memory_split',
+        memoryId: 'mem-split-independent',
+        detail: expect.objectContaining({
+          splitMemoryIds: ['mem-split-a-1', 'mem-split-a-2'],
+          decision: 'split_all'
+        })
+      })
+    ]));
+    expect(store.audit.listForTurn('dream-equivalence-ordering')).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ auditType: 'memory_superseded' }),
+      expect.objectContaining({ auditType: 'memory_split', memoryId: 'mem-equivalent-rich' }),
+      expect.objectContaining({ auditType: 'memory_split', memoryId: 'mem-contained-rich' })
+    ]));
+    expect(store.evolution.listRecentActions(6)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionId: 'dream-completed', actionType: 'dream_completed' }),
+      expect.objectContaining({ actionId: 'memory-split', actionType: 'memory_split', memoryId: 'mem-split-independent' }),
+      expect.objectContaining({ actionId: 'memory-merged-contained', actionType: 'memory_merged', memoryId: 'mem-contained-short' }),
+      expect.objectContaining({ actionId: 'memory-merged-equivalent', actionType: 'memory_merged', memoryId: 'mem-equivalent-short' }),
+      expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
+    ]));
+    expect(store.evolution.listRecentActions(6)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_superseded' }),
+      expect.objectContaining({ actionType: 'memory_split', memoryId: 'mem-equivalent-rich' }),
+      expect.objectContaining({ actionType: 'memory_split', memoryId: 'mem-contained-rich' })
+    ]));
   });
 
   it('supersedes a weaker near-duplicate with a richer canonical record during dream', async () => {
@@ -980,8 +1860,8 @@ describe('runDreamBatch', () => {
     store.records.upsert({
       memoryId: 'mem-supersede-older',
       kind: 'user',
-      content: 'The user prefers short summaries.',
-      summary: 'Prefers short summaries',
+      content: 'The user prefers concise updates.',
+      summary: 'Concise updates preference',
       tier: 'short',
       status: 'active',
       sourceType: 'conversation',
@@ -1000,8 +1880,8 @@ describe('runDreamBatch', () => {
     store.records.upsert({
       memoryId: 'mem-supersede-richer',
       kind: 'user',
-      content: 'The user prefers short summaries and PR checklists.',
-      summary: 'Prefers short summaries / Prefers PR checklists',
+      content: 'The user prefers concise updates in bullet points.',
+      summary: 'Prefers concise bullet-point updates',
       tier: 'middle',
       status: 'active',
       sourceType: 'conversation',
@@ -1086,7 +1966,7 @@ describe('runDreamBatch', () => {
       expect.objectContaining({
         memoryId: 'mem-supersede-richer',
         status: 'active',
-        summary: 'Prefers short summaries / Prefers PR checklists',
+        summary: 'Prefers concise bullet-point updates',
         mentionCount: 4,
         reuseCount: 1
       }),

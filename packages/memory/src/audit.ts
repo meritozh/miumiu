@@ -1,4 +1,4 @@
-import type { MemorySplitDecisionDetail } from './evolution-types.js';
+import type { MemoryMergeDecisionDetail, MemorySplitDecisionDetail } from './evolution-types.js';
 
 export type MemoryTier = 'short' | 'middle' | 'long';
 
@@ -28,13 +28,10 @@ export type MemoryNonReadAuditDetail =
       tier: MemoryTier;
       reason: string;
     }
-  | {
+  | ({
       auditType: 'memory_merged';
       memoryId: string;
-      mergedIntoMemoryId: string;
-      mergedIntoSummary: string | null;
-      reason: string;
-    }
+    } & MemoryMergeDecisionDetail)
   | {
       auditType: 'memory_superseded';
       memoryId: string;
