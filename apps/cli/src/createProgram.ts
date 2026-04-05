@@ -3,9 +3,10 @@ import { Command } from 'commander';
 export interface CreateProgramDeps {
   launchChatTui: () => Promise<void>;
   readServiceStatus: () => 'running' | 'stopped';
+  readEvolutionHistory: () => string[];
 }
 
-export function createProgram({ launchChatTui, readServiceStatus }: CreateProgramDeps): Command {
+export function createProgram({ launchChatTui, readServiceStatus, readEvolutionHistory }: CreateProgramDeps): Command {
   const program = new Command();
 
   program.name('miumiu');
@@ -23,6 +24,17 @@ export function createProgram({ launchChatTui, readServiceStatus }: CreateProgra
     .allowExcessArguments(false)
     .action(async () => {
       await launchChatTui();
+    });
+
+  program
+    .command('evolution')
+    .description('Inspect memory evolution activity')
+    .command('history')
+    .description('Show the latest evolution actions')
+    .action(() => {
+      const history = readEvolutionHistory();
+
+      console.log(history.length > 0 ? history.join('\n') : 'No evolution history recorded yet.');
     });
 
   program

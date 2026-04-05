@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@miumiu/memory": "*",
     "@miumiu/runtime-core": "*",
     "@miumiu/service": "*"
   }

@@ -1,6 +1,6 @@
 import os from 'node:os';
 
-import { buildRuntimeProfile, launchChatTui } from '@miumiu/runtime-core';
+import { buildRuntimeProfile, launchChatTui, readRecentEvolutionHistory } from '@miumiu/runtime-core';
 import { readLiveServiceState } from '@miumiu/service';
 
 import { createProgram } from './createProgram.js';
@@ -13,7 +13,8 @@ function readServiceStatus(): 'running' | 'stopped' {
 
 const program = createProgram({
   launchChatTui,
-  readServiceStatus
+  readServiceStatus,
+  readEvolutionHistory: () => readRecentEvolutionHistory(os.homedir())
 });
 
 void program.parseAsync(process.argv).catch((error: unknown) => {

@@ -1,12 +1,15 @@
 export type EvolutionActionType =
   | 'candidate_created'
+  | 'foreground_failed'
   | 'memory_promoted'
   | 'memory_downgraded'
   | 'memory_merged'
+  | 'memory_superseded'
   | 'memory_split'
   | 'memory_conflicted'
   | 'memory_pruned'
   | 'dream_started'
+  | 'dream_failed'
   | 'dream_completed'
   | 'dream_cancelled';
 

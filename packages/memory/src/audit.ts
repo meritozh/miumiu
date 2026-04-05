@@ -3,6 +3,9 @@ export type MemoryTier = 'short' | 'middle' | 'long';
 export type MemoryAuditType =
   | 'memory_read'
   | 'memory_written'
+  | 'memory_merged'
+  | 'memory_superseded'
+  | 'memory_split'
   | 'memory_promoted'
   | 'memory_downgraded'
   | 'memory_conflicted'
@@ -21,6 +24,26 @@ export type MemoryNonReadAuditDetail =
       auditType: 'memory_written';
       memoryId: string;
       tier: MemoryTier;
+      reason: string;
+    }
+  | {
+      auditType: 'memory_merged';
+      memoryId: string;
+      mergedIntoMemoryId: string;
+      mergedIntoSummary: string | null;
+      reason: string;
+    }
+  | {
+      auditType: 'memory_superseded';
+      memoryId: string;
+      supersededByMemoryId: string;
+      supersededBySummary: string | null;
+      reason: string;
+    }
+  | {
+      auditType: 'memory_split';
+      memoryId: string;
+      splitMemoryIds: string[];
       reason: string;
     }
   | {

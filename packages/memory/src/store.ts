@@ -15,6 +15,7 @@ interface Statement<TRow = unknown, TParams = Record<string, unknown>> {
 interface DatabaseInstance {
   exec(sql: string): void;
   prepare<TRow = unknown, TParams = Record<string, unknown>>(sql: string): Statement<TRow, TParams>;
+  transaction<TArgs extends unknown[], TResult>(fn: (...args: TArgs) => TResult): (...args: TArgs) => TResult;
 }
 
 type DatabaseConstructor = new (filename: string) => DatabaseInstance;
@@ -115,6 +116,7 @@ interface StoredMemoryAuditInsert {
 const DEFAULT_RECENT_EVOLUTION_ACTION_LIMIT = 100;
 
 export interface MemoryStore {
+  transaction<T>(callback: () => T): T;
   events: {
     append(row: MemoryEventRow): void;
     listByDate(eventDate: string): MemoryEventRow[];
@@ -137,6 +139,8 @@ export interface MemoryStore {
   };
   evolution: {
     appendAction(row: MemoryEvolutionActionRow): void;
+    listAllActions(): MemoryEvolutionActionRow[];
+    listDreamBacklogActions(): MemoryEvolutionActionRow[];
     listRecentActions(limit?: number): MemoryEvolutionActionRow[];
     appendDreamRun(row: MemoryDreamRunRow): void;
     listRecentDreamRuns(): MemoryDreamRunRow[];
@@ -413,6 +417,29 @@ export function createMemoryStore(dbPath: string): MemoryStore {
     ORDER BY created_at_ts DESC, action_id DESC
     LIMIT @limit
   `);
+  const listAllActionsStatement = db.prepare<MemoryEvolutionActionRow>(`
+    SELECT
+      action_id AS actionId,
+      action_type AS actionType,
+      memory_id AS memoryId,
+      session_id AS sessionId,
+      detail_json AS detailJson,
+      created_at_ts AS createdAtTs
+    FROM memory_evolution_actions
+    ORDER BY created_at_ts DESC, action_id DESC
+  `);
+  const listDreamBacklogActionsStatement = db.prepare<MemoryEvolutionActionRow>(`
+    SELECT
+      action_id AS actionId,
+      action_type AS actionType,
+      memory_id AS memoryId,
+      session_id AS sessionId,
+      detail_json AS detailJson,
+      created_at_ts AS createdAtTs
+    FROM memory_evolution_actions
+    WHERE action_type IN ('candidate_created', 'dream_completed', 'dream_failed')
+    ORDER BY created_at_ts DESC, action_id DESC
+  `);
   const appendDreamRunStatement = db.prepare<void, MemoryDreamRunRow>(`
     INSERT INTO memory_dream_runs (
       dream_run_id,
@@ -443,8 +470,12 @@ export function createMemoryStore(dbPath: string): MemoryStore {
     FROM memory_dream_runs
     ORDER BY started_at_ts DESC, dream_run_id DESC
   `);
+  const runTransaction = db.transaction(<T>(callback: () => T): T => callback());
 
   return {
+    transaction<T>(callback: () => T): T {
+      return runTransaction(callback);
+    },
     events: {
       append(row: MemoryEventRow): void {
         appendEventStatement.run(row);
@@ -499,6 +530,12 @@ export function createMemoryStore(dbPath: string): MemoryStore {
     evolution: {
       appendAction(row: MemoryEvolutionActionRow): void {
         appendEvolutionActionStatement.run(row);
+      },
+      listAllActions(): MemoryEvolutionActionRow[] {
+        return listAllActionsStatement.all();
+      },
+      listDreamBacklogActions(): MemoryEvolutionActionRow[] {
+        return listDreamBacklogActionsStatement.all();
       },
       listRecentActions(limit = DEFAULT_RECENT_EVOLUTION_ACTION_LIMIT): MemoryEvolutionActionRow[] {
         const normalizedLimit = Number.isFinite(limit) && limit > 0

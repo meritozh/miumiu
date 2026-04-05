@@ -6,6 +6,10 @@
   "exports": {
     ".": "./src/store.ts",
     "./audit": "./src/audit.ts",
+    "./dream": "./src/dream.ts",
+    "./evolution-policy": "./src/evolution-policy.ts",
+    "./evolution-scoring": "./src/evolution-scoring.ts",
+    "./evolution-types": "./src/evolution-types.ts",
     "./extractor": "./src/extractor.ts",
     "./fts": "./src/fts.ts",
     "./judge": "./src/judge.ts",

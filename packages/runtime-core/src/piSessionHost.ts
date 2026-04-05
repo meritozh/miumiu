@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import type { NormalizedInput } from './slashCommandRouter.js';
 import { createSessionEvolutionHooks, type SessionEvolutionDeps } from './evolutionRuntime.js';
 
@@ -10,23 +12,28 @@ import { rankMemoriesForTurn } from '@miumiu/memory/retriever';
 export type SessionRequest = NormalizedInput & {
   memoryAudit?: MemoryAuditEntry[];
   appendForegroundEvent?: SessionEvolutionDeps['appendForegroundEvent'];
+  memoryStore?: SessionEvolutionDeps['memoryStore'];
   evolutionStore?: SessionEvolutionDeps['evolutionStore'];
   foregroundEvolutionNow?: SessionEvolutionDeps['now'];
   foregroundEvolutionActionId?: SessionEvolutionDeps['createActionId'];
+  foregroundEvolutionMemoryId?: SessionEvolutionDeps['createMemoryId'];
 };
 
 export function runPiTurn(request: SessionRequest): { text: string; audit: MemoryAuditEntry[] } {
   const audit = request.memoryAudit ?? buildFallbackMemoryAudit(request);
   const evolutionHooks = createSessionEvolutionHooks({
     appendForegroundEvent: request.appendForegroundEvent,
+    memoryStore: request.memoryStore,
     evolutionStore: request.evolutionStore,
     now: request.foregroundEvolutionNow,
-    createActionId: request.foregroundEvolutionActionId
+    createActionId: request.foregroundEvolutionActionId,
+    createMemoryId: request.foregroundEvolutionMemoryId
   });
 
   try {
     evolutionHooks.onTurnCompleted(request);
-  } catch {
+  } catch (error) {
+    appendForegroundFailure(request, error);
     // Foreground evolution should never block the live interaction path.
   }
 
@@ -90,4 +97,69 @@ function getRequestText(request: SessionRequest): string {
   }
 
   return request.text;
+}
+
+function appendForegroundFailure(request: SessionRequest, error: unknown): void {
+  const evolutionStore = request.memoryStore?.evolution ?? request.evolutionStore;
+  const createdAtTs = request.foregroundEvolutionNow?.() ?? Date.now();
+  const createdAtIso = new Date(createdAtTs).toISOString();
+  const actionId = request.foregroundEvolutionActionId?.() ?? randomUUID();
+  const content = getRequestText(request);
+
+  if (!evolutionStore) {
+    appendForegroundFailureEvent(request, actionId, content, createdAtTs, createdAtIso, error);
+    return;
+  }
+
+  try {
+    evolutionStore.appendAction({
+      actionId,
+      actionType: 'foreground_failed',
+      memoryId: null,
+      sessionId: null,
+      detailJson: JSON.stringify({
+        sourceType: 'conversation',
+        content,
+        message: error instanceof Error ? error.message : String(error)
+      }),
+      createdAtTs
+    });
+  } catch {
+    appendForegroundFailureEvent(request, actionId, content, createdAtTs, createdAtIso, error);
+  }
+}
+
+function appendForegroundFailureEvent(
+  request: SessionRequest,
+  actionId: string,
+  content: string,
+  createdAtTs: number,
+  createdAtIso: string,
+  error: unknown
+): void {
+  if (!request.memoryStore) {
+    return;
+  }
+
+  try {
+    request.memoryStore.events.append({
+      eventId: `foreground-failure:${actionId}`,
+      sessionId: 'foreground-evolution',
+      taskId: null,
+      agentId: null,
+      eventType: 'evolution_error',
+      sourceType: 'foreground-evolution',
+      content,
+      rawPayloadJson: JSON.stringify({
+        message: error instanceof Error ? error.message : String(error)
+      }),
+      createdAtTs,
+      createdAtIso,
+      eventDate: createdAtIso.slice(0, 10),
+      importanceHint: null,
+      confidenceHint: null
+    });
+  } catch {
+    // Diagnostic logging must also stay non-blocking.
+  }
 }
