@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { MemoryAuditDetail } from './audit.js';
+import { createMemorySplitDecisionDetail, type MemorySplitDecisionDetail } from './evolution-types.js';
 import { decideDreamEvolutionAction } from './evolution-policy.js';
 import { computeEvolutionSignals } from './evolution-scoring.js';
 import type { MemoryRecordRow, MemoryStore } from './store.js';
@@ -39,6 +40,13 @@ export interface DreamLifecycleCallbacks {
   onStarted?: (event: DreamLifecycleEvent) => void | Promise<void>;
   onCompleted?: (event: DreamLifecycleEvent) => void | Promise<void>;
   onCancelled?: (event: DreamLifecycleEvent) => void | Promise<void>;
+}
+
+interface DreamSplitPlan {
+  decision: MemorySplitDecisionDetail['decision'];
+  splitClauses: string[];
+  retainedClauses: string[];
+  allowContentFallback?: boolean;
 }
 
 export async function runDreamBatch(input: DreamBatchInput): Promise<DreamBatchResult> {
@@ -688,18 +696,41 @@ function splitCompoundRecords({
       continue;
     }
 
-    const splitSummaries = deriveDreamSplitParts(record);
+    const splitPlan = planDreamSplit(record);
 
-    if (splitSummaries.length < 2) {
+    if (splitPlan.decision === 'keep_whole' || splitPlan.splitClauses.length === 0) {
       continue;
     }
 
     const actionId = createActionId();
     const splitReason = 'dream split compound memory into focused parts';
-    const splitMemoryIds = splitSummaries.map(() => createMemoryId());
-    const mentionCountPerSplit = Math.max(1, Math.floor(record.mentionCount / splitSummaries.length));
-    const reuseCountPerSplit = Math.max(1, Math.floor(record.reuseCount / splitSummaries.length));
-    const splitRecords = splitSummaries.map((summary, index) => ({
+    const splitMemoryIds = splitPlan.splitClauses.map(() => createMemoryId());
+    const splitDetail: MemorySplitDecisionDetail = createMemorySplitDecisionDetail({
+      splitMemoryIds,
+      splitClauses: splitPlan.splitClauses,
+      retainedClauses: splitPlan.retainedClauses,
+      decision: splitPlan.decision,
+      reason: splitReason
+    });
+    const partialMentionDistribution = splitPlan.decision === 'split_partial'
+      ? distributeDreamCount(record.mentionCount, splitPlan.splitClauses.length + 1)
+      : null;
+    const partialReuseDistribution = splitPlan.decision === 'split_partial'
+      ? distributeDreamCount(record.reuseCount, splitPlan.splitClauses.length + 1)
+      : null;
+    const splitAllMentionDistribution = splitPlan.decision === 'split_all'
+      ? distributeDreamCount(record.mentionCount, splitPlan.splitClauses.length)
+      : null;
+    const splitAllReuseDistribution = splitPlan.decision === 'split_all'
+      ? distributeDreamCount(record.reuseCount, splitPlan.splitClauses.length)
+      : null;
+    const mentionCountsPerSplit = splitPlan.decision === 'split_partial'
+      ? partialMentionDistribution?.slice(1) ?? []
+      : splitAllMentionDistribution ?? [];
+    const reuseCountsPerSplit = splitPlan.decision === 'split_partial'
+      ? partialReuseDistribution?.slice(1) ?? []
+      : splitAllReuseDistribution ?? [];
+    const splitRecords = splitPlan.splitClauses.map((summary, index) => ({
       memoryId: splitMemoryIds[index]!,
       kind: record.kind,
       content: summary,
@@ -709,8 +740,8 @@ function splitCompoundRecords({
       sourceType: record.sourceType,
       importanceScore: record.importanceScore,
       coreIdentityScore: record.coreIdentityScore,
-      mentionCount: mentionCountPerSplit,
-      reuseCount: reuseCountPerSplit,
+      mentionCount: mentionCountsPerSplit[index] ?? 0,
+      reuseCount: reuseCountsPerSplit[index] ?? 0,
       confidence: record.confidence,
       stabilityScore: record.stabilityScore,
       contradictionRisk: record.contradictionRisk,
@@ -719,12 +750,29 @@ function splitCompoundRecords({
       lastUsedAtTs: record.lastUsedAtTs,
       originEventId: record.originEventId
     }));
+    const retainedContent = splitPlan.retainedClauses.join(' / ');
+    const [retainedMentionCount = record.mentionCount] = splitPlan.decision === 'split_partial'
+      ? partialMentionDistribution ?? []
+      : [record.mentionCount];
+    const [retainedReuseCount = record.reuseCount] = splitPlan.decision === 'split_partial'
+      ? partialReuseDistribution ?? []
+      : [record.reuseCount];
+    const nextParentRecord = splitPlan.decision === 'split_partial'
+      ? {
+          ...record,
+          content: retainedContent,
+          summary: retainedContent,
+          mentionCount: retainedMentionCount,
+          reuseCount: retainedReuseCount,
+          status: 'active' as const
+        }
+      : {
+          ...record,
+          status: 'split' as const
+        };
 
     memoryStore.transaction(() => {
-      memoryStore.records.upsert({
-        ...record,
-        status: 'split'
-      });
+      memoryStore.records.upsert(nextParentRecord);
 
       for (const splitRecord of splitRecords) {
         memoryStore.records.upsert(splitRecord);
@@ -747,8 +795,7 @@ function splitCompoundRecords({
         detail: {
           auditType: 'memory_split',
           memoryId: record.memoryId,
-          splitMemoryIds,
-          reason: splitReason
+          ...splitDetail
         },
         createdAtTs: nowTs
       });
@@ -759,14 +806,13 @@ function splitCompoundRecords({
         sessionId,
         detailJson: JSON.stringify({
           dreamRunId,
-          splitMemoryIds,
-          reason: splitReason
+          ...splitDetail
         }),
         createdAtTs: nowTs
       });
     });
 
-    activeRecordsById.set(record.memoryId, { ...record, status: 'split' });
+    activeRecordsById.set(record.memoryId, nextParentRecord);
     for (const splitRecord of splitRecords) {
       activeRecordsById.set(splitRecord.memoryId, splitRecord);
     }
@@ -776,6 +822,44 @@ function splitCompoundRecords({
   }
 
   return handledMemoryIds;
+}
+
+function planDreamSplit(record: MemoryRecordRow): DreamSplitPlan {
+  const summaryParts = splitDreamSummary(record.summary);
+
+  if (summaryParts.length >= 2) {
+    const summaryPlan = planDreamSummarySplit(summaryParts);
+
+    if (summaryPlan.decision !== 'keep_whole'
+      || !looksCompoundForDreamSplit(record.content)
+      || summaryPlan.allowContentFallback === false) {
+      return summaryPlan;
+    }
+  }
+
+  if (!looksCompoundForDreamSplit(record.content)) {
+    return {
+      decision: 'keep_whole',
+      splitClauses: [],
+      retainedClauses: []
+    };
+  }
+
+  const contentParts = deriveDreamSplitPartsFromContent(record.content);
+
+  if (contentParts.length < 2) {
+    return {
+      decision: 'keep_whole',
+      splitClauses: [],
+      retainedClauses: []
+    };
+  }
+
+  return {
+    decision: 'split_all',
+    splitClauses: contentParts,
+    retainedClauses: []
+  };
 }
 
 function normalizeDreamContent(content: string): string {
@@ -827,7 +911,8 @@ function canDreamSupersede({
 function looksCompoundForDreamSplit(content: string): boolean {
   const normalizedContent = normalizeDreamContent(content);
 
-  return normalizedContent.includes(' and ');
+  return normalizedContent.includes(' and ')
+    || /;\s*also\b/i.test(content);
 }
 
 function isRicherSupersedingRecord(candidate: MemoryRecordRow, baseline: MemoryRecordRow): boolean {
@@ -903,27 +988,76 @@ function mergeDreamSummaries(left: string | null, right: string | null): string 
 }
 
 function deriveDreamSplitParts(record: MemoryRecordRow): string[] {
-  const summaryParts = splitDreamSummary(record.summary);
+  return planDreamSplit(record).splitClauses;
+}
 
-  if (summaryParts.length >= 2) {
-    return summaryParts;
+function planDreamSummarySplit(summaryParts: string[]): DreamSplitPlan {
+  if (summaryParts.some(hasDependentDreamPronounContext)) {
+    return {
+      decision: 'keep_whole',
+      splitClauses: [],
+      retainedClauses: summaryParts,
+      allowContentFallback: false
+    };
   }
 
-  if (!looksCompoundForDreamSplit(record.content)) {
-    return [];
+  const splitClauses = summaryParts.filter(isStandaloneDreamSplitClause);
+  const retainedClauses = summaryParts.filter((part) => !isStandaloneDreamSplitClause(part));
+
+  if (splitClauses.length === 0) {
+    return {
+      decision: 'keep_whole',
+      splitClauses: [],
+      retainedClauses: summaryParts,
+      allowContentFallback: true
+    };
   }
 
-  return deriveDreamSplitPartsFromContent(record.content);
+  if (retainedClauses.length === 0) {
+    return {
+      decision: 'split_all',
+      splitClauses,
+      retainedClauses: []
+    };
+  }
+
+  return {
+    decision: 'split_partial',
+    splitClauses,
+    retainedClauses
+  };
 }
 
 function deriveDreamSplitPartsFromContent(content: string): string[] {
   const trimmedContent = content.trim().replace(/[.?!]+$/g, '');
+  const repeatedVerbMatch = trimmedContent.match(/^(?:the user\s+)?(prefers|likes|wants|needs|values|enjoys)\s+(.+?);\s*also\s+\1\s+(.+)$/i);
+
+  if (repeatedVerbMatch) {
+    const repeatedVerb = capitalizeDreamVerb(repeatedVerbMatch[1]);
+    const repeatedVerbParts = [repeatedVerbMatch[2], repeatedVerbMatch[3]]
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+
+    if (shouldKeepWholeDreamContent(repeatedVerbParts)) {
+      return [];
+    }
+
+    return repeatedVerbParts
+      .map((part) => `${repeatedVerb} ${part}`)
+      .filter((part, index, parts) => part.length > 0 && parts.indexOf(part) === index);
+  }
+
   const preferenceMatch = trimmedContent.match(/^(?:the user\s+)?(prefers|likes|wants|needs|values|enjoys)\s+(.+?)\s+and\s+(.+)$/i);
 
   if (preferenceMatch) {
     const verb = capitalizeDreamVerb(preferenceMatch[1]);
+    const candidateParts = splitCompoundPreferenceList(`${preferenceMatch[2]}, ${preferenceMatch[3]}`);
 
-    return splitCompoundPreferenceList(`${preferenceMatch[2]}, ${preferenceMatch[3]}`)
+    if (shouldKeepWholeDreamContent(candidateParts)) {
+      return [];
+    }
+
+    return candidateParts
       .map((part) => `${verb} ${part.trim()}`)
       .filter((part, index, parts) => part.length > 0 && parts.indexOf(part) === index);
   }
@@ -933,9 +1067,21 @@ function deriveDreamSplitPartsFromContent(content: string): string[] {
 
 function splitCompoundPreferenceList(preferences: string): string[] {
   return preferences
-    .split(/and|,/i)
+    .split(/\band\b|,/i)
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
+}
+
+function shouldKeepWholeDreamContent(parts: string[]): boolean {
+  return parts.some((part) => hasDependentDreamPronounContext(part));
+}
+
+function hasDependentDreamPronounContext(part: string): boolean {
+  return /\b(it|its|they|them|their|theirs|this|that|these|those|he|him|his|she|her|hers)\b/i.test(part);
+}
+
+function isStandaloneDreamSplitClause(clause: string): boolean {
+  return /^Prefers\b/.test(clause.trim());
 }
 
 function capitalizeDreamVerb(verb: string): string {
@@ -975,6 +1121,29 @@ function maxNullableTimestamp(left: number | null, right: number | null): number
   }
 
   return Math.max(left, right);
+}
+
+function distributeDreamCount(total: number, bucketCount: number): number[] {
+  if (bucketCount <= 0) {
+    return [];
+  }
+
+  if (total <= 0) {
+    return Array.from({ length: bucketCount }, () => 0);
+  }
+
+  const baseCount = Math.floor(total / bucketCount);
+  let remainder = total % bucketCount;
+
+  return Array.from({ length: bucketCount }, () => {
+    const nextCount = baseCount + (remainder > 0 ? 1 : 0);
+
+    if (remainder > 0) {
+      remainder -= 1;
+    }
+
+    return nextCount;
+  });
 }
 
 function pushUnique(values: string[], nextValue: string): void {

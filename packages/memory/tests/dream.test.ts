@@ -4,12 +4,34 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { runDreamBatch } from '../src/dream.js';
+import { createMemorySplitDecisionDetail } from '../src/evolution-types.js';
 import { createMemoryStore } from '../src/store.js';
 
 describe('runDreamBatch', () => {
   function createTempDbPath(): string {
     return path.join(mkdtempSync(path.join(os.tmpdir(), 'miumiu-dream-')), 'memory.db');
   }
+
+  function expectActionDetail(
+    action: { detailJson: string | null } | undefined,
+    expected: Record<string, unknown>
+  ): void {
+    expect(JSON.parse(action?.detailJson ?? '{}')).toEqual(expected);
+  }
+
+  function findActionByType<T extends { actionType: string }>(actions: T[], actionType: string): T | undefined {
+    return actions.find((action) => action.actionType === actionType);
+  }
+
+  it('throws when split detail arrays are not aligned', () => {
+    expect(() => createMemorySplitDecisionDetail({
+      splitMemoryIds: ['mem-split-1'],
+      splitClauses: ['Prefers dark mode', 'Prefers bullet-point updates'],
+      retainedClauses: [],
+      decision: 'split_all',
+      reason: 'dream split compound memory into focused parts'
+    })).toThrow('split detail requires aligned splitMemoryIds and splitClauses lengths');
+  });
 
   it('processes a bounded batch when idle', async () => {
     const dbPath = createTempDbPath();
@@ -35,13 +57,15 @@ describe('runDreamBatch', () => {
       processed: ['mem-1', 'mem-2'],
       cancelled: false
     });
-    expect(store.evolution.listRecentActions()).toEqual([
+    const recentActions = store.evolution.listRecentActions();
+
+    expect(recentActions).toEqual([
       {
         actionId: 'action-completed',
         actionType: 'dream_completed',
         memoryId: null,
         sessionId: 'session-1',
-        detailJson: '{"dreamRunId":"dream-1","batchSize":2,"candidateCount":3,"processed":["mem-1","mem-2"],"startedAtTs":100,"completedAtTs":101}',
+        detailJson: expect.any(String),
         createdAtTs: 101
       },
       {
@@ -49,10 +73,26 @@ describe('runDreamBatch', () => {
         actionType: 'dream_started',
         memoryId: null,
         sessionId: 'session-1',
-        detailJson: '{"dreamRunId":"dream-1","batchSize":2,"candidateCount":3,"processed":[],"startedAtTs":100,"completedAtTs":null}',
+        detailJson: expect.any(String),
         createdAtTs: 100
       }
     ]);
+    expectActionDetail(recentActions[0], {
+      dreamRunId: 'dream-1',
+      batchSize: 2,
+      candidateCount: 3,
+      processed: ['mem-1', 'mem-2'],
+      startedAtTs: 100,
+      completedAtTs: 101
+    });
+    expectActionDetail(recentActions[1], {
+      dreamRunId: 'dream-1',
+      batchSize: 2,
+      candidateCount: 3,
+      processed: [],
+      startedAtTs: 100,
+      completedAtTs: null
+    });
     expect(store.evolution.listRecentDreamRuns()).toEqual([
       {
         dreamRunId: 'dream-1',
@@ -97,16 +137,26 @@ describe('runDreamBatch', () => {
       processed: [],
       cancelled: true
     });
-    expect(store.evolution.listRecentActions()).toEqual([
+    const recentActions = store.evolution.listRecentActions();
+
+    expect(recentActions).toEqual([
       {
         actionId: 'action-cancelled',
         actionType: 'dream_cancelled',
         memoryId: null,
         sessionId: 'session-2',
-        detailJson: '{"dreamRunId":"dream-cancelled","batchSize":2,"candidateCount":3,"processed":[],"startedAtTs":200,"completedAtTs":200}',
+        detailJson: expect.any(String),
         createdAtTs: 200
       }
     ]);
+    expectActionDetail(recentActions[0], {
+      dreamRunId: 'dream-cancelled',
+      batchSize: 2,
+      candidateCount: 3,
+      processed: [],
+      startedAtTs: 200,
+      completedAtTs: 200
+    });
     expect(store.evolution.listRecentDreamRuns()).toEqual([
       {
         dreamRunId: 'dream-cancelled',
@@ -474,15 +524,25 @@ describe('runDreamBatch', () => {
       expect.objectContaining({ memoryId: 'mem-failing', tier: 'short' }),
       expect.objectContaining({ memoryId: 'mem-success', tier: 'middle' })
     ]);
-    expect(store.evolution.listRecentActions(3)).toEqual([
+    const recentActions = store.evolution.listRecentActions(3);
+
+    expect(recentActions).toEqual([
       expect.objectContaining({
         actionId: 'dream-failed',
         actionType: 'dream_failed',
-        detailJson: '{"dreamRunId":"dream-partial-failed","batchSize":2,"candidateCount":2,"processed":["mem-success"],"startedAtTs":100,"completedAtTs":101}'
+        detailJson: expect.any(String)
       }),
       expect.objectContaining({ actionId: 'memory-promoted-1', actionType: 'memory_promoted', memoryId: 'mem-success' }),
       expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
     ]);
+    expectActionDetail(findActionByType(recentActions, 'dream_failed'), {
+      dreamRunId: 'dream-partial-failed',
+      batchSize: 2,
+      candidateCount: 2,
+      processed: ['mem-success'],
+      startedAtTs: 100,
+      completedAtTs: 101
+    });
   });
 
   it('merges exact duplicate candidates into one canonical record during dream', async () => {
@@ -591,7 +651,7 @@ describe('runDreamBatch', () => {
       }),
       expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
     ]);
-    expect(JSON.parse(store.evolution.listRecentActions(3)[1]?.detailJson ?? '{}')).toEqual({
+    expectActionDetail(store.evolution.listRecentActions(3)[1], {
       dreamRunId: 'dream-merge',
       mergedIntoMemoryId: 'mem-primary',
       mergedIntoSummary: 'Concise updates preference / Prefers bullet points',
@@ -873,6 +933,216 @@ describe('runDreamBatch', () => {
     ]));
   });
 
+  it('keeps merge and supersede behavior working before split planning runs', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-merge-primary',
+      kind: 'user',
+      content: 'The user prefers dark mode and bullet-point updates.',
+      summary: 'Prefers dark mode',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 1,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 30,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-merge-duplicate',
+      kind: 'user',
+      content: 'The user prefers dark mode and bullet-point updates.',
+      summary: 'Prefers bullet-point updates',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.5,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.6,
+      stabilityScore: 0.4,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 20,
+      lastSeenAtTs: 35,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-supersede-older',
+      kind: 'user',
+      content: 'The user prefers short summaries.',
+      summary: 'Prefers short summaries',
+      tier: 'short',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.45,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.55,
+      stabilityScore: 0.3,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 11,
+      lastSeenAtTs: 21,
+      lastUsedAtTs: null,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-supersede-richer',
+      kind: 'user',
+      content: 'The user prefers short summaries and PR checklists.',
+      summary: 'Prefers short summaries / Prefers PR checklists',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.8,
+      coreIdentityScore: 0.2,
+      mentionCount: 3,
+      reuseCount: 1,
+      confidence: 0.85,
+      stabilityScore: 0.65,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 31,
+      lastSeenAtTs: 41,
+      lastUsedAtTs: 46,
+      originEventId: null
+    });
+    store.records.upsert({
+      memoryId: 'mem-split-independent',
+      kind: 'user',
+      content: 'The user prefers weekly digests and keyboard shortcuts.',
+      summary: 'Prefers weekly digests / Prefers keyboard shortcuts',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.6,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.75,
+      stabilityScore: 0.55,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 12,
+      lastSeenAtTs: 42,
+      lastUsedAtTs: 47,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 5,
+      candidates: [
+        'mem-merge-primary',
+        'mem-merge-duplicate',
+        'mem-supersede-older',
+        'mem-supersede-richer',
+        'mem-split-independent'
+      ],
+      dreamRunId: 'dream-whole-batch-compat',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = [
+          'dream-started',
+          'memory-merged',
+          'memory-superseded-older',
+          'memory-split',
+          'dream-completed'
+        ];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = ['mem-split-independent-1', 'mem-split-independent-2'];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        memoryId: 'mem-merge-primary',
+        status: 'active',
+        summary: 'Prefers dark mode / Prefers bullet-point updates',
+        mentionCount: 3,
+        reuseCount: 1
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-supersede-richer',
+        status: 'active',
+        summary: 'Prefers short summaries / Prefers PR checklists',
+        mentionCount: 4,
+        reuseCount: 1
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-split-independent-1',
+        content: 'Prefers weekly digests',
+        summary: 'Prefers weekly digests',
+        status: 'active'
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-split-independent-2',
+        content: 'Prefers keyboard shortcuts',
+        summary: 'Prefers keyboard shortcuts',
+        status: 'active'
+      })
+    ]));
+    expect(store.records.listActive()).toHaveLength(4);
+    expect(store.audit.listForTurn('dream-whole-batch-compat')).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        auditType: 'memory_merged',
+        memoryId: 'mem-merge-duplicate',
+        detail: expect.objectContaining({
+          mergedIntoMemoryId: 'mem-merge-primary'
+        })
+      }),
+      expect.objectContaining({
+        auditType: 'memory_superseded',
+        memoryId: 'mem-supersede-older',
+        detail: expect.objectContaining({
+          supersededByMemoryId: 'mem-supersede-richer'
+        })
+      }),
+      expect.objectContaining({
+        auditType: 'memory_split',
+        memoryId: 'mem-split-independent',
+        detail: expect.objectContaining({
+          splitMemoryIds: ['mem-split-independent-1', 'mem-split-independent-2'],
+          decision: 'split_all'
+        })
+      })
+    ]));
+    const recentActions = store.evolution.listRecentActions(6);
+
+    expect(recentActions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionId: 'dream-completed', actionType: 'dream_completed' }),
+      expect.objectContaining({ actionId: 'memory-split', actionType: 'memory_split', memoryId: 'mem-split-independent' }),
+      expect.objectContaining({ actionId: 'memory-superseded-older', actionType: 'memory_superseded', memoryId: 'mem-supersede-older' }),
+      expect.objectContaining({ actionId: 'memory-merged', actionType: 'memory_merged', memoryId: 'mem-merge-duplicate' }),
+      expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
+    ]));
+    expect(recentActions).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_split', memoryId: 'mem-merge-primary' }),
+      expect.objectContaining({ actionType: 'memory_split', memoryId: 'mem-supersede-richer' })
+    ]));
+  });
+
   it('splits a compound non-identity memory into focused child records during dream', async () => {
     const dbPath = createTempDbPath();
     const store = createMemoryStore(dbPath);
@@ -951,6 +1221,9 @@ describe('runDreamBatch', () => {
           auditType: 'memory_split',
           memoryId: 'mem-compound',
           splitMemoryIds: ['mem-split-1', 'mem-split-2'],
+          splitClauses: ['Prefers dark mode', 'Prefers bullet-point updates'],
+          retainedClauses: [],
+          decision: 'split_all',
           reason: 'dream split compound memory into focused parts'
         }
       })
@@ -973,6 +1246,498 @@ describe('runDreamBatch', () => {
       expect.objectContaining({ actionId: 'dream-completed', actionType: 'dream_completed' }),
       expect.objectContaining({ actionId: 'memory-split', actionType: 'memory_split', memoryId: 'mem-compound' }),
       expect.objectContaining({ actionId: 'dream-started', actionType: 'dream_started' })
+    ]);
+  });
+
+  it('records split-all detail for the existing focused-child split path', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-split-all',
+      kind: 'user',
+      content: 'The user prefers dark mode and bullet-point updates.',
+      summary: 'Prefers dark mode / Prefers bullet-point updates',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-split-all'],
+      dreamRunId: 'dream-split-all',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-split', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = ['mem-split-all-1', 'mem-split-all-2'];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    expect(store.audit.listForTurn('dream-split-all')).toEqual([
+      expect.objectContaining({
+        auditType: 'memory_split',
+        memoryId: 'mem-split-all',
+        detail: {
+          auditType: 'memory_split',
+          memoryId: 'mem-split-all',
+          splitMemoryIds: ['mem-split-all-1', 'mem-split-all-2'],
+          splitClauses: ['Prefers dark mode', 'Prefers bullet-point updates'],
+          retainedClauses: [],
+          decision: 'split_all',
+          reason: 'dream split compound memory into focused parts'
+        }
+      })
+    ]);
+    const splitActionDetail = JSON.parse(store.evolution.listRecentActions(3)[1]?.detailJson ?? '{}');
+
+    expect(splitActionDetail).toEqual({
+      dreamRunId: 'dream-split-all',
+      splitMemoryIds: ['mem-split-all-1', 'mem-split-all-2'],
+      splitClauses: ['Prefers dark mode', 'Prefers bullet-point updates'],
+      retainedClauses: [],
+      decision: 'split_all',
+      reason: 'dream split compound memory into focused parts'
+    });
+    expect(splitActionDetail.splitMemoryIds.map((memoryId: string, index: number) => ({
+      memoryId,
+      clause: splitActionDetail.splitClauses[index]
+    }))).toEqual([
+      { memoryId: 'mem-split-all-1', clause: 'Prefers dark mode' },
+      { memoryId: 'mem-split-all-2', clause: 'Prefers bullet-point updates' }
+    ]);
+  });
+
+  it('preserves low mention and reuse totals when split-all creates multiple children', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-split-all-low-count',
+      kind: 'user',
+      content: 'The user prefers dark mode, weekly digests, and keyboard shortcuts.',
+      summary: null,
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 1,
+      reuseCount: 0,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-split-all-low-count'],
+      dreamRunId: 'dream-split-all-low-count',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-split', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = [
+          'mem-split-all-low-count-1',
+          'mem-split-all-low-count-2',
+          'mem-split-all-low-count-3'
+        ];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    const splitChildren = store.records
+      .listActive()
+      .filter((record) => record.memoryId.startsWith('mem-split-all-low-count-'));
+
+    expect(splitChildren).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-split-all-low-count-1',
+        content: 'Prefers dark mode',
+        mentionCount: 1,
+        reuseCount: 0
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-split-all-low-count-2',
+        content: 'Prefers weekly digests',
+        mentionCount: 0,
+        reuseCount: 0
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-split-all-low-count-3',
+        content: 'Prefers keyboard shortcuts',
+        mentionCount: 0,
+        reuseCount: 0
+      })
+    ]);
+    expect(splitChildren.reduce((total, record) => total + record.mentionCount, 0)).toBe(1);
+    expect(splitChildren.reduce((total, record) => total + record.reuseCount, 0)).toBe(0);
+  });
+
+  it('writes retained and split clauses into the evolution action payload', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-partial-split',
+      kind: 'user',
+      content: 'When reviewing PRs, asks for bullet-point updates and short summaries, and prefers dark mode.',
+      summary: 'When reviewing PRs, asks for bullet-point updates and short summaries / Prefers dark mode',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-partial-split'],
+      dreamRunId: 'dream-partial-split',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-split', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = ['mem-partial-split-1'];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        memoryId: 'mem-partial-split',
+        content: 'When reviewing PRs, asks for bullet-point updates and short summaries',
+        summary: 'When reviewing PRs, asks for bullet-point updates and short summaries',
+        status: 'active',
+        tier: 'middle',
+        mentionCount: 1,
+        reuseCount: 1
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-partial-split-1',
+        content: 'Prefers dark mode',
+        summary: 'Prefers dark mode',
+        status: 'active',
+        tier: 'short',
+        mentionCount: 1,
+        reuseCount: 1
+      })
+    ]));
+    expect(store.records.listActive()).toHaveLength(2);
+    expect(store.audit.listForTurn('dream-partial-split')).toEqual([
+      expect.objectContaining({
+        auditType: 'memory_split',
+        memoryId: 'mem-partial-split',
+        detail: {
+          auditType: 'memory_split',
+          memoryId: 'mem-partial-split',
+          splitMemoryIds: ['mem-partial-split-1'],
+          splitClauses: ['Prefers dark mode'],
+          retainedClauses: ['When reviewing PRs, asks for bullet-point updates and short summaries'],
+          decision: 'split_partial',
+          reason: 'dream split compound memory into focused parts'
+        }
+      })
+    ]);
+    const splitActionDetail = JSON.parse(store.evolution.listRecentActions(3)[1]?.detailJson ?? '{}');
+
+    expect(splitActionDetail).toEqual({
+      dreamRunId: 'dream-partial-split',
+      splitMemoryIds: ['mem-partial-split-1'],
+      splitClauses: ['Prefers dark mode'],
+      retainedClauses: ['When reviewing PRs, asks for bullet-point updates and short summaries'],
+      decision: 'split_partial',
+      reason: 'dream split compound memory into focused parts'
+    });
+  });
+
+  it('partially splits mixed summary clauses while keeping the parent active', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-partial-split-parent-active',
+      kind: 'user',
+      content: 'When reviewing PRs, asks for bullet-point updates and short summaries, and prefers dark mode.',
+      summary: 'When reviewing PRs, asks for bullet-point updates and short summaries / Prefers dark mode',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-partial-split-parent-active'],
+      dreamRunId: 'dream-partial-split-parent-active',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-split', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = ['mem-partial-split-parent-active-1'];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        memoryId: 'mem-partial-split-parent-active',
+        content: 'When reviewing PRs, asks for bullet-point updates and short summaries',
+        summary: 'When reviewing PRs, asks for bullet-point updates and short summaries',
+        status: 'active',
+        tier: 'middle'
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-partial-split-parent-active-1',
+        content: 'Prefers dark mode',
+        summary: 'Prefers dark mode',
+        status: 'active',
+        tier: 'short'
+      })
+    ]));
+    expect(store.audit.listForTurn('dream-partial-split-parent-active')).toEqual([
+      expect.objectContaining({
+        auditType: 'memory_split',
+        memoryId: 'mem-partial-split-parent-active',
+        detail: {
+          auditType: 'memory_split',
+          memoryId: 'mem-partial-split-parent-active',
+          splitMemoryIds: ['mem-partial-split-parent-active-1'],
+          splitClauses: ['Prefers dark mode'],
+          retainedClauses: ['When reviewing PRs, asks for bullet-point updates and short summaries'],
+          decision: 'split_partial',
+          reason: 'dream split compound memory into focused parts'
+        }
+      })
+    ]);
+  });
+
+  it('does not partially split summary clauses for non-prefers standalone verbs', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-narrow-summary-split',
+      kind: 'user',
+      content: 'When reviewing PRs, asks for bullet-point updates and short summaries, and likes dark mode.',
+      summary: 'When reviewing PRs, asks for bullet-point updates and short summaries / Likes dark mode',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-narrow-summary-split'],
+      dreamRunId: 'dream-narrow-summary-split',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: () => 'mem-unused'
+    });
+
+    expect(store.records.listActive()).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-narrow-summary-split',
+        content: 'When reviewing PRs, asks for bullet-point updates and short summaries, and likes dark mode.',
+        summary: 'When reviewing PRs, asks for bullet-point updates and short summaries / Likes dark mode',
+        status: 'active'
+      })
+    ]);
+    expect(store.audit.listForTurn('dream-narrow-summary-split')).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ auditType: 'memory_split' })
+    ]));
+    expect(store.evolution.listRecentActions(3)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_split' })
+    ]));
+  });
+
+  it('falls back to content-derived split-all planning when summary clauses are non-prefers', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-summary-fallback-split',
+      kind: 'user',
+      content: 'The user likes dark mode and bullet-point updates.',
+      summary: 'Likes dark mode / Likes bullet-point updates',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-summary-fallback-split'],
+      dreamRunId: 'dream-summary-fallback-split',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-split', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = ['mem-summary-fallback-split-1', 'mem-summary-fallback-split-2'];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        memoryId: 'mem-summary-fallback-split-1',
+        content: 'Likes dark mode',
+        summary: 'Likes dark mode',
+        status: 'active',
+        tier: 'short'
+      }),
+      expect.objectContaining({
+        memoryId: 'mem-summary-fallback-split-2',
+        content: 'Likes bullet-point updates',
+        summary: 'Likes bullet-point updates',
+        status: 'active',
+        tier: 'short'
+      })
+    ]));
+    expect(store.audit.listForTurn('dream-summary-fallback-split')).toEqual([
+      expect.objectContaining({
+        auditType: 'memory_split',
+        memoryId: 'mem-summary-fallback-split',
+        detail: {
+          auditType: 'memory_split',
+          memoryId: 'mem-summary-fallback-split',
+          splitMemoryIds: ['mem-summary-fallback-split-1', 'mem-summary-fallback-split-2'],
+          splitClauses: ['Likes dark mode', 'Likes bullet-point updates'],
+          retainedClauses: [],
+          decision: 'split_all',
+          reason: 'dream split compound memory into focused parts'
+        }
+      })
     ]);
   });
 
@@ -1032,9 +1797,146 @@ describe('runDreamBatch', () => {
     ]));
   });
 
-  it('does not split identity-critical compound memories silently', async () => {
+  it('keeps summary-backed pronoun-dependent clauses whole', async () => {
     const dbPath = createTempDbPath();
     const store = createMemoryStore(dbPath);
+    let createMemoryIdCalls = 0;
+
+    store.records.upsert({
+      memoryId: 'mem-summary-pronoun-keep-whole',
+      kind: 'user',
+      content: 'The user prefers dark mode on every screen.',
+      summary: 'Prefers dark mode / Prefers it on every screen',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-summary-pronoun-keep-whole'],
+      dreamRunId: 'dream-summary-pronoun-keep-whole',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: () => {
+        createMemoryIdCalls += 1;
+
+        return `mem-unused-${createMemoryIdCalls}`;
+      }
+    });
+
+    expect(store.records.listActive()).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-summary-pronoun-keep-whole',
+        content: 'The user prefers dark mode on every screen.',
+        summary: 'Prefers dark mode / Prefers it on every screen',
+        status: 'active'
+      })
+    ]);
+    expect(store.audit.listForTurn('dream-summary-pronoun-keep-whole')).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ auditType: 'memory_split' })
+    ]));
+    expect(store.evolution.listRecentActions(3)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_split' })
+    ]));
+    expect(createMemoryIdCalls).toBe(0);
+  });
+
+  it('does not fall back to content splitting when summary keep-whole is pronoun-safe and raw content still looks compound', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+    let createMemoryIdCalls = 0;
+
+    store.records.upsert({
+      memoryId: 'mem-summary-pronoun-terminal-keep-whole',
+      kind: 'user',
+      content: 'The user prefers dark mode and bullet-point updates.',
+      summary: 'Prefers dark mode / Prefers it on every screen',
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-summary-pronoun-terminal-keep-whole'],
+      dreamRunId: 'dream-summary-pronoun-terminal-keep-whole',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: () => {
+        createMemoryIdCalls += 1;
+
+        return `mem-unused-${createMemoryIdCalls}`;
+      }
+    });
+
+    expect(store.records.listActive()).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-summary-pronoun-terminal-keep-whole',
+        content: 'The user prefers dark mode and bullet-point updates.',
+        summary: 'Prefers dark mode / Prefers it on every screen',
+        status: 'active'
+      })
+    ]);
+    expect(store.audit.listForTurn('dream-summary-pronoun-terminal-keep-whole')).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ auditType: 'memory_split' })
+    ]));
+    expect(store.evolution.listRecentActions(3)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_split' })
+    ]));
+    expect(createMemoryIdCalls).toBe(0);
+  });
+
+  it('still keeps identity-critical compound memories whole after planner changes', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+    let createMemoryIdCalls = 0;
 
     store.records.upsert({
       memoryId: 'mem-identity-compound',
@@ -1075,7 +1977,11 @@ describe('runDreamBatch', () => {
 
         return () => actionIds.shift() ?? 'action-extra';
       })(),
-      createMemoryId: () => 'mem-unused'
+      createMemoryId: () => {
+        createMemoryIdCalls += 1;
+
+        return `mem-unused-${createMemoryIdCalls}`;
+      }
     });
 
     expect(store.records.listActive()).toEqual([
@@ -1088,6 +1994,10 @@ describe('runDreamBatch', () => {
     expect(store.audit.listForTurn('dream-no-split')).not.toEqual(expect.arrayContaining([
       expect.objectContaining({ auditType: 'memory_split' })
     ]));
+    expect(store.evolution.listRecentActions(3)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_split' })
+    ]));
+    expect(createMemoryIdCalls).toBe(0);
   });
 
   it('splits compound content even when summary is missing by deriving focused child phrases', async () => {
@@ -1160,6 +2070,9 @@ describe('runDreamBatch', () => {
           auditType: 'memory_split',
           memoryId: 'mem-content-split',
           splitMemoryIds: ['mem-content-split-1', 'mem-content-split-2'],
+          splitClauses: ['Prefers dark mode', 'Prefers bullet-point updates'],
+          retainedClauses: [],
+          decision: 'split_all',
           reason: 'dream split compound memory into focused parts'
         }
       })
@@ -1517,6 +2430,139 @@ describe('runDreamBatch', () => {
     ]));
   });
 
+  it('splits non-summary compound content joined by semicolon and also', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-semicolon-split',
+      kind: 'user',
+      content: 'The user likes dark mode; also likes bullet-point updates.',
+      summary: null,
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-semicolon-split'],
+      dreamRunId: 'dream-semicolon-split',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'memory-split', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: (() => {
+        const memoryIds = ['mem-semicolon-split-1', 'mem-semicolon-split-2'];
+
+        return () => memoryIds.shift() ?? 'mem-extra';
+      })()
+    });
+
+    expect(store.records.listActive()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ memoryId: 'mem-semicolon-split-1', content: 'Likes dark mode' }),
+      expect.objectContaining({ memoryId: 'mem-semicolon-split-2', content: 'Likes bullet-point updates' })
+    ]));
+    expect(store.audit.listForTurn('dream-semicolon-split')).toEqual([
+      expect.objectContaining({
+        auditType: 'memory_split',
+        memoryId: 'mem-semicolon-split',
+        detail: {
+          auditType: 'memory_split',
+          memoryId: 'mem-semicolon-split',
+          splitMemoryIds: ['mem-semicolon-split-1', 'mem-semicolon-split-2'],
+          splitClauses: ['Likes dark mode', 'Likes bullet-point updates'],
+          retainedClauses: [],
+          decision: 'split_all',
+          reason: 'dream split compound memory into focused parts'
+        }
+      })
+    ]);
+  });
+
+  it('keeps whole content when a derived clause depends on pronoun context', async () => {
+    const dbPath = createTempDbPath();
+    const store = createMemoryStore(dbPath);
+
+    store.records.upsert({
+      memoryId: 'mem-pronoun-context',
+      kind: 'user',
+      content: 'The user likes dark mode and wants it on every screen.',
+      summary: null,
+      tier: 'middle',
+      status: 'active',
+      sourceType: 'conversation',
+      importanceScore: 0.7,
+      coreIdentityScore: 0.2,
+      mentionCount: 2,
+      reuseCount: 2,
+      confidence: 0.8,
+      stabilityScore: 0.6,
+      contradictionRisk: 0.05,
+      firstSeenAtTs: 10,
+      lastSeenAtTs: 40,
+      lastUsedAtTs: 45,
+      originEventId: null
+    });
+
+    await runDreamBatch({
+      isIdle: true,
+      batchSize: 1,
+      candidates: ['mem-pronoun-context'],
+      dreamRunId: 'dream-pronoun-context',
+      sessionId: 'dream-session',
+      memoryStore: store,
+      evolutionStore: store.evolution,
+      now: (() => {
+        const timestamps = [100, 101];
+
+        return () => timestamps.shift() ?? 101;
+      })(),
+      createActionId: (() => {
+        const actionIds = ['dream-started', 'dream-completed'];
+
+        return () => actionIds.shift() ?? 'action-extra';
+      })(),
+      createMemoryId: () => 'mem-unused'
+    });
+
+    expect(store.records.listActive()).toEqual([
+      expect.objectContaining({
+        memoryId: 'mem-pronoun-context',
+        content: 'The user likes dark mode and wants it on every screen.',
+        summary: null,
+        status: 'active'
+      })
+    ]);
+    expect(store.audit.listForTurn('dream-pronoun-context')).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ auditType: 'memory_split' })
+    ]));
+    expect(store.evolution.listRecentActions(3)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ actionType: 'memory_split' })
+    ]));
+  });
+
   it('does not merge same-content records when their structural role differs', async () => {
     const dbPath = createTempDbPath();
     const store = createMemoryStore(dbPath);
@@ -1767,13 +2813,23 @@ describe('runDreamBatch', () => {
 
     store.links.append = originalAppendLink;
 
-    expect(store.evolution.listRecentActions(3)).toEqual(expect.arrayContaining([
+    const recentActions = store.evolution.listRecentActions(3);
+
+    expect(recentActions).toEqual(expect.arrayContaining([
       expect.objectContaining({
         actionType: 'dream_failed',
-        detailJson: '{"dreamRunId":"dream-merge-failed","batchSize":3,"candidateCount":3,"processed":["mem-canonical","mem-duplicate-1"],"startedAtTs":100,"completedAtTs":101}'
+        detailJson: expect.any(String)
       }),
       expect.objectContaining({ actionType: 'memory_merged', memoryId: 'mem-duplicate-1' })
     ]));
+    expectActionDetail(findActionByType(recentActions, 'dream_failed'), {
+      dreamRunId: 'dream-merge-failed',
+      batchSize: 3,
+      candidateCount: 3,
+      processed: ['mem-canonical', 'mem-duplicate-1'],
+      startedAtTs: 100,
+      completedAtTs: 101
+    });
   });
 
   it('does not report an outside-batch canonical as processed when a later merge fails', async () => {
@@ -1875,12 +2931,22 @@ describe('runDreamBatch', () => {
 
     store.links.append = originalAppendLink;
 
-    expect(store.evolution.listRecentActions(3)).toEqual(expect.arrayContaining([
+    const recentActions = store.evolution.listRecentActions(3);
+
+    expect(recentActions).toEqual(expect.arrayContaining([
       expect.objectContaining({
         actionType: 'dream_failed',
-        detailJson: '{"dreamRunId":"dream-merge-failed-outside-canonical","batchSize":2,"candidateCount":2,"processed":["mem-duplicate-1"],"startedAtTs":100,"completedAtTs":101}'
+        detailJson: expect.any(String)
       }),
       expect.objectContaining({ actionType: 'memory_merged', memoryId: 'mem-duplicate-1' })
     ]));
+    expectActionDetail(findActionByType(recentActions, 'dream_failed'), {
+      dreamRunId: 'dream-merge-failed-outside-canonical',
+      batchSize: 2,
+      candidateCount: 2,
+      processed: ['mem-duplicate-1'],
+      startedAtTs: 100,
+      completedAtTs: 101
+    });
   });
 });

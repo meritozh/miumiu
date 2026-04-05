@@ -15,6 +15,24 @@ export type EvolutionActionType =
 
 export type DreamRunStatus = 'started' | 'completed' | 'failed' | 'cancelled';
 
+export type MemorySplitDecision = 'keep_whole' | 'split_all' | 'split_partial';
+
+export interface MemorySplitDecisionDetail {
+  splitMemoryIds: string[];
+  splitClauses: string[];
+  retainedClauses: string[];
+  decision: MemorySplitDecision;
+  reason: string;
+}
+
+export function createMemorySplitDecisionDetail(detail: MemorySplitDecisionDetail): MemorySplitDecisionDetail {
+  if (detail.splitMemoryIds.length !== detail.splitClauses.length) {
+    throw new Error('split detail requires aligned splitMemoryIds and splitClauses lengths');
+  }
+
+  return detail;
+}
+
 export interface MemoryEvolutionActionRecord {
   actionId: string;
   actionType: EvolutionActionType;

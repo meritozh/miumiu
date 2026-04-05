@@ -1,3 +1,5 @@
+import type { MemorySplitDecisionDetail } from './evolution-types.js';
+
 export type MemoryTier = 'short' | 'middle' | 'long';
 
 export type MemoryAuditType =
@@ -40,12 +42,10 @@ export type MemoryNonReadAuditDetail =
       supersededBySummary: string | null;
       reason: string;
     }
-  | {
+  | ({
       auditType: 'memory_split';
       memoryId: string;
-      splitMemoryIds: string[];
-      reason: string;
-    }
+    } & MemorySplitDecisionDetail)
   | {
       auditType: 'memory_promoted' | 'memory_downgraded';
       memoryId: string;
