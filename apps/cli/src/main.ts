@@ -5,7 +5,8 @@ import { readLiveServiceState } from '@miumiu/service';
 
 import { createProgram } from './createProgram.js';
 
-const runtimeProfile = buildRuntimeProfile(os.homedir());
+const homeDir = os.homedir();
+const runtimeProfile = buildRuntimeProfile(homeDir);
 
 function readServiceStatus(): 'running' | 'stopped' {
   return readLiveServiceState(runtimeProfile.pidPath)?.status ?? 'stopped';
@@ -14,7 +15,7 @@ function readServiceStatus(): 'running' | 'stopped' {
 const program = createProgram({
   launchChatTui,
   readServiceStatus,
-  readEvolutionHistory: () => readRecentEvolutionHistory(os.homedir())
+  readEvolutionHistory: () => readRecentEvolutionHistory(homeDir)
 });
 
 void program.parseAsync(process.argv).catch((error: unknown) => {

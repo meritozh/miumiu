@@ -1,9 +1,10 @@
 import { Command } from 'commander';
+import type { EvolutionHistoryRecord } from '@miumiu/runtime-core';
 
 export interface CreateProgramDeps {
   launchChatTui: () => Promise<void>;
   readServiceStatus: () => 'running' | 'stopped';
-  readEvolutionHistory: () => string[];
+  readEvolutionHistory: () => EvolutionHistoryRecord[];
 }
 
 export function createProgram({ launchChatTui, readServiceStatus, readEvolutionHistory }: CreateProgramDeps): Command {
@@ -34,7 +35,7 @@ export function createProgram({ launchChatTui, readServiceStatus, readEvolutionH
     .action(() => {
       const history = readEvolutionHistory();
 
-      console.log(history.length > 0 ? history.join('\n') : 'No evolution history recorded yet.');
+      console.log(history.length > 0 ? history.map(formatEvolutionHistoryRecord).join('\n') : 'No evolution history recorded yet.');
     });
 
   program
@@ -47,4 +48,48 @@ export function createProgram({ launchChatTui, readServiceStatus, readEvolutionH
     });
 
   return program;
+}
+
+function formatEvolutionHistoryRecord(record: EvolutionHistoryRecord): string {
+  return `${record.createdAtTs} ${record.actionType} ${record.memoryId ?? '-'} ${formatEvolutionHistoryDetail(record)}`;
+}
+
+function formatEvolutionHistoryDetail(record: EvolutionHistoryRecord): string {
+  switch (record.detail.kind) {
+    case 'candidate_created':
+      return `${record.detail.sourceType} "${record.detail.content}"${record.detail.reason ? ` reason=${record.detail.reason}` : ''}`;
+    case 'foreground_failed':
+      return `${record.detail.sourceType} error=${record.detail.message} content="${record.detail.content}"`;
+    case 'dream_started':
+    case 'dream_completed':
+    case 'dream_failed':
+    case 'dream_cancelled':
+      return `run=${record.detail.dreamRunId} batch=${record.detail.batchSize} candidates=${record.detail.candidateCount} processed=${formatProcessed(record.detail.processed)} started=${record.detail.startedAtTs} completed=${record.detail.completedAtTs ?? '-'}`;
+    case 'memory_promoted':
+    case 'memory_downgraded':
+    case 'memory_conflicted':
+    case 'memory_pruned':
+      return `run=${record.detail.dreamRunId} ${record.detail.fromTier ?? '-'}->${record.detail.toTier ?? '-'} status=${record.detail.nextStatus ?? '-'} ${record.detail.reason}`;
+    case 'memory_superseded': {
+      const supersededBySummary = record.detail.supersededBySummary?.trim();
+      const formattedSummary = supersededBySummary ? ` (${supersededBySummary})` : '';
+
+      return `run=${record.detail.dreamRunId} -> ${record.detail.supersededByMemoryId}${formattedSummary} ${record.detail.reason}`;
+    }
+    case 'memory_merged': {
+      const mergedIntoSummary = record.detail.mergedIntoSummary?.trim();
+      const formattedSummary = mergedIntoSummary ? ` (${mergedIntoSummary})` : '';
+      const dreamRunPrefix = record.detail.dreamRunId ? `run=${record.detail.dreamRunId} ` : '';
+
+      return `${dreamRunPrefix}-> ${record.detail.mergedIntoMemoryId}${formattedSummary} [${record.detail.matchCategory}] ${record.detail.reason}`;
+    }
+    case 'memory_split':
+      return `${record.detail.dreamRunId ? `run=${record.detail.dreamRunId} ` : ''}split->${record.detail.splitMemoryIds.join(',')} [${record.detail.decision}] ${record.detail.reason}`;
+    case 'unknown_detail':
+      return record.rawDetailJson;
+  }
+}
+
+function formatProcessed(processed: string[]): string {
+  return processed.length > 0 ? processed.join(',') : '-';
 }
