@@ -7,6 +7,13 @@ export interface CreateProgramDeps {
   readEvolutionHistory: () => EvolutionHistoryRecord[];
 }
 
+interface HistoryCommandOptions {
+  action?: string;
+  memoryId?: string;
+  dreamRunId?: string;
+  json?: boolean;
+}
+
 export function createProgram({ launchChatTui, readServiceStatus, readEvolutionHistory }: CreateProgramDeps): Command {
   const program = new Command();
 
@@ -32,10 +39,25 @@ export function createProgram({ launchChatTui, readServiceStatus, readEvolutionH
     .description('Inspect memory evolution activity')
     .command('history')
     .description('Show the latest evolution actions')
-    .action(() => {
+    .option('--action <type>')
+    .option('--memory-id <id>')
+    .option('--dream-run-id <id>')
+    .option('--json')
+    .action((options: HistoryCommandOptions) => {
       const history = readEvolutionHistory();
+      const filteredHistory = history.filter((record) => matchesHistoryFilters(record, options));
 
-      console.log(history.length > 0 ? history.map(formatEvolutionHistoryRecord).join('\n') : 'No evolution history recorded yet.');
+      if (options.json) {
+        console.log(JSON.stringify(filteredHistory, null, 2));
+
+        return;
+      }
+
+      console.log(
+        filteredHistory.length > 0
+          ? filteredHistory.map(formatEvolutionHistoryRecord).join('\n')
+          : 'No evolution history recorded yet.'
+      );
     });
 
   program
@@ -52,6 +74,44 @@ export function createProgram({ launchChatTui, readServiceStatus, readEvolutionH
 
 function formatEvolutionHistoryRecord(record: EvolutionHistoryRecord): string {
   return `${record.createdAtTs} ${record.actionType} ${record.memoryId ?? '-'} ${formatEvolutionHistoryDetail(record)}`;
+}
+
+function matchesHistoryFilters(record: EvolutionHistoryRecord, options: HistoryCommandOptions): boolean {
+  if (options.action !== undefined && record.actionType !== options.action) {
+    return false;
+  }
+
+  if (options.memoryId !== undefined && record.memoryId !== options.memoryId) {
+    return false;
+  }
+
+  if (options.dreamRunId !== undefined && getDetailDreamRunId(record) !== options.dreamRunId) {
+    return false;
+  }
+
+  return true;
+}
+
+function getDetailDreamRunId(record: EvolutionHistoryRecord): string | null {
+  switch (record.detail.kind) {
+    case 'dream_started':
+    case 'dream_completed':
+    case 'dream_failed':
+    case 'dream_cancelled':
+    case 'memory_promoted':
+    case 'memory_downgraded':
+    case 'memory_conflicted':
+    case 'memory_pruned':
+    case 'memory_superseded':
+      return record.detail.dreamRunId;
+    case 'memory_merged':
+    case 'memory_split':
+      return record.detail.dreamRunId ?? null;
+    case 'candidate_created':
+    case 'foreground_failed':
+    case 'unknown_detail':
+      return null;
+  }
 }
 
 function formatEvolutionHistoryDetail(record: EvolutionHistoryRecord): string {
