@@ -1,6 +1,4 @@
 import os from 'node:os';
-
-import { InteractiveMode, createAgentSession } from '@mariozechner/pi-coding-agent';
 import {
   buildRuntimeProfile,
   createChatTuiLauncher,
@@ -20,8 +18,6 @@ async function buildChatTuiLauncher(homeDir: string): Promise<() => Promise<void
 
   return createChatTuiLauncher({
     agentConfig: resolvedAgentConfig,
-    createAgentSession,
-    InteractiveMode,
     runtimeDefaults: {
       appName: 'miumiu',
       runtimeRoot: resolvedAgentConfig.runtimeRoot
@@ -32,6 +28,7 @@ async function buildChatTuiLauncher(homeDir: string): Promise<() => Promise<void
 function isChatInvocation(argv: readonly string[]): boolean {
   return argv[2] === 'chat';
 }
+
 
 function shouldResolveChatConfigAtStartup(argv: readonly string[]): boolean {
   if (!isChatInvocation(argv)) {

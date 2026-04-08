@@ -1,4 +1,9 @@
 import { Command } from 'commander';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import os from 'node:os';
+import { buildRuntimeProfile } from '@miumiu/runtime-core';
+import { readLiveServiceState, readServiceState } from '@miumiu/service';
 import type { EvolutionHistoryRecord } from '@miumiu/runtime-core';
 
 export interface CreateProgramDeps {
@@ -60,13 +65,67 @@ export function createProgram({ launchChatTui, readServiceStatus, readEvolutionH
       );
     });
 
-  program
+  // Define 'service' once, then attach subcommands to avoid duplicate-command errors.
+  const service = program
     .command('service')
-    .description('Manage the daemon service')
+    .description('Manage the daemon service');
+
+  service
     .command('status')
     .description('Show the daemon service status')
     .action(() => {
       console.log(readServiceStatus());
+    });
+
+  service
+    .command('start')
+    .description('Start the daemon service in the background')
+    .action(async () => {
+      const profile = buildRuntimeProfile(os.homedir());
+      const live = readLiveServiceState(profile.pidPath);
+      if (live && live.status === 'running') {
+        console.log('already running');
+        return;
+      }
+
+      const daemonEntry = path.join(process.cwd(), 'apps/daemon/src/main.ts');
+      const child = spawn(
+        process.execPath /* node */,
+        ['--import', 'tsx', daemonEntry],
+        {
+          cwd: process.cwd(),
+          env: process.env,
+          stdio: 'ignore',
+          detached: true
+        }
+      );
+      // Fully detach so the daemon lives beyond this CLI invocation.
+      child.unref();
+
+      // Poll for readiness via live service state.
+      const started = await waitForServiceRunning(profile.pidPath, 10000, 200);
+      console.log(started ? 'running' : 'starting timed out');
+    });
+
+  service
+    .command('stop')
+    .description('Stop the daemon service')
+    .action(async () => {
+      const profile = buildRuntimeProfile(os.homedir());
+      const state = readServiceState(profile.pidPath);
+      if (!state || state.status === 'stopped') {
+        console.log('already stopped');
+        return;
+      }
+
+      try {
+        process.kill(state.pid, 'SIGTERM');
+      } catch {
+        // Process might already be gone; continue to poll for state update.
+      }
+
+      const stopped = await waitForServiceStopped(profile.pidPath, 10000, 200);
+      console.log(stopped ? 'stopped' : 'stop timed out');
     });
 
   return program;
@@ -152,4 +211,33 @@ function formatEvolutionHistoryDetail(record: EvolutionHistoryRecord): string {
 
 function formatProcessed(processed: string[]): string {
   return processed.length > 0 ? processed.join(',') : '-';
+}
+
+async function waitForServiceRunning(pidPath: string, timeoutMs: number, pollMs: number): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const live = readLiveServiceState(pidPath);
+    if (live && live.status === 'running') {
+      return true;
+    }
+    await delay(pollMs);
+  }
+  return false;
+}
+
+async function waitForServiceStopped(pidPath: string, timeoutMs: number, pollMs: number): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const live = readLiveServiceState(pidPath);
+    const raw = readServiceState(pidPath);
+    if (!live || (raw && raw.status === 'stopped')) {
+      return true;
+    }
+    await delay(pollMs);
+  }
+  return false;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

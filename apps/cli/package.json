@@ -3,9 +3,13 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "miumiu": "./bin/miumiu.mjs"
+  },
   "dependencies": {
     "@miumiu/runtime-core": "*",
     "@miumiu/service": "*",
-    "commander": "^14.0.1"
+    "commander": "^14.0.1",
+    "tsx": "^4.20.5"
   }
 }

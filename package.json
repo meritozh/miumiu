@@ -10,7 +10,11 @@
     "build": "tsc --project tsconfig.base.json --noEmit",
     "test": "vitest run",
     "dev:cli": "tsx ./apps/cli/src/main.ts",
-    "dev:daemon": "tsx ./apps/daemon/src/main.ts"
+    "dev:daemon": "tsx ./apps/daemon/src/main.ts",
+    "dev:build": "npm run build",
+    "dev:install": "npm install -g ./apps/cli",
+    "dev:uninstall": "npm uninstall -g @miumiu/cli || true",
+    "dev:reinstall": "npm run dev:uninstall && npm run dev:install"
   },
   "devDependencies": {
     "@types/node": "^24.6.0",

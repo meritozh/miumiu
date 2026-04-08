@@ -8,7 +8,7 @@ export type {
   ResolvedAgentConfig,
   ResolveAgentConfigOptions,
 } from './agentConfig.js';
-export { createChatTuiLauncher, launchChatTui } from './chatTui.js';
+export { createChatTuiLauncher } from './chatTui.js';
 export type { ChatTuiRuntimeDefaults } from './chatTui.js';
 export { readRecentEvolutionHistory } from './evolutionHistory.js';
 export type {
