@@ -1,24 +1,47 @@
 import os from 'node:os';
 
-import { buildRuntimeProfile, launchChatTui, readRecentEvolutionHistory } from '@miumiu/runtime-core';
+import { InteractiveMode, createAgentSession } from '@mariozechner/pi-coding-agent';
+import {
+  buildRuntimeProfile,
+  createChatTuiLauncher,
+  readRecentEvolutionHistory,
+  resolveAgentConfig
+} from '@miumiu/runtime-core';
 import { readLiveServiceState } from '@miumiu/service';
 
 import { createProgram } from './createProgram.js';
 
-const homeDir = os.homedir();
-const runtimeProfile = buildRuntimeProfile(homeDir);
+async function buildChatTuiLauncher(homeDir: string): Promise<() => Promise<void>> {
+  const resolvedAgentConfig = await resolveAgentConfig({
+    homeDir,
+    cwd: process.cwd(),
+    env: process.env
+  });
 
-function readServiceStatus(): 'running' | 'stopped' {
-  return readLiveServiceState(runtimeProfile.pidPath)?.status ?? 'stopped';
+  return createChatTuiLauncher({
+    agentConfig: resolvedAgentConfig,
+    createAgentSession,
+    InteractiveMode,
+    runtimeDefaults: {
+      appName: 'miumiu',
+      runtimeRoot: resolvedAgentConfig.runtimeRoot
+    }
+  });
 }
 
-const program = createProgram({
-  launchChatTui,
-  readServiceStatus,
-  readEvolutionHistory: () => readRecentEvolutionHistory(homeDir)
-});
+function isChatInvocation(argv: readonly string[]): boolean {
+  return argv[2] === 'chat';
+}
 
-void program.parseAsync(process.argv).catch((error: unknown) => {
+function shouldResolveChatConfigAtStartup(argv: readonly string[]): boolean {
+  if (!isChatInvocation(argv)) {
+    return false;
+  }
+
+  return argv.length === 3;
+}
+
+function handleStartupError(error: unknown): void {
   if (
     typeof error === 'object' &&
     error !== null &&
@@ -39,4 +62,32 @@ void program.parseAsync(process.argv).catch((error: unknown) => {
   }
 
   process.exitCode = 1;
+}
+
+export async function main(argv = process.argv): Promise<void> {
+  const homeDir = os.homedir();
+  const runtimeProfile = buildRuntimeProfile(homeDir);
+  const launchChatTuiPromise = shouldResolveChatConfigAtStartup(argv)
+    ? buildChatTuiLauncher(homeDir)
+    : undefined;
+
+  async function launchChatTui(): Promise<void> {
+    const chatTuiLauncher = await (launchChatTuiPromise ?? buildChatTuiLauncher(homeDir));
+
+    await chatTuiLauncher();
+  }
+
+  function readServiceStatus(): 'running' | 'stopped' {
+    return readLiveServiceState(runtimeProfile.pidPath)?.status ?? 'stopped';
+  }
+
+  const program = createProgram({
+    launchChatTui,
+    readServiceStatus,
+    readEvolutionHistory: () => readRecentEvolutionHistory(homeDir)
   });
+
+  await program.parseAsync(argv);
+}
+
+void main().catch(handleStartupError);

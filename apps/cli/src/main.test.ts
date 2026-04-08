@@ -1,6 +1,6 @@
 import os from 'node:os';
 
-import type { EvolutionHistoryRecord } from '@miumiu/runtime-core';
+import type { EvolutionHistoryRecord, ResolvedAgentConfig } from '@miumiu/runtime-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createProgram } from './createProgram.js';
@@ -17,6 +17,19 @@ function buildHistoryRecord(overrides: Partial<EvolutionHistoryRecord> = {}): Ev
       reason: 'foreground mention exceeded threshold'
     },
     rawDetailJson: '{"sourceType":"conversation","content":"Candidate 1","reason":"foreground mention exceeded threshold"}',
+    ...overrides
+  };
+}
+
+function buildResolvedAgentConfig(overrides: Partial<ResolvedAgentConfig> = {}): ResolvedAgentConfig {
+  return {
+    activeProfile: 'default',
+    initialMessage: 'Configured startup greeting',
+    model: 'gpt-5.4',
+    provider: 'openai',
+    runtimeRoot: '/tmp/miumiu-runtime',
+    sessionName: 'configured-session',
+    tools: ['read', 'write'],
     ...overrides
   };
 }
@@ -715,17 +728,40 @@ describe('createProgram', () => {
 
   });
 
-  it('wires the main entrypoint to runtime-core launchChatTui', async () => {
+  it('resolves agent config and constructs the chat launcher during startup for chat invocations', async () => {
+    const resolvedAgentConfig = buildResolvedAgentConfig();
+    const resolveAgentConfig = vi.fn<() => Promise<ResolvedAgentConfig>>().mockResolvedValue(resolvedAgentConfig);
     const launchChatTui = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const createChatTuiLauncher = vi.fn<() => () => Promise<void>>().mockReturnValue(launchChatTui);
+    const createAgentSession = vi.fn();
+    class FakeInteractiveMode {
+      run = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    }
+    const parseAsync = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const createProgram = vi.fn().mockReturnValue({
+      parseAsync
+    });
 
     vi.resetModules();
     vi.doMock('@miumiu/runtime-core', () => ({
       buildRuntimeProfile: () => ({ pidPath: '/tmp/miumiu.pid' }),
-      launchChatTui
+      createChatTuiLauncher,
+      resolveAgentConfig,
+      readRecentEvolutionHistory: () => []
     }));
     vi.doMock('@miumiu/service', () => ({
       readLiveServiceState: () => null
     }));
+    vi.doMock('@mariozechner/pi-coding-agent', () => ({
+      createAgentSession,
+      InteractiveMode: FakeInteractiveMode
+    }));
+    vi.doMock('./createProgram.js', () => ({
+      createProgram
+    }));
+
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue('/Users/tester');
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue('/tmp/project');
 
     const previousArgv = process.argv;
     const previousExitCode = process.exitCode;
@@ -736,17 +772,285 @@ describe('createProgram', () => {
       await import('./main.js');
       await new Promise((resolve) => setTimeout(resolve, 0));
 
+      expect(resolveAgentConfig).toHaveBeenCalledTimes(1);
+      expect(resolveAgentConfig).toHaveBeenCalledWith({
+        homeDir: '/Users/tester',
+        cwd: '/tmp/project',
+        env: process.env
+      });
+      expect(createChatTuiLauncher).toHaveBeenCalledTimes(1);
+      expect(createChatTuiLauncher).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentConfig: expect.objectContaining({
+            initialMessage: resolvedAgentConfig.initialMessage,
+            model: resolvedAgentConfig.model,
+            provider: resolvedAgentConfig.provider,
+            sessionName: resolvedAgentConfig.sessionName,
+            tools: resolvedAgentConfig.tools
+          }),
+          createAgentSession,
+          InteractiveMode: FakeInteractiveMode,
+          runtimeDefaults: expect.objectContaining({
+            appName: 'miumiu',
+            runtimeRoot: resolvedAgentConfig.runtimeRoot
+          })
+        })
+      );
+      expect(createProgram).toHaveBeenCalledWith(
+        expect.objectContaining({
+          launchChatTui: expect.any(Function),
+          readEvolutionHistory: expect.any(Function),
+          readServiceStatus: expect.any(Function)
+        })
+      );
+      expect(parseAsync).toHaveBeenCalledWith(['node', 'miumiu', 'chat']);
+      expect(launchChatTui).not.toHaveBeenCalled();
+    } finally {
+      homedirSpy.mockRestore();
+      cwdSpy.mockRestore();
+      process.argv = previousArgv;
+      process.exitCode = previousExitCode;
+      vi.resetModules();
+      vi.doUnmock('./createProgram.js');
+      vi.doUnmock('@miumiu/runtime-core');
+      vi.doUnmock('@miumiu/service');
+      vi.doUnmock('@mariozechner/pi-coding-agent');
+    }
+  });
+
+  it('pre-resolves config and executes the constructed chat launcher exactly once during chat startup', async () => {
+    const resolvedAgentConfig = buildResolvedAgentConfig();
+    const resolveAgentConfig = vi.fn<() => Promise<ResolvedAgentConfig>>().mockResolvedValue(resolvedAgentConfig);
+    const launchChatTui = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const createChatTuiLauncher = vi.fn<() => () => Promise<void>>().mockReturnValue(launchChatTui);
+    const createAgentSession = vi.fn();
+    class FakeInteractiveMode {
+      run = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    }
+    const parseAsync = vi.fn<(argv: string[]) => Promise<void>>().mockImplementation(async () => {
+      const [{ launchChatTui: launchChatTuiFromProgram }] = createProgram.mock.calls.at(-1) ?? [];
+
+      await launchChatTuiFromProgram();
+    });
+    const createProgram = vi.fn().mockReturnValue({
+      parseAsync
+    });
+
+    vi.resetModules();
+    vi.doMock('@miumiu/runtime-core', () => ({
+      buildRuntimeProfile: () => ({ pidPath: '/tmp/miumiu.pid' }),
+      createChatTuiLauncher,
+      resolveAgentConfig,
+      readRecentEvolutionHistory: () => []
+    }));
+    vi.doMock('@miumiu/service', () => ({
+      readLiveServiceState: () => null
+    }));
+    vi.doMock('@mariozechner/pi-coding-agent', () => ({
+      createAgentSession,
+      InteractiveMode: FakeInteractiveMode
+    }));
+    vi.doMock('./createProgram.js', () => ({
+      createProgram
+    }));
+
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue('/Users/tester');
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue('/tmp/project');
+
+    const previousArgv = process.argv;
+    const previousExitCode = process.exitCode;
+    process.argv = ['node', 'miumiu', 'chat'];
+    process.exitCode = undefined;
+
+    try {
+      await import('./main.js');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(resolveAgentConfig).toHaveBeenCalledTimes(1);
+      expect(resolveAgentConfig).toHaveBeenCalledWith({
+        homeDir: '/Users/tester',
+        cwd: '/tmp/project',
+        env: process.env
+      });
+      expect(createChatTuiLauncher).toHaveBeenCalledTimes(1);
+      expect(createChatTuiLauncher).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentConfig: expect.objectContaining({
+            initialMessage: resolvedAgentConfig.initialMessage,
+            model: resolvedAgentConfig.model,
+            provider: resolvedAgentConfig.provider,
+            sessionName: resolvedAgentConfig.sessionName,
+            tools: resolvedAgentConfig.tools
+          }),
+          createAgentSession,
+          InteractiveMode: FakeInteractiveMode,
+          runtimeDefaults: expect.objectContaining({
+            appName: 'miumiu',
+            runtimeRoot: resolvedAgentConfig.runtimeRoot
+          })
+        })
+      );
+      expect(createProgram).toHaveBeenCalledWith(
+        expect.objectContaining({
+          launchChatTui: expect.any(Function),
+          readEvolutionHistory: expect.any(Function),
+          readServiceStatus: expect.any(Function)
+        })
+      );
+      expect(parseAsync).toHaveBeenCalledWith(['node', 'miumiu', 'chat']);
       expect(launchChatTui).toHaveBeenCalledTimes(1);
+    } finally {
+      homedirSpy.mockRestore();
+      cwdSpy.mockRestore();
+      process.argv = previousArgv;
+      process.exitCode = previousExitCode;
+      vi.resetModules();
+      vi.doUnmock('./createProgram.js');
+      vi.doUnmock('@miumiu/runtime-core');
+      vi.doUnmock('@miumiu/service');
+      vi.doUnmock('@mariozechner/pi-coding-agent');
+    }
+  });
+
+  it('lets --help succeed even when agent config resolution would fail', async () => {
+    const resolveAgentConfig = vi.fn<() => Promise<ResolvedAgentConfig>>().mockRejectedValue(new Error('invalid agent config'));
+    const createChatTuiLauncher = vi.fn<() => () => Promise<void>>();
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    vi.resetModules();
+    vi.doMock('@miumiu/runtime-core', () => ({
+      buildRuntimeProfile: () => ({ pidPath: '/tmp/miumiu.pid' }),
+      createChatTuiLauncher,
+      resolveAgentConfig,
+      readRecentEvolutionHistory: () => []
+    }));
+    vi.doMock('@miumiu/service', () => ({
+      readLiveServiceState: () => null
+    }));
+    vi.doMock('@mariozechner/pi-coding-agent', () => ({
+      createAgentSession: vi.fn(),
+      InteractiveMode: class {}
+    }));
+
+    const previousArgv = process.argv;
+    const previousExitCode = process.exitCode;
+    process.argv = ['node', 'miumiu', '--help'];
+    process.exitCode = undefined;
+
+    try {
+      await import('./main.js');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(resolveAgentConfig).not.toHaveBeenCalled();
+      expect(createChatTuiLauncher).not.toHaveBeenCalled();
+      expect(stdoutWrite).toHaveBeenCalled();
+      expect(process.exitCode).toBe(0);
     } finally {
       process.argv = previousArgv;
       process.exitCode = previousExitCode;
       vi.resetModules();
       vi.doUnmock('@miumiu/runtime-core');
       vi.doUnmock('@miumiu/service');
+      vi.doUnmock('@mariozechner/pi-coding-agent');
     }
   });
 
-  it('wires the main entrypoint to runtime-core evolution history reader', async () => {
+  it('lets chat --help succeed without resolving agent config', async () => {
+    const resolveAgentConfig = vi.fn<() => Promise<ResolvedAgentConfig>>().mockRejectedValue(new Error('invalid agent config'));
+    const createChatTuiLauncher = vi.fn<() => () => Promise<void>>();
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stderrWrite = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    vi.resetModules();
+    vi.doMock('@miumiu/runtime-core', () => ({
+      buildRuntimeProfile: () => ({ pidPath: '/tmp/miumiu.pid' }),
+      createChatTuiLauncher,
+      resolveAgentConfig,
+      readRecentEvolutionHistory: () => []
+    }));
+    vi.doMock('@miumiu/service', () => ({
+      readLiveServiceState: () => null
+    }));
+    vi.doMock('@mariozechner/pi-coding-agent', () => ({
+      createAgentSession: vi.fn(),
+      InteractiveMode: class {}
+    }));
+
+    const previousArgv = process.argv;
+    const previousExitCode = process.exitCode;
+    process.argv = ['node', 'miumiu', 'chat', '--help'];
+    process.exitCode = undefined;
+
+    try {
+      await import('./main.js');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(resolveAgentConfig).not.toHaveBeenCalled();
+      expect(createChatTuiLauncher).not.toHaveBeenCalled();
+      expect(stdoutWrite).toHaveBeenCalled();
+      expect(stderrWrite).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(0);
+    } finally {
+      process.argv = previousArgv;
+      process.exitCode = previousExitCode;
+      vi.resetModules();
+      vi.doUnmock('@miumiu/runtime-core');
+      vi.doUnmock('@miumiu/service');
+      vi.doUnmock('@mariozechner/pi-coding-agent');
+    }
+  });
+
+  it('lets commander reject invalid chat arguments before agent config resolution starts', async () => {
+    const resolveAgentConfig = vi.fn<() => Promise<ResolvedAgentConfig>>().mockRejectedValue(new Error('invalid agent config'));
+    const createChatTuiLauncher = vi.fn<() => () => Promise<void>>();
+    const stderrWrite = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    vi.resetModules();
+    vi.doMock('@miumiu/runtime-core', () => ({
+      buildRuntimeProfile: () => ({ pidPath: '/tmp/miumiu.pid' }),
+      createChatTuiLauncher,
+      resolveAgentConfig,
+      readRecentEvolutionHistory: () => []
+    }));
+    vi.doMock('@miumiu/service', () => ({
+      readLiveServiceState: () => null
+    }));
+    vi.doMock('@mariozechner/pi-coding-agent', () => ({
+      createAgentSession: vi.fn(),
+      InteractiveMode: class {}
+    }));
+
+    const previousArgv = process.argv;
+    const previousExitCode = process.exitCode;
+    process.argv = ['node', 'miumiu', 'chat', 'unexpected'];
+    process.exitCode = undefined;
+
+    try {
+      await import('./main.js');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(resolveAgentConfig).not.toHaveBeenCalled();
+      expect(createChatTuiLauncher).not.toHaveBeenCalled();
+      expect(stderrWrite).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.argv = previousArgv;
+      process.exitCode = previousExitCode;
+      vi.resetModules();
+      vi.doUnmock('@miumiu/runtime-core');
+      vi.doUnmock('@miumiu/service');
+      vi.doUnmock('@mariozechner/pi-coding-agent');
+    }
+  });
+
+  it('lets evolution history work even when agent config resolution would reject', async () => {
+    const resolveAgentConfig = vi.fn<() => Promise<ResolvedAgentConfig>>().mockRejectedValue(new Error('invalid agent config'));
+    const launchChatTui = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const createChatTuiLauncher = vi.fn<() => () => Promise<void>>().mockReturnValue(launchChatTui);
+    const createAgentSession = vi.fn();
+    class FakeInteractiveMode {
+      run = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    }
     const readEvolutionHistory = vi.fn<() => EvolutionHistoryRecord[]>().mockReturnValue([
       buildHistoryRecord({
         createdAtTs: 100,
@@ -771,11 +1075,16 @@ describe('createProgram', () => {
     vi.resetModules();
     vi.doMock('@miumiu/runtime-core', () => ({
       buildRuntimeProfile: () => ({ pidPath: '/tmp/miumiu.pid' }),
-      launchChatTui: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
+      createChatTuiLauncher,
+      resolveAgentConfig,
       readRecentEvolutionHistory: readEvolutionHistory
     }));
     vi.doMock('@miumiu/service', () => ({
       readLiveServiceState: () => null
+    }));
+    vi.doMock('@mariozechner/pi-coding-agent', () => ({
+      createAgentSession,
+      InteractiveMode: FakeInteractiveMode
     }));
 
     const previousArgv = process.argv;
@@ -787,6 +1096,9 @@ describe('createProgram', () => {
       await import('./main.js');
       await new Promise((resolve) => setTimeout(resolve, 0));
 
+      expect(resolveAgentConfig).not.toHaveBeenCalled();
+      expect(createChatTuiLauncher).not.toHaveBeenCalled();
+      expect(launchChatTui).not.toHaveBeenCalled();
       expect(readEvolutionHistory).toHaveBeenCalledTimes(1);
       expect(readEvolutionHistory).toHaveBeenCalledWith(os.homedir());
       expect(consoleLog).toHaveBeenCalledWith(
@@ -798,6 +1110,7 @@ describe('createProgram', () => {
       vi.resetModules();
       vi.doUnmock('@miumiu/runtime-core');
       vi.doUnmock('@miumiu/service');
+      vi.doUnmock('@mariozechner/pi-coding-agent');
     }
   });
 });
