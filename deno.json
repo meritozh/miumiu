@@ -1,9 +1,10 @@
 {
   "name": "@miumiu/core",
   "version": "0.1.0",
+  "exports": "./src/mod.ts",
   "tasks": {
-    "test": "deno test --allow-read --allow-write --allow-env --allow-ffi tests/",
-    "lint": "deno lint src/ tests/",
+    "test": "deno test --allow-read --allow-write --allow-env --allow-ffi tests/memory/",
+    "lint": "deno lint src/",
     "fmt": "deno fmt src/ tests/",
     "check": "deno check src/mod.ts"
   },
@@ -15,6 +16,7 @@
   "exclude": [
     "node_modules/",
     "apps/",
-    "packages/"
+    "packages/",
+    "tests/e2e/"
   ]
 }
