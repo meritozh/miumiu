@@ -6,7 +6,8 @@
     "test": "deno test --allow-read --allow-write --allow-env --allow-ffi tests/memory/",
     "lint": "deno lint src/",
     "fmt": "deno fmt src/ tests/",
-    "check": "deno check src/mod.ts"
+    "check": "deno check src/mod.ts",
+    "compile": "deno compile --allow-ffi --allow-env --allow-read --allow-write --allow-net --allow-run --output miumiu src/main.ts"
   },
   "compilerOptions": {
     "strict": true,
