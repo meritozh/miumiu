@@ -2,3 +2,5 @@
 
 export * from "./memory/mod.ts";
 export * from "./llm/mod.ts";
+export * from "./hooks/mod.ts";
+export * from "./house/mod.ts";
