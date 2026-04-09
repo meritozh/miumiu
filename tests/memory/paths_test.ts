@@ -1,6 +1,9 @@
-import { assertEquals, assert } from "jsr:@std/assert";
-import { describe, it, afterEach } from "jsr:@std/testing/bdd";
-import { resolveRuntimePaths, bootstrapDirectories } from "../../src/memory/paths.ts";
+import { assert, assertEquals } from "jsr:@std/assert";
+import { afterEach, describe, it } from "jsr:@std/testing/bdd";
+import {
+  bootstrapDirectories,
+  resolveRuntimePaths,
+} from "../../src/memory/paths.ts";
 
 describe("resolveRuntimePaths", () => {
   it("resolves all canonical paths from a root", () => {
@@ -13,7 +16,10 @@ describe("resolveRuntimePaths", () => {
     assertEquals(paths.profileMd, "/tmp/test-miumiu/data/memory/profile.md");
     assertEquals(paths.indexMd, "/tmp/test-miumiu/data/memory/index.md");
     assertEquals(paths.agentsDir, "/tmp/test-miumiu/data/memory/agents");
-    assertEquals(paths.conversationsDir, "/tmp/test-miumiu/data/memory/conversations");
+    assertEquals(
+      paths.conversationsDir,
+      "/tmp/test-miumiu/data/memory/conversations",
+    );
     assertEquals(paths.runDir, "/tmp/test-miumiu/run");
     assertEquals(paths.pidFile, "/tmp/test-miumiu/run/miumiu.pid");
     assertEquals(paths.skillsDir, "/tmp/test-miumiu/skills");

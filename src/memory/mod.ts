@@ -1,3 +1,7 @@
-export { openDatabase, closeDatabase } from "./db.ts";
-export { resolveRuntimePaths, bootstrapDirectories, getDefaultRoot } from "./paths.ts";
+export { closeDatabase, openDatabase } from "./db.ts";
+export {
+  bootstrapDirectories,
+  getDefaultRoot,
+  resolveRuntimePaths,
+} from "./paths.ts";
 export type { RuntimePaths } from "./paths.ts";

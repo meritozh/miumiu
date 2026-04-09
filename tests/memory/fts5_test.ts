@@ -1,6 +1,6 @@
 import { assertEquals } from "jsr:@std/assert";
-import { describe, it, beforeEach, afterEach } from "jsr:@std/testing/bdd";
-import { openDatabase, closeDatabase } from "../../src/memory/db.ts";
+import { afterEach, beforeEach, describe, it } from "jsr:@std/testing/bdd";
+import { closeDatabase, openDatabase } from "../../src/memory/db.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 describe("FTS5 integration", () => {
@@ -52,15 +52,15 @@ describe("FTS5 integration", () => {
   it("indexes inserted rows automatically", () => {
     db.prepare("INSERT INTO documents (title, body) VALUES (?, ?)").run(
       "Deno Runtime",
-      "Deno is a secure runtime for JavaScript and TypeScript"
+      "Deno is a secure runtime for JavaScript and TypeScript",
     );
     db.prepare("INSERT INTO documents (title, body) VALUES (?, ?)").run(
       "Node.js Runtime",
-      "Node.js is a JavaScript runtime built on V8"
+      "Node.js is a JavaScript runtime built on V8",
     );
 
     const results = db.prepare(
-      "SELECT d.id, d.title FROM documents_fts f JOIN documents d ON d.id = f.rowid WHERE documents_fts MATCH ? ORDER BY rank"
+      "SELECT d.id, d.title FROM documents_fts f JOIN documents d ON d.id = f.rowid WHERE documents_fts MATCH ? ORDER BY rank",
     ).all("deno") as Array<{ id: number; title: string }>;
 
     assertEquals(results.length, 1);
@@ -70,15 +70,15 @@ describe("FTS5 integration", () => {
   it("returns BM25 ranked results", () => {
     db.prepare("INSERT INTO documents (title, body) VALUES (?, ?)").run(
       "SQLite Guide",
-      "SQLite is an embedded SQL database engine"
+      "SQLite is an embedded SQL database engine",
     );
     db.prepare("INSERT INTO documents (title, body) VALUES (?, ?)").run(
       "Database Overview",
-      "There are many database engines including SQLite and PostgreSQL"
+      "There are many database engines including SQLite and PostgreSQL",
     );
 
     const results = db.prepare(
-      "SELECT d.title, rank FROM documents_fts f JOIN documents d ON d.id = f.rowid WHERE documents_fts MATCH ? ORDER BY rank"
+      "SELECT d.title, rank FROM documents_fts f JOIN documents d ON d.id = f.rowid WHERE documents_fts MATCH ? ORDER BY rank",
     ).all("sqlite") as Array<{ title: string; rank: number }>;
 
     assertEquals(results.length, 2);
@@ -90,22 +90,22 @@ describe("FTS5 integration", () => {
   it("handles updates via triggers", () => {
     db.prepare("INSERT INTO documents (title, body) VALUES (?, ?)").run(
       "Old Title",
-      "some content about dogs"
+      "some content about dogs",
     );
 
     db.prepare("UPDATE documents SET title = ?, body = ? WHERE id = ?").run(
       "New Title",
       "some content about cats",
-      1
+      1,
     );
 
     const oldResults = db.prepare(
-      "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?"
+      "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?",
     ).all("dogs") as Array<{ rowid: number }>;
     assertEquals(oldResults.length, 0);
 
     const newResults = db.prepare(
-      "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?"
+      "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?",
     ).all("cats") as Array<{ rowid: number }>;
     assertEquals(newResults.length, 1);
   });
@@ -113,13 +113,13 @@ describe("FTS5 integration", () => {
   it("handles deletes via triggers", () => {
     db.prepare("INSERT INTO documents (title, body) VALUES (?, ?)").run(
       "Temporary",
-      "this will be deleted"
+      "this will be deleted",
     );
 
     db.prepare("DELETE FROM documents WHERE id = ?").run(1);
 
     const results = db.prepare(
-      "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?"
+      "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?",
     ).all("deleted") as Array<{ rowid: number }>;
     assertEquals(results.length, 0);
   });

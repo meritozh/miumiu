@@ -1,6 +1,6 @@
 import { assertEquals, assertNotEquals } from "jsr:@std/assert";
-import { describe, it, afterEach } from "jsr:@std/testing/bdd";
-import { openDatabase, closeDatabase } from "../../src/memory/db.ts";
+import { afterEach, describe, it } from "jsr:@std/testing/bdd";
+import { closeDatabase, openDatabase } from "../../src/memory/db.ts";
 import { join } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
