@@ -1,1 +1,1 @@
-// Populated in a later phase.
+export { BUILTIN_INTERFACES } from "./builtins.ts";
