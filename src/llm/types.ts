@@ -3,7 +3,7 @@ import type {
   AssistantMessageEvent,
   Message,
   UserMessage,
-} from "npm:@mariozechner/pi-ai";
+} from "@mariozechner/pi-ai";
 
 export type TaskType = "chat" | "memory_judge" | "memory_extract" | "general";
 
@@ -31,9 +31,4 @@ export interface ChatRequest {
 }
 
 // Re-export pi-ai types that consumers need
-export type {
-  AssistantMessage,
-  AssistantMessageEvent,
-  Message,
-  UserMessage,
-};
+export type { AssistantMessage, AssistantMessageEvent, Message, UserMessage };

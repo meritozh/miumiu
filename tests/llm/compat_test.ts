@@ -1,6 +1,6 @@
-import { assertNotEquals, assertEquals } from "jsr:@std/assert";
+import { assertEquals, assertNotEquals } from "jsr:@std/assert";
 import { describe, it } from "jsr:@std/testing/bdd";
-import { getModel, getEnvApiKey } from "npm:@mariozechner/pi-ai";
+import { getEnvApiKey, getModel } from "npm:@mariozechner/pi-ai";
 
 describe("pi-ai Deno compatibility", () => {
   it("imports getModel without error", () => {
@@ -12,7 +12,10 @@ describe("pi-ai Deno compatibility", () => {
   });
 
   it("creates a model object for a known provider", () => {
-    const model = getModel("openrouter" as any, "anthropic/claude-sonnet-4" as any);
+    const model = getModel(
+      "openrouter" as any,
+      "anthropic/claude-sonnet-4" as any,
+    );
     assertNotEquals(model, null);
     assertNotEquals(model, undefined);
   });
