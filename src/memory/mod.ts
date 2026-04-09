@@ -1,1 +1,1 @@
-// Populated in a later phase.
+export { openDatabase, closeDatabase } from "./db.ts";
