@@ -7,16 +7,11 @@ import { tmpdir } from "node:os";
 
 describe("openDatabase", () => {
   let db: ReturnType<typeof openDatabase> | null = null;
-  let tmpDir: string | null = null;
 
   afterEach(() => {
     if (db) {
       closeDatabase(db);
       db = null;
-    }
-    if (tmpDir) {
-      rmSync(tmpDir, { recursive: true });
-      tmpDir = null;
     }
   });
 
@@ -28,10 +23,20 @@ describe("openDatabase", () => {
   it("enables WAL mode", () => {
     // WAL mode requires a file-based database; in-memory DBs always use
     // the "memory" journal mode and silently ignore the WAL pragma.
-    tmpDir = mkdtempSync(join(tmpdir(), "miumiu-db-test-"));
-    db = openDatabase(join(tmpDir, "test.db"));
-    const result = db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
-    assertEquals(result.journal_mode, "wal");
+    const dir = mkdtempSync(join(tmpdir(), "miumiu-db-test-"));
+    try {
+      const fileDb = openDatabase(join(dir, "test.db"));
+      try {
+        const result = fileDb.prepare("PRAGMA journal_mode").get() as {
+          journal_mode: string;
+        };
+        assertEquals(result.journal_mode, "wal");
+      } finally {
+        closeDatabase(fileDb);
+      }
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 
   it("has FTS5 compiled in", () => {
