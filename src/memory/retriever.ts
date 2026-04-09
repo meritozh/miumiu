@@ -1,7 +1,7 @@
 import type { MemoryRecord } from "./types.ts";
 import type { MemoryStore } from "./store.ts";
 
-export const STOP_WORDS = new Set([
+export const STOP_WORDS: Set<string> = new Set([
   "a",
   "an",
   "and",
