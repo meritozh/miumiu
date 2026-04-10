@@ -22,9 +22,6 @@
     "@modelcontextprotocol/sdk/": "npm:/@modelcontextprotocol/sdk@^1.29.0/"
   },
   "exclude": [
-    "node_modules/",
-    "apps/",
-    "packages/",
-    "tests/e2e/"
+    "node_modules/"
   ]
 }
