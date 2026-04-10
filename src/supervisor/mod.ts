@@ -1,1 +1,6 @@
-// Populated in a later phase.
+export { createSupervisor } from "./supervisor.ts";
+export type {
+  HealthStatus,
+  Supervisor,
+  SupervisorOptions,
+} from "./supervisor.ts";
