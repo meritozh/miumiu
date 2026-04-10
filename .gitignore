@@ -6,3 +6,8 @@ docs/superpowers/
 # Deno
 .deno/
 deno.lock
+
+# Compiled binary
+miumiu
+miumiu-*
+dist/
