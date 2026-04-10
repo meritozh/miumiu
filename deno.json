@@ -14,7 +14,8 @@
     "noUncheckedIndexedAccess": true
   },
   "imports": {
-    "@mariozechner/pi-ai": "npm:@mariozechner/pi-ai@^0.66.1"
+    "@mariozechner/pi-ai": "npm:@mariozechner/pi-ai@^0.66.1",
+    "@modelcontextprotocol/sdk/": "npm:/@modelcontextprotocol/sdk@^1.29.0/"
   },
   "exclude": [
     "node_modules/",
