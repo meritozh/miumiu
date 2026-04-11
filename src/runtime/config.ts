@@ -1,6 +1,6 @@
 import { getEnvApiKey } from "@mariozechner/pi-ai";
-import { loadLlmConfig } from "../llm/config.ts";
-import type { LlmConfig, TaskType } from "../llm/types.ts";
+import { loadLlmConfig, REQUIRED_TASK_TYPES } from "../llm/config.ts";
+import type { LlmConfig } from "../llm/types.ts";
 import type { RuntimePaths } from "../memory/paths.ts";
 
 export class ConfigError extends Error {
@@ -17,13 +17,6 @@ export interface AppConfig {
 export type LoadConfigResult =
   | { kind: "ok"; config: AppConfig }
   | { kind: "stub_written"; path: string };
-
-const REQUIRED_TASK_TYPES: TaskType[] = [
-  "chat",
-  "memory_judge",
-  "memory_extract",
-  "general",
-];
 
 const STUB_CONFIG = {
   llm: {

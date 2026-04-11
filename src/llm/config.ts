@@ -5,7 +5,7 @@ import type {
   TaskType,
 } from "./types.ts";
 
-const REQUIRED_TASK_TYPES: TaskType[] = [
+export const REQUIRED_TASK_TYPES: TaskType[] = [
   "chat",
   "memory_judge",
   "memory_extract",
