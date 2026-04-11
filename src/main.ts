@@ -11,6 +11,12 @@ import {
   type RuntimePaths,
 } from "./memory/mod.ts";
 import { formatHelp, parseCliArgs } from "./transport/mod.ts";
+import {
+  runDaemonLoop,
+  serviceStart,
+  serviceStatus,
+  serviceStop,
+} from "./daemon/mod.ts";
 
 const VERSION = "0.1.0";
 
@@ -104,17 +110,43 @@ async function cmdChat(paths: RuntimePaths): Promise<number> {
   return 0;
 }
 
-function cmdService(subcommand: string | null): number {
+async function cmdService(
+  subcommand: string | null,
+  paths: RuntimePaths,
+): Promise<number> {
   switch (subcommand) {
-    case "status":
-      console.log("Service status: not implemented");
+    case "status": {
+      const result = serviceStatus(paths);
+      if (!result.running) {
+        console.log("Service status: not running");
+      } else {
+        console.log(`Service status: running (pid ${result.pid})`);
+      }
       return 0;
-    case "start":
-      console.log("Service start: not implemented");
+    }
+    case "start": {
+      const result = serviceStart(paths);
+      if (!result.started) {
+        console.error(
+          `Service start: ${result.reason ?? "failed"}${
+            result.pid !== undefined ? ` (pid ${result.pid})` : ""
+          }`,
+        );
+        return 1;
+      }
+      console.log(`Service start: daemon started (pid ${result.pid})`);
       return 0;
-    case "stop":
-      console.log("Service stop: not implemented");
+    }
+    case "stop": {
+      const result = await serviceStop(paths);
+      if (!result.stopped) {
+        console.log(`Service stop: ${result.reason ?? "not running"}`);
+        return 0;
+      }
+      const suffix = result.reason !== undefined ? ` (${result.reason})` : "";
+      console.log(`Service stop: stopped pid ${result.pid}${suffix}`);
       return 0;
+    }
     default:
       console.error(`Unknown service subcommand: ${subcommand ?? "(none)"}`);
       return 1;
@@ -157,8 +189,25 @@ async function main(): Promise<number> {
       return cmdConfig(paths);
     case "chat":
       return await cmdChat(paths);
-    case "service":
-      return cmdService(args.subcommand);
+    case "service": {
+      // The self-spawn child enters here via `service start --foreground`
+      // and runs the daemon loop in-process. The parent (serviceStart)
+      // routes to the standard cmdService path and returns immediately.
+      if (args.subcommand === "start" && args.flags.foreground === "true") {
+        const controller = new AbortController();
+        const onSignal = () => controller.abort();
+        Deno.addSignalListener("SIGTERM", onSignal);
+        Deno.addSignalListener("SIGINT", onSignal);
+        try {
+          await runDaemonLoop(paths, controller.signal);
+        } finally {
+          Deno.removeSignalListener("SIGTERM", onSignal);
+          Deno.removeSignalListener("SIGINT", onSignal);
+        }
+        return 0;
+      }
+      return await cmdService(args.subcommand, paths);
+    }
     case "evolution":
       return cmdEvolution(args.subcommand);
     default:
