@@ -11,3 +11,11 @@ export {
   runDaemonLoop,
   sleepAbortable,
 } from "./loop.ts";
+export {
+  serviceStart,
+  type ServiceStartResult,
+  serviceStatus,
+  type ServiceStatusResult,
+  serviceStop,
+  type ServiceStopResult,
+} from "./service.ts";
