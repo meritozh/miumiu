@@ -14,6 +14,7 @@ export interface RuntimePaths {
   indexMd: string;
   runDir: string;
   pidFile: string;
+  daemonLog: string;
   skillsDir: string;
   hooksDir: string;
 }
@@ -38,6 +39,7 @@ export function resolveRuntimePaths(root: string): RuntimePaths {
     indexMd: join(memoryDir, "index.md"),
     runDir,
     pidFile: join(runDir, "miumiu.pid"),
+    daemonLog: join(runDir, "daemon.log"),
     skillsDir: join(root, "skills"),
     hooksDir: join(root, "hooks"),
   };

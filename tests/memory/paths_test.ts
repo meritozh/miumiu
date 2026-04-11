@@ -22,6 +22,7 @@ describe("resolveRuntimePaths", () => {
     );
     assertEquals(paths.runDir, "/tmp/test-miumiu/run");
     assertEquals(paths.pidFile, "/tmp/test-miumiu/run/miumiu.pid");
+    assertEquals(paths.daemonLog, "/tmp/test-miumiu/run/daemon.log");
     assertEquals(paths.skillsDir, "/tmp/test-miumiu/skills");
     assertEquals(paths.hooksDir, "/tmp/test-miumiu/hooks");
   });
