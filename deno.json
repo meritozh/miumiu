@@ -20,7 +20,8 @@
   "imports": {
     "@mariozechner/pi-ai": "npm:@mariozechner/pi-ai@^0.66.1",
     "@mariozechner/pi-agent-core": "npm:@mariozechner/pi-agent-core@^0.66.1",
-    "@modelcontextprotocol/sdk/": "npm:/@modelcontextprotocol/sdk@^1.29.0/"
+    "@modelcontextprotocol/sdk/": "npm:/@modelcontextprotocol/sdk@^1.29.0/",
+    "@std/streams": "jsr:@std/streams@^1.0.0"
   },
   "exclude": [
     "node_modules/"

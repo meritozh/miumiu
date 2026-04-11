@@ -1,3 +1,9 @@
+import { TextLineStream } from "@std/streams";
+import {
+  ConfigError,
+  startChatRuntime,
+  StubConfigWrittenError,
+} from "./runtime/mod.ts";
 import {
   bootstrapDirectories,
   getDefaultRoot,
@@ -29,11 +35,66 @@ function cmdConfig(paths: RuntimePaths): number {
   return 0;
 }
 
-function cmdChat(): number {
-  console.log("Chat mode is not yet wired to the runtime.");
-  console.log("The memory, LLM router, and tool registry are ready,");
-  console.log("but the interactive chat loop needs integration work.");
-  return 1;
+async function* stdinLines(): AsyncIterable<string> {
+  const lines = Deno.stdin.readable
+    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new TextLineStream());
+  for await (const line of lines) {
+    yield line;
+  }
+}
+
+const textEncoder = new TextEncoder();
+function writeStdout(s: string): void {
+  Deno.stdout.writeSync(textEncoder.encode(s));
+}
+
+async function cmdChat(paths: RuntimePaths): Promise<number> {
+  let runtime;
+  try {
+    runtime = startChatRuntime(paths);
+  } catch (err) {
+    if (err instanceof StubConfigWrittenError) {
+      console.error(err.message);
+      return 2;
+    }
+    if (err instanceof ConfigError) {
+      console.error(err.message);
+      return 1;
+    }
+    console.error(
+      `failed to start chat runtime: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return 1;
+  }
+
+  // Hook SIGINT to abort an in-flight prompt rather than killing the process
+  const onSigint = () => {
+    if (runtime.agent.state.isStreaming) {
+      runtime.agent.abort();
+    }
+  };
+  Deno.addSignalListener("SIGINT", onSigint);
+
+  writeStdout("MiuMiu chat. Type /quit to exit.\nYou: ");
+  try {
+    for await (const line of stdinLines()) {
+      const trimmed = line.trim();
+      if (trimmed === "/quit" || trimmed === "/exit") break;
+      if (trimmed === "") {
+        writeStdout("You: ");
+        continue;
+      }
+      await runtime.runTurn(trimmed);
+      writeStdout("You: ");
+    }
+  } finally {
+    Deno.removeSignalListener("SIGINT", onSigint);
+    await runtime.dispose();
+  }
+  return 0;
 }
 
 function cmdService(subcommand: string | null): number {
@@ -62,15 +123,13 @@ function cmdEvolution(subcommand: string | null): number {
   return 1;
 }
 
-function main(): number {
-  // Handle --version / -v before parsing (parser doesn't recognize leading flags)
+async function main(): Promise<number> {
   if (Deno.args.includes("--version") || Deno.args.includes("-v")) {
     return cmdVersion();
   }
 
   const args = parseCliArgs(Deno.args);
 
-  // Bootstrap ~/.miumiu directory structure on every invocation
   const root = Deno.env.get("MIUMIU_ROOT") ?? getDefaultRoot();
   const paths = resolveRuntimePaths(root);
   try {
@@ -90,7 +149,7 @@ function main(): number {
     case "config":
       return cmdConfig(paths);
     case "chat":
-      return cmdChat();
+      return await cmdChat(paths);
     case "service":
       return cmdService(args.subcommand);
     case "evolution":
@@ -100,4 +159,4 @@ function main(): number {
   }
 }
 
-Deno.exit(main());
+Deno.exit(await main());
