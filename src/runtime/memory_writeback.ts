@@ -42,9 +42,10 @@ function buildMemoryRecord(
  * record a foreground evolution action per candidate. Designed to be called
  * fire-and-forget from the chat loop after agent_end.
  *
- * Resolves rather than throws — the caller's .catch() should still log via
- * the hook engine error handler, but write-back failures must never block
- * the next user prompt.
+ * The function does NOT catch errors internally. Extraction, judgment, and
+ * database write failures all propagate as a rejected promise. The caller
+ * (chat loop) must wrap the call with .catch() to log via the hook engine
+ * error handler and ensure write-back failures do not block the next prompt.
  */
 export async function runWriteback(
   store: MemoryStore,
