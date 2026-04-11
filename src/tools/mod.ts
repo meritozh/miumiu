@@ -15,3 +15,4 @@ export {
   createWriteTool,
 } from "./implementations/mod.ts";
 export { toAgentTools } from "./agent_bridge.ts";
+export { registerBuiltinImplementations } from "./builtins.ts";
