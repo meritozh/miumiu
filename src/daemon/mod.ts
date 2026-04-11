@@ -5,3 +5,9 @@ export {
   type DreamCycleResult,
   runDreamCycle,
 } from "./dream_cycle.ts";
+export {
+  createDaemonLogger,
+  type DaemonLoopOptions,
+  runDaemonLoop,
+  sleepAbortable,
+} from "./loop.ts";
