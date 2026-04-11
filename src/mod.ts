@@ -11,3 +11,4 @@ export * from "./agent/mod.ts";
 export * from "./broker/mod.ts";
 export * from "./supervisor/mod.ts";
 export * from "./runtime/mod.ts";
+export * from "./daemon/mod.ts";
