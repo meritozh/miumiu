@@ -108,7 +108,10 @@ export function startChatRuntime(paths: RuntimePaths): ChatRuntime {
       messages: [],
     },
     streamFn: streamSimple,
-    getApiKey: (provider) => config.llm.providers[provider]?.apiKey,
+    getApiKey: (provider) => {
+      const key = config.llm.providers[provider]?.apiKey;
+      return key !== undefined && key !== "" ? key : undefined;
+    },
   });
 
   agent.subscribe((event) => {

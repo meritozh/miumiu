@@ -70,11 +70,17 @@ async function cmdChat(paths: RuntimePaths): Promise<number> {
     return 1;
   }
 
-  // Hook SIGINT to abort an in-flight prompt rather than killing the process
+  // Hook SIGINT: streaming → abort the in-flight prompt; second press OR idle → hard exit.
+  let abortInFlight = false;
   const onSigint = () => {
-    if (runtime.agent.state.isStreaming) {
+    if (runtime.agent.state.isStreaming && !abortInFlight) {
+      abortInFlight = true;
       runtime.agent.abort();
+      return;
     }
+    // Idle, or second press while streaming — exit hard.
+    Deno.removeSignalListener("SIGINT", onSigint);
+    Deno.exit(130);
   };
   Deno.addSignalListener("SIGINT", onSigint);
 
@@ -88,6 +94,7 @@ async function cmdChat(paths: RuntimePaths): Promise<number> {
         continue;
       }
       await runtime.runTurn(trimmed);
+      abortInFlight = false; // reset so next turn's Ctrl+C semantics start fresh
       writeStdout("You: ");
     }
   } finally {
