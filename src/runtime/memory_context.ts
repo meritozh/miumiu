@@ -25,7 +25,6 @@ export function buildMemoryPrefix(
   }
   if (records.length === 0) return "";
 
-  const top = records.slice(0, MAX_ENTRIES);
-  const lines = top.map((r) => `- ${summarize(r)}`);
+  const lines = records.map((r) => `- ${summarize(r)}`);
   return "Relevant things you know about the user:\n" + lines.join("\n");
 }
