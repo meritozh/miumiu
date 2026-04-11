@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   EvolutionAction,
+  EvolutionActionType,
   MemoryRecord,
   MemoryStatus,
   MemoryTier,
@@ -18,6 +19,18 @@ export interface MemoryStore {
   ftsSearch(query: string, limit?: number): MemoryRecord[];
   recordEvolutionAction(action: EvolutionAction): void;
   getRecentEvolutionActions(limit: number): EvolutionAction[];
+  createDreamRun(runId: string, startedAtTs: number): void;
+  completeDreamRun(input: {
+    runId: string;
+    status: "completed" | "failed";
+    completedAtTs: number;
+    batchSize: number;
+  }): void;
+  getLastCompletedDreamRunTs(): number | null;
+  getEvolutionActionsByTypeSince(
+    actionType: EvolutionActionType,
+    sinceTs: number,
+  ): EvolutionAction[];
 }
 
 export function createMemoryStore(db: DatabaseSync): MemoryStore {
@@ -65,6 +78,30 @@ export function createMemoryStore(db: DatabaseSync): MemoryStore {
   const recentActionsStmt = db.prepare(
     "SELECT * FROM memory_evolution_actions ORDER BY created_at_ts DESC LIMIT ?",
   );
+
+  const createDreamRunStmt = db.prepare(`
+    INSERT INTO memory_dream_runs (
+      dream_run_id, status, batch_size, started_at_ts, completed_at_ts
+    ) VALUES (?, 'started', 0, ?, NULL)
+  `);
+
+  const completeDreamRunStmt = db.prepare(`
+    UPDATE memory_dream_runs
+    SET status = ?, completed_at_ts = ?, batch_size = ?
+    WHERE dream_run_id = ?
+  `);
+
+  const lastCompletedDreamRunStmt = db.prepare(`
+    SELECT MAX(completed_at_ts) AS ts
+    FROM memory_dream_runs
+    WHERE status = 'completed'
+  `);
+
+  const actionsByTypeSinceStmt = db.prepare(`
+    SELECT * FROM memory_evolution_actions
+    WHERE action_type = ? AND created_at_ts > ?
+    ORDER BY created_at_ts ASC
+  `);
 
   function rowToRecord(row: Record<string, unknown>): MemoryRecord {
     return {
@@ -199,6 +236,36 @@ export function createMemoryStore(db: DatabaseSync): MemoryStore {
 
     getRecentEvolutionActions(limit: number): EvolutionAction[] {
       const rows = recentActionsStmt.all(limit) as Array<
+        Record<string, unknown>
+      >;
+      return rows.map(rowToAction);
+    },
+
+    createDreamRun(runId: string, startedAtTs: number): void {
+      createDreamRunStmt.run(runId, startedAtTs);
+    },
+
+    completeDreamRun(input): void {
+      completeDreamRunStmt.run(
+        input.status,
+        input.completedAtTs,
+        input.batchSize,
+        input.runId,
+      );
+    },
+
+    getLastCompletedDreamRunTs(): number | null {
+      const row = lastCompletedDreamRunStmt.get() as
+        | { ts: number | null }
+        | undefined;
+      return row?.ts ?? null;
+    },
+
+    getEvolutionActionsByTypeSince(
+      actionType: EvolutionActionType,
+      sinceTs: number,
+    ): EvolutionAction[] {
+      const rows = actionsByTypeSinceStmt.all(actionType, sinceTs) as Array<
         Record<string, unknown>
       >;
       return rows.map(rowToAction);

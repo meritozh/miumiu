@@ -41,6 +41,10 @@ function fakeStore(records: MemoryRecord[]): MemoryStore {
     ftsSearch: (_q, _limit) => records,
     recordEvolutionAction: () => {},
     getRecentEvolutionActions: () => [],
+    createDreamRun: () => {},
+    completeDreamRun: () => {},
+    getLastCompletedDreamRunTs: () => null,
+    getEvolutionActionsByTypeSince: () => [],
   };
 }
 
@@ -58,6 +62,10 @@ function throwingStore(): MemoryStore {
     },
     recordEvolutionAction: () => {},
     getRecentEvolutionActions: () => [],
+    createDreamRun: () => {},
+    completeDreamRun: () => {},
+    getLastCompletedDreamRunTs: () => null,
+    getEvolutionActionsByTypeSince: () => [],
   };
 }
 

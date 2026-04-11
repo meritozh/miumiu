@@ -103,4 +103,136 @@ describe("MemoryStore", () => {
     assertEquals(actions.length, 1);
     assertEquals(actions[0]!.actionType, "candidate_created");
   });
+
+  it("createDreamRun inserts a row with status=started", () => {
+    store.createDreamRun("run-1", 1000);
+    // Query the row directly to verify insertion
+    const row = db.prepare(
+      "SELECT * FROM memory_dream_runs WHERE dream_run_id = ?",
+    ).get("run-1") as Record<string, unknown> | undefined;
+    assertEquals(row?.status, "started");
+    assertEquals(row?.batch_size, 0);
+    assertEquals(row?.started_at_ts, 1000);
+    assertEquals(row?.completed_at_ts, null);
+  });
+
+  it("completeDreamRun updates the row to completed with batch_size", () => {
+    store.createDreamRun("run-2", 2000);
+    store.completeDreamRun({
+      runId: "run-2",
+      status: "completed",
+      completedAtTs: 3000,
+      batchSize: 42,
+    });
+    const row = db.prepare(
+      "SELECT * FROM memory_dream_runs WHERE dream_run_id = ?",
+    ).get("run-2") as Record<string, unknown> | undefined;
+    assertEquals(row?.status, "completed");
+    assertEquals(row?.batch_size, 42);
+    assertEquals(row?.completed_at_ts, 3000);
+  });
+
+  it("completeDreamRun supports status=failed", () => {
+    store.createDreamRun("run-3", 4000);
+    store.completeDreamRun({
+      runId: "run-3",
+      status: "failed",
+      completedAtTs: 5000,
+      batchSize: 0,
+    });
+    const row = db.prepare(
+      "SELECT * FROM memory_dream_runs WHERE dream_run_id = ?",
+    ).get("run-3") as Record<string, unknown> | undefined;
+    assertEquals(row?.status, "failed");
+    assertEquals(row?.batch_size, 0);
+    assertEquals(row?.completed_at_ts, 5000);
+  });
+
+  it("getLastCompletedDreamRunTs returns null when no completed run exists", () => {
+    assertEquals(store.getLastCompletedDreamRunTs(), null);
+  });
+
+  it("getLastCompletedDreamRunTs returns the max completed_at_ts of completed runs only", () => {
+    store.createDreamRun("run-a", 1000);
+    store.completeDreamRun({
+      runId: "run-a",
+      status: "completed",
+      completedAtTs: 1500,
+      batchSize: 1,
+    });
+    store.createDreamRun("run-b", 2000);
+    store.completeDreamRun({
+      runId: "run-b",
+      status: "failed",
+      completedAtTs: 2500,
+      batchSize: 0,
+    });
+    store.createDreamRun("run-c", 3000);
+    store.completeDreamRun({
+      runId: "run-c",
+      status: "completed",
+      completedAtTs: 3500,
+      batchSize: 2,
+    });
+    // failed runs must NOT count
+    assertEquals(store.getLastCompletedDreamRunTs(), 3500);
+  });
+
+  it("getEvolutionActionsByTypeSince filters by action_type and created_at_ts", () => {
+    store.recordEvolutionAction({
+      actionId: "a1",
+      actionType: "candidate_created",
+      memoryId: "m1",
+      sessionId: "s1",
+      detailJson: "{}",
+      createdAtTs: 100,
+    });
+    store.recordEvolutionAction({
+      actionId: "a2",
+      actionType: "candidate_created",
+      memoryId: "m2",
+      sessionId: "s1",
+      detailJson: "{}",
+      createdAtTs: 200,
+    });
+    store.recordEvolutionAction({
+      actionId: "a3",
+      actionType: "memory_promoted",
+      memoryId: "m3",
+      sessionId: "s1",
+      detailJson: "{}",
+      createdAtTs: 300,
+    });
+    const results = store.getEvolutionActionsByTypeSince(
+      "candidate_created",
+      150,
+    );
+    assertEquals(results.length, 1);
+    assertEquals(results[0]!.actionId, "a2");
+    assertEquals(results[0]!.memoryId, "m2");
+  });
+
+  it("getEvolutionActionsByTypeSince with sinceTs=0 returns all actions of that type", () => {
+    store.recordEvolutionAction({
+      actionId: "a1",
+      actionType: "candidate_created",
+      memoryId: "m1",
+      sessionId: null,
+      detailJson: "{}",
+      createdAtTs: 100,
+    });
+    store.recordEvolutionAction({
+      actionId: "a2",
+      actionType: "candidate_created",
+      memoryId: "m2",
+      sessionId: null,
+      detailJson: "{}",
+      createdAtTs: 200,
+    });
+    const results = store.getEvolutionActionsByTypeSince(
+      "candidate_created",
+      0,
+    );
+    assertEquals(results.length, 2);
+  });
 });
