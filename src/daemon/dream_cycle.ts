@@ -96,6 +96,10 @@ export function runDreamCycle(
         contradictionRisk: record.contradictionRisk,
       });
 
+      // Note: decideDreamAction can return "memory_promoted" (reuseStrength >= 3).
+      // No explicit branch is needed because decideTierAction guarantees at least
+      // "promote_to_middle" when reuseCount >= 2, and reuseStrength === reuseCount
+      // via computeEvolutionSignals. The tier branch fires correctly.
       let appliedActionType: EvolutionActionType | null = null;
       const appliedReason = dreamDecision.reason;
 
