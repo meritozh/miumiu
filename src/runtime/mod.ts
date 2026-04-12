@@ -1,6 +1,7 @@
 export {
   BASE_SYSTEM_PROMPT,
   type ChatRuntime,
+  type ChatRuntimeOptions,
   startChatRuntime,
   StubConfigWrittenError,
 } from "./chat_runtime.ts";

@@ -31,6 +31,13 @@ const DEFAULT_POLICIES: HousePolicy[] = [
   { agentType: "subagent", allowedDomains: ["read", "query"] },
 ];
 
+export interface ChatRuntimeOptions {
+  /** Pre-opened store. If provided, skips DB open + schema init. */
+  store?: MemoryStore;
+}
+
+const MAX_CONTEXT_MESSAGES = 20;
+
 /**
  * Thrown when startChatRuntime detects no config file and writes a stub.
  * Callers (cmdChat in main.ts) catch this specifically to exit with code 2
@@ -55,22 +62,25 @@ export interface ChatRuntime {
   dispose(): Promise<void>;
 }
 
-const textEncoder = new TextEncoder();
-
-function writeStdout(s: string): void {
-  Deno.stdout.writeSync(textEncoder.encode(s));
-}
-
-export function startChatRuntime(paths: RuntimePaths): ChatRuntime {
+export function startChatRuntime(
+  paths: RuntimePaths,
+  opts?: ChatRuntimeOptions,
+): ChatRuntime {
   const result = loadConfig(paths);
   if (result.kind === "stub_written") {
     throw new StubConfigWrittenError(result.path);
   }
   const config = result.config;
 
-  const db = openDatabase(paths.memoryDb);
-  initSchema(db);
-  const store = createMemoryStore(db);
+  let ownedDb: ReturnType<typeof openDatabase> | null = null;
+  let store: MemoryStore;
+  if (opts?.store) {
+    store = opts.store;
+  } else {
+    ownedDb = openDatabase(paths.memoryDb);
+    initSchema(ownedDb);
+    store = createMemoryStore(ownedDb);
+  }
 
   const router = createRouter(config.llm);
 
@@ -112,17 +122,12 @@ export function startChatRuntime(paths: RuntimePaths): ChatRuntime {
       const key = config.llm.providers[provider]?.apiKey;
       return key !== undefined && key !== "" ? key : undefined;
     },
-  });
-
-  agent.subscribe((event) => {
-    if (event.type === "message_update") {
-      const ev = event.assistantMessageEvent;
-      if (ev.type === "text_delta") {
-        writeStdout(ev.delta);
-      }
-    } else if (event.type === "tool_execution_start") {
-      writeStdout(`\n  [tool] ${event.toolName}\n`);
-    }
+    transformContext: (messages) => {
+      const result = messages.length <= MAX_CONTEXT_MESSAGES
+        ? messages
+        : messages.slice(-MAX_CONTEXT_MESSAGES);
+      return Promise.resolve(result);
+    },
   });
 
   const pending = new Set<Promise<void>>();
@@ -150,41 +155,31 @@ export function startChatRuntime(paths: RuntimePaths): ChatRuntime {
         timestamp: Date.now(),
       });
 
-      // 3. Stream the agent reply (subscribe handler writes deltas to stdout)
-      writeStdout("\nmiumiu: ");
+      // 3. Run the agent prompt; use try/finally so writeback fires even on error
       try {
         await agent.prompt(userInput);
-      } catch (err) {
-        writeStdout(
-          `\n[error] LLM stream failed: ${
-            err instanceof Error ? err.message : String(err)
-          }\n`,
+      } finally {
+        // 4. Capture the assistant's final message into the session record
+        const last = agent.state.messages.at(-1);
+        if (last && last.role === "assistant") {
+          sessions.appendMessage(session.id, last);
+        }
+
+        // 5. Fire-and-forget memory write-back (runs on both success and error)
+        const p = runWriteback(store, router, userInput, session.id).catch(
+          () => {},
         );
+        trackWriteback(p);
       }
-      writeStdout("\n");
-
-      // 4. Capture the assistant's final message into the session record
-      const last = agent.state.messages.at(-1);
-      if (last && last.role === "assistant") {
-        sessions.appendMessage(session.id, last);
-      }
-
-      // 5. Fire-and-forget memory write-back
-      const p = runWriteback(store, router, userInput, session.id).catch(
-        (err: unknown) => {
-          console.error(
-            `[writeback] ${err instanceof Error ? err.message : String(err)}`,
-          );
-        },
-      );
-      trackWriteback(p);
     },
 
     async dispose(): Promise<void> {
       await Promise.allSettled([...pending]);
-      try {
-        closeDatabase(db);
-      } catch { /* already closed */ }
+      if (ownedDb) {
+        try {
+          closeDatabase(ownedDb);
+        } catch { /* already closed */ }
+      }
     },
   };
 }
