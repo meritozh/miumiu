@@ -109,4 +109,39 @@ describe("runDaemonLoop", () => {
       cleanup(root);
     }
   });
+
+  it("rotates the log file when it exceeds 1 MB", async () => {
+    const { root, paths } = tempRoot();
+    const controller = new AbortController();
+    try {
+      // Pre-seed a >1MB daemon.log
+      const bigContent = "x".repeat(1_100_000) + "\n";
+      Deno.writeTextFileSync(paths.daemonLog, bigContent);
+
+      const loopPromise = runDaemonLoop(paths, controller.signal, {
+        dreamIntervalMs: 50,
+        stalenessThresholdMs: 24 * 60 * 60_000,
+      });
+
+      // Wait for at least one cycle
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      controller.abort();
+      await loopPromise;
+
+      // The old log should be rotated to daemon.log.1
+      const rotatedPath = paths.daemonLog + ".1";
+      let rotatedExists = false;
+      try {
+        Deno.statSync(rotatedPath);
+        rotatedExists = true;
+      } catch { /* not found */ }
+      assertEquals(rotatedExists, true);
+
+      // The new daemon.log should be much smaller than 1MB
+      const newStat = Deno.statSync(paths.daemonLog);
+      assertEquals(newStat.size < 1_048_576, true);
+    } finally {
+      cleanup(root);
+    }
+  });
 });

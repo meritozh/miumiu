@@ -9,6 +9,24 @@ import { runDreamCycle } from "./dream_cycle.ts";
 
 const DEFAULT_DREAM_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_STALENESS_THRESHOLD_MS = 24 * 60 * 60_000;
+const MAX_LOG_SIZE = 1_048_576; // 1 MB
+
+/**
+ * Single-file log rotation. If the log file exceeds MAX_LOG_SIZE,
+ * rename it to <logPath>.1 (overwriting any previous rotation),
+ * so the next open creates a fresh file.
+ */
+function rotateDaemonLog(logPath: string): void {
+  try {
+    const stat = Deno.statSync(logPath);
+    if (stat.size >= MAX_LOG_SIZE) {
+      try {
+        Deno.removeSync(logPath + ".1");
+      } catch { /* previous rotation may not exist */ }
+      Deno.renameSync(logPath, logPath + ".1");
+    }
+  } catch { /* file doesn't exist yet — nothing to rotate */ }
+}
 
 export interface DaemonLoopOptions {
   /** Milliseconds between dream cycles. Default: 5 minutes. */
@@ -22,6 +40,7 @@ export function createDaemonLogger(logPath: string): {
   log: (message: string) => void;
   close: () => void;
 } {
+  rotateDaemonLog(logPath);
   const file = Deno.openSync(logPath, {
     write: true,
     append: true,
