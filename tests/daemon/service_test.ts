@@ -5,7 +5,11 @@ import {
   resolveRuntimePaths,
   type RuntimePaths,
 } from "../../src/memory/mod.ts";
-import { serviceStatus, serviceStop } from "../../src/daemon/service.ts";
+import {
+  serviceStart,
+  serviceStatus,
+  serviceStop,
+} from "../../src/daemon/service.ts";
 
 function tempRoot(): { root: string; paths: RuntimePaths } {
   const root = Deno.makeTempDirSync({ prefix: "miumiu-service-test-" });
@@ -97,6 +101,26 @@ describe("serviceStop", () => {
       }
       assertEquals(stillExists, false);
     } finally {
+      cleanup(root);
+    }
+  });
+});
+
+describe("serviceStart", () => {
+  it("refuses to start when pidfile points to a live process", () => {
+    const { root, paths } = tempRoot();
+    try {
+      // Use our own pid as a stand-in for a live daemon
+      Deno.writeTextFileSync(paths.pidFile, String(Deno.pid));
+      const result = serviceStart(paths);
+      assertEquals(result.started, false);
+      assertEquals(result.reason, "already running");
+      assertEquals(result.pid, Deno.pid);
+    } finally {
+      // Remove pidfile BEFORE cleanup to avoid any accidental signal to Deno.pid
+      try {
+        Deno.removeSync(paths.pidFile);
+      } catch { /* ignore */ }
       cleanup(root);
     }
   });
