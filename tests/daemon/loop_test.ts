@@ -8,11 +8,30 @@ import {
 import { runDaemonLoop } from "../../src/daemon/loop.ts";
 import { openDatabase } from "../../src/memory/db.ts";
 import { createMemoryStore } from "../../src/memory/store.ts";
+import {
+  fauxAssistantMessage,
+  registerFauxProvider,
+} from "@mariozechner/pi-ai";
 
 function tempRoot(): { root: string; paths: RuntimePaths } {
   const root = Deno.makeTempDirSync({ prefix: "miumiu-loop-test-" });
   const paths = resolveRuntimePaths(root);
   bootstrapDirectories(paths);
+  // Write a valid config pointing to the faux provider
+  Deno.writeTextFileSync(
+    paths.config,
+    JSON.stringify({
+      llm: {
+        providers: { faux: { apiKey: "n/a" } },
+        routing: {
+          chat: { provider: "faux", model: "faux-loop" },
+          memory_judge: { provider: "faux", model: "faux-loop" },
+          memory_extract: { provider: "faux", model: "faux-loop" },
+          general: { provider: "faux", model: "faux-loop" },
+        },
+      },
+    }),
+  );
   return { root, paths };
 }
 
@@ -26,10 +45,16 @@ describe("runDaemonLoop", () => {
   it("runs at least one cycle before shutdown and writes the pidfile", async () => {
     const { root, paths } = tempRoot();
     const controller = new AbortController();
+    const faux = registerFauxProvider({
+      provider: "faux",
+      models: [{ id: "faux-loop" }],
+    });
+    faux.setResponses([fauxAssistantMessage("ok")]);
     try {
       const loopPromise = runDaemonLoop(paths, controller.signal, {
         dreamIntervalMs: 50,
         stalenessThresholdMs: 24 * 60 * 60_000,
+        port: 0,
       });
 
       // Give the loop enough time to run at least one cycle
@@ -59,6 +84,7 @@ describe("runDaemonLoop", () => {
       assertEquals(ts !== null, true);
       db.close();
     } finally {
+      faux.unregister();
       cleanup(root);
     }
   });
@@ -66,10 +92,16 @@ describe("runDaemonLoop", () => {
   it("appends to the daemon log file after each cycle", async () => {
     const { root, paths } = tempRoot();
     const controller = new AbortController();
+    const faux = registerFauxProvider({
+      provider: "faux",
+      models: [{ id: "faux-loop" }],
+    });
+    faux.setResponses([fauxAssistantMessage("ok")]);
     try {
       const loopPromise = runDaemonLoop(paths, controller.signal, {
         dreamIntervalMs: 50,
         stalenessThresholdMs: 24 * 60 * 60_000,
+        port: 0,
       });
 
       // Wait for at least two cycles (first immediate + one after the 50ms sleep)
@@ -84,6 +116,7 @@ describe("runDaemonLoop", () => {
       );
       assertEquals(resultLines.length >= 2, true);
     } finally {
+      faux.unregister();
       cleanup(root);
     }
   });
@@ -91,12 +124,18 @@ describe("runDaemonLoop", () => {
   it("aborts the sleep when the signal fires", async () => {
     const { root, paths } = tempRoot();
     const controller = new AbortController();
+    const faux = registerFauxProvider({
+      provider: "faux",
+      models: [{ id: "faux-loop" }],
+    });
+    faux.setResponses([fauxAssistantMessage("ok")]);
     try {
       const start = Date.now();
       // Very long interval — should still exit quickly because we abort
       const loopPromise = runDaemonLoop(paths, controller.signal, {
         dreamIntervalMs: 60_000,
         stalenessThresholdMs: 24 * 60 * 60_000,
+        port: 0,
       });
       // Let the first cycle start and go to sleep
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -106,6 +145,7 @@ describe("runDaemonLoop", () => {
       // Should exit much sooner than 60s
       assertEquals(elapsed < 5_000, true);
     } finally {
+      faux.unregister();
       cleanup(root);
     }
   });
@@ -113,6 +153,11 @@ describe("runDaemonLoop", () => {
   it("rotates the log file when it exceeds 1 MB", async () => {
     const { root, paths } = tempRoot();
     const controller = new AbortController();
+    const faux = registerFauxProvider({
+      provider: "faux",
+      models: [{ id: "faux-loop" }],
+    });
+    faux.setResponses([fauxAssistantMessage("ok")]);
     try {
       // Pre-seed a >1MB daemon.log
       const bigContent = "x".repeat(1_100_000) + "\n";
@@ -121,6 +166,7 @@ describe("runDaemonLoop", () => {
       const loopPromise = runDaemonLoop(paths, controller.signal, {
         dreamIntervalMs: 50,
         stalenessThresholdMs: 24 * 60 * 60_000,
+        port: 0,
       });
 
       // Wait for at least one cycle
@@ -141,6 +187,7 @@ describe("runDaemonLoop", () => {
       const newStat = Deno.statSync(paths.daemonLog);
       assertEquals(newStat.size < 1_048_576, true);
     } finally {
+      faux.unregister();
       cleanup(root);
     }
   });

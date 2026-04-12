@@ -6,6 +6,9 @@ import {
   type RuntimePaths,
 } from "../memory/mod.ts";
 import { runDreamCycle } from "./dream_cycle.ts";
+import { loadConfig } from "../runtime/config.ts";
+import { type ChatRuntime, startChatRuntime } from "../runtime/chat_runtime.ts";
+import { type ChatServer, createChatServer } from "./server.ts";
 
 const DEFAULT_DREAM_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_STALENESS_THRESHOLD_MS = 24 * 60 * 60_000;
@@ -33,6 +36,8 @@ export interface DaemonLoopOptions {
   dreamIntervalMs?: number;
   /** Staleness threshold for the candidate selector. Default: 24 hours. */
   stalenessThresholdMs?: number;
+  /** HTTP server port. Default: 3141. */
+  port?: number;
 }
 
 /** Open the daemon log file in append mode and return a writer + closer. */
@@ -133,9 +138,39 @@ export async function runDaemonLoop(
   }
 
   const store = createMemoryStore(db);
-  log(
-    `daemon ready (pid ${Deno.pid}), interval ${dreamIntervalMs}ms, first cycle immediate`,
-  );
+  const port = opts.port ?? 3141;
+
+  // Create the chat runtime (reusing our DB/store) and start the HTTP server
+  let runtime: ChatRuntime | null = null;
+  let server: ChatServer | null = null;
+  try {
+    const configResult = loadConfig(paths);
+    if (configResult.kind === "stub_written") {
+      log(
+        `[fatal] wrote stub config at ${configResult.path}. Edit it to add your API key, then restart.`,
+      );
+      throw new Error(`stub config written at ${configResult.path}`);
+    }
+    runtime = startChatRuntime(paths, { store });
+    server = createChatServer(runtime, { port, signal });
+    log(
+      `daemon ready (pid ${Deno.pid}), server :${server.port}, interval ${dreamIntervalMs}ms`,
+    );
+  } catch (err) {
+    log(
+      `[fatal] could not start chat server: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    try {
+      closeDatabase(db);
+    } catch { /* already closed */ }
+    try {
+      Deno.removeSync(paths.pidFile);
+    } catch { /* already gone */ }
+    logger.close();
+    throw err;
+  }
 
   try {
     while (!signal.aborted) {
@@ -158,6 +193,16 @@ export async function runDaemonLoop(
     }
   } finally {
     log("daemon shutting down");
+    if (server) {
+      try {
+        await server.finished;
+      } catch { /* server already stopped */ }
+    }
+    if (runtime) {
+      try {
+        await runtime.dispose();
+      } catch { /* already disposed */ }
+    }
     try {
       closeDatabase(db);
     } catch { /* already closed */ }
