@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type { MemoryRecord } from "../memory/types.ts";
 import type { RuntimePaths } from "../memory/paths.ts";
 import { writeKnowledge } from "../memory/knowledge.ts";
@@ -59,4 +60,19 @@ export function promoteToKnowledge(
   ].join("\n");
 
   writeKnowledge(paths.knowledgeDir, `${record.memoryId}.md`, frontmatter);
+}
+
+/**
+ * Remove the markdown knowledge file for a memory record.
+ * Called when a record is pruned or demoted from tier="long".
+ * Swallows errors — the file may not exist if the record was
+ * never promoted, or was already cleaned up.
+ */
+export function removeKnowledgeFile(
+  paths: RuntimePaths,
+  memoryId: string,
+): void {
+  try {
+    Deno.removeSync(join(paths.knowledgeDir, `${memoryId}.md`));
+  } catch { /* file may not exist */ }
 }

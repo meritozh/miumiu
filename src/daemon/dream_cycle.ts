@@ -8,7 +8,7 @@ import {
   decideTierAction,
 } from "../memory/evolution.ts";
 import { selectCandidates } from "./candidate_selector.ts";
-import { promoteToKnowledge } from "./knowledge_writer.ts";
+import { promoteToKnowledge, removeKnowledgeFile } from "./knowledge_writer.ts";
 
 export interface DreamCycleResult {
   runId: string;
@@ -108,6 +108,9 @@ export function runDreamCycle(
           store.updateStatus(record.memoryId, "pruned");
           pruned++;
           appliedActionType = "memory_pruned";
+          try {
+            removeKnowledgeFile(paths, record.memoryId);
+          } catch { /* best-effort cleanup */ }
         } catch (err) {
           log(
             `[cycle-warn] updateStatus pruned ${record.memoryId}: ${
@@ -186,6 +189,9 @@ export function runDreamCycle(
             });
             demoted++;
             appliedActionType = "memory_downgraded";
+            try {
+              removeKnowledgeFile(paths, record.memoryId);
+            } catch { /* best-effort cleanup */ }
           } catch (err) {
             log(
               `[cycle-warn] upsertRecord demote-long ${record.memoryId}: ${

@@ -65,6 +65,15 @@ function makeRecord(overrides: Partial<MemoryRecord> = {}): MemoryRecord {
   };
 }
 
+function fileExists(path: string): boolean {
+  try {
+    Deno.statSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const STALENESS_MS = 24 * 60 * 60_000;
 
 describe("runDreamCycle", () => {
@@ -256,6 +265,49 @@ describe("runDreamCycle", () => {
         a.memoryId === "identity-2" && a.actionType === "memory_promoted"
       );
       assertEquals(promoted.length >= 1, true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("removes the knowledge file when a long-tier record is demoted", () => {
+    const { paths, cleanup } = tempPaths();
+    try {
+      // Seed a long-tier record with low signals so decideDreamAction downgrades it
+      const record = makeRecord({
+        memoryId: "demote-1",
+        content: "once-important but now quiet",
+        tier: "long",
+        importanceScore: 0.3,
+        coreIdentityScore: 0.2,
+        mentionCount: 0,
+        reuseCount: 0,
+      });
+      store.upsertRecord(record);
+      store.recordEvolutionAction({
+        actionId: "seed-demote",
+        actionType: "candidate_created",
+        memoryId: "demote-1",
+        sessionId: null,
+        detailJson: "{}",
+        createdAtTs: 500,
+      });
+
+      // Pre-create the knowledge file (simulating a prior promote cycle)
+      const knowledgeFile = join(paths.knowledgeDir, "demote-1.md");
+      Deno.writeTextFileSync(knowledgeFile, "# old knowledge\n");
+
+      // Verify the file exists before the cycle
+      assertEquals(fileExists(knowledgeFile), true);
+
+      runDreamCycle(store, paths, 1000, {
+        stalenessThresholdMs: STALENESS_MS,
+      });
+
+      // The record should be demoted and the knowledge file should be gone
+      const after = store.getRecord("demote-1")!;
+      assertEquals(after.tier !== "long", true);
+      assertEquals(fileExists(knowledgeFile), false);
     } finally {
       cleanup();
     }
