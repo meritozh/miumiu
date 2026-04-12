@@ -117,10 +117,10 @@ describe("startChatRuntime", () => {
       if (caught instanceof StubConfigWrittenError) {
         assertEquals(caught.path, paths.config);
       }
-      // The stub file should now exist with zai defaults
+      // The stub file should now exist with openrouter defaults
       const written = Deno.readTextFileSync(paths.config);
-      assertEquals(written.includes("zai"), true);
-      assertEquals(written.includes("glm-5v-turbo"), true);
+      assertEquals(written.includes("openrouter"), true);
+      assertEquals(written.includes("nvidia/nemotron"), true);
     } finally {
       try {
         Deno.removeSync(root, { recursive: true });

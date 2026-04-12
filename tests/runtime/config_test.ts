@@ -22,14 +22,16 @@ function cleanup(root: string): void {
   }
 }
 
+const MODEL = "nvidia/nemotron-3-super-120b-a12b:free";
+
 const fullValidConfig = {
   llm: {
-    providers: { zai: { apiKey: "sk-test" } },
+    providers: { openrouter: { apiKey: "sk-test" } },
     routing: {
-      chat: { provider: "zai", model: "glm-5v-turbo" },
-      memory_judge: { provider: "zai", model: "glm-5v-turbo" },
-      memory_extract: { provider: "zai", model: "glm-5v-turbo" },
-      general: { provider: "zai", model: "glm-5v-turbo" },
+      chat: { provider: "openrouter", model: MODEL },
+      memory_judge: { provider: "openrouter", model: MODEL },
+      memory_extract: { provider: "openrouter", model: MODEL },
+      general: { provider: "openrouter", model: MODEL },
     },
   },
 };
@@ -46,12 +48,12 @@ describe("loadConfig", () => {
       // File now exists with the expected default
       const written = Deno.readTextFileSync(paths.config);
       const parsed = JSON.parse(written);
-      assertEquals(parsed.llm.providers.zai.apiKey, "");
-      assertEquals(parsed.llm.routing.chat.provider, "zai");
-      assertEquals(parsed.llm.routing.chat.model, "glm-5v-turbo");
-      assertEquals(parsed.llm.routing.memory_judge.model, "glm-5v-turbo");
-      assertEquals(parsed.llm.routing.memory_extract.model, "glm-5v-turbo");
-      assertEquals(parsed.llm.routing.general.model, "glm-5v-turbo");
+      assertEquals(parsed.llm.providers.openrouter.apiKey, "");
+      assertEquals(parsed.llm.routing.chat.provider, "openrouter");
+      assertEquals(parsed.llm.routing.chat.model, MODEL);
+      assertEquals(parsed.llm.routing.memory_judge.model, MODEL);
+      assertEquals(parsed.llm.routing.memory_extract.model, MODEL);
+      assertEquals(parsed.llm.routing.general.model, MODEL);
     } finally {
       cleanup(root);
     }
@@ -64,9 +66,12 @@ describe("loadConfig", () => {
       const result = loadConfig(paths);
       assertEquals(result.kind, "ok");
       if (result.kind === "ok") {
-        assertEquals(result.config.llm.routing.chat.provider, "zai");
-        assertEquals(result.config.llm.routing.chat.model, "glm-5v-turbo");
-        assertEquals(result.config.llm.providers.zai?.apiKey, "sk-test");
+        assertEquals(result.config.llm.routing.chat.provider, "openrouter");
+        assertEquals(result.config.llm.routing.chat.model, MODEL);
+        assertEquals(
+          result.config.llm.providers.openrouter?.apiKey,
+          "sk-test",
+        );
       }
     } finally {
       cleanup(root);
@@ -93,7 +98,7 @@ describe("loadConfig", () => {
         llm: {
           providers: {},
           routing: {
-            chat: { provider: "zai", model: "glm-5v-turbo" },
+            chat: { provider: "openrouter", model: MODEL },
           },
         },
       };
@@ -106,34 +111,38 @@ describe("loadConfig", () => {
 
   it("throws ConfigError when apiKey is empty and no env var fallback", () => {
     const { root, paths } = tempPaths();
-    const prev = Deno.env.get("ZAI_API_KEY");
-    Deno.env.delete("ZAI_API_KEY");
+    const prev = Deno.env.get("OPENROUTER_API_KEY");
+    Deno.env.delete("OPENROUTER_API_KEY");
     try {
       const noKey = {
         ...fullValidConfig,
         llm: {
           ...fullValidConfig.llm,
-          providers: { zai: { apiKey: "" } },
+          providers: { openrouter: { apiKey: "" } },
         },
       };
       Deno.writeTextFileSync(paths.config, JSON.stringify(noKey));
-      assertThrows(() => loadConfig(paths), ConfigError, "ZAI_API_KEY");
+      assertThrows(
+        () => loadConfig(paths),
+        ConfigError,
+        "OPENROUTER_API_KEY",
+      );
     } finally {
       cleanup(root);
-      if (prev !== undefined) Deno.env.set("ZAI_API_KEY", prev);
+      if (prev !== undefined) Deno.env.set("OPENROUTER_API_KEY", prev);
     }
   });
 
-  it("returns ok when apiKey is empty but ZAI_API_KEY env var is set", () => {
+  it("returns ok when apiKey is empty but OPENROUTER_API_KEY env var is set", () => {
     const { root, paths } = tempPaths();
-    const prev = Deno.env.get("ZAI_API_KEY");
-    Deno.env.set("ZAI_API_KEY", "env-fallback-key");
+    const prev = Deno.env.get("OPENROUTER_API_KEY");
+    Deno.env.set("OPENROUTER_API_KEY", "env-fallback-key");
     try {
       const noKey = {
         ...fullValidConfig,
         llm: {
           ...fullValidConfig.llm,
-          providers: { zai: { apiKey: "" } },
+          providers: { openrouter: { apiKey: "" } },
         },
       };
       Deno.writeTextFileSync(paths.config, JSON.stringify(noKey));
@@ -141,8 +150,8 @@ describe("loadConfig", () => {
       assertEquals(result.kind, "ok");
     } finally {
       cleanup(root);
-      if (prev === undefined) Deno.env.delete("ZAI_API_KEY");
-      else Deno.env.set("ZAI_API_KEY", prev);
+      if (prev === undefined) Deno.env.delete("OPENROUTER_API_KEY");
+      else Deno.env.set("OPENROUTER_API_KEY", prev);
     }
   });
 });

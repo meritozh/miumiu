@@ -21,13 +21,25 @@ export type LoadConfigResult =
 const STUB_CONFIG = {
   llm: {
     providers: {
-      zai: { apiKey: "" },
+      openrouter: { apiKey: "" },
     },
     routing: {
-      chat: { provider: "zai", model: "glm-5v-turbo" },
-      memory_judge: { provider: "zai", model: "glm-5v-turbo" },
-      memory_extract: { provider: "zai", model: "glm-5v-turbo" },
-      general: { provider: "zai", model: "glm-5v-turbo" },
+      chat: {
+        provider: "openrouter",
+        model: "nvidia/nemotron-3-super-120b-a12b:free",
+      },
+      memory_judge: {
+        provider: "openrouter",
+        model: "nvidia/nemotron-3-super-120b-a12b:free",
+      },
+      memory_extract: {
+        provider: "openrouter",
+        model: "nvidia/nemotron-3-super-120b-a12b:free",
+      },
+      general: {
+        provider: "openrouter",
+        model: "nvidia/nemotron-3-super-120b-a12b:free",
+      },
     },
   },
 };
