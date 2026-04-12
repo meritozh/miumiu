@@ -24,3 +24,9 @@ export {
   type ChatServerOptions,
   createChatServer,
 } from "./server.ts";
+export {
+  parseSSE,
+  pollHealth,
+  postChatTurn,
+  postNewSession,
+} from "./client.ts";
