@@ -6,7 +6,11 @@ import {
 } from "./runtime/mod.ts";
 import {
   bootstrapDirectories,
+  closeDatabase,
+  createMemoryStore,
   getDefaultRoot,
+  initSchema,
+  openDatabase,
   resolveRuntimePaths,
   type RuntimePaths,
 } from "./memory/mod.ts";
@@ -153,13 +157,43 @@ async function cmdService(
   }
 }
 
-function cmdEvolution(subcommand: string | null): number {
-  if (subcommand === "history") {
-    console.log("Evolution history: not yet wired to the memory store");
-    return 0;
+async function cmdEvolution(
+  subcommand: string | null,
+  paths: RuntimePaths,
+): Promise<number> {
+  if (subcommand !== "history") {
+    console.error(`Unknown evolution subcommand: ${subcommand ?? "(none)"}`);
+    return 1;
   }
-  console.error(`Unknown evolution subcommand: ${subcommand ?? "(none)"}`);
-  return 1;
+
+  const db = await Promise.resolve(openDatabase(paths.memoryDb));
+  try {
+    initSchema(db);
+    const store = createMemoryStore(db);
+    const actions = store.getRecentEvolutionActions(50);
+
+    if (actions.length === 0) {
+      console.log("No evolution actions recorded yet.");
+      return 0;
+    }
+
+    console.log("Evolution History (last 50 actions):\n");
+    console.log(
+      "TIMESTAMP                  ACTION               MEMORY ID                             SESSION",
+    );
+    for (const action of actions) {
+      const ts = new Date(action.createdAtTs).toISOString();
+      const type = action.actionType.padEnd(20);
+      const memId = (action.memoryId ?? "—").padEnd(37);
+      const session = action.sessionId ?? "(daemon)";
+      console.log(`${ts}  ${type} ${memId} ${session}`);
+    }
+    return 0;
+  } finally {
+    try {
+      closeDatabase(db);
+    } catch { /* already closed */ }
+  }
 }
 
 async function main(): Promise<number> {
@@ -209,7 +243,7 @@ async function main(): Promise<number> {
       return await cmdService(args.subcommand, paths);
     }
     case "evolution":
-      return cmdEvolution(args.subcommand);
+      return await cmdEvolution(args.subcommand, paths);
     default:
       return cmdHelp();
   }
