@@ -1,10 +1,5 @@
 import { TextLineStream } from "@std/streams";
 import {
-  ConfigError,
-  startChatRuntime,
-  StubConfigWrittenError,
-} from "./runtime/mod.ts";
-import {
   bootstrapDirectories,
   closeDatabase,
   createMemoryStore,
@@ -16,6 +11,10 @@ import {
 } from "./memory/mod.ts";
 import { formatHelp, parseCliArgs } from "./transport/mod.ts";
 import {
+  parseSSE,
+  pollHealth,
+  postChatTurn,
+  postNewSession,
   runDaemonLoop,
   serviceStart,
   serviceStatus,
@@ -59,43 +58,60 @@ function writeStdout(s: string): void {
   Deno.stdout.writeSync(textEncoder.encode(s));
 }
 
+const DAEMON_PORT = 3141;
+
 async function cmdChat(paths: RuntimePaths): Promise<number> {
-  let runtime;
-  try {
-    runtime = startChatRuntime(paths);
-  } catch (err) {
-    if (err instanceof StubConfigWrittenError) {
-      console.error(err.message);
-      return 2;
-    }
-    if (err instanceof ConfigError) {
-      console.error(err.message);
+  // Auto-start daemon if not running
+  const status = serviceStatus(paths);
+  if (!status.running) {
+    writeStdout("Starting daemon...\n");
+    const startResult = serviceStart(paths);
+    if (!startResult.started) {
+      console.error(
+        `Failed to start daemon: ${startResult.reason ?? "unknown"}`,
+      );
       return 1;
     }
-    console.error(
-      `failed to start chat runtime: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
+    const ready = await pollHealth(DAEMON_PORT, 5000);
+    if (!ready) {
+      console.error(
+        "Daemon started but server not ready after 5s. Check daemon log:",
+      );
+      console.error(`  ${paths.daemonLog}`);
+      return 1;
+    }
+  }
+
+  // Reset session
+  const newSession = await postNewSession(DAEMON_PORT);
+  if (!newSession.ok) {
+    if (newSession.status === 409) {
+      console.error("Another session is active.");
+    } else {
+      console.error(
+        `Cannot connect to daemon: ${newSession.error ?? "unknown error"}`,
+      );
+    }
     return 1;
   }
 
-  // Hook SIGINT: streaming → abort the in-flight prompt; second press OR idle → hard exit.
-  let abortInFlight = false;
+  console.log("MiuMiu chat. Type /quit to exit.");
+
+  let abortController = new AbortController();
+  let streaming = false;
+
+  // SIGINT handling
   const onSigint = () => {
-    if (runtime.agent.state.isStreaming && !abortInFlight) {
-      abortInFlight = true;
-      runtime.agent.abort();
-      return;
+    if (streaming) {
+      abortController.abort();
+    } else {
+      Deno.exit(130);
     }
-    // Idle, or second press while streaming — exit hard.
-    Deno.removeSignalListener("SIGINT", onSigint);
-    Deno.exit(130);
   };
   Deno.addSignalListener("SIGINT", onSigint);
 
-  writeStdout("MiuMiu chat. Type /quit to exit.\nYou: ");
   try {
+    writeStdout("You: ");
     for await (const line of stdinLines()) {
       const trimmed = line.trim();
       if (trimmed === "/quit" || trimmed === "/exit") break;
@@ -103,13 +119,71 @@ async function cmdChat(paths: RuntimePaths): Promise<number> {
         writeStdout("You: ");
         continue;
       }
-      await runtime.runTurn(trimmed);
-      abortInFlight = false; // reset so next turn's Ctrl+C semantics start fresh
+
+      writeStdout("\nmiumiu: ");
+      streaming = true;
+      try {
+        const response = await postChatTurn(
+          DAEMON_PORT,
+          trimmed,
+          abortController.signal,
+        );
+
+        if (response.status === 409) {
+          writeStdout("\n[busy] try again\n");
+          streaming = false;
+          abortController = new AbortController();
+          writeStdout("You: ");
+          continue;
+        }
+        if (!response.ok) {
+          const errBody = await response.json().catch(() => ({})) as {
+            error?: string;
+          };
+          writeStdout(
+            `\n[error] ${errBody.error ?? "unexpected response"}\n`,
+          );
+          streaming = false;
+          abortController = new AbortController();
+          writeStdout("You: ");
+          continue;
+        }
+
+        for await (const event of parseSSE(response.body!)) {
+          if (event.type === "text_delta") {
+            const parsed = JSON.parse(event.data) as { delta: string };
+            writeStdout(parsed.delta);
+          } else if (event.type === "tool_start") {
+            const parsed = JSON.parse(event.data) as { toolName: string };
+            writeStdout(`\n  [tool] ${parsed.toolName}`);
+          } else if (event.type === "done") {
+            break;
+          } else if (event.type === "error") {
+            const parsed = JSON.parse(event.data) as { message: string };
+            writeStdout(`\n[error] ${parsed.message}`);
+            break;
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          // User pressed Ctrl+C during streaming — just continue
+        } else {
+          writeStdout(
+            `\n[connection lost] ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+          break; // Exit REPL — daemon may have died
+        }
+      }
+
+      streaming = false;
+      abortController = new AbortController();
+      writeStdout("\n");
       writeStdout("You: ");
     }
   } finally {
     Deno.removeSignalListener("SIGINT", onSigint);
-    await runtime.dispose();
   }
   return 0;
 }
