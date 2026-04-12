@@ -19,3 +19,8 @@ export {
   serviceStop,
   type ServiceStopResult,
 } from "./service.ts";
+export {
+  type ChatServer,
+  type ChatServerOptions,
+  createChatServer,
+} from "./server.ts";
