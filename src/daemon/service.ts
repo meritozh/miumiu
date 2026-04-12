@@ -3,7 +3,6 @@ import type { RuntimePaths } from "../memory/mod.ts";
 export interface ServiceStatusResult {
   running: boolean;
   pid?: number;
-  lastRunAtTs?: number | null;
 }
 
 export interface ServiceStartResult {
