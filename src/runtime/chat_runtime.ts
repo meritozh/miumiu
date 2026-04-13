@@ -165,8 +165,10 @@ export function startChatRuntime(
           sessions.appendMessage(session.id, last);
         }
 
-        // 5. Fire-and-forget memory write-back (runs on both success and error)
-        const p = runWriteback(store, router, userInput, session.id).catch(
+        // 5. Fire-and-forget memory write-back using heuristic fallbacks (null
+        //    router) to avoid extra LLM calls per turn. The dream cycle handles
+        //    quality refinement in the background.
+        const p = runWriteback(store, null, userInput, session.id).catch(
           () => {},
         );
         trackWriteback(p);

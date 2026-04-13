@@ -23,6 +23,7 @@ function cleanup(root: string): void {
 }
 
 const MODEL = "nvidia/nemotron-3-super-120b-a12b:free";
+const MEMORY_MODEL = "meta-llama/llama-3.1-8b-instruct:free";
 
 const fullValidConfig = {
   llm: {
@@ -51,8 +52,8 @@ describe("loadConfig", () => {
       assertEquals(parsed.llm.providers.openrouter.apiKey, "");
       assertEquals(parsed.llm.routing.chat.provider, "openrouter");
       assertEquals(parsed.llm.routing.chat.model, MODEL);
-      assertEquals(parsed.llm.routing.memory_judge.model, MODEL);
-      assertEquals(parsed.llm.routing.memory_extract.model, MODEL);
+      assertEquals(parsed.llm.routing.memory_judge.model, MEMORY_MODEL);
+      assertEquals(parsed.llm.routing.memory_extract.model, MEMORY_MODEL);
       assertEquals(parsed.llm.routing.general.model, MODEL);
     } finally {
       cleanup(root);

@@ -30,11 +30,11 @@ const STUB_CONFIG = {
       },
       memory_judge: {
         provider: "openrouter",
-        model: "nvidia/nemotron-3-super-120b-a12b:free",
+        model: "meta-llama/llama-3.1-8b-instruct:free",
       },
       memory_extract: {
         provider: "openrouter",
-        model: "nvidia/nemotron-3-super-120b-a12b:free",
+        model: "meta-llama/llama-3.1-8b-instruct:free",
       },
       general: {
         provider: "openrouter",
