@@ -5,7 +5,9 @@ use std::path::Path;
 struct ReadHandler;
 impl ToolHandler for ReadHandler {
     fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let path = input["path"].as_str().ok_or_else(|| anyhow::anyhow!("missing path"))?;
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing path"))?;
         let content = std::fs::read_to_string(path)?;
         Ok(serde_json::json!({ "content": content }))
     }
@@ -14,8 +16,12 @@ impl ToolHandler for ReadHandler {
 struct WriteHandler;
 impl ToolHandler for WriteHandler {
     fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let path = input["path"].as_str().ok_or_else(|| anyhow::anyhow!("missing path"))?;
-        let content = input["content"].as_str().ok_or_else(|| anyhow::anyhow!("missing content"))?;
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing path"))?;
+        let content = input["content"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing content"))?;
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -27,9 +33,15 @@ impl ToolHandler for WriteHandler {
 struct EditHandler;
 impl ToolHandler for EditHandler {
     fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let path = input["path"].as_str().ok_or_else(|| anyhow::anyhow!("missing path"))?;
-        let old_text = input["oldText"].as_str().ok_or_else(|| anyhow::anyhow!("missing oldText"))?;
-        let new_text = input["newText"].as_str().ok_or_else(|| anyhow::anyhow!("missing newText"))?;
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing path"))?;
+        let old_text = input["oldText"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing oldText"))?;
+        let new_text = input["newText"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing newText"))?;
         let content = std::fs::read_to_string(path)?;
         if !content.contains(old_text) {
             anyhow::bail!("oldText not found in {path}");
@@ -43,7 +55,9 @@ impl ToolHandler for EditHandler {
 struct GlobHandler;
 impl ToolHandler for GlobHandler {
     fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let pattern = input["pattern"].as_str().ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
+        let pattern = input["pattern"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
         let base = input["path"].as_str().unwrap_or(".");
         let mut results = Vec::new();
         collect_glob(base, pattern, &mut results)?;
@@ -54,7 +68,9 @@ impl ToolHandler for GlobHandler {
 struct GrepHandler;
 impl ToolHandler for GrepHandler {
     fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let pattern = input["pattern"].as_str().ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
+        let pattern = input["pattern"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
         let base = input["path"].as_str().unwrap_or(".");
         let mut results = Vec::new();
         grep_files(base, pattern, &mut results)?;
@@ -94,7 +110,11 @@ fn match_pattern(name: &str, pattern: &str) -> bool {
     }
 }
 
-fn grep_files(base: &str, pattern: &str, results: &mut Vec<serde_json::Value>) -> std::io::Result<()> {
+fn grep_files(
+    base: &str,
+    pattern: &str,
+    results: &mut Vec<serde_json::Value>,
+) -> std::io::Result<()> {
     let entries = std::fs::read_dir(base)?;
     for entry in entries {
         let entry = entry?;

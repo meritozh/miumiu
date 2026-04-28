@@ -55,10 +55,7 @@ fn stub_config_json() -> serde_json::Value {
 }
 
 fn env_key_name(provider: &str) -> String {
-    format!(
-        "{}_API_KEY",
-        provider.to_uppercase().replace('-', "_")
-    )
+    format!("{}_API_KEY", provider.to_uppercase().replace('-', "_"))
 }
 
 pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError> {
@@ -75,12 +72,11 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         Err(e) => return Err(ConfigError::Io(e)),
     };
 
-    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        ConfigError::InvalidJson {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| ConfigError::InvalidJson {
             path: paths.config.clone(),
             reason: e.to_string(),
-        }
-    })?;
+        })?;
 
     let llm = load_llm_config(&parsed).map_err(|e| ConfigError::LlmConfig(e.to_string()))?;
 
@@ -116,7 +112,6 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
 mod tests {
     use super::*;
     use crate::memory::paths::RuntimePaths;
-    
 
     #[test]
     fn stub_config_json_is_valid() {

@@ -5,11 +5,21 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+
+type ChatEventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    #[serde(default)]
+    message: String,
+}
 
 pub struct ChatServer {
     pub port: u16,
@@ -19,30 +29,23 @@ async fn health_handler() -> &'static str {
     "ok"
 }
 
-async fn chat_new_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
-) -> Json<serde_json::Value> {
+async fn chat_new_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
     runtime.agent.reset_history().await;
-    Json(serde_json::json!({ "ok": true, "session_id": uuid::Uuid::new_v4().to_string() }))
+    Json(json!({ "ok": true, "session_id": uuid::Uuid::new_v4().to_string() }))
 }
 
 async fn chat_handler(
     State(runtime): State<Arc<ChatRuntime>>,
-    Json(body): Json<serde_json::Value>,
-) -> Sse<Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>> {
-    let message = body["message"].as_str().unwrap_or("").to_string();
+    Json(body): Json<ChatRequest>,
+) -> Sse<ChatEventStream> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let message = body.message;
 
     tokio::spawn(async move {
         let mut subscriber = runtime.agent.subscribe();
 
-        let prompt_result = runtime.agent.prompt(&message).await;
-        if let Err(e) = prompt_result {
-            let _ = tx
-                .send(Ok(Event::default()
-                    .event("error")
-                    .data(e.to_string())))
-                .await;
+        if let Err(error) = runtime.agent.prompt(&message).await {
+            let _ = tx.send(Ok(error_event(error.to_string()))).await;
             return;
         }
 
@@ -50,36 +53,37 @@ async fn chat_handler(
             match tokio::time::timeout(Duration::from_secs(120), subscriber.recv()).await {
                 Ok(Ok(event)) => {
                     let sse_event = match &event {
-                        AgentEvent::TextDelta { delta } => Event::default()
-                            .event("text_delta")
-                            .data(delta.clone()),
-                        AgentEvent::ToolStart { tool_name, tool_call_id } => Event::default()
-                            .event("tool_start")
-                            .data(serde_json::json!({
+                        AgentEvent::TextDelta { delta } => {
+                            Event::default().event("text_delta").data(delta.clone())
+                        }
+                        AgentEvent::ToolStart {
+                            tool_name,
+                            tool_call_id,
+                        } => json_event(
+                            "tool_start",
+                            json!({
                                 "tool_name": tool_name,
                                 "tool_call_id": tool_call_id,
-                            }).to_string()),
-                        AgentEvent::ToolEnd { tool_name, tool_call_id, result } => Event::default()
-                            .event("tool_end")
-                            .data(serde_json::json!({
+                            }),
+                        ),
+                        AgentEvent::ToolEnd {
+                            tool_name,
+                            tool_call_id,
+                            result,
+                        } => json_event(
+                            "tool_end",
+                            json!({
                                 "tool_name": tool_name,
                                 "tool_call_id": tool_call_id,
                                 "result": result,
-                            }).to_string()),
+                            }),
+                        ),
                         AgentEvent::Done { stop_reason } => {
-                            let _ = tx
-                                .send(Ok(Event::default()
-                                    .event("done")
-                                    .data(stop_reason.clone())))
-                                .await;
+                            let _ = tx.send(Ok(done_event(stop_reason.clone()))).await;
                             break;
                         }
                         AgentEvent::Error { message } => {
-                            let _ = tx
-                                .send(Ok(Event::default()
-                                    .event("error")
-                                    .data(message.clone())))
-                                .await;
+                            let _ = tx.send(Ok(error_event(message.clone()))).await;
                             break;
                         }
                     };
@@ -88,11 +92,7 @@ async fn chat_handler(
                     }
                 }
                 _ => {
-                    let _ = tx
-                        .send(Ok(Event::default()
-                            .event("error")
-                            .data("timeout")))
-                        .await;
+                    let _ = tx.send(Ok(error_event("timeout"))).await;
                     break;
                 }
             }
@@ -100,9 +100,20 @@ async fn chat_handler(
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let boxed: Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        Box::pin(stream);
+    let boxed: ChatEventStream = Box::pin(stream);
     Sse::new(boxed)
+}
+
+fn json_event(event_name: &str, payload: Value) -> Event {
+    Event::default().event(event_name).data(payload.to_string())
+}
+
+fn done_event(stop_reason: impl Into<String>) -> Event {
+    Event::default().event("done").data(stop_reason.into())
+}
+
+fn error_event(message: impl Into<String>) -> Event {
+    Event::default().event("error").data(message.into())
 }
 
 impl ChatServer {

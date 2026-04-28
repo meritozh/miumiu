@@ -1,182 +1,221 @@
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Result;
+use miumiu::agent::types::AgentEvent;
+use miumiu::daemon::{r#loop, service};
+use miumiu::memory::db::Database;
+use miumiu::memory::paths::RuntimePaths;
+use miumiu::memory::store::MemoryStore;
+use miumiu::runtime::chat_runtime::ChatRuntime;
+use miumiu::runtime::{memory_context, memory_writeback};
+use miumiu::transport::cli::{
+    format_help, parse_args_help, Cli, Commands, EvolutionCommands, ServiceCommands,
+};
+use miumiu::transport::session::SessionManager;
 
 #[tokio::main]
 async fn main() {
-    let cli = match miumiu::transport::cli::parse_args_help() {
-        Some(c) => c,
+    let cli = match parse_args_help() {
+        Some(cli) => cli,
         None => return,
     };
 
-    if let Err(e) = run(cli).await {
-        eprintln!("error: {e}");
+    if let Err(error) = run(cli).await {
+        eprintln!("error: {error}");
         std::process::exit(1);
     }
 }
 
-async fn run(cli: miumiu::transport::cli::Cli) -> anyhow::Result<()> {
-    use miumiu::transport::cli::Commands;
-
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Chat => {
-            let paths =
-                miumiu::memory::paths::RuntimePaths::resolve(
-                    &miumiu::memory::paths::RuntimePaths::default_root(),
-                );
-            paths.bootstrap_directories()?;
+        Commands::Chat { plain } => run_chat(plain).await,
+        Commands::Service { subcommand } => run_service(subcommand).await,
+        Commands::Config => run_config(),
+        Commands::Evolution { subcommand } => run_evolution(subcommand).await,
+        Commands::Help => {
+            print!("{}", format_help());
+            Ok(())
+        }
+    }
+}
 
-            let runtime =
-                miumiu::runtime::chat_runtime::ChatRuntime::start(&paths).await?;
+async fn run_chat(plain: bool) -> Result<()> {
+    let paths = resolve_paths();
+    paths.bootstrap_directories()?;
 
-            let session = miumiu::transport::session::SessionManager::new();
-            let session_id = session.session_id().to_string();
-            println!("miumiu chat — session {session_id}");
-            println!("Type your message and press Enter. Ctrl+C to exit.\n");
+    if !plain {
+        return miumiu::transport::tui::run(paths).await;
+    }
 
-            let stdin = std::io::stdin();
-            loop {
-                print!("you> ");
-                use std::io::Write;
-                std::io::stdout().flush()?;
+    let runtime = ChatRuntime::start(&paths).await?;
+    let session = SessionManager::new();
+    let session_id = session.session_id().to_string();
 
-                let mut input = String::new();
-                stdin.read_line(&mut input)?;
-                let input = input.trim();
-                if input.is_empty() {
-                    continue;
-                }
-                if input == "/quit" || input == "/exit" {
-                    break;
-                }
+    println!("miumiu chat — session {session_id}");
+    println!("Type your message and press Enter. Ctrl+C to exit.\n");
 
-                let prefix = miumiu::runtime::memory_context::build_memory_prefix(
-                    &runtime.store, input,
-                ).await;
+    let stdin = io::stdin();
+    loop {
+        print!("you> ");
+        io::stdout().flush()?;
 
-                let enriched = if prefix.is_empty() {
-                    input.to_string()
-                } else {
-                    format!("{prefix}\n\n{input}")
-                };
+        let mut input = String::new();
+        stdin.read_line(&mut input)?;
+        let input = input.trim();
 
-                let mut subscriber = runtime.agent.subscribe();
-                runtime.run_turn(&enriched).await?;
+        if input.is_empty() {
+            continue;
+        }
 
-                
-                loop {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(120),
-                        subscriber.recv(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(event)) => match event {
-                            miumiu::agent::types::AgentEvent::TextDelta { delta } => {
-                                print!("{delta}");
-                                std::io::stdout().flush()?;
-                            }
-                            miumiu::agent::types::AgentEvent::Done { .. } => {
-                                println!("\n");
-                                break;
-                            }
-                            miumiu::agent::types::AgentEvent::Error { message } => {
-                                eprintln!("error: {message}");
-                                break;
-                            }
-                            _ => {}
-                        },
-                        _ => break,
-                    }
-                }
+        if is_exit_command(input) {
+            break;
+        }
 
-                let _ = miumiu::runtime::memory_writeback::run_writeback(
-                    &runtime.store, input, &session_id,
-                ).await;
+        let prefix = memory_context::build_memory_prefix(&runtime.store, input).await;
+        let enriched = enrich_input(&prefix, input);
+
+        let mut subscriber = runtime.agent.subscribe();
+        runtime.run_turn(&enriched).await?;
+        print_agent_output(&mut subscriber).await?;
+
+        let _ = memory_writeback::run_writeback(&runtime.store, input, &session_id).await;
+    }
+
+    Ok(())
+}
+
+async fn run_service(subcommand: ServiceCommands) -> Result<()> {
+    let paths = resolve_paths();
+
+    match subcommand {
+        ServiceCommands::Status => {
+            let status = service::service_status(&paths);
+            match (status.running, status.pid) {
+                (true, Some(pid)) => println!("running (pid: {pid})"),
+                (true, None) => println!("running"),
+                (false, _) => println!("not running"),
             }
         }
-        Commands::Service { subcommand } => {
-            let paths = miumiu::memory::paths::RuntimePaths::resolve(
-                &miumiu::memory::paths::RuntimePaths::default_root(),
-            );
-            match subcommand {
-                miumiu::transport::cli::ServiceCommands::Status => {
-                    let status = miumiu::daemon::service::service_status(&paths);
-                    if status.running {
-                        println!("running (pid: {})", status.pid.unwrap());
-                    } else {
-                        println!("not running");
-                    }
-                }
-                miumiu::transport::cli::ServiceCommands::Start { foreground } => {
-                    if foreground.is_some() {
-                        let (tx, rx) = tokio::sync::watch::channel(false);
-                        let _paths_clone = paths.clone();
+        ServiceCommands::Start { foreground } => match foreground {
+            Some(_) => {
+                let (tx, rx) = tokio::sync::watch::channel(false);
 
-                        tokio::spawn(async move {
-                            tokio::signal::ctrl_c()
-                                .await
-                                .unwrap_or_default();
-                            let _ = tx.send(true);
-                        });
+                tokio::spawn(async move {
+                    tokio::signal::ctrl_c().await.unwrap_or_default();
+                    let _ = tx.send(true);
+                });
 
-                        miumiu::daemon::r#loop::run_daemon_loop(paths, rx).await?;
-                    } else {
-                        let result = miumiu::daemon::service::service_start(&paths);
-                        if result.started {
-                            println!("started (pid: {})", result.pid.unwrap());
-                        } else {
-                            println!("not started: {}", result.reason.unwrap_or_default());
-                        }
-                    }
-                }
-                miumiu::transport::cli::ServiceCommands::Stop => {
-                    let result = miumiu::daemon::service::service_stop(&paths).await;
-                    if result.stopped {
-                        println!("stopped (pid: {})", result.pid.unwrap());
-                    } else {
-                        println!("not stopped: {}", result.reason.unwrap_or_default());
-                    }
-                }
+                r#loop::run_daemon_loop(paths, rx).await?;
             }
-        }
-        Commands::Config => {
-            let paths = miumiu::memory::paths::RuntimePaths::resolve(
-                &miumiu::memory::paths::RuntimePaths::default_root(),
-            );
-            println!("config: {}", paths.config);
-            println!("root: {}", paths.root);
-            if std::path::Path::new(&paths.config).exists() {
-                match std::fs::read_to_string(&paths.config) {
-                    Ok(contents) => println!("\n{contents}"),
-                    Err(e) => eprintln!("cannot read config: {e}"),
-                }
-            } else {
-                println!("\n(config file does not exist yet)");
-            }
-        }
-        Commands::Evolution { subcommand } => match subcommand {
-            miumiu::transport::cli::EvolutionCommands::History => {
-                let paths = miumiu::memory::paths::RuntimePaths::resolve(
-                    &miumiu::memory::paths::RuntimePaths::default_root(),
-                );
-                let db = miumiu::memory::db::Database::open(&paths.memory_db).await?;
-                let store = miumiu::memory::store::MemoryStore::new(db);
-                let actions = store.get_recent_evolution_actions(20).await?;
-                if actions.is_empty() {
-                    println!("No evolution actions recorded.");
-                } else {
-                    for action in &actions {
-                    println!(
-                        "[{}] {} — {}",
-                        action.action_id,
-                        action.action_type.to_string(),
-                        &action.detail_json,
-                    );
+            None => {
+                let result = service::service_start(&paths);
+                match (result.started, result.pid) {
+                    (true, Some(pid)) => println!("started (pid: {pid})"),
+                    (true, None) => println!("started"),
+                    (false, _) => {
+                        println!("not started: {}", result.reason.unwrap_or_default());
                     }
                 }
             }
         },
-        Commands::Help => {
-            print!("{}", miumiu::transport::cli::format_help());
+        ServiceCommands::Stop => {
+            let result = service::service_stop(&paths).await;
+            match (result.stopped, result.pid) {
+                (true, Some(pid)) => println!("stopped (pid: {pid})"),
+                (true, None) => println!("stopped"),
+                (false, _) => println!("not stopped: {}", result.reason.unwrap_or_default()),
+            }
         }
     }
+
+    Ok(())
+}
+
+fn run_config() -> Result<()> {
+    let paths = resolve_paths();
+
+    println!("config: {}", paths.config);
+    println!("root: {}", paths.root);
+
+    if Path::new(&paths.config).exists() {
+        match std::fs::read_to_string(&paths.config) {
+            Ok(contents) => println!("\n{contents}"),
+            Err(error) => eprintln!("cannot read config: {error}"),
+        }
+    } else {
+        println!("\n(config file does not exist yet)");
+    }
+
+    Ok(())
+}
+
+async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
+    match subcommand {
+        EvolutionCommands::History => {
+            let paths = resolve_paths();
+            let db = Database::open(&paths.memory_db).await?;
+            let store = MemoryStore::new(db);
+            let actions = store.get_recent_evolution_actions(20).await?;
+
+            if actions.is_empty() {
+                println!("No evolution actions recorded.");
+                return Ok(());
+            }
+
+            for action in &actions {
+                println!(
+                    "[{}] {} — {}",
+                    action.action_id, action.action_type, action.detail_json,
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_paths() -> RuntimePaths {
+    RuntimePaths::resolve(&RuntimePaths::default_root())
+}
+
+fn is_exit_command(input: &str) -> bool {
+    matches!(input, "/quit" | "/exit")
+}
+
+fn enrich_input(prefix: &str, input: &str) -> String {
+    match prefix.is_empty() {
+        true => input.to_string(),
+        false => format!("{prefix}\n\n{input}"),
+    }
+}
+
+async fn print_agent_output(
+    subscriber: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+) -> Result<()> {
+    loop {
+        let event = match tokio::time::timeout(Duration::from_secs(120), subscriber.recv()).await {
+            Ok(Ok(event)) => event,
+            _ => break,
+        };
+
+        match event {
+            AgentEvent::TextDelta { delta } => {
+                print!("{delta}");
+                io::stdout().flush()?;
+            }
+            AgentEvent::Done { .. } => {
+                println!("\n");
+                break;
+            }
+            AgentEvent::Error { message } => {
+                eprintln!("error: {message}");
+                break;
+            }
+            AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } => {}
+        }
+    }
+
     Ok(())
 }

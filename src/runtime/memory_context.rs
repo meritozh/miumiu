@@ -14,15 +14,22 @@ fn summarize(record: &MemoryRecord) -> String {
 }
 
 pub async fn build_memory_prefix(store: &MemoryStore, query: &str) -> String {
-    let records: Vec<MemoryRecord> = match crate::memory::retriever::retrieve_memories(
-        store, query, Some(MAX_ENTRIES), None,
-    ).await {
-        Ok(r) => r,
-        Err(_) => return String::new(),
-    };
+    let records: Vec<MemoryRecord> =
+        match crate::memory::retriever::retrieve_memories(store, query, Some(MAX_ENTRIES), None)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return String::new(),
+        };
     if records.is_empty() {
         return String::new();
     }
-    let lines: Vec<String> = records.iter().map(|r| format!("- {}", summarize(r))).collect();
-    format!("Relevant things you know about the user:\n{}", lines.join("\n"))
+    let lines: Vec<String> = records
+        .iter()
+        .map(|r| format!("- {}", summarize(r)))
+        .collect();
+    format!(
+        "Relevant things you know about the user:\n{}",
+        lines.join("\n")
+    )
 }

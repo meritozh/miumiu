@@ -1,7 +1,7 @@
-use async_trait::async_trait;
 use crate::agent::types::AgentEvent;
 use crate::llm::config::{resolve_api_key, resolve_route, ResolvedRoute};
 use crate::llm::types::{AssistantMessage, ChatMessage, ChatRequest, LlmConfig, ToolCall};
+use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -147,7 +147,11 @@ impl LlmRouter {
                     Ok(chunk) => {
                         for choice in chunk.choices {
                             if let Some(content) = choice.delta.content {
-                                if tx.send(AgentEvent::TextDelta { delta: content }).await.is_err() {
+                                if tx
+                                    .send(AgentEvent::TextDelta { delta: content })
+                                    .await
+                                    .is_err()
+                                {
                                     return;
                                 }
                             }
@@ -166,9 +170,11 @@ impl LlmRouter {
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(AgentEvent::Error {
-                            message: e.to_string(),
-                        }).await;
+                        let _ = tx
+                            .send(AgentEvent::Error {
+                                message: e.to_string(),
+                            })
+                            .await;
                         return;
                     }
                 }
@@ -188,13 +194,12 @@ impl LlmRouter {
         api_key: &str,
         resolved: &ResolvedRoute,
     ) -> anyhow::Result<AssistantMessage> {
-        use async_anthropic::types::{
-            CreateMessagesRequestBuilder, MessageContent,
-        };
+        use async_anthropic::types::{CreateMessagesRequestBuilder, MessageContent};
         use async_anthropic::Client;
 
         let client = Client::from_api_key(api_key);
-        let (system, messages) = build_anthropic_messages(&request.messages, request.system_prompt.as_deref());
+        let (system, messages) =
+            build_anthropic_messages(&request.messages, request.system_prompt.as_deref());
 
         let mut builder = CreateMessagesRequestBuilder::default();
         builder.model(resolved.route.model.clone());
@@ -250,7 +255,8 @@ impl LlmRouter {
         use async_anthropic::Client;
 
         let client = Client::from_api_key(api_key);
-        let (system, messages) = build_anthropic_messages(&request.messages, request.system_prompt.as_deref());
+        let (system, messages) =
+            build_anthropic_messages(&request.messages, request.system_prompt.as_deref());
 
         let mut builder = CreateMessagesRequestBuilder::default();
         builder.model(resolved.route.model.clone());
@@ -281,7 +287,7 @@ impl LlmRouter {
                             {
                                 return;
                             }
-                        },
+                        }
                         MessagesStreamEvent::MessageDelta { delta, .. } => {
                             if let Some(reason) = delta.stop_reason {
                                 if tx
@@ -298,9 +304,11 @@ impl LlmRouter {
                         _ => {}
                     },
                     Err(e) => {
-                        let _ = tx.send(AgentEvent::Error {
-                            message: e.to_string(),
-                        }).await;
+                        let _ = tx
+                            .send(AgentEvent::Error {
+                                message: e.to_string(),
+                            })
+                            .await;
                         return;
                     }
                 }
@@ -319,8 +327,8 @@ fn build_openai_messages(
 ) -> Vec<async_openai::types::ChatCompletionRequestMessage> {
     use async_openai::types::{
         ChatCompletionRequestAssistantMessage, ChatCompletionRequestSystemMessage,
-        ChatCompletionRequestUserMessage, ChatCompletionRequestToolMessage,
-        ChatCompletionRequestToolMessageContent,
+        ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
+        ChatCompletionRequestUserMessage,
     };
 
     let mut out: Vec<async_openai::types::ChatCompletionRequestMessage> = Vec::new();
@@ -362,7 +370,9 @@ fn build_anthropic_messages(
     messages: &[ChatMessage],
     system_prompt: Option<&str>,
 ) -> (Option<String>, Vec<async_anthropic::types::Message>) {
-    use async_anthropic::types::{MessageBuilder, MessageContentList, MessageContent, MessageRole, ToolResultBuilder};
+    use async_anthropic::types::{
+        MessageBuilder, MessageContent, MessageContentList, MessageRole, ToolResultBuilder,
+    };
 
     let mut system = system_prompt.map(|s| s.to_string());
     let mut out = Vec::new();
@@ -404,7 +414,9 @@ fn build_anthropic_messages(
                 out.push(
                     MessageBuilder::default()
                         .role(MessageRole::User)
-                        .content(MessageContentList(vec![MessageContent::ToolResult(tool_result)]))
+                        .content(MessageContentList(vec![MessageContent::ToolResult(
+                            tool_result,
+                        )]))
                         .build()
                         .unwrap(),
                 );

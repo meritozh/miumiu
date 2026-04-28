@@ -37,7 +37,10 @@ impl RuntimePaths {
             memory_dir: memory_dir.to_string_lossy().to_string(),
             knowledge_dir: memory_dir.join("knowledge").to_string_lossy().to_string(),
             agents_dir: memory_dir.join("agents").to_string_lossy().to_string(),
-            conversations_dir: memory_dir.join("conversations").to_string_lossy().to_string(),
+            conversations_dir: memory_dir
+                .join("conversations")
+                .to_string_lossy()
+                .to_string(),
             profile_md: memory_dir.join("profile.md").to_string_lossy().to_string(),
             index_md: memory_dir.join("index.md").to_string_lossy().to_string(),
             run_dir: run_dir.to_string_lossy().to_string(),
@@ -86,7 +89,10 @@ mod tests {
         assert_eq!(paths.memory_dir, "/tmp/miumiu/data/memory");
         assert_eq!(paths.knowledge_dir, "/tmp/miumiu/data/memory/knowledge");
         assert_eq!(paths.agents_dir, "/tmp/miumiu/data/memory/agents");
-        assert_eq!(paths.conversations_dir, "/tmp/miumiu/data/memory/conversations");
+        assert_eq!(
+            paths.conversations_dir,
+            "/tmp/miumiu/data/memory/conversations"
+        );
         assert_eq!(paths.profile_md, "/tmp/miumiu/data/memory/profile.md");
         assert_eq!(paths.index_md, "/tmp/miumiu/data/memory/index.md");
         assert_eq!(paths.run_dir, "/tmp/miumiu/run");

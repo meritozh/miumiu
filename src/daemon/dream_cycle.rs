@@ -32,8 +32,7 @@ impl DreamStore for DreamStoreAdapter {
     }
 
     fn update_status(&mut self, memory_id: &str, status: MemoryStatus) {
-        self.status_updates
-            .push((memory_id.to_string(), status));
+        self.status_updates.push((memory_id.to_string(), status));
     }
 }
 
@@ -56,9 +55,7 @@ pub async fn run_dream_cycle(
     let start = std::time::Instant::now();
     let run_id = uuid::Uuid::new_v4().to_string();
 
-    let candidates = super::candidate_selector::select_candidates(
-        store, now_ts, 300_000,
-    ).await;
+    let candidates = super::candidate_selector::select_candidates(store, now_ts, 300_000).await;
 
     let selected = candidates.len();
     if selected == 0 {

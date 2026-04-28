@@ -73,8 +73,7 @@ async fn extract_via_llm(router: &LlmRouter, text: &str) -> anyhow::Result<Vec<M
 /// memory candidates, falling back to heuristic extraction on failure or missing router.
 pub fn create_llm_extractor(
     router: Option<Arc<LlmRouter>>,
-) -> impl Fn(String) -> Pin<Box<dyn Future<Output = Vec<MemoryCandidate>> + Send>> + Send + Sync
-{
+) -> impl Fn(String) -> Pin<Box<dyn Future<Output = Vec<MemoryCandidate>> + Send>> + Send + Sync {
     move |text: String| {
         let router = router.clone();
         Box::pin(async move {

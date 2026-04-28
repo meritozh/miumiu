@@ -69,11 +69,7 @@ async fn judge_via_llm(router: &LlmRouter, content: &str) -> anyhow::Result<Judg
     let response_text = response.content.unwrap_or_default();
     let parsed: serde_json::Value = serde_json::from_str(&response_text)?;
     Ok(JudgeScores {
-        importance_score: clamp(
-            parsed["importanceScore"].as_f64().unwrap_or(0.65),
-            0.0,
-            1.0,
-        ),
+        importance_score: clamp(parsed["importanceScore"].as_f64().unwrap_or(0.65), 0.0, 1.0),
         core_identity_score: clamp(
             parsed["coreIdentityScore"].as_f64().unwrap_or(0.35),
             0.0,

@@ -4,7 +4,9 @@ use crate::tools::types::{ToolHandler, ToolImplementation};
 struct WebSearchHandler;
 impl ToolHandler for WebSearchHandler {
     fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let query = input["query"].as_str().ok_or_else(|| anyhow::anyhow!("missing query"))?;
+        let query = input["query"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing query"))?;
         Ok(serde_json::json!({
             "results": [],
             "note": format!("web_search for '{query}' — requires external API integration")
@@ -15,7 +17,9 @@ impl ToolHandler for WebSearchHandler {
 struct WebFetchHandler;
 impl ToolHandler for WebFetchHandler {
     fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let url = input["url"].as_str().ok_or_else(|| anyhow::anyhow!("missing url"))?;
+        let url = input["url"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing url"))?;
         Ok(serde_json::json!({
             "content": "",
             "note": format!("web_fetch for '{url}' — requires external HTTP client integration")

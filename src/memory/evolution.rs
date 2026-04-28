@@ -79,8 +79,7 @@ pub fn decide_dream_action(input: &DreamInput) -> EvolutionDecision {
         };
     }
 
-    if input.staleness >= 10_000.0 && input.mention_strength == 0.0 && input.reuse_strength == 0.0
-    {
+    if input.staleness >= 10_000.0 && input.mention_strength == 0.0 && input.reuse_strength == 0.0 {
         return EvolutionDecision {
             action_type: EvolutionActionType::MemoryPruned,
             reason: "stale low-signal memory".to_string(),
@@ -122,9 +121,7 @@ pub fn decide_tier_action(input: &TierInput) -> TierAction {
         return TierAction::MarkConflicted;
     }
 
-    if input.importance_score >= 0.9
-        && input.core_identity_score >= 0.9
-        && input.mention_count >= 3
+    if input.importance_score >= 0.9 && input.core_identity_score >= 0.9 && input.mention_count >= 3
     {
         return TierAction::PromoteToLong;
     }

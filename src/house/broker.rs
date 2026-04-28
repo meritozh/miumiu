@@ -45,13 +45,8 @@ impl House {
         let policy = match self.policies.get(&request.agent_type) {
             Some(p) => p,
             None => {
-                let reason = format!(
-                    "no policy found for agent type '{}'",
-                    request.agent_type
-                );
-                self.hook_engine
-                    .emit("house:request", &request_json)
-                    .await;
+                let reason = format!("no policy found for agent type '{}'", request.agent_type);
+                self.hook_engine.emit("house:request", &request_json).await;
                 let deny_payload = serde_json::json!({
                     "request": request_json,
                     "reason": &reason,
@@ -67,9 +62,7 @@ impl House {
                 "domain '{}' not allowed for agent type '{}'",
                 request.domain, request.agent_type
             );
-            self.hook_engine
-                .emit("house:request", &request_json)
-                .await;
+            self.hook_engine.emit("house:request", &request_json).await;
             let deny_payload = serde_json::json!({
                 "request": request_json,
                 "reason": &reason,
@@ -78,12 +71,8 @@ impl House {
             return TicketResult::Denied { reason };
         }
 
-        self.hook_engine
-            .emit("house:request", &request_json)
-            .await;
-        self.hook_engine
-            .emit("house:grant", &request_json)
-            .await;
+        self.hook_engine.emit("house:request", &request_json).await;
+        self.hook_engine.emit("house:grant", &request_json).await;
         TicketResult::Granted {
             ticket_id: Uuid::new_v4().to_string(),
         }
@@ -130,9 +119,7 @@ mod tests {
     async fn test_request_ticket_denied_no_policy() {
         let engine = Arc::new(HookEngine::new());
         let house = House::new(vec![], engine);
-        let result = house
-            .request_ticket(&make_request("unknown", "read"))
-            .await;
+        let result = house.request_ticket(&make_request("unknown", "read")).await;
         match result {
             TicketResult::Denied { reason } => {
                 assert!(reason.contains("no policy found"));
@@ -146,9 +133,7 @@ mod tests {
         let engine = Arc::new(HookEngine::new());
         let policies = vec![make_policy("main", &["read"])];
         let house = House::new(policies, engine);
-        let result = house
-            .request_ticket(&make_request("main", "shell"))
-            .await;
+        let result = house.request_ticket(&make_request("main", "shell")).await;
         match result {
             TicketResult::Denied { reason } => {
                 assert!(reason.contains("not allowed"));
@@ -175,9 +160,7 @@ mod tests {
             .await;
         let policies = vec![make_policy("main", &["read"])];
         let house = House::new(policies, engine);
-        let result = house
-            .request_ticket(&make_request("main", "read"))
-            .await;
+        let result = house.request_ticket(&make_request("main", "read")).await;
         match result {
             TicketResult::Denied { reason } => {
                 assert_eq!(reason, "blocked");
@@ -223,9 +206,7 @@ mod tests {
             )
             .await;
         let house = House::new(vec![], engine);
-        house
-            .request_ticket(&make_request("unknown", "read"))
-            .await;
+        house.request_ticket(&make_request("unknown", "read")).await;
         assert_eq!(deny_count.load(Ordering::SeqCst), 1);
     }
 

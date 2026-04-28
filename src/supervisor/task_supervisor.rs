@@ -1,5 +1,5 @@
-use crate::broker::broker::TaskBroker;
 use crate::broker::types::{TaskRecord, TaskState};
+use crate::broker::TaskBroker;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, serde::Serialize)]

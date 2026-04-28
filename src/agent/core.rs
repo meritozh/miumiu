@@ -4,7 +4,7 @@ use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{broadcast, RwLock};
 
 const MAX_TOOL_ITERATIONS: usize = 10;
 const MAX_CONTEXT_MESSAGES: usize = 20;
@@ -102,9 +102,9 @@ impl Agent {
             // Emit text deltas
             if let Some(ref content) = response.content {
                 if !content.is_empty() {
-                    let _ = self
-                        .event_sender
-                        .send(AgentEvent::TextDelta { delta: content.clone() });
+                    let _ = self.event_sender.send(AgentEvent::TextDelta {
+                        delta: content.clone(),
+                    });
                 }
             }
 
@@ -144,8 +144,7 @@ impl Agent {
 
                 let result_str = match self.tool_handlers.get(&tc.name) {
                     Some(handler) => match handler(&tc.arguments) {
-                        Ok(val) => serde_json::to_string(&val)
-                            .unwrap_or_else(|_| val.to_string()),
+                        Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| val.to_string()),
                         Err(e) => format!("Error: {e}"),
                     },
                     None => format!("Error: unknown tool '{}'", tc.name),
@@ -396,9 +395,13 @@ mod tests {
         }
 
         // Expect: ToolStart, ToolEnd, TextDelta, Done
-        let tool_start = events.iter().any(|e| matches!(e, AgentEvent::ToolStart { tool_name, .. } if tool_name == "echo"));
+        let tool_start = events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolStart { tool_name, .. } if tool_name == "echo"));
         let tool_end = events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { tool_name, result, .. } if tool_name == "echo" && result.contains("ping")));
-        let text = events.iter().any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "pong received"));
+        let text = events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "pong received"));
         let done = events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
 
         assert!(tool_start, "should have ToolStart for echo");
@@ -409,7 +412,9 @@ mod tests {
         // Verify message history: system, user, assistant (empty), tool, assistant (final)
         let msgs = agent.messages().await;
         assert_eq!(msgs.len(), 5);
-        assert!(matches!(&msgs[3], ChatMessage::Tool { tool_call_id, content } if tool_call_id == "tc_1" && content.contains("ping")));
+        assert!(
+            matches!(&msgs[3], ChatMessage::Tool { tool_call_id, content } if tool_call_id == "tc_1" && content.contains("ping"))
+        );
         assert!(matches!(&msgs[4], ChatMessage::Assistant(a) if a == "pong received"));
     }
 
@@ -575,7 +580,9 @@ mod tests {
         agent.prompt("hi").await.unwrap();
 
         let msgs = agent.messages().await;
-        assert!(msgs.first().map_or(true, |m| !matches!(m, ChatMessage::System(_))));
+        assert!(msgs
+            .first()
+            .is_none_or(|m| !matches!(m, ChatMessage::System(_))));
     }
 
     // ── Handler error ──────────────────────────────────────────────────
@@ -595,9 +602,7 @@ mod tests {
         ]));
 
         let mut agent = Agent::new(router, vec![], "system");
-        agent.register_handler("fail", |_args| {
-            Err(anyhow::anyhow!("tool failed"))
-        });
+        agent.register_handler("fail", |_args| Err(anyhow::anyhow!("tool failed")));
         let mut rx = agent.subscribe();
 
         agent.prompt("cause error").await.unwrap();

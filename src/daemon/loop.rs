@@ -19,9 +19,8 @@ pub async fn run_daemon_loop(
     let pid = std::process::id();
     std::fs::write(&paths.pid_file, pid.to_string())?;
 
-    let mut dream_interval = tokio::time::interval(
-        std::time::Duration::from_secs(DREAM_CYCLE_INTERVAL_SECS),
-    );
+    let mut dream_interval =
+        tokio::time::interval(std::time::Duration::from_secs(DREAM_CYCLE_INTERVAL_SECS));
 
     loop {
         tokio::select! {

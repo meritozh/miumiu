@@ -1,11 +1,23 @@
-
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
-    TextDelta { delta: String },
-    ToolStart { tool_name: String, tool_call_id: String },
-    ToolEnd { tool_name: String, tool_call_id: String, result: String },
-    Done { stop_reason: String },
-    Error { message: String },
+    TextDelta {
+        delta: String,
+    },
+    ToolStart {
+        tool_name: String,
+        tool_call_id: String,
+    },
+    ToolEnd {
+        tool_name: String,
+        tool_call_id: String,
+        result: String,
+    },
+    Done {
+        stop_reason: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]

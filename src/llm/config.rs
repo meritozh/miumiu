@@ -1,4 +1,4 @@
-use crate::llm::types::{LlmConfig, LlmProviderConfig, REQUIRED_TASK_TYPES, RouteConfig, TaskType};
+use crate::llm::types::{LlmConfig, LlmProviderConfig, RouteConfig, TaskType, REQUIRED_TASK_TYPES};
 
 pub fn load_llm_config(raw: &serde_json::Value) -> anyhow::Result<LlmConfig> {
     let llm = raw
@@ -50,17 +50,13 @@ pub fn resolve_api_key(provider_config: &LlmProviderConfig, provider: &str) -> S
             return key.clone();
         }
     }
-    let env_key = format!(
-        "{}_API_KEY",
-        provider.to_uppercase().replace('-', "_")
-    );
+    let env_key = format!("{}_API_KEY", provider.to_uppercase().replace('-', "_"));
     std::env::var(&env_key).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    
 
     fn valid_raw_config() -> serde_json::Value {
         serde_json::json!({
@@ -141,7 +137,7 @@ mod tests {
         };
         // OPENROUTER_API_KEY is likely not set in test env
         let key = resolve_api_key(&pc, "openrouter");
-        assert!(key.is_empty() || key.len() > 0); // just verify it doesn't panic
+        assert!(key.is_empty() || !key.is_empty()); // just verify it doesn't panic
     }
 
     #[test]

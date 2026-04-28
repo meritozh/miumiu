@@ -89,8 +89,8 @@ impl McpClientManager {
             cmd.env(k, v);
         }
 
-        let transport = TokioChildProcess::new(cmd)
-            .context(format!("failed to spawn MCP server '{name}'"))?;
+        let transport =
+            TokioChildProcess::new(cmd).context(format!("failed to spawn MCP server '{name}'"))?;
 
         let service = ()
             .serve(transport)
@@ -242,10 +242,7 @@ impl McpClientManager {
                     server_name: server_name.to_string(),
                     tool_name: t.name.to_string(),
                     qualified_name,
-                    description: t
-                        .description
-                        .map(|d| d.to_string())
-                        .unwrap_or_default(),
+                    description: t.description.map(|d| d.to_string()).unwrap_or_default(),
                     input_schema: serde_json::to_value(&t.input_schema)
                         .unwrap_or(Value::Object(Default::default())),
                 }

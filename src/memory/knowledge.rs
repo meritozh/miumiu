@@ -23,10 +23,7 @@ pub fn list_knowledge(dir: &str) -> anyhow::Result<Vec<String>> {
     let mut entries: Vec<String> = fs::read_dir(dir_path)?
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
-            entry
-                .file_type()
-                .map(|ft| ft.is_file())
-                .unwrap_or(false)
+            entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
                 && entry.file_name().to_string_lossy().ends_with(".md")
         })
         .map(|entry| entry.file_name().to_string_lossy().to_string())

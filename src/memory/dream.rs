@@ -13,17 +13,56 @@ struct SynonymRule {
 }
 
 const SYNONYM_RULES: &[SynonymRule] = &[
-    SynonymRule { words: &["prefer", "prefers"], replacement: "prefer" },
-    SynonymRule { words: &["like", "likes"], replacement: "prefer" },
-    SynonymRule { words: &["dislike", "dislikes"], replacement: "avoid" },
-    SynonymRule { words: &["avoid", "avoids"], replacement: "avoid" },
-    SynonymRule { words: &["hate", "hates"], replacement: "avoid" },
-    SynonymRule { words: &["brief"], replacement: "concise" },
-    SynonymRule { words: &["short"], replacement: "concise" },
-    SynonymRule { words: &["concisely"], replacement: "concise" },
-    SynonymRule { words: &["bulletpoint", "bullet point", "bullet-point", "bullet points", "bullet-points"], replacement: "bulletpoint" },
-    SynonymRule { words: &["status update", "status updates"], replacement: "update" },
-    SynonymRule { words: &["update", "updates"], replacement: "update" },
+    SynonymRule {
+        words: &["prefer", "prefers"],
+        replacement: "prefer",
+    },
+    SynonymRule {
+        words: &["like", "likes"],
+        replacement: "prefer",
+    },
+    SynonymRule {
+        words: &["dislike", "dislikes"],
+        replacement: "avoid",
+    },
+    SynonymRule {
+        words: &["avoid", "avoids"],
+        replacement: "avoid",
+    },
+    SynonymRule {
+        words: &["hate", "hates"],
+        replacement: "avoid",
+    },
+    SynonymRule {
+        words: &["brief"],
+        replacement: "concise",
+    },
+    SynonymRule {
+        words: &["short"],
+        replacement: "concise",
+    },
+    SynonymRule {
+        words: &["concisely"],
+        replacement: "concise",
+    },
+    SynonymRule {
+        words: &[
+            "bulletpoint",
+            "bullet point",
+            "bullet-point",
+            "bullet points",
+            "bullet-points",
+        ],
+        replacement: "bulletpoint",
+    },
+    SynonymRule {
+        words: &["status update", "status updates"],
+        replacement: "update",
+    },
+    SynonymRule {
+        words: &["update", "updates"],
+        replacement: "update",
+    },
 ];
 
 const DREAM_STOP_WORDS: &[&str] = &[
@@ -66,7 +105,13 @@ pub fn normalize_for_comparison(text: &str) -> String {
 
     result = result
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() { c } else { ' ' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect::<String>();
 
     let mut collapsed = String::with_capacity(result.len());
@@ -114,7 +159,11 @@ pub fn compute_token_overlap(text_a: &str, text_b: &str) -> OverlapResult {
     let shared = tokens_a.intersection(&tokens_b).count();
     let min_size = tokens_a.len().min(tokens_b.len());
     OverlapResult {
-        overlap_score: if min_size > 0 { shared as f64 / min_size as f64 } else { 0.0 },
+        overlap_score: if min_size > 0 {
+            shared as f64 / min_size as f64
+        } else {
+            0.0
+        },
         shared_count: shared,
     }
 }
@@ -151,30 +200,51 @@ fn tier_rank(tier: MemoryTier) -> i64 {
 
 pub fn select_canonical<'a>(a: &'a MemoryRecord, b: &'a MemoryRecord) -> &'a MemoryRecord {
     if tier_rank(a.tier) != tier_rank(b.tier) {
-        return if tier_rank(a.tier) > tier_rank(b.tier) { a } else { b };
+        return if tier_rank(a.tier) > tier_rank(b.tier) {
+            a
+        } else {
+            b
+        };
     }
     if a.importance_score != b.importance_score {
-        return if a.importance_score > b.importance_score { a } else { b };
+        return if a.importance_score > b.importance_score {
+            a
+        } else {
+            b
+        };
     }
     if a.mention_count != b.mention_count {
-        return if a.mention_count > b.mention_count { a } else { b };
+        return if a.mention_count > b.mention_count {
+            a
+        } else {
+            b
+        };
     }
     if a.content.len() != b.content.len() {
-        return if a.content.len() > b.content.len() { a } else { b };
+        return if a.content.len() > b.content.len() {
+            a
+        } else {
+            b
+        };
     }
-    if a.memory_id < b.memory_id { a } else { b }
+    if a.memory_id < b.memory_id {
+        a
+    } else {
+        b
+    }
 }
 
 fn merge_records(canonical: &MemoryRecord, duplicate: &MemoryRecord) -> MemoryRecord {
     let summary_parts: Vec<String> = {
         let mut parts = Vec::new();
-        for s in [&canonical.summary, &duplicate.summary] {
-            if let Some(summary) = s {
-                for p in summary.split(" / ") {
-                    let trimmed = p.trim().to_string();
-                    if !parts.contains(&trimmed) {
-                        parts.push(trimmed);
-                    }
+        for summary in [&canonical.summary, &duplicate.summary]
+            .into_iter()
+            .flatten()
+        {
+            for p in summary.split(" / ") {
+                let trimmed = p.trim().to_string();
+                if !parts.contains(&trimmed) {
+                    parts.push(trimmed);
                 }
             }
         }
@@ -183,7 +253,7 @@ fn merge_records(canonical: &MemoryRecord, duplicate: &MemoryRecord) -> MemoryRe
 
     MemoryRecord {
         memory_id: canonical.memory_id.clone(),
-        kind: canonical.kind.clone(),
+        kind: canonical.kind,
         content: canonical.content.clone(),
         summary: if summary_parts.is_empty() {
             None
@@ -195,15 +265,19 @@ fn merge_records(canonical: &MemoryRecord, duplicate: &MemoryRecord) -> MemoryRe
         } else {
             duplicate.tier
         },
-        status: canonical.status.clone(),
+        status: canonical.status,
         source_type: canonical.source_type.clone(),
         importance_score: canonical.importance_score.max(duplicate.importance_score),
-        core_identity_score: canonical.core_identity_score.max(duplicate.core_identity_score),
+        core_identity_score: canonical
+            .core_identity_score
+            .max(duplicate.core_identity_score),
         mention_count: canonical.mention_count + duplicate.mention_count,
         reuse_count: canonical.reuse_count + duplicate.reuse_count,
         confidence: canonical.confidence.max(duplicate.confidence),
         stability_score: canonical.stability_score.max(duplicate.stability_score),
-        contradiction_risk: canonical.contradiction_risk.max(duplicate.contradiction_risk),
+        contradiction_risk: canonical
+            .contradiction_risk
+            .max(duplicate.contradiction_risk),
         first_seen_at_ts: canonical.first_seen_at_ts.min(duplicate.first_seen_at_ts),
         last_seen_at_ts: canonical.last_seen_at_ts.max(duplicate.last_seen_at_ts),
         last_used_at_ts: max_nullable(canonical.last_used_at_ts, duplicate.last_used_at_ts),
@@ -227,10 +301,7 @@ pub struct DreamBatchResult {
     pub processed_ids: Vec<String>,
 }
 
-pub fn run_dream_batch<S: DreamStore>(
-    store: &mut S,
-    candidate_ids: &[String],
-) -> DreamBatchResult {
+pub fn run_dream_batch<S: DreamStore>(store: &mut S, candidate_ids: &[String]) -> DreamBatchResult {
     let records: Vec<MemoryRecord> = candidate_ids
         .iter()
         .filter_map(|id| store.get_record(id))
@@ -279,8 +350,7 @@ pub fn run_dream_batch<S: DreamStore>(
         if merged_ids.contains(&records[i].memory_id) {
             continue;
         }
-        for inner_pos in (outer_pos + 1)..remaining.len() {
-            let j = remaining[inner_pos];
+        for &j in remaining.iter().skip(outer_pos + 1) {
             if merged_ids.contains(&records[j].memory_id) {
                 continue;
             }
@@ -500,7 +570,8 @@ mod tests {
 
     impl DreamStore for MockStore {
         fn upsert_record(&mut self, record: &MemoryRecord) {
-            self.records.insert(record.memory_id.clone(), record.clone());
+            self.records
+                .insert(record.memory_id.clone(), record.clone());
         }
 
         fn get_record(&self, memory_id: &str) -> Option<MemoryRecord> {
@@ -531,7 +602,11 @@ mod tests {
     fn test_dream_batch_near_duplicates() {
         let mut store = MockStore::new();
         let r1 = make_record("r1", "I prefer dark mode for coding", MemoryTier::Short);
-        let r2 = make_record("r2", "I prefer dark mode for coding sessions", MemoryTier::Short);
+        let r2 = make_record(
+            "r2",
+            "I prefer dark mode for coding sessions",
+            MemoryTier::Short,
+        );
         store.upsert_record(&r1);
         store.upsert_record(&r2);
 

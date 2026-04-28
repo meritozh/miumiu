@@ -10,7 +10,10 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    Chat,
+    Chat {
+        #[arg(long)]
+        plain: bool,
+    },
     Config,
     Service {
         #[command(subcommand)]

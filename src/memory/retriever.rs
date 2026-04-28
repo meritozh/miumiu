@@ -5,8 +5,8 @@ use crate::memory::types::{MemoryRecord, MemoryStatus};
 
 /// Common English stop words excluded from tokenization.
 pub const STOP_WORDS: &[&str] = &[
-    "a", "an", "and", "for", "help", "i", "is", "me", "my", "of", "on",
-    "please", "should", "the", "to", "what", "with",
+    "a", "an", "and", "for", "help", "i", "is", "me", "my", "of", "on", "please", "should", "the",
+    "to", "what", "with",
 ];
 
 /// Tokenize text into a set of lowercase alphanumeric tokens,
@@ -26,9 +26,7 @@ pub fn get_base_retrieval_score(
     mention_count: i64,
     contradiction_risk: f64,
 ) -> f64 {
-    importance * 0.45
-        + confidence * 0.25
-        + mention_count.min(10) as f64 * 0.04
+    importance * 0.45 + confidence * 0.25 + mention_count.min(10) as f64 * 0.04
         - contradiction_risk * 0.35
 }
 
@@ -58,7 +56,11 @@ fn date_boost(record: &MemoryRecord, query_date: Option<&str>) -> f64 {
         .single()
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_default();
-    if record_date == qd { 0.35 } else { 0.0 }
+    if record_date == qd {
+        0.35
+    } else {
+        0.0
+    }
 }
 
 fn score_and_rank(
@@ -74,8 +76,7 @@ fn score_and_rank(
                 r.confidence,
                 r.mention_count,
                 r.contradiction_risk,
-            )
-                + lexical_boost(&r, query_tokens)
+            ) + lexical_boost(&r, query_tokens)
                 + date_boost(&r, query_date);
             (score, r)
         })

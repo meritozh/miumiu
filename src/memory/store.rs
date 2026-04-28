@@ -1,7 +1,7 @@
 use crate::memory::db::Database;
 use crate::memory::types::{
-    CompleteDreamRunInput, EvolutionAction, EvolutionActionType, MemoryRecord,
-    MemoryStatus, MemoryTier,
+    CompleteDreamRunInput, EvolutionAction, EvolutionActionType, MemoryRecord, MemoryStatus,
+    MemoryTier,
 };
 
 pub struct MemoryStore {
@@ -19,7 +19,11 @@ impl MemoryStore {
             record.memory_id.clone().into(),
             record.kind.to_string().into(),
             record.content.clone().into(),
-            record.summary.clone().map(libsql::Value::from).unwrap_or(libsql::Value::Null),
+            record
+                .summary
+                .clone()
+                .map(libsql::Value::from)
+                .unwrap_or(libsql::Value::Null),
             record.tier.to_string().into(),
             record.status.to_string().into(),
             record.source_type.clone().into(),
@@ -32,12 +36,18 @@ impl MemoryStore {
             record.contradiction_risk.into(),
             record.first_seen_at_ts.into(),
             record.last_seen_at_ts.into(),
-            record.last_used_at_ts.map(libsql::Value::from).unwrap_or(libsql::Value::Null),
-            record.origin_event_id.clone().map(libsql::Value::from).unwrap_or(libsql::Value::Null),
+            record
+                .last_used_at_ts
+                .map(libsql::Value::from)
+                .unwrap_or(libsql::Value::Null),
+            record
+                .origin_event_id
+                .clone()
+                .map(libsql::Value::from)
+                .unwrap_or(libsql::Value::Null),
         ];
-        conn
-            .execute(
-                r#"INSERT INTO memory_records (
+        conn.execute(
+            r#"INSERT INTO memory_records (
                     memory_id, kind, content, summary, tier, status, source_type,
                     importance_score, core_identity_score, mention_count, reuse_count,
                     confidence, stability_score, contradiction_risk,
@@ -57,16 +67,13 @@ impl MemoryStore {
                     contradiction_risk = excluded.contradiction_risk,
                     last_seen_at_ts = excluded.last_seen_at_ts,
                     last_used_at_ts = excluded.last_used_at_ts"#,
-                params,
-            )
-            .await?;
+            params,
+        )
+        .await?;
         Ok(())
     }
 
-    pub async fn get_record(
-        &self,
-        memory_id: &str,
-    ) -> anyhow::Result<Option<MemoryRecord>> {
+    pub async fn get_record(&self, memory_id: &str) -> anyhow::Result<Option<MemoryRecord>> {
         let conn = self.db.connection();
         let mut rows = conn
             .query(
@@ -115,10 +122,7 @@ impl MemoryStore {
     pub async fn list_all_active(&self) -> anyhow::Result<Vec<MemoryRecord>> {
         let conn = self.db.connection();
         let mut rows = conn
-            .query(
-                "SELECT * FROM memory_records WHERE status = 'active'",
-                (),
-            )
+            .query("SELECT * FROM memory_records WHERE status = 'active'", ())
             .await?;
         let mut results = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -127,11 +131,7 @@ impl MemoryStore {
         Ok(results)
     }
 
-    pub async fn update_status(
-        &self,
-        memory_id: &str,
-        status: MemoryStatus,
-    ) -> anyhow::Result<()> {
+    pub async fn update_status(&self, memory_id: &str, status: MemoryStatus) -> anyhow::Result<()> {
         let conn = self.db.connection();
         conn.execute(
             "UPDATE memory_records SET status = ? WHERE memory_id = ?",
@@ -183,10 +183,7 @@ impl MemoryStore {
         Ok(results)
     }
 
-    pub async fn record_evolution_action(
-        &self,
-        action: &EvolutionAction,
-    ) -> anyhow::Result<()> {
+    pub async fn record_evolution_action(&self, action: &EvolutionAction) -> anyhow::Result<()> {
         let conn = self.db.connection();
         conn.execute(
             r#"INSERT INTO memory_evolution_actions (
@@ -223,11 +220,7 @@ impl MemoryStore {
         Ok(results)
     }
 
-    pub async fn create_dream_run(
-        &self,
-        run_id: &str,
-        started_at_ts: i64,
-    ) -> anyhow::Result<()> {
+    pub async fn create_dream_run(&self, run_id: &str, started_at_ts: i64) -> anyhow::Result<()> {
         let conn = self.db.connection();
         conn.execute(
             r#"INSERT INTO memory_dream_runs (
@@ -239,10 +232,7 @@ impl MemoryStore {
         Ok(())
     }
 
-    pub async fn complete_dream_run(
-        &self,
-        input: CompleteDreamRunInput,
-    ) -> anyhow::Result<()> {
+    pub async fn complete_dream_run(&self, input: CompleteDreamRunInput) -> anyhow::Result<()> {
         let conn = self.db.connection();
         conn.execute(
             r#"UPDATE memory_dream_runs

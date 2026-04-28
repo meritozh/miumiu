@@ -28,7 +28,7 @@ impl ToolRegistry {
     pub fn register_implementation(&mut self, imp: ToolImplementation) {
         self.implementations
             .entry(imp.interface_name.clone())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(imp);
     }
 
@@ -81,7 +81,9 @@ impl ToolRegistry {
                 return Ok(ToolResult {
                     success: false,
                     output: serde_json::Value::Null,
-                    error: Some(format!("no implementation available for tool '{tool_name}'")),
+                    error: Some(format!(
+                        "no implementation available for tool '{tool_name}'"
+                    )),
                 });
             }
         };
@@ -108,10 +110,7 @@ impl ToolRegistry {
             "context": context,
         });
 
-        let before_result = self
-            .hook_engine
-            .emit_before("tool:before", &payload)
-            .await;
+        let before_result = self.hook_engine.emit_before("tool:before", &payload).await;
         if before_result.cancelled {
             return Ok(ToolResult {
                 success: false,

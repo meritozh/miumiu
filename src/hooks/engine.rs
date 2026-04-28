@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-type HookHandler =
-    Box<dyn Fn(&serde_json::Value) -> Option<BeforeHookResult> + Send + Sync>;
+type HookHandler = Box<dyn Fn(&serde_json::Value) -> Option<BeforeHookResult> + Send + Sync>;
 type ErrorHandler = Box<dyn Fn(String) + Send + Sync>;
 
 struct HookEntry {
@@ -19,6 +18,12 @@ pub struct HookEngine {
     error_handler: RwLock<Option<ErrorHandler>>,
 }
 
+impl Default for HookEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HookEngine {
     pub fn new() -> Self {
         Self {
@@ -27,12 +32,7 @@ impl HookEngine {
         }
     }
 
-    pub async fn on(
-        &self,
-        event_name: &str,
-        phase: HookPhase,
-        handler: HookHandler,
-    ) -> String {
+    pub async fn on(&self, event_name: &str, phase: HookPhase, handler: HookHandler) -> String {
         let id = format!("hook_{}", Uuid::new_v4());
         let mut hooks = self.hooks.write().await;
         hooks
@@ -80,16 +80,13 @@ impl HookEngine {
                 if entry.phase != HookPhase::Before {
                     continue;
                 }
-                match (entry.handler)(&current) {
-                    Some(result) => {
-                        if result.cancelled {
-                            return result;
-                        }
-                        if let Some(modified) = result.modified_payload {
-                            current = modified;
-                        }
+                if let Some(result) = (entry.handler)(&current) {
+                    if result.cancelled {
+                        return result;
                     }
-                    None => {}
+                    if let Some(modified) = result.modified_payload {
+                        current = modified;
+                    }
                 }
             }
         }
@@ -110,8 +107,8 @@ impl HookEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn test_on_returns_unique_ids() {
@@ -146,9 +143,7 @@ mod tests {
             .await;
 
         engine.off(&id).await;
-        engine
-            .emit("test:event", &serde_json::json!({}))
-            .await;
+        engine.emit("test:event", &serde_json::json!({})).await;
         assert!(!called.load(Ordering::SeqCst));
     }
 
@@ -168,9 +163,7 @@ mod tests {
             )
             .await;
 
-        engine
-            .emit("test:event", &serde_json::json!({}))
-            .await;
+        engine.emit("test:event", &serde_json::json!({})).await;
         assert!(called.load(Ordering::SeqCst));
     }
 
@@ -190,9 +183,7 @@ mod tests {
             )
             .await;
 
-        engine
-            .emit("test:event", &serde_json::json!({}))
-            .await;
+        engine.emit("test:event", &serde_json::json!({})).await;
         assert!(!before_called.load(Ordering::SeqCst));
     }
 

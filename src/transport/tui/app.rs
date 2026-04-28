@@ -1,0 +1,511 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::Result;
+use crossterm::event::{
+    self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use tokio::sync::mpsc;
+
+use crate::agent::types::AgentEvent;
+use crate::memory::paths::RuntimePaths;
+use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::memory_writeback;
+use crate::transport::session::SessionManager;
+
+use super::commands::build_prompt;
+use super::slash::SlashRegistry;
+use super::state::{
+    AppEvent, ChatTuiApp, EntryRole, FocusPane, SidebarActionKind, TuiTerminal, EVENT_POLL_TIMEOUT,
+    MAX_ACTIVITY_ENTRIES, MAX_TRANSCRIPT_ENTRIES, TICK_RATE,
+};
+use super::support::{
+    extract_agent_mention, load_agents, load_skills, rect_contains, restore_terminal,
+    setup_terminal, trim_vec,
+};
+
+pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
+    let runtime = Arc::new(ChatRuntime::start(&paths).await?);
+    let session = SessionManager::new();
+    let mut app = ChatTuiApp::new(runtime, paths, session);
+    app.run().await
+}
+
+impl ChatTuiApp {
+    pub(super) fn new(
+        runtime: Arc<ChatRuntime>,
+        paths: RuntimePaths,
+        session: SessionManager,
+    ) -> Self {
+        let (events_tx, events_rx) = mpsc::channel(256);
+        let skills = load_skills(Path::new(&paths.skills_dir));
+        let agents = load_agents(Path::new(&paths.agents_dir));
+        let slash_registry = SlashRegistry::new().register_defaults(&skills);
+        let mut app = Self {
+            runtime,
+            layout: Default::default(),
+            events_tx,
+            events_rx,
+            transcript: Vec::new(),
+            activity: Vec::new(),
+            input: String::new(),
+            cursor: 0,
+            conversation_scroll: 0,
+            sidebar_scroll: 0,
+            focus: FocusPane::Input,
+            session,
+            active_skill: None,
+            active_agent: None,
+            pending: false,
+            should_quit: false,
+            skills,
+            agents,
+            slash_registry,
+            slash_matches: Vec::new(),
+            slash_selected: 0,
+        };
+        app.push_system_message(
+            "Welcome to the classic chat TUI. Use `/help` for commands, `@agent` to route a turn, and mouse wheel or arrow keys to scroll.",
+        );
+        app.refresh_slash_matches();
+        app
+    }
+
+    async fn run(&mut self) -> Result<()> {
+        let mut terminal = setup_terminal()?;
+        let loop_result = self.run_loop(&mut terminal).await;
+        let restore_result = restore_terminal(&mut terminal);
+        loop_result?;
+        restore_result?;
+        Ok(())
+    }
+
+    async fn run_loop(&mut self, terminal: &mut TuiTerminal) -> Result<()> {
+        while !self.should_quit {
+            self.drain_app_events().await?;
+            terminal.draw(|frame| self.draw(frame))?;
+
+            if event::poll(EVENT_POLL_TIMEOUT)? {
+                match event::read()? {
+                    CrosstermEvent::Key(key) => self.handle_key_event(key).await?,
+                    CrosstermEvent::Mouse(mouse) => self.handle_mouse_event(mouse).await?,
+                    CrosstermEvent::Resize(_, _) => {}
+                    CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => {}
+                    CrosstermEvent::Paste(text) => self.insert_text(&text),
+                }
+            }
+
+            tokio::time::sleep(TICK_RATE).await;
+        }
+
+        Ok(())
+    }
+
+    async fn drain_app_events(&mut self) -> Result<()> {
+        while let Ok(event) = self.events_rx.try_recv() {
+            match event {
+                AppEvent::Agent(agent_event) => self.handle_agent_event(agent_event),
+                AppEvent::TurnFinished(result) => {
+                    self.pending = false;
+                    if let Err(error) = result {
+                        self.push_system_message(&format!("Turn failed: {error}"));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_key_event(&mut self, key: KeyEvent) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Tab => {
+                if self.focus == FocusPane::Input && self.slash_popup_visible() {
+                    let _ = self.apply_selected_slash_completion();
+                } else {
+                    self.focus = match self.focus {
+                        FocusPane::Conversation => FocusPane::Input,
+                        FocusPane::Input => FocusPane::Sidebar,
+                        FocusPane::Sidebar => FocusPane::Conversation,
+                    };
+                }
+            }
+            KeyCode::Esc => {
+                if !self.pending {
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.refresh_slash_matches();
+                }
+            }
+            KeyCode::Up => {
+                if self.focus == FocusPane::Input && self.slash_popup_visible() {
+                    self.select_previous_slash();
+                } else {
+                    self.scroll_up();
+                }
+            }
+            KeyCode::Down => {
+                if self.focus == FocusPane::Input && self.slash_popup_visible() {
+                    self.select_next_slash();
+                } else {
+                    self.scroll_down();
+                }
+            }
+            KeyCode::PageUp => self.page_up(),
+            KeyCode::PageDown => self.page_down(),
+            _ => {
+                if self.focus == FocusPane::Input {
+                    self.handle_input_key(key).await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_input_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Enter => {
+                if self.should_complete_slash_on_enter() {
+                    let _ = self.apply_selected_slash_completion();
+                } else {
+                    self.submit_input().await?;
+                }
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.input.remove(self.cursor);
+                self.refresh_slash_matches();
+            }
+            KeyCode::Delete if self.cursor < self.input.len() => {
+                self.input.remove(self.cursor);
+                self.refresh_slash_matches();
+            }
+            KeyCode::Left => {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.cursor = (self.cursor + 1).min(self.input.len());
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.input.insert(self.cursor, c);
+                self.cursor += 1;
+                self.refresh_slash_matches();
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    async fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Result<()> {
+        let position = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.slash_popup_visible() && rect_contains(self.layout.slash_popup, position) {
+                    self.focus = FocusPane::Input;
+                    self.handle_slash_popup_click(mouse.row).await?;
+                    return Ok(());
+                }
+
+                if rect_contains(self.layout.input, position) {
+                    self.focus = FocusPane::Input;
+                    return Ok(());
+                }
+
+                if rect_contains(self.layout.conversation, position) {
+                    self.focus = FocusPane::Conversation;
+                    return Ok(());
+                }
+
+                if rect_contains(self.layout.sidebar, position) {
+                    self.focus = FocusPane::Sidebar;
+                    self.handle_sidebar_click(mouse.row).await?;
+                }
+            }
+            MouseEventKind::ScrollUp => self.scroll_by_pointer(position, true),
+            MouseEventKind::ScrollDown => self.scroll_by_pointer(position, false),
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    async fn handle_slash_popup_click(&mut self, row: u16) -> Result<()> {
+        if row <= self.layout.slash_popup.y {
+            return Ok(());
+        }
+
+        let local_row = row.saturating_sub(self.layout.slash_popup.y + 1);
+        let index = usize::from(local_row);
+        let _ = self.complete_slash_at_index(index);
+        Ok(())
+    }
+
+    async fn handle_sidebar_click(&mut self, row: u16) -> Result<()> {
+        if row <= self.layout.sidebar.y {
+            return Ok(());
+        }
+
+        let local_row = row
+            .saturating_sub(self.layout.sidebar.y + 1)
+            .saturating_add(self.sidebar_scroll);
+        let action = self
+            .layout
+            .sidebar_actions
+            .iter()
+            .find(|item| item.line_index == usize::from(local_row))
+            .map(|item| item.action.clone());
+
+        match action {
+            Some(SidebarActionKind::Command(command)) => {
+                self.input = command;
+                self.cursor = self.input.len();
+                self.focus = FocusPane::Input;
+            }
+            Some(SidebarActionKind::Skill(name)) => {
+                self.handle_command(&format!("/skill {name}")).await?;
+            }
+            Some(SidebarActionKind::Agent(name)) => {
+                self.apply_agent_target(Some(name));
+            }
+            Some(SidebarActionKind::Tool(name)) => {
+                self.handle_command(&format!("/tool {name}")).await?;
+            }
+            None => {}
+        }
+
+        Ok(())
+    }
+
+    fn scroll_by_pointer(&mut self, position: (u16, u16), up: bool) {
+        if rect_contains(self.layout.conversation, position) {
+            self.focus = FocusPane::Conversation;
+            if up {
+                self.conversation_scroll = self.conversation_scroll.saturating_sub(1);
+            } else {
+                self.conversation_scroll = self.conversation_scroll.saturating_add(1);
+            }
+            return;
+        }
+
+        if rect_contains(self.layout.sidebar, position) {
+            self.focus = FocusPane::Sidebar;
+            if up {
+                self.sidebar_scroll = self.sidebar_scroll.saturating_sub(1);
+            } else {
+                self.sidebar_scroll = self.sidebar_scroll.saturating_add(1);
+            }
+        }
+    }
+
+    fn scroll_up(&mut self) {
+        match self.focus {
+            FocusPane::Conversation => {
+                self.conversation_scroll = self.conversation_scroll.saturating_sub(1)
+            }
+            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_sub(1),
+            FocusPane::Input => {}
+        }
+    }
+
+    fn scroll_down(&mut self) {
+        match self.focus {
+            FocusPane::Conversation => {
+                self.conversation_scroll = self.conversation_scroll.saturating_add(1)
+            }
+            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_add(1),
+            FocusPane::Input => {}
+        }
+    }
+
+    fn page_up(&mut self) {
+        match self.focus {
+            FocusPane::Conversation => {
+                self.conversation_scroll = self.conversation_scroll.saturating_sub(8)
+            }
+            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_sub(8),
+            FocusPane::Input => {}
+        }
+    }
+
+    fn page_down(&mut self) {
+        match self.focus {
+            FocusPane::Conversation => {
+                self.conversation_scroll = self.conversation_scroll.saturating_add(8)
+            }
+            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_add(8),
+            FocusPane::Input => {}
+        }
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.refresh_slash_matches();
+    }
+
+    async fn submit_input(&mut self) -> Result<()> {
+        if self.pending {
+            self.push_system_message("A turn is already running. Wait for the stream to finish.");
+            return Ok(());
+        }
+
+        let input = self.input.trim().to_string();
+        if input.is_empty() {
+            return Ok(());
+        }
+
+        self.input.clear();
+        self.cursor = 0;
+        self.refresh_slash_matches();
+
+        if input.starts_with('/') {
+            self.handle_command(&input).await?;
+            return Ok(());
+        }
+
+        self.start_turn(input).await
+    }
+
+    async fn start_turn(&mut self, original_input: String) -> Result<()> {
+        let (turn_agent, cleaned_input) = extract_agent_mention(&original_input);
+        let cleaned_input = cleaned_input.trim().to_string();
+        if cleaned_input.is_empty() {
+            self.push_system_message("Message is empty after removing @agent mention.");
+            return Ok(());
+        }
+
+        let routed_agent = turn_agent.or_else(|| self.active_agent.clone());
+        self.pending = true;
+        self.push_user_message(&original_input);
+        self.push_assistant_placeholder();
+
+        let runtime = self.runtime.clone();
+        let session_id = self.session.session_id().to_string();
+        let active_skill = self
+            .active_skill
+            .as_deref()
+            .and_then(|name| self.skills.iter().find(|skill| skill.name == name))
+            .map(|skill| (skill.name.clone(), skill.content.clone()));
+        let events_tx = self.events_tx.clone();
+
+        tokio::spawn(async move {
+            let mut subscriber = runtime.agent.subscribe();
+            let subscriber_tx = events_tx.clone();
+            let subscriber_task = tokio::spawn(async move {
+                while let Ok(event) = subscriber.recv().await {
+                    let terminal =
+                        matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+                    if subscriber_tx.send(AppEvent::Agent(event)).await.is_err() {
+                        break;
+                    }
+                    if terminal {
+                        break;
+                    }
+                }
+            });
+
+            let prompt = build_prompt(&runtime, &cleaned_input, active_skill, routed_agent).await;
+            let turn_result = async {
+                runtime.run_turn(&prompt).await?;
+                let _ =
+                    memory_writeback::run_writeback(&runtime.store, &cleaned_input, &session_id)
+                        .await;
+                Ok(())
+            }
+            .await;
+
+            let _ = subscriber_task.await;
+            let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
+        });
+
+        Ok(())
+    }
+
+    fn handle_agent_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::TextDelta { delta } => {
+                self.append_assistant_delta(&delta);
+                self.scroll_to_latest();
+            }
+            AgentEvent::ToolStart { tool_name, .. } => {
+                self.push_activity(format!("tool start: {tool_name}"));
+            }
+            AgentEvent::ToolEnd {
+                tool_name, result, ..
+            } => {
+                self.push_activity(format!(
+                    "tool end: {tool_name} -> {}",
+                    super::support::truncate(&result.replace('\n', " "), 60)
+                ));
+            }
+            AgentEvent::Done { stop_reason } => {
+                self.finish_streaming_assistant();
+                self.push_activity(format!("done: {stop_reason}"));
+            }
+            AgentEvent::Error { message } => {
+                self.finish_streaming_assistant();
+                self.push_system_message(&format!("Agent error: {message}"));
+                self.push_activity(format!("error: {message}"));
+            }
+        }
+    }
+
+    pub(super) fn push_user_message(&mut self, body: &str) {
+        self.push_entry(EntryRole::User, "You", body, false);
+    }
+
+    pub(super) fn push_assistant_placeholder(&mut self) {
+        self.push_entry(EntryRole::Assistant, "Assistant", "", true);
+    }
+
+    pub(super) fn push_system_message(&mut self, body: &str) {
+        self.push_entry(EntryRole::System, "System", body, false);
+        self.scroll_to_latest();
+    }
+
+    fn push_entry(&mut self, role: EntryRole, title: &str, body: &str, streaming: bool) {
+        self.transcript.push(super::state::TranscriptEntry {
+            role,
+            title: title.to_string(),
+            body: body.to_string(),
+            streaming,
+        });
+        trim_vec(&mut self.transcript, MAX_TRANSCRIPT_ENTRIES);
+    }
+
+    fn append_assistant_delta(&mut self, delta: &str) {
+        match self.transcript.last_mut() {
+            Some(entry) if entry.role == EntryRole::Assistant && entry.streaming => {
+                entry.body.push_str(delta);
+            }
+            _ => self.push_entry(EntryRole::Assistant, "Assistant", delta, true),
+        }
+    }
+
+    fn finish_streaming_assistant(&mut self) {
+        if let Some(entry) = self.transcript.last_mut() {
+            if entry.role == EntryRole::Assistant {
+                entry.streaming = false;
+            }
+        }
+    }
+
+    fn push_activity(&mut self, item: String) {
+        self.activity.push(item);
+        trim_vec(&mut self.activity, MAX_ACTIVITY_ENTRIES);
+    }
+
+    fn scroll_to_latest(&mut self) {
+        self.conversation_scroll = u16::MAX / 2;
+    }
+}

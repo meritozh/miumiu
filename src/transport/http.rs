@@ -1,34 +1,57 @@
+use crate::memory::retriever::retrieve_memories;
 use crate::memory::store::MemoryStore;
 use crate::transport::session::SessionManager;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-pub struct HttpTransport {
-    port: u16,
+#[derive(Clone)]
+struct AppState {
     sessions: Arc<RwLock<SessionManager>>,
     store: Arc<MemoryStore>,
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    #[serde(default)]
+    message: String,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MemorySearchQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+pub struct HttpTransport {
+    port: u16,
+    state: AppState,
 }
 
 impl HttpTransport {
     pub fn new(sessions: SessionManager, store: Arc<MemoryStore>, port: u16) -> Self {
         Self {
             port,
-            sessions: Arc::new(RwLock::new(sessions)),
-            store,
+            state: AppState {
+                sessions: Arc::new(RwLock::new(sessions)),
+                store,
+            },
         }
     }
 
     pub async fn start(&self) -> anyhow::Result<()> {
-        let sessions = self.sessions.clone();
-        let store = self.store.clone();
         let app = Router::new()
             .route("/health", get(health_handler))
             .route("/chat", post(chat_handler))
             .route("/memory/search", get(memory_search_handler))
-            .with_state((sessions, store));
+            .with_state(self.state.clone());
 
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", self.port)).await?;
         tracing::info!("HTTP transport listening on 127.0.0.1:{}", self.port);
@@ -43,60 +66,43 @@ impl HttpTransport {
     }
 }
 
-async fn health_handler() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok" }))
+async fn health_handler() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
 }
 
-async fn chat_handler(
-    State((sessions, _store)): State<(
-        Arc<RwLock<SessionManager>>,
-        Arc<MemoryStore>,
-    )>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    let message = body["message"].as_str().unwrap_or("");
-    let session_id = body["sessionId"]
-        .as_str()
-        .map(|s| s.to_string())
+async fn chat_handler(State(state): State<AppState>, Json(body): Json<ChatRequest>) -> Json<Value> {
+    let session_id = body
+        .session_id
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    let mut sessions = sessions.write().await;
-    if message.is_empty() {
-        return Json(serde_json::json!({
+    if body.message.is_empty() {
+        return Json(json!({
             "sessionId": session_id,
             "messages": [],
         }));
     }
-    sessions.append_message(&session_id, "user", message);
+
+    let mut sessions = state.sessions.write().await;
+    sessions.append_message(&session_id, "user", &body.message);
     let history = sessions.get_history(&session_id);
-    Json(serde_json::json!({
+
+    Json(json!({
         "sessionId": session_id,
         "messages": history,
     }))
 }
 
 async fn memory_search_handler(
-    State((_sessions, store)): State<(
-        Arc<RwLock<SessionManager>>,
-        Arc<MemoryStore>,
-    )>,
-    query: axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Json<serde_json::Value> {
-    let q = query.get("q").cloned().unwrap_or_default();
-    let limit: usize = query
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
+    State(state): State<AppState>,
+    Query(query): Query<MemorySearchQuery>,
+) -> Json<Value> {
+    let limit = query.limit.unwrap_or(10);
 
-    let results = match crate::memory::retriever::retrieve_memories(
-        &*store, &q, Some(limit), None,
-    )
-    .await
-    {
+    let results = match retrieve_memories(state.store.as_ref(), &query.q, Some(limit), None).await {
         Ok(records) => records
             .iter()
             .map(|r| {
-                serde_json::json!({
+                json!({
                     "id": r.memory_id,
                     "content": r.content,
                     "summary": r.summary,
@@ -105,17 +111,17 @@ async fn memory_search_handler(
                 })
             })
             .collect::<Vec<_>>(),
-        Err(e) => {
-            return Json(serde_json::json!({
-                "query": q,
+        Err(error) => {
+            return Json(json!({
+                "query": query.q,
                 "results": [],
-                "error": e.to_string(),
+                "error": error.to_string(),
             }));
         }
     };
 
-    Json(serde_json::json!({
-        "query": q,
+    Json(json!({
+        "query": query.q,
         "results": results,
     }))
 }
