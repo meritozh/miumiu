@@ -1,0 +1,67 @@
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "miumiu", version = "0.1.0")]
+#[command(about = "MiuMiu — fully local personal AI agent")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    Chat,
+    Config,
+    Service {
+        #[command(subcommand)]
+        subcommand: ServiceCommands,
+    },
+    Evolution {
+        #[command(subcommand)]
+        subcommand: EvolutionCommands,
+    },
+    Help,
+}
+
+#[derive(Subcommand)]
+pub enum ServiceCommands {
+    Status,
+    Start {
+        #[arg(long)]
+        foreground: Option<String>,
+    },
+    Stop,
+}
+
+#[derive(Subcommand)]
+pub enum EvolutionCommands {
+    History,
+}
+
+pub fn parse_args() -> Cli {
+    Cli::parse()
+}
+
+pub fn parse_args_help() -> Option<Cli> {
+    use clap::CommandFactory;
+    let result = Cli::try_parse();
+    match result {
+        Ok(cli) => Some(cli),
+        Err(e) => {
+            if e.use_stderr() {
+                let mut buf = Vec::new();
+                let _ = Cli::command().write_long_help(&mut buf);
+                let help = String::from_utf8(buf).unwrap_or_default();
+                println!("{help}");
+            }
+            None
+        }
+    }
+}
+
+pub fn format_help() -> String {
+    use clap::CommandFactory;
+    let mut buf = Vec::new();
+    Cli::command().write_long_help(&mut buf).unwrap_or(());
+    String::from_utf8(buf).unwrap_or_default()
+}
