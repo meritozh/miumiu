@@ -3,9 +3,9 @@ node_modules/
 docs/superpowers/
 .DS_Store
 
-# Deno
-.deno/
-deno.lock
+# Rust
+/target/
+Cargo.lock
 
 # Compiled binary
 miumiu
