@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     TextDelta {
@@ -13,7 +15,7 @@ pub enum AgentEvent {
         result: String,
     },
     Done {
-        stop_reason: String,
+        stop_reason: crate::llm::types::StopReason,
     },
     Error {
         message: String,
@@ -25,6 +27,8 @@ pub struct AgentState {
     pub messages: Vec<crate::llm::types::ChatMessage>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentTool {
     pub name: String,
     pub description: String,

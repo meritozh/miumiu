@@ -50,7 +50,7 @@ fn parse_agent_event(event_type: &str, data: &str) -> AgentEvent {
             }
         }
         "done" => AgentEvent::Done {
-            stop_reason: data.to_string(),
+            stop_reason: crate::llm::types::StopReason::from_anthropic(data),
         },
         "error" => AgentEvent::Error {
             message: data.to_string(),

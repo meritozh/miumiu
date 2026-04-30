@@ -1,6 +1,6 @@
 use crate::hooks::engine::HookEngine;
 use crate::house::broker::House;
-use crate::tools::types::{ToolImplementation, ToolInterface, ToolResult};
+use crate::tools::types::{ToolImplementation, ToolInterface, ToolInvocationContext, ToolResult};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ impl ToolRegistry {
         &self,
         tool_name: &str,
         input: &serde_json::Value,
-        context: &serde_json::Value,
+        context: &ToolInvocationContext,
     ) -> anyhow::Result<ToolResult> {
         let iface = match self.interfaces.get(tool_name) {
             Some(i) => i,
@@ -58,19 +58,16 @@ impl ToolRegistry {
             }
         };
 
-        let agent_type = context
-            .get("agentType")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let agent_kind = context.agent_type;
 
         if !iface.allowed_agent_types.is_empty()
-            && !iface.allowed_agent_types.iter().any(|t| t == agent_type)
+            && !iface.allowed_agent_types.contains(&agent_kind)
         {
             return Ok(ToolResult {
                 success: false,
                 output: serde_json::Value::Null,
                 error: Some(format!(
-                    "agent type '{agent_type}' not allowed for tool '{tool_name}'"
+                    "agent type '{agent_kind}' not allowed for tool '{tool_name}'"
                 )),
             });
         }
@@ -90,7 +87,7 @@ impl ToolRegistry {
 
         if !iface.required_tickets.is_empty() {
             let request = crate::house::types::TicketRequest {
-                agent_type: agent_type.to_string(),
+                agent_type: agent_kind.to_string(),
                 domain: iface.required_tickets[0].clone(),
                 scope: None,
             };
@@ -104,10 +101,14 @@ impl ToolRegistry {
             }
         }
 
+        // Hook engine still receives a JSON value (since hook scripts are
+        // schema-less) but it's now built via serde so the camelCase keys
+        // come from the typed structs, not hand-written string literals.
+        let context_json = serde_json::to_value(context).unwrap_or_default();
         let payload = serde_json::json!({
             "toolName": tool_name,
             "input": input,
-            "context": context,
+            "context": context_json,
         });
 
         let before_result = self.hook_engine.emit_before("tool:before", &payload).await;
@@ -124,12 +125,12 @@ impl ToolRegistry {
 
         self.hook_engine.emit("tool:before", &payload).await;
 
-        match imp.handler.execute(input) {
+        match imp.handler.execute(input).await {
             Ok(output) => {
                 let after_payload = serde_json::json!({
                     "toolName": tool_name,
                     "input": input,
-                    "context": context,
+                    "context": &context_json,
                     "result": &output,
                 });
                 self.hook_engine.emit("tool:after", &after_payload).await;
@@ -143,7 +144,7 @@ impl ToolRegistry {
                 let after_payload = serde_json::json!({
                     "toolName": tool_name,
                     "input": input,
-                    "context": context,
+                    "context": &context_json,
                     "error": err.to_string(),
                 });
                 self.hook_engine.emit("tool:after", &after_payload).await;

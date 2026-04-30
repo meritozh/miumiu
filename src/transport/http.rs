@@ -56,7 +56,9 @@ impl HttpTransport {
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", self.port)).await?;
         tracing::info!("HTTP transport listening on 127.0.0.1:{}", self.port);
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap_or_default();
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::error!("axum::serve exited with error: {error}");
+            }
         });
         Ok(())
     }

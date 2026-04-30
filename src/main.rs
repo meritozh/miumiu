@@ -14,6 +14,7 @@ use miumiu::transport::cli::{
     format_help, parse_args_help, Cli, Commands, EvolutionCommands, ServiceCommands,
 };
 use miumiu::transport::session::SessionManager;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::main]
 async fn main() {
@@ -56,14 +57,16 @@ async fn run_chat(plain: bool) -> Result<()> {
     println!("miumiu chat — session {session_id}");
     println!("Type your message and press Enter. Ctrl+C to exit.\n");
 
-    let stdin = io::stdin();
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     loop {
         print!("you> ");
         io::stdout().flush()?;
 
-        let mut input = String::new();
-        stdin.read_line(&mut input)?;
-        let input = input.trim();
+        let line = match stdin.next_line().await? {
+            Some(line) => line,
+            None => break, // EOF (e.g. piped input drained)
+        };
+        let input = line.trim();
 
         if input.is_empty() {
             continue;

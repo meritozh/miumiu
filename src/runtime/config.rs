@@ -16,8 +16,32 @@ pub enum ConfigError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub llm: crate::llm::types::LlmConfig,
+    /// Filesystem root that the LLM-driven file tools (`read`, `write`, `edit`,
+    /// `glob`, `grep`) are allowed to touch. If unset, defaults to the process
+    /// working directory at runtime startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    /// House policies controlling which tool ticket domains each agent type can
+    /// request. Empty falls back to the built-in default (main agent: read,
+    /// write, query, carrier).
+    #[serde(default)]
+    pub house: Vec<crate::house::types::HousePolicy>,
+}
+
+pub fn default_house_policies() -> Vec<crate::house::types::HousePolicy> {
+    vec![crate::house::types::HousePolicy {
+        agent_type: "main".to_string(),
+        allowed_domains: vec![
+            "read".into(),
+            "write".into(),
+            "query".into(),
+            "carrier".into(),
+        ],
+        max_tickets_per_turn: None,
+    }]
 }
 
 #[derive(Debug)]
@@ -79,6 +103,21 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         })?;
 
     let llm = load_llm_config(&parsed).map_err(|e| ConfigError::LlmConfig(e.to_string()))?;
+    let workspace_root = parsed
+        .get("workspaceRoot")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let house: Vec<crate::house::types::HousePolicy> = parsed
+        .get("house")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("house policies: {e}"),
+        })?
+        .unwrap_or_default();
 
     for task_type in REQUIRED_TASK_TYPES {
         let route = llm
@@ -90,7 +129,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
             .providers
             .get(provider)
             .and_then(|p| p.api_key.as_ref())
-            .map(|s| s.as_str())
+            .map(|s| s.expose())
             .unwrap_or("");
 
         if api_key.is_empty() {
@@ -105,7 +144,11 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         }
     }
 
-    Ok(LoadConfigResult::Ok(AppConfig { llm }))
+    Ok(LoadConfigResult::Ok(AppConfig {
+        llm,
+        workspace_root,
+        house,
+    }))
 }
 
 #[cfg(test)]

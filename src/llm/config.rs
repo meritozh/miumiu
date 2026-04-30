@@ -1,3 +1,4 @@
+use crate::llm::secret::SecretString;
 use crate::llm::types::{LlmConfig, LlmProviderConfig, RouteConfig, TaskType, REQUIRED_TASK_TYPES};
 
 pub fn load_llm_config(raw: &serde_json::Value) -> anyhow::Result<LlmConfig> {
@@ -44,14 +45,14 @@ pub fn resolve_route(config: &LlmConfig, task_type: TaskType) -> anyhow::Result<
     })
 }
 
-pub fn resolve_api_key(provider_config: &LlmProviderConfig, provider: &str) -> String {
+pub fn resolve_api_key(provider_config: &LlmProviderConfig, provider: &str) -> SecretString {
     if let Some(key) = &provider_config.api_key {
         if !key.is_empty() {
             return key.clone();
         }
     }
     let env_key = format!("{}_API_KEY", provider.to_uppercase().replace('-', "_"));
-    std::env::var(&env_key).unwrap_or_default()
+    SecretString::from(std::env::var(&env_key).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -106,8 +107,8 @@ mod tests {
         assert_eq!(resolved.route.provider, "openrouter");
         assert_eq!(resolved.route.model, "test-model");
         assert_eq!(
-            resolved.provider_config.api_key,
-            Some("sk-test".to_string())
+            resolved.provider_config.api_key.as_ref().map(|k| k.expose()),
+            Some("sk-test")
         );
     }
 
@@ -123,10 +124,10 @@ mod tests {
     #[test]
     fn resolve_api_key_prefers_config_over_env() {
         let pc = LlmProviderConfig {
-            api_key: Some("from-config".to_string()),
+            api_key: Some(SecretString::from("from-config")),
             base_url: None,
         };
-        assert_eq!(resolve_api_key(&pc, "openrouter"), "from-config");
+        assert_eq!(resolve_api_key(&pc, "openrouter").expose(), "from-config");
     }
 
     #[test]
@@ -135,9 +136,9 @@ mod tests {
             api_key: None,
             base_url: None,
         };
-        // OPENROUTER_API_KEY is likely not set in test env
-        let key = resolve_api_key(&pc, "openrouter");
-        assert!(key.is_empty() || !key.is_empty()); // just verify it doesn't panic
+        // OPENROUTER_API_KEY is likely not set in test env; just exercise the
+        // path and confirm it returns a SecretString without panicking.
+        let _key = resolve_api_key(&pc, "openrouter");
     }
 
     #[test]

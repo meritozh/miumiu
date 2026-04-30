@@ -1,5 +1,7 @@
 use crate::tools::registry::ToolRegistry;
+use crate::tools::sandbox::Sandbox;
 use crate::tools::types::ToolInterface;
+use std::sync::Arc;
 
 pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
     let builtins: Vec<ToolInterface> = vec![
@@ -13,7 +15,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "string"}),
             required_tickets: vec!["read".into()],
-            allowed_agent_types: vec!["main".into(), "subagent".into()],
+            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
         },
         ToolInterface {
             name: "write".into(),
@@ -28,7 +30,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec!["write".into()],
-            allowed_agent_types: vec!["main".into(), "subagent".into()],
+            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
         },
         ToolInterface {
             name: "edit".into(),
@@ -44,7 +46,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec!["read".into(), "write".into()],
-            allowed_agent_types: vec!["main".into(), "subagent".into()],
+            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
         },
         ToolInterface {
             name: "glob".into(),
@@ -59,7 +61,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "array"}),
             required_tickets: vec!["query".into()],
-            allowed_agent_types: vec!["main".into(), "subagent".into()],
+            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
         },
         ToolInterface {
             name: "grep".into(),
@@ -74,7 +76,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "array"}),
             required_tickets: vec!["query".into()],
-            allowed_agent_types: vec!["main".into(), "subagent".into()],
+            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
         },
         ToolInterface {
             name: "web_search".into(),
@@ -86,7 +88,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "array"}),
             required_tickets: vec!["carrier".into()],
-            allowed_agent_types: vec!["main".into()],
+            allowed_agent_types: vec![crate::tools::types::AgentKind::Main],
         },
         ToolInterface {
             name: "web_fetch".into(),
@@ -98,7 +100,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec!["carrier".into()],
-            allowed_agent_types: vec!["main".into()],
+            allowed_agent_types: vec![crate::tools::types::AgentKind::Main],
         },
     ];
 
@@ -107,7 +109,7 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
     }
 }
 
-pub fn register_builtin_implementations(registry: &mut ToolRegistry) {
-    super::implementations::file_tools::register_file_tools(registry);
+pub fn register_builtin_implementations(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
+    super::implementations::file_tools::register_file_tools(registry, sandbox);
     super::implementations::search_tools::register_search_tools(registry);
 }

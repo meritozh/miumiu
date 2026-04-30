@@ -1,6 +1,6 @@
 use crate::agent::types::AgentEvent;
 use crate::llm::config::{resolve_api_key, resolve_route, ResolvedRoute};
-use crate::llm::types::{AssistantMessage, ChatMessage, ChatRequest, LlmConfig, ToolCall};
+use crate::llm::types::{AssistantMessage, ChatMessage, ChatRequest, LlmConfig, StopReason, ToolCall};
 use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -31,8 +31,8 @@ impl LlmRouterTrait for LlmRouter {
         let api_key = resolve_api_key(&resolved.provider_config, &resolved.route.provider);
 
         match resolved.route.provider.as_str() {
-            "anthropic" => self.chat_anthropic(request, &api_key, &resolved).await,
-            _ => self.chat_openai(request, &api_key, &resolved).await,
+            "anthropic" => self.chat_anthropic(request, api_key.expose(), &resolved).await,
+            _ => self.chat_openai(request, api_key.expose(), &resolved).await,
         }
     }
 
@@ -41,8 +41,8 @@ impl LlmRouterTrait for LlmRouter {
         let api_key = resolve_api_key(&resolved.provider_config, &resolved.route.provider);
 
         match resolved.route.provider.as_str() {
-            "anthropic" => self.stream_anthropic(request, &api_key, &resolved).await,
-            _ => self.stream_openai(request, &api_key, &resolved).await,
+            "anthropic" => self.stream_anthropic(request, api_key.expose(), &resolved).await,
+            _ => self.stream_openai(request, api_key.expose(), &resolved).await,
         }
     }
 }
@@ -71,6 +71,11 @@ impl LlmRouter {
         builder.model(&resolved.route.model);
         builder.messages(messages);
 
+        let openai_tools = build_openai_tools(&request.tools)?;
+        if !openai_tools.is_empty() {
+            builder.tools(openai_tools);
+        }
+
         if let Some(max_tokens) = request.max_tokens {
             builder.max_tokens(max_tokens);
         }
@@ -91,11 +96,21 @@ impl LlmRouter {
             .tool_calls
             .unwrap_or_default()
             .into_iter()
-            .map(|tc| ToolCall {
-                id: tc.id,
-                name: tc.function.name,
-                arguments: serde_json::from_str(&tc.function.arguments)
-                    .unwrap_or(serde_json::Value::Null),
+            .map(|tc| {
+                let arguments = match serde_json::from_str::<serde_json::Value>(
+                    &tc.function.arguments,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => serde_json::json!({
+                        "__tool_arg_parse_error": e.to_string(),
+                        "__raw_arguments": tc.function.arguments,
+                    }),
+                };
+                ToolCall {
+                    id: tc.id,
+                    name: tc.function.name,
+                    arguments,
+                }
             })
             .collect();
 
@@ -104,8 +119,8 @@ impl LlmRouter {
             tool_calls,
             stop_reason: choice
                 .finish_reason
-                .map(|r| format!("{r:?}"))
-                .unwrap_or_default(),
+                .map(StopReason::from_openai)
+                .unwrap_or(StopReason::Unknown),
         })
     }
 
@@ -129,6 +144,11 @@ impl LlmRouter {
         let mut builder = CreateChatCompletionRequestArgs::default();
         builder.model(&resolved.route.model);
         builder.messages(messages);
+
+        let openai_tools = build_openai_tools(&request.tools)?;
+        if !openai_tools.is_empty() {
+            builder.tools(openai_tools);
+        }
 
         if let Some(max_tokens) = request.max_tokens {
             builder.max_tokens(max_tokens);
@@ -156,10 +176,9 @@ impl LlmRouter {
                                 }
                             }
                             if let Some(reason) = choice.finish_reason {
-                                let reason_str = format!("{reason:?}");
                                 if tx
                                     .send(AgentEvent::Done {
-                                        stop_reason: reason_str,
+                                        stop_reason: StopReason::from_openai(reason),
                                     })
                                     .await
                                     .is_err()
@@ -206,6 +225,11 @@ impl LlmRouter {
         builder.messages(messages);
         builder.max_tokens(request.max_tokens.unwrap_or(2048) as i32);
 
+        let anthropic_tools = build_anthropic_tools(&request.tools)?;
+        if !anthropic_tools.is_empty() {
+            builder.tools(anthropic_tools);
+        }
+
         if let Some(sys) = system {
             builder.system(sys);
         }
@@ -239,7 +263,11 @@ impl LlmRouter {
         Ok(AssistantMessage {
             content: text,
             tool_calls,
-            stop_reason: response.stop_reason.unwrap_or_default(),
+            stop_reason: response
+                .stop_reason
+                .as_deref()
+                .map(StopReason::from_anthropic)
+                .unwrap_or(StopReason::Unknown),
         })
     }
 
@@ -262,6 +290,11 @@ impl LlmRouter {
         builder.model(resolved.route.model.clone());
         builder.messages(messages);
         builder.max_tokens(request.max_tokens.unwrap_or(2048) as i32);
+
+        let anthropic_tools = build_anthropic_tools(&request.tools)?;
+        if !anthropic_tools.is_empty() {
+            builder.tools(anthropic_tools);
+        }
 
         if let Some(sys) = system {
             builder.system(sys);
@@ -292,7 +325,7 @@ impl LlmRouter {
                             if let Some(reason) = delta.stop_reason {
                                 if tx
                                     .send(AgentEvent::Done {
-                                        stop_reason: reason,
+                                        stop_reason: StopReason::from_anthropic(&reason),
                                     })
                                     .await
                                     .is_err()
@@ -317,6 +350,50 @@ impl LlmRouter {
 
         Ok(ReceiverStream::new(rx))
     }
+}
+
+// ── Tool conversion helpers ──────────────────────────────────────────
+
+fn build_openai_tools(
+    tools: &[crate::agent::types::AgentTool],
+) -> anyhow::Result<Vec<async_openai::types::ChatCompletionTool>> {
+    use async_openai::types::{
+        ChatCompletionToolArgs, ChatCompletionToolType, FunctionObjectArgs,
+    };
+
+    tools
+        .iter()
+        .map(|t| {
+            let function = FunctionObjectArgs::default()
+                .name(t.name.clone())
+                .description(t.description.clone())
+                .parameters(t.parameters_schema.clone())
+                .build()?;
+            let tool = ChatCompletionToolArgs::default()
+                .r#type(ChatCompletionToolType::Function)
+                .function(function)
+                .build()?;
+            Ok(tool)
+        })
+        .collect()
+}
+
+fn build_anthropic_tools(
+    tools: &[crate::agent::types::AgentTool],
+) -> anyhow::Result<Vec<serde_json::Map<String, serde_json::Value>>> {
+    tools
+        .iter()
+        .map(|t| {
+            let mut map = serde_json::Map::new();
+            map.insert("name".into(), serde_json::Value::String(t.name.clone()));
+            map.insert(
+                "description".into(),
+                serde_json::Value::String(t.description.clone()),
+            );
+            map.insert("input_schema".into(), t.parameters_schema.clone());
+            Ok(map)
+        })
+        .collect()
 }
 
 // ── Message conversion helpers ───────────────────────────────────────
@@ -425,4 +502,49 @@ fn build_anthropic_messages(
     }
 
     (system, out)
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::types::AgentTool;
+
+    fn sample_tools() -> Vec<AgentTool> {
+        vec![AgentTool {
+            name: "echo".into(),
+            description: "Echoes input".into(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            }),
+        }]
+    }
+
+    #[test]
+    fn build_openai_tools_round_trips_schema() {
+        let out = build_openai_tools(&sample_tools()).unwrap();
+        assert_eq!(out.len(), 1);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["type"], "function");
+        assert_eq!(json["function"]["name"], "echo");
+        assert_eq!(json["function"]["description"], "Echoes input");
+        assert_eq!(json["function"]["parameters"]["required"][0], "text");
+    }
+
+    #[test]
+    fn build_openai_tools_empty_returns_empty() {
+        assert!(build_openai_tools(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn build_anthropic_tools_uses_input_schema_field() {
+        let out = build_anthropic_tools(&sample_tools()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["name"], "echo");
+        assert_eq!(out[0]["description"], "Echoes input");
+        assert_eq!(out[0]["input_schema"]["required"][0], "text");
+    }
 }

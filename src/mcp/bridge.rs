@@ -5,22 +5,19 @@ use serde_json::Value;
 
 use crate::mcp::client::McpClientManager;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{ToolHandler, ToolImplementation, ToolInterface};
+use crate::tools::types::{AgentKind, ToolHandler, ToolImplementation, ToolInterface};
 
 struct McpToolHandler {
     qualified_name: String,
     manager: Arc<McpClientManager>,
 }
 
+#[async_trait::async_trait]
 impl ToolHandler for McpToolHandler {
-    fn execute(&self, input: &Value) -> anyhow::Result<Value> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                self.manager
-                    .call_tool(&self.qualified_name, input.clone())
-                    .await
-            })
-        })
+    async fn execute(&self, input: &Value) -> anyhow::Result<Value> {
+        self.manager
+            .call_tool(&self.qualified_name, input.clone())
+            .await
     }
 }
 
@@ -37,7 +34,7 @@ pub async fn register_mcp_tools(
             input_schema: tool.input_schema.clone(),
             output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec!["carrier".to_string()],
-            allowed_agent_types: vec!["main".to_string(), "subagent".to_string()],
+            allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
         };
         registry.register_interface(iface);
 

@@ -85,6 +85,10 @@ impl McpClientManager {
     pub async fn connect(&self, name: &str, config: &McpStdioConfig) -> Result<()> {
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args);
+        // Hard isolation: never let the daemon's env (containing API keys for
+        // OpenRouter, Anthropic, etc.) leak into MCP child processes. Only the
+        // explicitly-listed env vars from config.env reach the child.
+        cmd.env_clear();
         for (k, v) in &config.env {
             cmd.env(k, v);
         }

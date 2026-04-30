@@ -1,7 +1,9 @@
 use crate::agent::types::AgentEvent;
-use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
@@ -19,6 +21,8 @@ type ChatEventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Se
 struct ChatRequest {
     #[serde(default)]
     message: String,
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<String>,
 }
 
 pub struct ChatServer {
@@ -30,21 +34,44 @@ async fn health_handler() -> &'static str {
 }
 
 async fn chat_new_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
-    runtime.agent.reset_history().await;
-    Json(json!({ "ok": true, "session_id": uuid::Uuid::new_v4().to_string() }))
+    let id = uuid::Uuid::new_v4().to_string();
+    runtime.create_session(&id).await;
+    Json(json!({ "ok": true, "session_id": id }))
 }
 
 async fn chat_handler(
     State(runtime): State<Arc<ChatRuntime>>,
     Json(body): Json<ChatRequest>,
-) -> Sse<ChatEventStream> {
+) -> axum::response::Response {
+    let session_id = match body.session_id.as_deref() {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "missing sessionId — call POST /chat/new first" })),
+            )
+                .into_response();
+        }
+    };
+
+    let session: Arc<SessionAgent> = match runtime.get_session(&session_id).await {
+        Some(s) => s,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("unknown session {session_id}") })),
+            )
+                .into_response();
+        }
+    };
+
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let message = body.message;
 
     tokio::spawn(async move {
-        let mut subscriber = runtime.agent.subscribe();
+        let mut subscriber = session.agent.subscribe();
 
-        if let Err(error) = runtime.agent.prompt(&message).await {
+        if let Err(error) = session.run_turn(&message).await {
             let _ = tx.send(Ok(error_event(error.to_string()))).await;
             return;
         }
@@ -79,7 +106,7 @@ async fn chat_handler(
                             }),
                         ),
                         AgentEvent::Done { stop_reason } => {
-                            let _ = tx.send(Ok(done_event(stop_reason.clone()))).await;
+                            let _ = tx.send(Ok(done_event(stop_reason.to_string()))).await;
                             break;
                         }
                         AgentEvent::Error { message } => {
@@ -91,7 +118,16 @@ async fn chat_handler(
                         break;
                     }
                 }
-                _ => {
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                    let _ = tx
+                        .send(Ok(error_event(format!("dropped {n} events (slow client)"))))
+                        .await;
+                    break;
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break;
+                }
+                Err(_) => {
                     let _ = tx.send(Ok(error_event("timeout"))).await;
                     break;
                 }
@@ -101,7 +137,7 @@ async fn chat_handler(
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let boxed: ChatEventStream = Box::pin(stream);
-    Sse::new(boxed)
+    Sse::new(boxed).into_response()
 }
 
 fn json_event(event_name: &str, payload: Value) -> Event {
@@ -123,22 +159,30 @@ impl ChatServer {
         mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<Self> {
         let runtime = Arc::new(runtime);
+        // Cap request bodies hard. Chat messages above 64 KiB are almost
+        // certainly an accident or attack — a runaway prompt loop or someone
+        // probing for OOM. The model's own context window is the real limit,
+        // not the wire.
+        const MAX_BODY_BYTES: usize = 64 * 1024;
         let app = Router::new()
             .route("/health", get(health_handler))
             .route("/chat/new", post(chat_new_handler))
             .route("/chat", post(chat_handler))
+            .layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_BODY_BYTES))
             .with_state(runtime);
 
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
         tracing::info!("miumiu daemon listening on 127.0.0.1:{port}");
 
         tokio::spawn(async move {
-            axum::serve(listener, app)
+            if let Err(error) = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown.changed().await;
                 })
                 .await
-                .unwrap_or_default();
+            {
+                tracing::error!("axum::serve exited with error: {error}");
+            }
         });
 
         Ok(Self { port })

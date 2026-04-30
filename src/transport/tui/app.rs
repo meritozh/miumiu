@@ -82,39 +82,64 @@ impl ChatTuiApp {
     }
 
     async fn run_loop(&mut self, terminal: &mut TuiTerminal) -> Result<()> {
-        while !self.should_quit {
-            self.drain_app_events().await?;
-            terminal.draw(|frame| self.draw(frame))?;
+        // Crossterm's event::read is blocking; running it directly in a tokio
+        // task pins a worker. Move it to a dedicated OS thread that pushes into
+        // the existing AppEvent channel so the async loop only does selects.
+        let crossterm_tx = self.events_tx.clone();
+        let crossterm_thread = std::thread::spawn(move || loop {
+            match event::poll(EVENT_POLL_TIMEOUT) {
+                Ok(true) => match event::read() {
+                    Ok(ev) => {
+                        if crossterm_tx
+                            .blocking_send(AppEvent::Crossterm(ev))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Ok(false) => continue,
+                Err(_) => break,
+            }
+        });
 
-            if event::poll(EVENT_POLL_TIMEOUT)? {
-                match event::read()? {
-                    CrosstermEvent::Key(key) => self.handle_key_event(key).await?,
-                    CrosstermEvent::Mouse(mouse) => self.handle_mouse_event(mouse).await?,
-                    CrosstermEvent::Resize(_, _) => {}
-                    CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => {}
-                    CrosstermEvent::Paste(text) => self.insert_text(&text),
+        let mut redraw = tokio::time::interval(TICK_RATE);
+        redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        while !self.should_quit {
+            tokio::select! {
+                _ = redraw.tick() => {
+                    terminal.draw(|frame| self.draw(frame))?;
+                }
+                Some(event) = self.events_rx.recv() => {
+                    self.handle_app_event(event).await?;
                 }
             }
-
-            tokio::time::sleep(TICK_RATE).await;
         }
 
+        // Channel drop will cause the crossterm thread to exit on next send.
+        drop(crossterm_thread);
         Ok(())
     }
 
-    async fn drain_app_events(&mut self) -> Result<()> {
-        while let Ok(event) = self.events_rx.try_recv() {
-            match event {
-                AppEvent::Agent(agent_event) => self.handle_agent_event(agent_event),
-                AppEvent::TurnFinished(result) => {
-                    self.pending = false;
-                    if let Err(error) = result {
-                        self.push_system_message(&format!("Turn failed: {error}"));
-                    }
+    async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
+        match event {
+            AppEvent::Agent(agent_event) => self.handle_agent_event(agent_event),
+            AppEvent::TurnFinished(result) => {
+                self.pending = false;
+                if let Err(error) = result {
+                    self.push_system_message(&format!("Turn failed: {error}"));
                 }
             }
+            AppEvent::Crossterm(ev) => match ev {
+                CrosstermEvent::Key(key) => self.handle_key_event(key).await?,
+                CrosstermEvent::Mouse(mouse) => self.handle_mouse_event(mouse).await?,
+                CrosstermEvent::Resize(_, _) => {}
+                CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => {}
+                CrosstermEvent::Paste(text) => self.insert_text(&text),
+            },
         }
-
         Ok(())
     }
 

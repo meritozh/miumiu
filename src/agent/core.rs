@@ -1,6 +1,7 @@
 use crate::agent::types::{AgentEvent, AgentState, AgentTool};
 use crate::llm::router::LlmRouterTrait;
 use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,8 +10,11 @@ use tokio::sync::{broadcast, RwLock};
 const MAX_TOOL_ITERATIONS: usize = 10;
 const MAX_CONTEXT_MESSAGES: usize = 20;
 
-type ToolHandler =
-    Box<dyn Fn(&serde_json::Value) -> anyhow::Result<serde_json::Value> + Send + Sync>;
+type ToolHandler = Box<
+    dyn Fn(serde_json::Value) -> BoxFuture<'static, anyhow::Result<serde_json::Value>>
+        + Send
+        + Sync,
+>;
 
 pub struct Agent {
     state: Arc<RwLock<AgentState>>,
@@ -42,11 +46,14 @@ impl Agent {
         }
     }
 
-    /// Register a handler function for a tool. Must be called before the agent
-    /// is shared across tasks (before wrapping in `Arc`).
+    /// Register an async handler function for a tool. Must be called before the
+    /// agent is shared across tasks (before wrapping in `Arc`).
     pub fn register_handler<F>(&mut self, tool_name: &str, handler: F)
     where
-        F: Fn(&serde_json::Value) -> anyhow::Result<serde_json::Value> + Send + Sync + 'static,
+        F: Fn(serde_json::Value) -> BoxFuture<'static, anyhow::Result<serde_json::Value>>
+            + Send
+            + Sync
+            + 'static,
     {
         self.tool_handlers
             .insert(tool_name.to_string(), Box::new(handler));
@@ -87,6 +94,7 @@ impl Agent {
                 system_prompt: None,
                 max_tokens: None,
                 temperature: None,
+                tools: self.tool_definitions.clone(),
             };
 
             let response = match self.router.chat(request).await {
@@ -143,7 +151,7 @@ impl Agent {
                 });
 
                 let result_str = match self.tool_handlers.get(&tc.name) {
-                    Some(handler) => match handler(&tc.arguments) {
+                    Some(handler) => match handler(tc.arguments.clone()).await {
                         Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| val.to_string()),
                         Err(e) => format!("Error: {e}"),
                     },
@@ -255,7 +263,7 @@ fn trim_context(messages: &mut Vec<ChatMessage>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::types::{AssistantMessage, ToolCall};
+    use crate::llm::types::{AssistantMessage, StopReason, ToolCall};
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 
@@ -281,7 +289,7 @@ mod tests {
                 return Ok(AssistantMessage {
                     content: Some("mock empty".to_string()),
                     tool_calls: vec![],
-                    stop_reason: "stop".to_string(),
+                    stop_reason: StopReason::Stop,
                 });
             }
             Ok(responses.remove(0))
@@ -299,7 +307,7 @@ mod tests {
         AssistantMessage {
             content: Some(text.to_string()),
             tool_calls: vec![],
-            stop_reason: "stop".to_string(),
+            stop_reason: StopReason::Stop,
         }
     }
 
@@ -311,7 +319,7 @@ mod tests {
                 Some(text.to_string())
             },
             tool_calls: calls,
-            stop_reason: "tool_calls".to_string(),
+            stop_reason: StopReason::ToolCalls,
         }
     }
 
@@ -334,7 +342,7 @@ mod tests {
                     got_text = true;
                 }
                 AgentEvent::Done { stop_reason } => {
-                    assert_eq!(stop_reason, "stop");
+                    assert_eq!(stop_reason, StopReason::Stop);
                     got_done = true;
                 }
                 _ => {}
@@ -382,8 +390,14 @@ mod tests {
 
         let mut agent = Agent::new(router, tools, "system");
         agent.register_handler("echo", |args| {
-            let text = args.get("text").unwrap().as_str().unwrap();
-            Ok(serde_json::json!({ "echo": text }))
+            Box::pin(async move {
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Ok(serde_json::json!({ "echo": text }))
+            })
         });
         let mut rx = agent.subscribe();
 
@@ -466,8 +480,11 @@ mod tests {
         let mut agent = Agent::new(router, vec![], "system");
         let aborted_flag = agent.aborted.clone();
         agent.register_handler("slow", move |_args| {
-            aborted_flag.store(true, Ordering::SeqCst);
-            Ok(serde_json::json!("ok"))
+            let flag = aborted_flag.clone();
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(serde_json::json!("ok"))
+            })
         });
 
         agent.prompt("hi").await.unwrap();
@@ -555,7 +572,9 @@ mod tests {
 
         let router = Arc::new(LoopRouter);
         let mut agent = Agent::new(router, vec![], "system");
-        agent.register_handler("loop_tool", |_args| Ok(serde_json::json!("ok")));
+        agent.register_handler("loop_tool", |_args| {
+            Box::pin(async { Ok(serde_json::json!("ok")) })
+        });
         let mut rx = agent.subscribe();
 
         agent.prompt("trigger loop").await.unwrap();
@@ -588,6 +607,86 @@ mod tests {
     // ── Handler error ──────────────────────────────────────────────────
 
     #[tokio::test]
+    async fn malformed_tool_arguments_surfaced_to_handler() {
+        // Simulates what the OpenAI adapter produces when arguments fail to parse:
+        // a Value containing __tool_arg_parse_error so the handler can surface it.
+        let bad_args = serde_json::json!({
+            "__tool_arg_parse_error": "expected value at line 1 column 1",
+            "__raw_arguments": "not json",
+        });
+        let router = Arc::new(MockRouter::new(vec![
+            tool_call_response(
+                "",
+                vec![ToolCall {
+                    id: "tc_bad".into(),
+                    name: "echo".into(),
+                    arguments: bad_args,
+                }],
+            ),
+            simple_response("recovered"),
+        ]));
+
+        let mut agent = Agent::new(router, vec![], "system");
+        agent.register_handler("echo", |args| {
+            Box::pin(async move {
+                if let Some(err) = args.get("__tool_arg_parse_error").and_then(|v| v.as_str()) {
+                    return Err(anyhow::anyhow!("invalid arguments JSON: {err}"));
+                }
+                Ok(serde_json::json!("ok"))
+            })
+        });
+        let mut rx = agent.subscribe();
+
+        agent.prompt("malformed").await.unwrap();
+
+        let mut got_parse_error = false;
+        while let Ok(e) = rx.try_recv() {
+            if let AgentEvent::ToolEnd { result, .. } = &e {
+                if result.contains("invalid arguments JSON") {
+                    got_parse_error = true;
+                }
+            }
+        }
+        assert!(got_parse_error, "parse-error sentinel should reach handler");
+    }
+
+    #[tokio::test]
+    async fn tool_definitions_are_propagated_into_chat_request() {
+        use std::sync::Mutex as StdMutex;
+        struct CapturingRouter {
+            captured: StdMutex<Option<Vec<AgentTool>>>,
+        }
+        #[async_trait]
+        impl LlmRouterTrait for CapturingRouter {
+            async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
+                *self.captured.lock().unwrap() = Some(request.tools.clone());
+                Ok(simple_response("ok"))
+            }
+            async fn stream(
+                &self,
+                _request: ChatRequest,
+            ) -> anyhow::Result<tokio_stream::wrappers::ReceiverStream<AgentEvent>> {
+                unimplemented!()
+            }
+        }
+
+        let router = Arc::new(CapturingRouter {
+            captured: StdMutex::new(None),
+        });
+        let tools = vec![AgentTool {
+            name: "echo".into(),
+            description: "echo".into(),
+            parameters_schema: serde_json::json!({}),
+        }];
+        let agent = Agent::new(router.clone(), tools, "");
+        agent.prompt("hi").await.unwrap();
+
+        let captured = router.captured.lock().unwrap().clone().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].name, "echo");
+    }
+
+    #[tokio::test]
     async fn handler_error_returned_as_tool_result() {
         let router = Arc::new(MockRouter::new(vec![
             tool_call_response(
@@ -602,7 +701,9 @@ mod tests {
         ]));
 
         let mut agent = Agent::new(router, vec![], "system");
-        agent.register_handler("fail", |_args| Err(anyhow::anyhow!("tool failed")));
+        agent.register_handler("fail", |_args| {
+            Box::pin(async { Err(anyhow::anyhow!("tool failed")) })
+        });
         let mut rx = agent.subscribe();
 
         agent.prompt("cause error").await.unwrap();

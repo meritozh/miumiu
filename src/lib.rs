@@ -1,13 +1,10 @@
 pub mod agent;
-pub mod broker;
 pub mod daemon;
-pub mod error;
 pub mod hooks;
 pub mod house;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
 pub mod runtime;
-pub mod supervisor;
 pub mod tools;
 pub mod transport;

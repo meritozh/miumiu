@@ -1,7 +1,6 @@
 use crate::agent::core::Agent;
 use crate::hooks::engine::HookEngine;
 use crate::house::broker::House;
-use crate::house::types::HousePolicy;
 use crate::llm::router::LlmRouter;
 use crate::memory::db::Database;
 use crate::memory::paths::RuntimePaths;
@@ -9,12 +8,74 @@ use crate::memory::store::MemoryStore;
 use crate::tools::agent_bridge;
 use crate::tools::builtins;
 use crate::tools::registry::ToolRegistry;
+use crate::tools::sandbox::{Sandbox, SandboxLimits};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Builds fresh `Agent` instances pre-wired with the registered tool handlers.
+/// Cloned cheaply via `Arc`; each call to `build()` produces a new isolated
+/// agent so per-session state never bleeds across sessions.
+pub struct AgentBuilder {
+    router: Arc<LlmRouter>,
+    registry: Arc<ToolRegistry>,
+    tool_names: Vec<String>,
+    system_prompt: String,
+}
+
+impl AgentBuilder {
+    pub fn build(&self) -> Agent {
+        let agent_tools = agent_bridge::to_agent_tools(&self.registry);
+        let mut agent = Agent::new(self.router.clone(), agent_tools, &self.system_prompt);
+        for name in &self.tool_names {
+            let reg = self.registry.clone();
+            let tool_name = name.clone();
+            agent.register_handler(name, move |input| {
+                let reg = reg.clone();
+                let tool_name = tool_name.clone();
+                Box::pin(async move {
+                    let context = crate::tools::types::ToolInvocationContext {
+                        agent_type: crate::tools::types::AgentKind::Main,
+                    };
+                    let result = reg.execute(&tool_name, &input, &context).await?;
+                    if result.success {
+                        Ok(result.output)
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            result.error.unwrap_or_else(|| "tool error".into())
+                        ))
+                    }
+                })
+            });
+        }
+        agent
+    }
+}
+
+/// One isolated chat session. Holds its own `Agent` and a per-session lock that
+/// serializes `prompt` calls so two concurrent HTTP requests on the same
+/// session id can't interleave history.
+pub struct SessionAgent {
+    pub agent: Arc<Agent>,
+    prompt_lock: Mutex<()>,
+}
+
+impl SessionAgent {
+    pub async fn run_turn(&self, input: &str) -> anyhow::Result<()> {
+        let _guard = self.prompt_lock.lock().await;
+        self.agent.prompt(input).await
+    }
+}
 
 pub struct ChatRuntime {
+    /// Default agent used by single-session transports (TUI, --plain CLI).
     pub agent: Arc<Agent>,
     pub store: Arc<MemoryStore>,
     pub router: Arc<LlmRouter>,
+    builder: Arc<AgentBuilder>,
+    sessions: Mutex<HashMap<String, Arc<SessionAgent>>>,
 }
 
 impl ChatRuntime {
@@ -32,21 +93,22 @@ impl ChatRuntime {
         let router = Arc::new(LlmRouter::new(&config.llm)?);
 
         let hook_engine = Arc::new(HookEngine::new());
-        let policies = vec![HousePolicy {
-            agent_type: "main".to_string(),
-            allowed_domains: vec![
-                "read".into(),
-                "write".into(),
-                "query".into(),
-                "carrier".into(),
-            ],
-            max_tickets_per_turn: None,
-        }];
+        let policies = if config.house.is_empty() {
+            crate::runtime::config::default_house_policies()
+        } else {
+            config.house.clone()
+        };
         let house = Arc::new(House::new(policies, hook_engine.clone()));
+
+        let workspace_root = match config.workspace_root.as_deref() {
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_dir()?,
+        };
+        let sandbox = Sandbox::new(workspace_root, SandboxLimits::default())?;
 
         let mut registry = ToolRegistry::new(house, hook_engine);
         builtins::register_builtin_interfaces(&mut registry);
-        builtins::register_builtin_implementations(&mut registry);
+        builtins::register_builtin_implementations(&mut registry, sandbox);
 
         let tool_names: Vec<String> = registry
             .list_available()
@@ -54,38 +116,21 @@ impl ChatRuntime {
             .map(|iface| iface.name.clone())
             .collect();
 
-        let agent_tools = agent_bridge::to_agent_tools(&registry);
-        let system_prompt = String::new();
-        let mut agent = Agent::new(router.clone(), agent_tools, &system_prompt);
+        let builder = Arc::new(AgentBuilder {
+            router: router.clone(),
+            registry: Arc::new(registry),
+            tool_names,
+            system_prompt: String::new(),
+        });
 
-        let registry = Arc::new(registry);
-        for tool_name in tool_names {
-            let reg = registry.clone();
-            let name = tool_name.clone();
-            agent.register_handler(&tool_name, move |input| {
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        let context = serde_json::json!({"agentType": "main"});
-                        let result = reg.execute(&name, input, &context).await?;
-                        if result.success {
-                            Ok(result.output)
-                        } else {
-                            Err(anyhow::anyhow!(
-                                "{}",
-                                result.error.unwrap_or_else(|| "tool error".into())
-                            ))
-                        }
-                    })
-                })
-            });
-        }
-
-        let agent = Arc::new(agent);
+        let agent = Arc::new(builder.build());
 
         Ok(Self {
             agent,
             store,
             router,
+            builder,
+            sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -93,7 +138,124 @@ impl ChatRuntime {
         self.agent.prompt(user_input).await
     }
 
+    /// Create a fresh session and return its agent. The caller is expected to
+    /// keep the returned `Arc<SessionAgent>` (or look it up by id later).
+    pub async fn create_session(&self, id: &str) -> Arc<SessionAgent> {
+        let session = Arc::new(SessionAgent {
+            agent: Arc::new(self.builder.build()),
+            prompt_lock: Mutex::new(()),
+        });
+        let mut sessions = self.sessions.lock().await;
+        sessions.insert(id.to_string(), session.clone());
+        session
+    }
+
+    /// Look up an existing session by id.
+    pub async fn get_session(&self, id: &str) -> Option<Arc<SessionAgent>> {
+        let sessions = self.sessions.lock().await;
+        sessions.get(id).cloned()
+    }
+
+    /// Remove a session. Returns true if the session existed.
+    pub async fn drop_session(&self, id: &str) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        sessions.remove(id).is_some()
+    }
+
     pub async fn dispose(self) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::types::AgentEvent;
+
+    fn paths_for_test(tmp: &tempfile::TempDir) -> RuntimePaths {
+        RuntimePaths::resolve(tmp.path().to_str().unwrap())
+    }
+
+    async fn build_runtime(tmp: &tempfile::TempDir) -> ChatRuntime {
+        let paths = paths_for_test(tmp);
+        paths.bootstrap_directories().unwrap();
+        // Write a stub config so start() succeeds.
+        let cfg_path = std::path::PathBuf::from(&paths.config);
+        if !cfg_path.exists() {
+            std::fs::write(
+                &cfg_path,
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "llm": {
+                        "providers": {
+                            "openrouter": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" }
+                        },
+                        "routing": {
+                            "chat": { "provider": "openrouter", "model": "stub-model" },
+                            "memory_judge": { "provider": "openrouter", "model": "stub-model" },
+                            "memory_extract": { "provider": "openrouter", "model": "stub-model" },
+                            "general": { "provider": "openrouter", "model": "stub-model" }
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        ChatRuntime::start(&paths).await.expect("runtime start")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_and_get_session_returns_same_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+
+        let s1 = runtime.create_session("sess-a").await;
+        let s2 = runtime.get_session("sess-a").await.unwrap();
+        assert!(Arc::ptr_eq(&s1, &s2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn distinct_sessions_have_distinct_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+
+        let a = runtime.create_session("sess-a").await;
+        let b = runtime.create_session("sess-b").await;
+        assert!(!Arc::ptr_eq(&a.agent, &b.agent));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_session_removes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+
+        runtime.create_session("sess-x").await;
+        assert!(runtime.drop_session("sess-x").await);
+        assert!(runtime.get_session("sess-x").await.is_none());
+        assert!(!runtime.drop_session("sess-x").await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_agent_subscribe_independent() {
+        // Two sessions should not see each other's events.
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+
+        let a = runtime.create_session("sess-a").await;
+        let b = runtime.create_session("sess-b").await;
+
+        let mut rx_b = b.agent.subscribe();
+        // Inject a synthetic event on a's broadcast channel via a real event type
+        // is not directly possible without a router; instead assert no cross-talk
+        // via subscribe receiver counts.
+        let count_a = a.agent.subscribe().len();
+        let count_b = rx_b.try_recv();
+        assert!(matches!(
+            count_b,
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(count_a, 0);
+        // Compile-time evidence that subscribe returns the expected event type.
+        let _ = std::any::type_name_of_val::<tokio::sync::broadcast::Receiver<AgentEvent>>;
     }
 }

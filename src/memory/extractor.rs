@@ -41,6 +41,7 @@ async fn extract_via_llm(router: &LlmRouter, text: &str) -> anyhow::Result<Vec<M
         system_prompt: None,
         temperature: Some(0.0),
         max_tokens: Some(1000),
+        tools: Vec::new(),
     };
     let response = router.chat(request).await?;
     let response_text = response.content.unwrap_or_default();

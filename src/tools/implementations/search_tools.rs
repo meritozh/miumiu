@@ -2,8 +2,9 @@ use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{ToolHandler, ToolImplementation};
 
 struct WebSearchHandler;
+#[async_trait::async_trait]
 impl ToolHandler for WebSearchHandler {
-    fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         let query = input["query"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing query"))?;
@@ -15,8 +16,9 @@ impl ToolHandler for WebSearchHandler {
 }
 
 struct WebFetchHandler;
+#[async_trait::async_trait]
 impl ToolHandler for WebFetchHandler {
-    fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         let url = input["url"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing url"))?;

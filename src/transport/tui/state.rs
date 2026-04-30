@@ -79,6 +79,7 @@ pub(super) struct LayoutState {
 pub(super) enum AppEvent {
     Agent(AgentEvent),
     TurnFinished(Result<()>),
+    Crossterm(crossterm::event::Event),
 }
 
 pub(super) struct ChatTuiApp {

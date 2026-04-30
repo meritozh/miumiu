@@ -64,6 +64,7 @@ async fn judge_via_llm(router: &LlmRouter, content: &str) -> anyhow::Result<Judg
         system_prompt: None,
         temperature: Some(0.0),
         max_tokens: Some(200),
+        tools: Vec::new(),
     };
     let response = router.chat(request).await?;
     let response_text = response.content.unwrap_or_default();
