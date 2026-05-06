@@ -1,14 +1,17 @@
 use crate::agent::core::Agent;
+use crate::agent::dispatch::ToolDispatch;
+use crate::agent::types::AgentConfig;
 use crate::hooks::engine::HookEngine;
 use crate::house::broker::House;
 use crate::llm::router::LlmRouter;
 use crate::memory::db::Database;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::store::MemoryStore;
-use crate::tools::agent_bridge;
 use crate::tools::builtins;
 use crate::tools::registry::ToolRegistry;
+use crate::tools::registry_dispatch::RegistryDispatch;
 use crate::tools::sandbox::{Sandbox, SandboxLimits};
+use crate::tools::types::AgentKind;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,37 +23,23 @@ use tokio::sync::Mutex;
 pub struct AgentBuilder {
     router: Arc<LlmRouter>,
     registry: Arc<ToolRegistry>,
-    tool_names: Vec<String>,
     system_prompt: String,
 }
 
 impl AgentBuilder {
     pub fn build(&self) -> Agent {
-        let agent_tools = agent_bridge::to_agent_tools(&self.registry);
-        let mut agent = Agent::new(self.router.clone(), agent_tools, &self.system_prompt);
-        for name in &self.tool_names {
-            let reg = self.registry.clone();
-            let tool_name = name.clone();
-            agent.register_handler(name, move |input| {
-                let reg = reg.clone();
-                let tool_name = tool_name.clone();
-                Box::pin(async move {
-                    let context = crate::tools::types::ToolInvocationContext {
-                        agent_type: crate::tools::types::AgentKind::Main,
-                    };
-                    let result = reg.execute(&tool_name, &input, &context).await?;
-                    if result.success {
-                        Ok(result.output)
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "{}",
-                            result.error.unwrap_or_else(|| "tool error".into())
-                        ))
-                    }
-                })
-            });
-        }
-        agent
+        let dispatch: Arc<dyn ToolDispatch> = Arc::new(RegistryDispatch::new(
+            self.registry.clone(),
+            AgentKind::Main,
+        ));
+        Agent::new(
+            self.router.clone(),
+            dispatch,
+            AgentConfig {
+                system_prompt: self.system_prompt.clone(),
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -110,16 +99,9 @@ impl ChatRuntime {
         builtins::register_builtin_interfaces(&mut registry);
         builtins::register_builtin_implementations(&mut registry, sandbox);
 
-        let tool_names: Vec<String> = registry
-            .list_available()
-            .iter()
-            .map(|iface| iface.name.clone())
-            .collect();
-
         let builder = Arc::new(AgentBuilder {
             router: router.clone(),
             registry: Arc::new(registry),
-            tool_names,
             system_prompt: String::new(),
         });
 
