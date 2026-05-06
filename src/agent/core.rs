@@ -263,7 +263,7 @@ fn trim_context(messages: &mut Vec<ChatMessage>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::types::{AssistantMessage, StopReason, ToolCall};
+    use crate::llm::types::{AssistantMessage, StopReason, StreamChunk, ToolCall};
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 
@@ -298,8 +298,8 @@ mod tests {
         async fn stream(
             &self,
             _request: ChatRequest,
-        ) -> anyhow::Result<tokio_stream::wrappers::ReceiverStream<AgentEvent>> {
-            unimplemented!("mock stream not needed for agent tests")
+        ) -> anyhow::Result<tokio_stream::wrappers::ReceiverStream<StreamChunk>> {
+            unimplemented!("mock stream not needed until Task 7")
         }
     }
 
@@ -565,8 +565,8 @@ mod tests {
             async fn stream(
                 &self,
                 _request: ChatRequest,
-            ) -> anyhow::Result<tokio_stream::wrappers::ReceiverStream<AgentEvent>> {
-                unimplemented!()
+            ) -> anyhow::Result<tokio_stream::wrappers::ReceiverStream<StreamChunk>> {
+                unimplemented!("mock stream not needed until Task 7")
             }
         }
 
@@ -665,8 +665,8 @@ mod tests {
             async fn stream(
                 &self,
                 _request: ChatRequest,
-            ) -> anyhow::Result<tokio_stream::wrappers::ReceiverStream<AgentEvent>> {
-                unimplemented!()
+            ) -> anyhow::Result<tokio_stream::wrappers::ReceiverStream<StreamChunk>> {
+                unimplemented!("mock stream not needed until Task 7")
             }
         }
 

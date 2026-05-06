@@ -1,6 +1,7 @@
-use crate::agent::types::AgentEvent;
 use crate::llm::config::{resolve_api_key, resolve_route, ResolvedRoute};
-use crate::llm::types::{AssistantMessage, ChatMessage, ChatRequest, LlmConfig, StopReason, ToolCall};
+use crate::llm::types::{
+    AssistantMessage, ChatMessage, ChatRequest, LlmConfig, StopReason, StreamChunk, ToolCall,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -13,7 +14,10 @@ pub struct LlmRouter {
 #[async_trait]
 pub trait LlmRouterTrait: Send + Sync {
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage>;
-    async fn stream(&self, request: ChatRequest) -> anyhow::Result<ReceiverStream<AgentEvent>>;
+    async fn stream(
+        &self,
+        request: ChatRequest,
+    ) -> anyhow::Result<ReceiverStream<StreamChunk>>;
 }
 
 impl LlmRouter {
@@ -36,7 +40,7 @@ impl LlmRouterTrait for LlmRouter {
         }
     }
 
-    async fn stream(&self, request: ChatRequest) -> anyhow::Result<ReceiverStream<AgentEvent>> {
+    async fn stream(&self, request: ChatRequest) -> anyhow::Result<ReceiverStream<StreamChunk>> {
         let resolved = resolve_route(&self.config, request.task_type)?;
         let api_key = resolve_api_key(&resolved.provider_config, &resolved.route.provider);
 
@@ -129,7 +133,7 @@ impl LlmRouter {
         request: ChatRequest,
         api_key: &str,
         resolved: &ResolvedRoute,
-    ) -> anyhow::Result<ReceiverStream<AgentEvent>> {
+    ) -> anyhow::Result<ReceiverStream<StreamChunk>> {
         use async_openai::config::OpenAIConfig;
         use async_openai::types::CreateChatCompletionRequestArgs;
         use async_openai::Client;
@@ -162,42 +166,33 @@ impl LlmRouter {
 
         tokio::spawn(async move {
             let mut stream = std::pin::pin!(stream);
+            let mut stop_reason: Option<StopReason> = None;
             while let Some(result) = stream.next().await {
                 match result {
                     Ok(chunk) => {
                         for choice in chunk.choices {
                             if let Some(content) = choice.delta.content {
-                                if tx
-                                    .send(AgentEvent::TextDelta { delta: content })
-                                    .await
-                                    .is_err()
-                                {
+                                if tx.send(StreamChunk::TextDelta(content)).await.is_err() {
                                     return;
                                 }
                             }
                             if let Some(reason) = choice.finish_reason {
-                                if tx
-                                    .send(AgentEvent::Done {
-                                        stop_reason: StopReason::from_openai(reason),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                                stop_reason = Some(StopReason::from_openai(reason));
                             }
                         }
                     }
                     Err(e) => {
-                        let _ = tx
-                            .send(AgentEvent::Error {
-                                message: e.to_string(),
-                            })
-                            .await;
+                        let _ = tx.send(StreamChunk::Error(e.to_string())).await;
                         return;
                     }
                 }
             }
+            let _ = tx
+                .send(StreamChunk::Completed {
+                    tool_calls: vec![],
+                    stop_reason: stop_reason.unwrap_or(StopReason::Unknown),
+                })
+                .await;
         });
 
         Ok(ReceiverStream::new(rx))
@@ -276,7 +271,7 @@ impl LlmRouter {
         request: ChatRequest,
         api_key: &str,
         resolved: &ResolvedRoute,
-    ) -> anyhow::Result<ReceiverStream<AgentEvent>> {
+    ) -> anyhow::Result<ReceiverStream<StreamChunk>> {
         use async_anthropic::types::{
             ContentBlockDelta, CreateMessagesRequestBuilder, MessagesStreamEvent,
         };
@@ -308,44 +303,35 @@ impl LlmRouter {
 
         tokio::spawn(async move {
             let mut stream = std::pin::pin!(stream);
+            let mut stop_reason: Option<StopReason> = None;
             while let Some(result) = stream.next().await {
                 match result {
                     Ok(event) => match event {
                         MessagesStreamEvent::ContentBlockDelta { delta, .. } => {
                             let ContentBlockDelta::TextDelta { text } = delta;
-                            if tx
-                                .send(AgentEvent::TextDelta { delta: text })
-                                .await
-                                .is_err()
-                            {
+                            if tx.send(StreamChunk::TextDelta(text)).await.is_err() {
                                 return;
                             }
                         }
                         MessagesStreamEvent::MessageDelta { delta, .. } => {
                             if let Some(reason) = delta.stop_reason {
-                                if tx
-                                    .send(AgentEvent::Done {
-                                        stop_reason: StopReason::from_anthropic(&reason),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                                stop_reason = Some(StopReason::from_anthropic(&reason));
                             }
                         }
                         _ => {}
                     },
                     Err(e) => {
-                        let _ = tx
-                            .send(AgentEvent::Error {
-                                message: e.to_string(),
-                            })
-                            .await;
+                        let _ = tx.send(StreamChunk::Error(e.to_string())).await;
                         return;
                     }
                 }
             }
+            let _ = tx
+                .send(StreamChunk::Completed {
+                    tool_calls: vec![],
+                    stop_reason: stop_reason.unwrap_or(StopReason::Unknown),
+                })
+                .await;
         });
 
         Ok(ReceiverStream::new(rx))
