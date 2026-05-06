@@ -475,6 +475,9 @@ mod tests {
 
     #[tokio::test]
     async fn abort_stops_tool_loop() {
+        // Stream 1: tool call (which we'll dispatch and use to flip the abort flag).
+        // Stream 2: would emit "done" if iteration 1 ran — it must NOT run because
+        // check_aborted at the top of iter 1 short-circuits the loop.
         let router = Arc::new(MockRouter::with_streams(vec![
             tool_call_chunks(
                 "",
@@ -492,17 +495,33 @@ mod tests {
             description: "slow".into(),
             parameters_schema: serde_json::json!({}),
         }]));
-        let aborted_flag = Arc::new(AtomicBool::new(false));
-        let aborted_clone = aborted_flag.clone();
+        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
+        let agent = Agent::new(router, dispatch, AgentConfig::default());
+
+        // The handler stores into the AGENT's own aborted flag, which is what the
+        // loop's check_aborted reads. This is the actual regression guard.
+        let aborted = agent.aborted.clone();
         dispatch_concrete.set_handler(move |_, _| {
-            aborted_clone.store(true, Ordering::SeqCst);
+            aborted.store(true, Ordering::SeqCst);
             Ok(serde_json::json!("ok"))
         });
-        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
 
-        let agent = Agent::new(router, dispatch, AgentConfig::default());
+        let mut rx = agent.subscribe();
         agent.prompt("hi").await.unwrap();
-        assert!(aborted_flag.load(Ordering::SeqCst));
+
+        // Verify the agent's own flag is set.
+        assert!(agent.aborted.load(Ordering::SeqCst));
+
+        // Verify iteration 1 never ran: no "done" text and an Aborted error event was emitted.
+        let events = drain_events(&mut rx);
+        let saw_done_text = events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "done"));
+        let saw_aborted_error = events.iter().any(|e| {
+            matches!(e, AgentEvent::Error { message } if message == "Aborted")
+        });
+        assert!(!saw_done_text, "iter 1 should not have run");
+        assert!(saw_aborted_error, "Aborted error should have been emitted");
     }
 
     #[test]
