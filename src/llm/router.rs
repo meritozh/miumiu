@@ -7,6 +7,61 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+// ── OpenAI streaming tool-call accumulator ───────────────────────────
+
+#[derive(Default)]
+struct OpenAiToolCallAcc {
+    id: String,
+    name: String,
+    args: String,
+}
+
+fn accumulate_openai_delta(
+    accumulators: &mut std::collections::HashMap<u32, OpenAiToolCallAcc>,
+    deltas: &[async_openai::types::ChatCompletionMessageToolCallChunk],
+) {
+    for delta in deltas {
+        let entry = accumulators.entry(delta.index).or_default();
+        if let Some(id) = &delta.id {
+            entry.id = id.clone();
+        }
+        if let Some(function) = &delta.function {
+            if let Some(name) = &function.name {
+                entry.name = name.clone();
+            }
+            if let Some(args) = &function.arguments {
+                entry.args.push_str(args);
+            }
+        }
+    }
+}
+
+fn finalize_openai_tool_calls(
+    accumulators: std::collections::HashMap<u32, OpenAiToolCallAcc>,
+) -> Vec<ToolCall> {
+    let mut indexed: Vec<(u32, OpenAiToolCallAcc)> = accumulators.into_iter().collect();
+    indexed.sort_by_key(|(k, _)| *k);
+    indexed
+        .into_iter()
+        .map(|(_, acc)| {
+            let arguments = match serde_json::from_str::<serde_json::Value>(&acc.args) {
+                Ok(v) => v,
+                Err(e) => serde_json::json!({
+                    "__tool_arg_parse_error": e.to_string(),
+                    "__raw_arguments": acc.args,
+                }),
+            };
+            ToolCall {
+                id: acc.id,
+                name: acc.name,
+                arguments,
+            }
+        })
+        .collect()
+}
+
+// ── LlmRouter ────────────────────────────────────────────────────────
+
 pub struct LlmRouter {
     config: LlmConfig,
 }
@@ -165,7 +220,9 @@ impl LlmRouter {
         let (tx, rx) = mpsc::channel(256);
 
         tokio::spawn(async move {
+            use std::collections::HashMap;
             let mut stream = std::pin::pin!(stream);
+            let mut accumulators: HashMap<u32, OpenAiToolCallAcc> = HashMap::new();
             let mut stop_reason: Option<StopReason> = None;
             while let Some(result) = stream.next().await {
                 match result {
@@ -175,6 +232,9 @@ impl LlmRouter {
                                 if tx.send(StreamChunk::TextDelta(content)).await.is_err() {
                                     return;
                                 }
+                            }
+                            if let Some(tool_call_chunks) = choice.delta.tool_calls {
+                                accumulate_openai_delta(&mut accumulators, &tool_call_chunks);
                             }
                             if let Some(reason) = choice.finish_reason {
                                 stop_reason = Some(StopReason::from_openai(reason));
@@ -187,9 +247,10 @@ impl LlmRouter {
                     }
                 }
             }
+            let tool_calls = finalize_openai_tool_calls(accumulators);
             let _ = tx
                 .send(StreamChunk::Completed {
-                    tool_calls: vec![],
+                    tool_calls,
                     stop_reason: stop_reason.unwrap_or(StopReason::Unknown),
                 })
                 .await;
@@ -532,5 +593,96 @@ mod tests {
         assert_eq!(out[0]["name"], "echo");
         assert_eq!(out[0]["description"], "Echoes input");
         assert_eq!(out[0]["input_schema"]["required"][0], "text");
+    }
+
+    #[test]
+    fn finalize_openai_tool_calls_assembles_args_per_index() {
+        use std::collections::HashMap;
+        let mut acc: HashMap<u32, OpenAiToolCallAcc> = HashMap::new();
+        acc.insert(
+            0,
+            OpenAiToolCallAcc {
+                id: "call_a".into(),
+                name: "echo".into(),
+                args: r#"{"text":"hi"}"#.into(),
+            },
+        );
+        acc.insert(
+            1,
+            OpenAiToolCallAcc {
+                id: "call_b".into(),
+                name: "lookup".into(),
+                args: r#"{"key":42}"#.into(),
+            },
+        );
+        let calls = finalize_openai_tool_calls(acc);
+        assert_eq!(calls.len(), 2);
+        // index ordering preserved
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].arguments, serde_json::json!({"text": "hi"}));
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].arguments, serde_json::json!({"key": 42}));
+    }
+
+    #[test]
+    fn finalize_openai_tool_calls_emits_parse_error_sentinel_on_bad_json() {
+        use std::collections::HashMap;
+        let mut acc: HashMap<u32, OpenAiToolCallAcc> = HashMap::new();
+        acc.insert(
+            0,
+            OpenAiToolCallAcc {
+                id: "call_x".into(),
+                name: "broken".into(),
+                args: "this is not json".into(),
+            },
+        );
+        let calls = finalize_openai_tool_calls(acc);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].arguments.get("__tool_arg_parse_error").is_some());
+        assert_eq!(
+            calls[0].arguments.get("__raw_arguments").unwrap(),
+            "this is not json"
+        );
+    }
+
+    #[test]
+    fn accumulate_openai_delta_concatenates_args() {
+        use async_openai::types::{ChatCompletionMessageToolCallChunk, FunctionCallStream};
+        use std::collections::HashMap;
+
+        let mut acc: HashMap<u32, OpenAiToolCallAcc> = HashMap::new();
+
+        // First delta: id, name, partial args.
+        accumulate_openai_delta(
+            &mut acc,
+            &[ChatCompletionMessageToolCallChunk {
+                index: 0,
+                id: Some("call_1".into()),
+                r#type: None,
+                function: Some(FunctionCallStream {
+                    name: Some("echo".into()),
+                    arguments: Some(r#"{"text""#.into()),
+                }),
+            }],
+        );
+
+        // Second delta: only more args.
+        accumulate_openai_delta(
+            &mut acc,
+            &[ChatCompletionMessageToolCallChunk {
+                index: 0,
+                id: None,
+                r#type: None,
+                function: Some(FunctionCallStream {
+                    name: None,
+                    arguments: Some(r#":"hi"}"#.into()),
+                }),
+            }],
+        );
+
+        let entry = acc.get(&0).unwrap();
+        assert_eq!(entry.id, "call_1");
+        assert_eq!(entry.name, "echo");
+        assert_eq!(entry.args, r#"{"text":"hi"}"#);
     }
 }
