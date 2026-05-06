@@ -60,6 +60,43 @@ fn finalize_openai_tool_calls(
         .collect()
 }
 
+// ── Anthropic streaming tool-call accumulator ───────────────────────
+
+#[derive(Default)]
+struct AnthropicToolCallAccumulator {
+    id: String,
+    name: String,
+    args: String,
+}
+
+fn finalize_anthropic_tool_calls(
+    accumulators: std::collections::HashMap<usize, AnthropicToolCallAccumulator>,
+) -> Vec<ToolCall> {
+    let mut indexed: Vec<(usize, AnthropicToolCallAccumulator)> = accumulators.into_iter().collect();
+    indexed.sort_by_key(|(k, _)| *k);
+    indexed
+        .into_iter()
+        .map(|(_, acc)| {
+            let arguments = if acc.args.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&acc.args) {
+                    Ok(v) => v,
+                    Err(e) => serde_json::json!({
+                        "__tool_arg_parse_error": e.to_string(),
+                        "__raw_arguments": acc.args,
+                    }),
+                }
+            };
+            ToolCall {
+                id: acc.id,
+                name: acc.name,
+                arguments,
+            }
+        })
+        .collect()
+}
+
 // ── LlmRouter ────────────────────────────────────────────────────────
 
 pub struct LlmRouter {
@@ -333,9 +370,7 @@ impl LlmRouter {
         api_key: &str,
         resolved: &ResolvedRoute,
     ) -> anyhow::Result<ReceiverStream<StreamChunk>> {
-        use async_anthropic::types::{
-            ContentBlockDelta, CreateMessagesRequestBuilder, MessagesStreamEvent,
-        };
+        use async_anthropic::types::CreateMessagesRequestBuilder;
         use async_anthropic::Client;
 
         let client = Client::from_api_key(api_key);
@@ -363,17 +398,43 @@ impl LlmRouter {
         let (tx, rx) = mpsc::channel(256);
 
         tokio::spawn(async move {
+            use async_anthropic::types::{ContentBlockDelta, MessageContent, MessagesStreamEvent};
+            use std::collections::HashMap;
+
             let mut stream = std::pin::pin!(stream);
+            let mut accumulators: HashMap<usize, AnthropicToolCallAccumulator> = HashMap::new();
             let mut stop_reason: Option<StopReason> = None;
+
             while let Some(result) = stream.next().await {
                 match result {
                     Ok(event) => match event {
-                        MessagesStreamEvent::ContentBlockDelta { delta, .. } => {
-                            let ContentBlockDelta::TextDelta { text } = delta;
-                            if tx.send(StreamChunk::TextDelta(text)).await.is_err() {
-                                return;
+                        MessagesStreamEvent::ContentBlockStart {
+                            index,
+                            content_block,
+                        } => {
+                            if let MessageContent::ToolUse(tu) = content_block {
+                                accumulators.insert(
+                                    index,
+                                    AnthropicToolCallAccumulator {
+                                        id: tu.id,
+                                        name: tu.name,
+                                        // args will remain empty — the library (async-anthropic
+                                        // 0.4.0) only exposes ContentBlockDelta::TextDelta;
+                                        // InputJsonDelta is not yet modeled, so no delta
+                                        // accumulation is possible. finalize_anthropic_tool_calls
+                                        // maps empty args → serde_json::json!({}).
+                                        args: String::new(),
+                                    },
+                                );
                             }
                         }
+                        MessagesStreamEvent::ContentBlockDelta { delta, .. } => match delta {
+                            ContentBlockDelta::TextDelta { text } => {
+                                if tx.send(StreamChunk::TextDelta(text)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        },
                         MessagesStreamEvent::MessageDelta { delta, .. } => {
                             if let Some(reason) = delta.stop_reason {
                                 stop_reason = Some(StopReason::from_anthropic(&reason));
@@ -387,9 +448,11 @@ impl LlmRouter {
                     }
                 }
             }
+
+            let tool_calls = finalize_anthropic_tool_calls(accumulators);
             let _ = tx
                 .send(StreamChunk::Completed {
-                    tool_calls: vec![],
+                    tool_calls,
                     stop_reason: stop_reason.unwrap_or(StopReason::Unknown),
                 })
                 .await;
@@ -684,5 +747,106 @@ mod tests {
         assert_eq!(entry.id, "call_1");
         assert_eq!(entry.name, "echo");
         assert_eq!(entry.args, r#"{"text":"hi"}"#);
+    }
+
+    #[test]
+    fn finalize_anthropic_tool_calls_assembles_args_per_index() {
+        use std::collections::HashMap;
+        let mut acc: HashMap<usize, AnthropicToolCallAccumulator> = HashMap::new();
+        acc.insert(
+            0,
+            AnthropicToolCallAccumulator {
+                id: "toolu_a".into(),
+                name: "echo".into(),
+                args: r#"{"text":"hi"}"#.into(),
+            },
+        );
+        acc.insert(
+            1,
+            AnthropicToolCallAccumulator {
+                id: "toolu_b".into(),
+                name: "lookup".into(),
+                args: r#"{"key":42}"#.into(),
+            },
+        );
+        let calls = finalize_anthropic_tool_calls(acc);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "toolu_a");
+        assert_eq!(calls[0].arguments, serde_json::json!({"text": "hi"}));
+        assert_eq!(calls[1].id, "toolu_b");
+    }
+
+    #[test]
+    fn finalize_anthropic_tool_calls_emits_sentinel_on_bad_json() {
+        use std::collections::HashMap;
+        let mut acc: HashMap<usize, AnthropicToolCallAccumulator> = HashMap::new();
+        acc.insert(
+            0,
+            AnthropicToolCallAccumulator {
+                id: "toolu_x".into(),
+                name: "broken".into(),
+                args: "junk".into(),
+            },
+        );
+        let calls = finalize_anthropic_tool_calls(acc);
+        assert!(calls[0].arguments.get("__tool_arg_parse_error").is_some());
+        assert_eq!(calls[0].arguments.get("__raw_arguments").unwrap(), "junk");
+    }
+
+    #[test]
+    fn finalize_anthropic_tool_calls_treats_empty_args_as_empty_object() {
+        // Anthropic emits no input deltas when a tool needs no arguments.
+        // The accumulator's args is "" and serde_json::from_str("") fails, so the
+        // sentinel would fire. We want empty input to map to {} instead.
+        use std::collections::HashMap;
+        let mut acc: HashMap<usize, AnthropicToolCallAccumulator> = HashMap::new();
+        acc.insert(
+            0,
+            AnthropicToolCallAccumulator {
+                id: "toolu_empty".into(),
+                name: "noop".into(),
+                args: String::new(),
+            },
+        );
+        let calls = finalize_anthropic_tool_calls(acc);
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn finalize_anthropic_tool_calls_sorts_indices_when_inserted_out_of_order() {
+        // Reviewer of T5 flagged that the sort guarantee was tested only with
+        // already-ordered insertions. Verify the sort kicks in when HashMap
+        // iteration order would otherwise be wrong.
+        use std::collections::HashMap;
+        let mut acc: HashMap<usize, AnthropicToolCallAccumulator> = HashMap::new();
+        // Insert higher index first.
+        acc.insert(
+            2,
+            AnthropicToolCallAccumulator {
+                id: "two".into(),
+                name: "two".into(),
+                args: r#"{"i":2}"#.into(),
+            },
+        );
+        acc.insert(
+            0,
+            AnthropicToolCallAccumulator {
+                id: "zero".into(),
+                name: "zero".into(),
+                args: r#"{"i":0}"#.into(),
+            },
+        );
+        acc.insert(
+            1,
+            AnthropicToolCallAccumulator {
+                id: "one".into(),
+                name: "one".into(),
+                args: r#"{"i":1}"#.into(),
+            },
+        );
+        let calls = finalize_anthropic_tool_calls(acc);
+        assert_eq!(calls[0].id, "zero");
+        assert_eq!(calls[1].id, "one");
+        assert_eq!(calls[2].id, "two");
     }
 }
