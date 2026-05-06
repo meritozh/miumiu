@@ -147,3 +147,18 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: serde_json::Value,
 }
+
+// ── Streaming types ──────────────────────────────────────────────────
+
+/// One unit of an LLM streaming response. Provider impls accumulate raw deltas
+/// (text + tool-call arg fragments) and emit at most one `Completed` per
+/// message with fully-assembled tool calls.
+#[derive(Debug, Clone)]
+pub enum StreamChunk {
+    TextDelta(String),
+    Completed {
+        tool_calls: Vec<ToolCall>,
+        stop_reason: StopReason,
+    },
+    Error(String),
+}
