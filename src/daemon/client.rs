@@ -39,6 +39,7 @@ fn parse_agent_event(event_type: &str, data: &str) -> AgentEvent {
             AgentEvent::ToolStart {
                 tool_name: parsed["tool_name"].as_str().unwrap_or("").to_string(),
                 tool_call_id: parsed["tool_call_id"].as_str().unwrap_or("").to_string(),
+                arguments: parsed["arguments"].clone(),
             }
         }
         "tool_end" => {
@@ -47,6 +48,8 @@ fn parse_agent_event(event_type: &str, data: &str) -> AgentEvent {
                 tool_name: parsed["tool_name"].as_str().unwrap_or("").to_string(),
                 tool_call_id: parsed["tool_call_id"].as_str().unwrap_or("").to_string(),
                 result: parsed["result"].as_str().unwrap_or("").to_string(),
+                success: parsed["success"].as_bool().unwrap_or(true),
+                error: parsed["error"].as_str().map(|s| s.to_string()),
             }
         }
         "done" => AgentEvent::Done {
@@ -75,19 +78,31 @@ pub async fn poll_health(port: u16, timeout_ms: u64) -> bool {
     }
 }
 
-pub async fn post_new_session(port: u16) -> anyhow::Result<bool> {
+pub async fn post_new_session(port: u16) -> anyhow::Result<String> {
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}/chat/new");
     let resp = client.post(&url).send().await?;
-    Ok(resp.status().is_success())
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await?;
+    if !status.is_success() {
+        anyhow::bail!("failed to create session: {body}");
+    }
+    body["sessionId"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("session response missing sessionId"))
 }
 
-pub async fn post_chat_turn(port: u16, message: &str) -> anyhow::Result<reqwest::Response> {
+pub async fn post_chat_turn(
+    port: u16,
+    session_id: &str,
+    message: &str,
+) -> anyhow::Result<reqwest::Response> {
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{port}/chat");
     let resp = client
         .post(&url)
-        .json(&serde_json::json!({ "message": message }))
+        .json(&serde_json::json!({ "sessionId": session_id, "message": message }))
         .send()
         .await?;
     Ok(resp)

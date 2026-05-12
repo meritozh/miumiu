@@ -1,7 +1,8 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::skills::SkillPackage;
 use anyhow::Result;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -57,109 +58,40 @@ pub(super) fn trim_vec<T>(items: &mut Vec<T>, max_len: usize) {
     }
 }
 
-pub(super) fn load_skills(skills_dir: &Path) -> Vec<SkillEntry> {
-    let Ok(entries) = fs::read_dir(skills_dir) else {
-        return Vec::new();
-    };
-
-    let mut skills = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(skill) = load_skill_entry(&path) else {
-            continue;
-        };
-        skills.push(skill);
-    }
-
+pub(super) fn load_skill_entries(packages: &[SkillPackage]) -> Vec<SkillEntry> {
+    let mut skills = packages
+        .iter()
+        .filter_map(|package| {
+            let content = fs::read_to_string(&package.skill_md_path).ok()?;
+            Some(SkillEntry {
+                name: package.name.clone(),
+                path: PathBuf::from(&package.skill_md_path),
+                preview: skill_preview(package, &content),
+                content,
+            })
+        })
+        .collect::<Vec<_>>();
     skills.sort_by(|left, right| left.name.cmp(&right.name));
     skills
 }
 
-fn load_skill_entry(path: &Path) -> Option<SkillEntry> {
-    if path.is_dir() {
-        return load_skill_directory(path);
+fn skill_preview(package: &SkillPackage, content: &str) -> String {
+    if !package.description.is_empty() {
+        return package.description.clone();
     }
 
-    if path.is_file() {
-        return load_legacy_skill_file(path);
-    }
+    let body = content
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n").map(|(_, body)| body))
+        .unwrap_or(content);
 
-    None
-}
-
-fn load_skill_directory(path: &Path) -> Option<SkillEntry> {
-    let skill_md_path = path.join("SKILL.md");
-    let Ok(content) = fs::read_to_string(&skill_md_path) else {
-        return None;
-    };
-
-    let fallback_name = path.file_name()?.to_str()?;
-    let parsed = parse_skill_document(&content, fallback_name);
-    Some(SkillEntry {
-        name: parsed.name,
-        path: skill_md_path,
-        preview: parsed.description,
-        content,
-    })
-}
-
-fn load_legacy_skill_file(path: &Path) -> Option<SkillEntry> {
-    let name = path.file_stem().and_then(|value| value.to_str())?;
-    let Ok(content) = fs::read_to_string(path) else {
-        return None;
-    };
-    let parsed = parse_skill_document(&content, name);
-    Some(SkillEntry {
-        name: parsed.name,
-        path: path.to_path_buf(),
-        preview: parsed.description,
-        content,
-    })
-}
-
-struct ParsedSkillDocument {
-    name: String,
-    description: String,
-}
-
-fn parse_skill_document(content: &str, fallback_name: &str) -> ParsedSkillDocument {
-    let mut name = fallback_name.to_string();
-    let mut description = String::new();
-    let mut body = content;
-
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some((frontmatter, remaining)) = rest.split_once("\n---\n") {
-            body = remaining;
-            for line in frontmatter.lines() {
-                let trimmed = line.trim();
-                if let Some(value) = trimmed.strip_prefix("name:") {
-                    let candidate = value.trim().trim_matches('"');
-                    if !candidate.is_empty() {
-                        name = candidate.to_string();
-                    }
-                }
-                if let Some(value) = trimmed.strip_prefix("description:") {
-                    let candidate = value.trim().trim_matches('"');
-                    if !candidate.is_empty() {
-                        description = candidate.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    if description.is_empty() {
-        description = body
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("skill file")
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .to_string();
-    }
-
-    ParsedSkillDocument { name, description }
+    body.lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("skill package")
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_string()
 }
 
 pub(super) fn load_agents(agents_dir: &Path) -> Vec<String> {
@@ -221,12 +153,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_skill_document_uses_frontmatter() {
-        let parsed = parse_skill_document(
-            "---\nname: explain-code\ndescription: Explain code clearly\n---\n# Body",
-            "fallback",
-        );
-        assert_eq!(parsed.name, "explain-code");
-        assert_eq!(parsed.description, "Explain code clearly");
+    fn load_skill_entries_uses_loaded_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_md_path = tmp.path().join("demo").join("SKILL.md");
+        fs::create_dir_all(skill_md_path.parent().unwrap()).unwrap();
+        fs::write(&skill_md_path, "---\nname: Demo\n---\n# Demo body").unwrap();
+
+        let entries = load_skill_entries(&[SkillPackage {
+            id: "demo".to_string(),
+            name: "Demo".to_string(),
+            description: "Demo skill".to_string(),
+            root_path: tmp.path().join("demo").to_string_lossy().to_string(),
+            skill_md_path: skill_md_path.to_string_lossy().to_string(),
+            scripts: Vec::new(),
+        }]);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Demo");
+        assert_eq!(entries[0].preview, "Demo skill");
     }
 }

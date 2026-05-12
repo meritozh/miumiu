@@ -67,13 +67,107 @@ pub enum ChatMessage {
     System(String),
     #[serde(rename = "user")]
     User(String),
+    #[serde(rename = "user_parts")]
+    UserParts(Vec<ChatContentPart>),
     #[serde(rename = "assistant")]
     Assistant(String),
+    #[serde(rename = "assistant_parts")]
+    AssistantParts(Vec<ChatContentPart>),
     #[serde(rename = "tool")]
     Tool {
         tool_call_id: String,
         content: String,
     },
+    #[serde(rename = "tool_parts")]
+    ToolParts {
+        tool_call_id: String,
+        content: Vec<ChatContentPart>,
+    },
+}
+
+impl ChatMessage {
+    pub fn role(&self) -> &'static str {
+        match self {
+            ChatMessage::System(_) => "system",
+            ChatMessage::User(_) | ChatMessage::UserParts(_) => "user",
+            ChatMessage::Assistant(_) | ChatMessage::AssistantParts(_) => "assistant",
+            ChatMessage::Tool { .. } | ChatMessage::ToolParts { .. } => "tool",
+        }
+    }
+
+    pub fn text_for_storage(&self) -> String {
+        match self {
+            ChatMessage::System(s) | ChatMessage::User(s) | ChatMessage::Assistant(s) => s.clone(),
+            ChatMessage::UserParts(parts)
+            | ChatMessage::AssistantParts(parts)
+            | ChatMessage::ToolParts { content: parts, .. } => content_parts_text(parts),
+            ChatMessage::Tool { content, .. } => content.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ChatContentPart {
+    Text {
+        text: String,
+    },
+    Image {
+        source: ImageSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt: Option<String>,
+    },
+    ToolResult {
+        tool_call_id: String,
+        content: String,
+        #[serde(default)]
+        is_error: bool,
+    },
+}
+
+impl ChatContentPart {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "sourceType", rename_all = "camelCase")]
+pub enum ImageSource {
+    LocalPath { path: String },
+    DataUrl { data_url: String },
+    Base64 { mime_type: String, data: String },
+}
+
+fn content_parts_text(parts: &[ChatContentPart]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            ChatContentPart::Text { text } => text.clone(),
+            ChatContentPart::Image { source, alt } => {
+                let label = alt.as_deref().unwrap_or("image");
+                match source {
+                    ImageSource::LocalPath { path } => format!("[{label}: {path}]"),
+                    ImageSource::DataUrl { .. } => format!("[{label}: data URL image]"),
+                    ImageSource::Base64 { mime_type, .. } => {
+                        format!("[{label}: base64 {mime_type} image]")
+                    }
+                }
+            }
+            ChatContentPart::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } => {
+                if *is_error {
+                    format!("[tool result {tool_call_id} error: {content}]")
+                } else {
+                    format!("[tool result {tool_call_id}: {content}]")
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ── Response types ───────────────────────────────────────────────────

@@ -1,8 +1,10 @@
 use crate::llm::config::{resolve_api_key, resolve_route, ResolvedRoute};
 use crate::llm::types::{
-    AssistantMessage, ChatMessage, ChatRequest, LlmConfig, StopReason, StreamChunk, ToolCall,
+    AssistantMessage, ChatContentPart, ChatMessage, ChatRequest, ImageSource, LlmConfig,
+    StopReason, StreamChunk, ToolCall,
 };
 use async_trait::async_trait;
+use base64::Engine;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -72,7 +74,8 @@ struct AnthropicToolCallAccumulator {
 fn finalize_anthropic_tool_calls(
     accumulators: std::collections::HashMap<usize, AnthropicToolCallAccumulator>,
 ) -> Vec<ToolCall> {
-    let mut indexed: Vec<(usize, AnthropicToolCallAccumulator)> = accumulators.into_iter().collect();
+    let mut indexed: Vec<(usize, AnthropicToolCallAccumulator)> =
+        accumulators.into_iter().collect();
     indexed.sort_by_key(|(k, _)| *k);
     indexed
         .into_iter()
@@ -106,10 +109,7 @@ pub struct LlmRouter {
 #[async_trait]
 pub trait LlmRouterTrait: Send + Sync {
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage>;
-    async fn stream(
-        &self,
-        request: ChatRequest,
-    ) -> anyhow::Result<ReceiverStream<StreamChunk>>;
+    async fn stream(&self, request: ChatRequest) -> anyhow::Result<ReceiverStream<StreamChunk>>;
 }
 
 impl LlmRouter {
@@ -127,7 +127,10 @@ impl LlmRouterTrait for LlmRouter {
         let api_key = resolve_api_key(&resolved.provider_config, &resolved.route.provider);
 
         match resolved.route.provider.as_str() {
-            "anthropic" => self.chat_anthropic(request, api_key.expose(), &resolved).await,
+            "anthropic" => {
+                self.chat_anthropic(request, api_key.expose(), &resolved)
+                    .await
+            }
             _ => self.chat_openai(request, api_key.expose(), &resolved).await,
         }
     }
@@ -137,8 +140,14 @@ impl LlmRouterTrait for LlmRouter {
         let api_key = resolve_api_key(&resolved.provider_config, &resolved.route.provider);
 
         match resolved.route.provider.as_str() {
-            "anthropic" => self.stream_anthropic(request, api_key.expose(), &resolved).await,
-            _ => self.stream_openai(request, api_key.expose(), &resolved).await,
+            "anthropic" => {
+                self.stream_anthropic(request, api_key.expose(), &resolved)
+                    .await
+            }
+            _ => {
+                self.stream_openai(request, api_key.expose(), &resolved)
+                    .await
+            }
         }
     }
 }
@@ -193,15 +202,14 @@ impl LlmRouter {
             .unwrap_or_default()
             .into_iter()
             .map(|tc| {
-                let arguments = match serde_json::from_str::<serde_json::Value>(
-                    &tc.function.arguments,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => serde_json::json!({
-                        "__tool_arg_parse_error": e.to_string(),
-                        "__raw_arguments": tc.function.arguments,
-                    }),
-                };
+                let arguments =
+                    match serde_json::from_str::<serde_json::Value>(&tc.function.arguments) {
+                        Ok(v) => v,
+                        Err(e) => serde_json::json!({
+                            "__tool_arg_parse_error": e.to_string(),
+                            "__raw_arguments": tc.function.arguments,
+                        }),
+                    };
                 ToolCall {
                     id: tc.id,
                     name: tc.function.name,
@@ -467,9 +475,7 @@ impl LlmRouter {
 fn build_openai_tools(
     tools: &[crate::agent::types::AgentTool],
 ) -> anyhow::Result<Vec<async_openai::types::ChatCompletionTool>> {
-    use async_openai::types::{
-        ChatCompletionToolArgs, ChatCompletionToolType, FunctionObjectArgs,
-    };
+    use async_openai::types::{ChatCompletionToolArgs, ChatCompletionToolType, FunctionObjectArgs};
 
     tools
         .iter()
@@ -513,9 +519,10 @@ fn build_openai_messages(
     system_prompt: Option<&str>,
 ) -> Vec<async_openai::types::ChatCompletionRequestMessage> {
     use async_openai::types::{
-        ChatCompletionRequestAssistantMessage, ChatCompletionRequestSystemMessage,
-        ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
-        ChatCompletionRequestUserMessage,
+        ChatCompletionRequestAssistantMessage, ChatCompletionRequestAssistantMessageContent,
+        ChatCompletionRequestSystemMessage, ChatCompletionRequestToolMessage,
+        ChatCompletionRequestToolMessageContent, ChatCompletionRequestUserMessage,
+        ChatCompletionRequestUserMessageContent,
     };
 
     let mut out: Vec<async_openai::types::ChatCompletionRequestMessage> = Vec::new();
@@ -532,8 +539,35 @@ fn build_openai_messages(
             ChatMessage::User(s) => {
                 out.push(ChatCompletionRequestUserMessage::from(s.as_str()).into());
             }
+            ChatMessage::UserParts(parts) => {
+                out.push(
+                    ChatCompletionRequestUserMessage {
+                        content: ChatCompletionRequestUserMessageContent::Array(
+                            build_openai_user_parts(parts),
+                        ),
+                        name: None,
+                    }
+                    .into(),
+                );
+            }
             ChatMessage::Assistant(s) => {
                 out.push(ChatCompletionRequestAssistantMessage::from(s.as_str()).into());
+            }
+            ChatMessage::AssistantParts(parts) => {
+                out.push(
+                    ChatCompletionRequestAssistantMessage {
+                        content: Some(ChatCompletionRequestAssistantMessageContent::Text(
+                            ChatMessage::AssistantParts(parts.clone()).text_for_storage(),
+                        )),
+                        refusal: None,
+                        name: None,
+                        audio: None,
+                        tool_calls: None,
+                        #[allow(deprecated)]
+                        function_call: None,
+                    }
+                    .into(),
+                );
             }
             ChatMessage::Tool {
                 tool_call_id,
@@ -547,10 +581,105 @@ fn build_openai_messages(
                     .into(),
                 );
             }
+            ChatMessage::ToolParts {
+                tool_call_id,
+                content,
+            } => {
+                out.push(
+                    ChatCompletionRequestToolMessage {
+                        content: ChatCompletionRequestToolMessageContent::Text(
+                            ChatMessage::ToolParts {
+                                tool_call_id: tool_call_id.clone(),
+                                content: content.clone(),
+                            }
+                            .text_for_storage(),
+                        ),
+                        tool_call_id: tool_call_id.clone(),
+                    }
+                    .into(),
+                );
+            }
         }
     }
 
     out
+}
+
+fn build_openai_user_parts(
+    parts: &[ChatContentPart],
+) -> Vec<async_openai::types::ChatCompletionRequestUserMessageContentPart> {
+    use async_openai::types::{
+        ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
+        ChatCompletionRequestUserMessageContentPart, ImageUrl,
+    };
+
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            ChatContentPart::Text { text } => {
+                out.push(ChatCompletionRequestUserMessageContentPart::Text(
+                    ChatCompletionRequestMessageContentPartText { text: text.clone() },
+                ));
+            }
+            ChatContentPart::Image { source, alt } => match image_source_to_url(source) {
+                Some(url) => out.push(ChatCompletionRequestUserMessageContentPart::ImageUrl(
+                    ChatCompletionRequestMessageContentPartImage {
+                        image_url: ImageUrl { url, detail: None },
+                    },
+                )),
+                None => out.push(ChatCompletionRequestUserMessageContentPart::Text(
+                    ChatCompletionRequestMessageContentPartText {
+                        text: format!(
+                            "[image unavailable: {}]",
+                            alt.as_deref().unwrap_or("no alt text")
+                        ),
+                    },
+                )),
+            },
+            ChatContentPart::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } => out.push(ChatCompletionRequestUserMessageContentPart::Text(
+                ChatCompletionRequestMessageContentPartText {
+                    text: if *is_error {
+                        format!("[tool result {tool_call_id} error: {content}]")
+                    } else {
+                        format!("[tool result {tool_call_id}: {content}]")
+                    },
+                },
+            )),
+        }
+    }
+    out
+}
+
+fn image_source_to_url(source: &ImageSource) -> Option<String> {
+    match source {
+        ImageSource::DataUrl { data_url } => Some(data_url.clone()),
+        ImageSource::Base64 { mime_type, data } => Some(format!("data:{mime_type};base64,{data}")),
+        ImageSource::LocalPath { path } => {
+            let bytes = std::fs::read(path).ok()?;
+            let mime = mime_for_path(path);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Some(format!("data:{mime};base64,{encoded}"))
+        }
+    }
+}
+
+fn mime_for_path(path: &str) -> &'static str {
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        _ => "image/png",
+    }
 }
 
 fn build_anthropic_messages(
@@ -580,11 +709,29 @@ fn build_anthropic_messages(
                         .unwrap(),
                 );
             }
+            ChatMessage::UserParts(parts) => {
+                out.push(
+                    MessageBuilder::default()
+                        .role(MessageRole::User)
+                        .content(ChatMessage::UserParts(parts.clone()).text_for_storage())
+                        .build()
+                        .unwrap(),
+                );
+            }
             ChatMessage::Assistant(s) => {
                 out.push(
                     MessageBuilder::default()
                         .role(MessageRole::Assistant)
                         .content(s.as_str())
+                        .build()
+                        .unwrap(),
+                );
+            }
+            ChatMessage::AssistantParts(parts) => {
+                out.push(
+                    MessageBuilder::default()
+                        .role(MessageRole::Assistant)
+                        .content(ChatMessage::AssistantParts(parts.clone()).text_for_storage())
                         .build()
                         .unwrap(),
                 );
@@ -596,6 +743,31 @@ fn build_anthropic_messages(
                 let tool_result = ToolResultBuilder::default()
                     .tool_use_id(tool_call_id)
                     .content(content.clone())
+                    .build()
+                    .unwrap();
+                out.push(
+                    MessageBuilder::default()
+                        .role(MessageRole::User)
+                        .content(MessageContentList(vec![MessageContent::ToolResult(
+                            tool_result,
+                        )]))
+                        .build()
+                        .unwrap(),
+                );
+            }
+            ChatMessage::ToolParts {
+                tool_call_id,
+                content,
+            } => {
+                let tool_result = ToolResultBuilder::default()
+                    .tool_use_id(tool_call_id)
+                    .content(
+                        ChatMessage::ToolParts {
+                            tool_call_id: tool_call_id.clone(),
+                            content: content.clone(),
+                        }
+                        .text_for_storage(),
+                    )
                     .build()
                     .unwrap();
                 out.push(
@@ -656,6 +828,24 @@ mod tests {
         assert_eq!(out[0]["name"], "echo");
         assert_eq!(out[0]["description"], "Echoes input");
         assert_eq!(out[0]["input_schema"]["required"][0], "text");
+    }
+
+    #[test]
+    fn build_openai_messages_supports_multimodal_user_parts() {
+        let messages = vec![ChatMessage::UserParts(vec![
+            ChatContentPart::text("look"),
+            ChatContentPart::Image {
+                source: ImageSource::DataUrl {
+                    data_url: "data:image/png;base64,abc".to_string(),
+                },
+                alt: Some("sample".to_string()),
+            },
+        ])];
+        let out = build_openai_messages(&messages, None);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert_eq!(json["role"], "user");
+        assert_eq!(json["content"][0]["type"], "text");
+        assert_eq!(json["content"][1]["type"], "image_url");
     }
 
     #[test]

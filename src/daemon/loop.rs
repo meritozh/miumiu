@@ -38,6 +38,8 @@ pub async fn run_daemon_loop(
 
     let runtime = crate::runtime::chat_runtime::ChatRuntime::start(&paths).await?;
     let store = runtime.store.clone();
+    let workflow_runner = runtime.workflow_runner.clone();
+    let workflow_interval_secs = 60;
 
     let (tx, rx) = watch::channel(false);
     let server = crate::daemon::server::ChatServer::start(runtime, DEFAULT_PORT, rx).await?;
@@ -46,6 +48,8 @@ pub async fn run_daemon_loop(
 
     let mut dream_interval =
         tokio::time::interval(std::time::Duration::from_secs(DREAM_CYCLE_INTERVAL_SECS));
+    let mut workflow_interval =
+        tokio::time::interval(std::time::Duration::from_secs(workflow_interval_secs));
 
     loop {
         tokio::select! {
@@ -67,6 +71,18 @@ pub async fn run_daemon_loop(
                     }
                     Err(e) => {
                         tracing::warn!("dream cycle failed: {e}");
+                    }
+                }
+            }
+            _ = workflow_interval.tick() => {
+                for result in workflow_runner.run_due().await {
+                    match result {
+                        Ok(run) => tracing::info!(
+                            "workflow {} run {} completed",
+                            run.workflow_id,
+                            run.run_id
+                        ),
+                        Err(error) => tracing::warn!("workflow run failed: {error}"),
                     }
                 }
             }

@@ -1,6 +1,6 @@
 use crate::memory::db::Database;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS memory_records (
@@ -95,32 +95,136 @@ CREATE INDEX IF NOT EXISTS idx_memory_evolution_actions_created ON memory_evolut
 "#;
 
 const FTS_DDL: &str = r#"
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_records_fts USING fts5(
-  memory_id UNINDEXED,
-  content,
-  summary,
-  content='memory_records',
-  content_rowid='rowid'
-);
+CREATE INDEX IF NOT EXISTS idx_memory_records_fts
+ON memory_records USING fts (content, summary);
 "#;
 
-const TRIGGERS_DDL: &str = r#"
-CREATE TRIGGER IF NOT EXISTS memory_records_fts_ai AFTER INSERT ON memory_records BEGIN
-  INSERT INTO memory_records_fts(rowid, memory_id, content, summary)
-  VALUES (new.rowid, new.memory_id, new.content, new.summary);
-END;
+const RUNTIME_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS chat_sessions (
+  session_id TEXT PRIMARY KEY,
+  title TEXT,
+  source TEXT NOT NULL,
+  created_at_ts INTEGER NOT NULL,
+  updated_at_ts INTEGER NOT NULL
+);
 
-CREATE TRIGGER IF NOT EXISTS memory_records_fts_ad AFTER DELETE ON memory_records BEGIN
-  INSERT INTO memory_records_fts(memory_records_fts, rowid, memory_id, content, summary)
-  VALUES ('delete', old.rowid, old.memory_id, old.content, old.summary);
-END;
+CREATE TABLE IF NOT EXISTS chat_turns (
+  turn_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at_ts INTEGER NOT NULL,
+  completed_at_ts INTEGER,
+  error TEXT,
+  FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+);
 
-CREATE TRIGGER IF NOT EXISTS memory_records_fts_au AFTER UPDATE ON memory_records BEGIN
-  INSERT INTO memory_records_fts(memory_records_fts, rowid, memory_id, content, summary)
-  VALUES ('delete', old.rowid, old.memory_id, old.content, old.summary);
-  INSERT INTO memory_records_fts(rowid, memory_id, content, summary)
-  VALUES (new.rowid, new.memory_id, new.content, new.summary);
-END;
+CREATE TABLE IF NOT EXISTS chat_messages (
+  message_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  turn_id TEXT,
+  message_index INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  content_json TEXT NOT NULL,
+  content_text TEXT NOT NULL,
+  created_at_ts INTEGER NOT NULL,
+  FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+  FOREIGN KEY(turn_id) REFERENCES chat_turns(turn_id) ON DELETE SET NULL,
+  UNIQUE(session_id, message_index)
+);
+
+CREATE TABLE IF NOT EXISTS chat_tool_calls (
+  tool_call_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  arguments_json TEXT NOT NULL,
+  result_json TEXT,
+  status TEXT NOT NULL,
+  error TEXT,
+  started_at_ts INTEGER NOT NULL,
+  completed_at_ts INTEGER,
+  FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+  FOREIGN KEY(turn_id) REFERENCES chat_turns(turn_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  server_name TEXT PRIMARY KEY,
+  command TEXT,
+  args_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error TEXT,
+  tool_count INTEGER NOT NULL,
+  updated_at_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_tools (
+  qualified_name TEXT PRIMARY KEY,
+  server_name TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  input_schema_json TEXT NOT NULL,
+  updated_at_ts INTEGER NOT NULL,
+  FOREIGN KEY(server_name) REFERENCES mcp_servers(server_name) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS skills (
+  skill_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  root_path TEXT NOT NULL,
+  skill_md_path TEXT NOT NULL,
+  scripts_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflows (
+  workflow_id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL,
+  definition_json TEXT NOT NULL,
+  source_path TEXT,
+  updated_at_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  run_id TEXT PRIMARY KEY,
+  workflow_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at_ts INTEGER NOT NULL,
+  completed_at_ts INTEGER,
+  output_json TEXT,
+  error TEXT,
+  FOREIGN KEY(workflow_id) REFERENCES workflows(workflow_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS workflow_step_runs (
+  step_run_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  workflow_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  step_index INTEGER NOT NULL,
+  step_kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at_ts INTEGER NOT NULL,
+  completed_at_ts INTEGER,
+  output_json TEXT,
+  error TEXT,
+  FOREIGN KEY(run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS datasource_cursors (
+  workflow_id TEXT NOT NULL,
+  datasource_id TEXT NOT NULL,
+  cursor_json TEXT NOT NULL,
+  updated_at_ts INTEGER NOT NULL,
+  PRIMARY KEY(workflow_id, datasource_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session_index ON chat_messages(session_id, message_index);
+CREATE INDEX IF NOT EXISTS idx_chat_turns_session_started ON chat_turns(session_id, started_at_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_tool_calls_turn ON chat_tool_calls(turn_id, started_at_ts);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow_started ON workflow_runs(workflow_id, started_at_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_run_index ON workflow_step_runs(run_id, step_index);
 "#;
 
 pub async fn init_schema(db: &Database) -> anyhow::Result<()> {
@@ -132,15 +236,54 @@ pub async fn init_schema(db: &Database) -> anyhow::Result<()> {
         None => 0,
     };
 
-    if current_version >= SCHEMA_VERSION {
-        return Ok(());
+    if current_version < SCHEMA_VERSION && existing_memory_schema(conn).await? {
+        create_turso_migration_backup(db.path())?;
     }
 
     conn.execute_batch(TABLES_DDL).await?;
-    conn.execute_batch(FTS_DDL).await?;
-    conn.execute_batch(TRIGGERS_DDL).await?;
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
-        .await?;
+    match conn.execute_batch(FTS_DDL).await {
+        Ok(()) => {}
+        Err(error) => {
+            tracing::warn!("memory Tantivy FTS unavailable in current Turso build: {error}");
+        }
+    }
+    conn.execute_batch(RUNTIME_DDL).await?;
 
+    if current_version < SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn existing_memory_schema(conn: &turso::Connection) -> anyhow::Result<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_records'",
+            (),
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
+
+fn create_turso_migration_backup(path: &str) -> anyhow::Result<()> {
+    let db_path = std::path::Path::new(path);
+    if !db_path.exists() {
+        return Ok(());
+    }
+
+    let metadata = std::fs::metadata(db_path)?;
+    if metadata.len() == 0 {
+        return Ok(());
+    }
+
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let file_name = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("miumiu.db");
+    let backup_path = db_path.with_file_name(format!("{file_name}.turso-backup-{stamp}"));
+    std::fs::copy(db_path, backup_path)?;
     Ok(())
 }

@@ -6,5 +6,7 @@ pub mod llm;
 pub mod mcp;
 pub mod memory;
 pub mod runtime;
+pub mod skills;
 pub mod tools;
 pub mod transport;
+pub mod workflow;

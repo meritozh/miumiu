@@ -1,8 +1,11 @@
+use crate::llm::types::ChatMessage;
+use crate::mcp::client::{McpConnectionStatus, McpToolInfo};
 use crate::memory::db::Database;
 use crate::memory::types::{
     CompleteDreamRunInput, EvolutionAction, EvolutionActionType, MemoryRecord, MemoryStatus,
     MemoryTier,
 };
+use crate::skills::SkillPackage;
 
 pub struct MemoryStore {
     db: Database,
@@ -13,17 +16,21 @@ impl MemoryStore {
         Self { db }
     }
 
+    pub(crate) fn connection(&self) -> &turso::Connection {
+        self.db.connection()
+    }
+
     pub async fn upsert_record(&self, record: &MemoryRecord) -> anyhow::Result<()> {
         let conn = self.db.connection();
-        let params: Vec<libsql::Value> = vec![
+        let params: Vec<turso::Value> = vec![
             record.memory_id.clone().into(),
             record.kind.to_string().into(),
             record.content.clone().into(),
             record
                 .summary
                 .clone()
-                .map(libsql::Value::from)
-                .unwrap_or(libsql::Value::Null),
+                .map(turso::Value::from)
+                .unwrap_or(turso::Value::Null),
             record.tier.to_string().into(),
             record.status.to_string().into(),
             record.source_type.clone().into(),
@@ -38,13 +45,13 @@ impl MemoryStore {
             record.last_seen_at_ts.into(),
             record
                 .last_used_at_ts
-                .map(libsql::Value::from)
-                .unwrap_or(libsql::Value::Null),
+                .map(turso::Value::from)
+                .unwrap_or(turso::Value::Null),
             record
                 .origin_event_id
                 .clone()
-                .map(libsql::Value::from)
-                .unwrap_or(libsql::Value::Null),
+                .map(turso::Value::from)
+                .unwrap_or(turso::Value::Null),
         ];
         conn.execute(
             r#"INSERT INTO memory_records (
@@ -94,15 +101,15 @@ impl MemoryStore {
     ) -> anyhow::Result<Vec<MemoryRecord>> {
         let mut sql = "SELECT * FROM memory_records".to_string();
         let mut conditions = Vec::new();
-        let mut params: Vec<libsql::Value> = Vec::new();
+        let mut params: Vec<turso::Value> = Vec::new();
 
         if let Some(t) = tier {
             conditions.push("tier = ?");
-            params.push(libsql::Value::from(t.to_string()));
+            params.push(turso::Value::from(t.to_string()));
         }
         if let Some(s) = status {
             conditions.push("status = ?");
-            params.push(libsql::Value::from(s.to_string()));
+            params.push(turso::Value::from(s.to_string()));
         }
 
         if !conditions.is_empty() {
@@ -164,15 +171,61 @@ impl MemoryStore {
         let limit_val = limit.unwrap_or(25) as i64;
 
         let conn = self.db.connection();
+        if self.fts_available().await? {
+            let fts_result = conn
+                .query(
+                    r#"SELECT * FROM memory_records
+                       WHERE status = 'active'
+                       AND (content MATCH ? OR summary MATCH ?)
+                       LIMIT ?"#,
+                    (fts_query.clone(), fts_query.clone(), limit_val),
+                )
+                .await;
+
+            match fts_result {
+                Ok(mut rows) => {
+                    let mut results = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        results.push(row_to_record(&row)?);
+                    }
+                    return Ok(results);
+                }
+                Err(error) => {
+                    tracing::warn!("Turso Tantivy FTS query failed; falling back to LIKE: {error}");
+                }
+            }
+        }
+
+        self.like_search(&tokens, limit_val).await
+    }
+
+    async fn fts_available(&self) -> anyhow::Result<bool> {
+        let conn = self.db.connection();
         let mut rows = conn
             .query(
-                r#"SELECT r.* FROM memory_records_fts f
-                   JOIN memory_records r ON r.rowid = f.rowid
-                   WHERE memory_records_fts MATCH ?
-                   AND r.status = 'active'
-                   ORDER BY rank
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_memory_records_fts'",
+                (),
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
+    async fn like_search(
+        &self,
+        tokens: &[&str],
+        limit_val: i64,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        let like_query = format!("%{}%", tokens.join("%"));
+        let mut rows = self
+            .db
+            .connection()
+            .query(
+                r#"SELECT * FROM memory_records
+                   WHERE status = 'active'
+                   AND (lower(content) LIKE ? OR lower(coalesce(summary, '')) LIKE ?)
+                   ORDER BY last_seen_at_ts DESC
                    LIMIT ?"#,
-                (fts_query, limit_val),
+                (like_query.clone(), like_query, limit_val),
             )
             .await?;
 
@@ -288,9 +341,262 @@ impl MemoryStore {
         }
         Ok(results)
     }
+
+    pub async fn ensure_chat_session(&self, session_id: &str, source: &str) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.db
+            .connection()
+            .execute(
+                r#"INSERT INTO chat_sessions (
+                    session_id, title, source, created_at_ts, updated_at_ts
+                ) VALUES (?, NULL, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    updated_at_ts = excluded.updated_at_ts"#,
+                (session_id, source, now, now),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn start_chat_turn(&self, session_id: &str, turn_id: &str) -> anyhow::Result<()> {
+        self.ensure_chat_session(session_id, "chat").await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        self.db
+            .connection()
+            .execute(
+                r#"INSERT INTO chat_turns (
+                    turn_id, session_id, status, started_at_ts, completed_at_ts, error
+                ) VALUES (?, ?, 'running', ?, NULL, NULL)
+                ON CONFLICT(turn_id) DO UPDATE SET
+                    status = 'running',
+                    error = NULL"#,
+                (turn_id, session_id, now),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn finish_chat_turn(
+        &self,
+        turn_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.db
+            .connection()
+            .execute(
+                r#"UPDATE chat_turns
+                   SET status = ?, completed_at_ts = ?, error = ?
+                   WHERE turn_id = ?"#,
+                (
+                    status,
+                    now,
+                    error.map(turso::Value::from).unwrap_or(turso::Value::Null),
+                    turn_id,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn persist_session_messages(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        messages: &[ChatMessage],
+    ) -> anyhow::Result<()> {
+        let conn = self.db.connection();
+        conn.execute(
+            "DELETE FROM chat_messages WHERE session_id = ?",
+            [session_id],
+        )
+        .await?;
+
+        let now = chrono::Utc::now().timestamp_millis();
+        for (idx, message) in messages.iter().enumerate() {
+            conn.execute(
+                r#"INSERT INTO chat_messages (
+                    message_id, session_id, turn_id, message_index, role,
+                    content_json, content_text, created_at_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+                (
+                    format!("{session_id}:{idx}"),
+                    session_id,
+                    turn_id,
+                    idx as i64,
+                    message.role(),
+                    serde_json::to_string(message)?,
+                    message.text_for_storage(),
+                    now + idx as i64,
+                ),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn record_tool_call_start(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.db
+            .connection()
+            .execute(
+                r#"INSERT INTO chat_tool_calls (
+                    tool_call_id, session_id, turn_id, tool_name, arguments_json,
+                    result_json, status, error, started_at_ts, completed_at_ts
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'running', NULL, ?, NULL)
+                ON CONFLICT(tool_call_id) DO UPDATE SET
+                    tool_name = excluded.tool_name,
+                    arguments_json = excluded.arguments_json,
+                    status = 'running',
+                    error = NULL"#,
+                (
+                    tool_call_id,
+                    session_id,
+                    turn_id,
+                    tool_name,
+                    serde_json::to_string(arguments)?,
+                    now,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn record_tool_call_end(
+        &self,
+        tool_call_id: &str,
+        result: &str,
+        success: bool,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.db
+            .connection()
+            .execute(
+                r#"UPDATE chat_tool_calls
+                   SET result_json = ?, status = ?, error = ?, completed_at_ts = ?
+                   WHERE tool_call_id = ?"#,
+                (
+                    result,
+                    if success { "completed" } else { "failed" },
+                    error.map(turso::Value::from).unwrap_or(turso::Value::Null),
+                    now,
+                    tool_call_id,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_mcp_statuses(
+        &self,
+        statuses: &[McpConnectionStatus],
+    ) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        for status in statuses {
+            self.db
+                .connection()
+                .execute(
+                    r#"INSERT INTO mcp_servers (
+                        server_name, command, args_json, status, error, tool_count, updated_at_ts
+                    ) VALUES (?, NULL, '[]', ?, ?, ?, ?)
+                    ON CONFLICT(server_name) DO UPDATE SET
+                        status = excluded.status,
+                        error = excluded.error,
+                        tool_count = excluded.tool_count,
+                        updated_at_ts = excluded.updated_at_ts"#,
+                    (
+                        status.server_name.as_str(),
+                        if status.connected {
+                            "connected"
+                        } else {
+                            "failed"
+                        },
+                        status
+                            .error
+                            .clone()
+                            .map(turso::Value::from)
+                            .unwrap_or(turso::Value::Null),
+                        status.tool_count as i64,
+                        now,
+                    ),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn upsert_mcp_tools(&self, tools: &[McpToolInfo]) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        for tool in tools {
+            self.db
+                .connection()
+                .execute(
+                    r#"INSERT INTO mcp_tools (
+                        qualified_name, server_name, tool_name, description,
+                        input_schema_json, updated_at_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(qualified_name) DO UPDATE SET
+                        description = excluded.description,
+                        input_schema_json = excluded.input_schema_json,
+                        updated_at_ts = excluded.updated_at_ts"#,
+                    (
+                        tool.qualified_name.as_str(),
+                        tool.server_name.as_str(),
+                        tool.tool_name.as_str(),
+                        tool.description.as_str(),
+                        serde_json::to_string(&tool.input_schema)?,
+                        now,
+                    ),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn upsert_skill_packages(&self, packages: &[SkillPackage]) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        for package in packages {
+            self.db
+                .connection()
+                .execute(
+                    r#"INSERT INTO skills (
+                        skill_id, name, description, root_path, skill_md_path,
+                        scripts_json, status, updated_at_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'loaded', ?)
+                    ON CONFLICT(skill_id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        root_path = excluded.root_path,
+                        skill_md_path = excluded.skill_md_path,
+                        scripts_json = excluded.scripts_json,
+                        status = excluded.status,
+                        updated_at_ts = excluded.updated_at_ts"#,
+                    (
+                        package.id.as_str(),
+                        package.name.as_str(),
+                        package.description.as_str(),
+                        package.root_path.as_str(),
+                        package.skill_md_path.as_str(),
+                        serde_json::to_string(&package.scripts)?,
+                        now,
+                    ),
+                )
+                .await?;
+        }
+        Ok(())
+    }
 }
 
-fn row_to_record(row: &libsql::Row) -> anyhow::Result<MemoryRecord> {
+fn row_to_record(row: &turso::Row) -> anyhow::Result<MemoryRecord> {
     Ok(MemoryRecord {
         memory_id: row.get(0)?,
         kind: row.get::<String>(1)?.parse()?,
@@ -313,7 +619,7 @@ fn row_to_record(row: &libsql::Row) -> anyhow::Result<MemoryRecord> {
     })
 }
 
-fn row_to_action(row: &libsql::Row) -> anyhow::Result<EvolutionAction> {
+fn row_to_action(row: &turso::Row) -> anyhow::Result<EvolutionAction> {
     Ok(EvolutionAction {
         action_id: row.get(0)?,
         action_type: row.get::<String>(1)?.parse()?,
@@ -467,6 +773,7 @@ mod tests {
     #[tokio::test]
     async fn test_fts_search() {
         let (_tmp, store) = setup().await;
+        assert!(store.fts_available().await.unwrap());
 
         let mut r1 = sample_record("fts-1");
         r1.content = "Rust programming language systems".to_string();
@@ -477,6 +784,16 @@ mod tests {
         r2.content = "Python machine learning data science".to_string();
         r2.summary = Some("About Python".to_string());
         store.upsert_record(&r2).await.unwrap();
+
+        let mut direct_rows = store
+            .connection()
+            .query(
+                "SELECT memory_id FROM memory_records WHERE content MATCH ? LIMIT 1",
+                ["rust"],
+            )
+            .await
+            .unwrap();
+        assert!(direct_rows.next().await.unwrap().is_some());
 
         let results = store.fts_search("rust", None).await.unwrap();
         assert_eq!(results.len(), 1);
@@ -601,5 +918,67 @@ mod tests {
         assert!(fetched.summary.is_none());
         assert!(fetched.last_used_at_ts.is_none());
         assert!(fetched.origin_event_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_chat_turn_persistence() {
+        let (_tmp, store) = setup().await;
+
+        store.start_chat_turn("sess-1", "turn-1").await.unwrap();
+        store
+            .record_tool_call_start(
+                "sess-1",
+                "turn-1",
+                "call-1",
+                "echo",
+                &serde_json::json!({"text": "hi"}),
+            )
+            .await
+            .unwrap();
+        store
+            .record_tool_call_end("call-1", r#"{"text":"hi"}"#, true, None)
+            .await
+            .unwrap();
+        store
+            .persist_session_messages(
+                "sess-1",
+                "turn-1",
+                &[
+                    crate::llm::types::ChatMessage::UserParts(vec![
+                        crate::llm::types::ChatContentPart::text("hi"),
+                    ]),
+                    crate::llm::types::ChatMessage::Assistant("hello".to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .finish_chat_turn("turn-1", "completed", None)
+            .await
+            .unwrap();
+
+        let mut rows = store
+            .connection()
+            .query(
+                "SELECT COUNT(*) FROM chat_messages WHERE session_id = ?",
+                ["sess-1"],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let count: i64 = row.get(0).unwrap();
+        assert_eq!(count, 2);
+
+        let mut rows = store
+            .connection()
+            .query(
+                "SELECT status FROM chat_tool_calls WHERE tool_call_id = ?",
+                ["call-1"],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let status: String = row.get(0).unwrap();
+        assert_eq!(status, "completed");
     }
 }

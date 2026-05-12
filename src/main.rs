@@ -11,7 +11,8 @@ use miumiu::memory::store::MemoryStore;
 use miumiu::runtime::chat_runtime::ChatRuntime;
 use miumiu::runtime::{memory_context, memory_writeback};
 use miumiu::transport::cli::{
-    format_help, parse_args_help, Cli, Commands, EvolutionCommands, ServiceCommands,
+    format_help, parse_args_help, Cli, Commands, EvolutionCommands, McpCommands, ServiceCommands,
+    SkillsCommands, WorkflowCommands,
 };
 use miumiu::transport::session::SessionManager;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -35,6 +36,9 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
         Commands::Evolution { subcommand } => run_evolution(subcommand).await,
+        Commands::Workflow { subcommand } => run_workflow(subcommand).await,
+        Commands::Mcp { subcommand } => run_mcp(subcommand).await,
+        Commands::Skills { subcommand } => run_skills(subcommand).await,
         Commands::Help => {
             print!("{}", format_help());
             Ok(())
@@ -172,6 +176,110 @@ async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
                     "[{}] {} — {}",
                     action.action_id, action.action_type, action.detail_json,
                 );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
+    let paths = resolve_paths();
+    paths.bootstrap_directories()?;
+    let runtime = ChatRuntime::start(&paths).await?;
+
+    match subcommand {
+        WorkflowCommands::List => {
+            let workflows = runtime.workflow_runner.definitions();
+            if workflows.is_empty() {
+                println!("No workflows loaded.");
+            } else {
+                for workflow in workflows {
+                    println!(
+                        "{}\t{}\t{} step(s)",
+                        workflow.id,
+                        if workflow.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        workflow.steps.len()
+                    );
+                }
+            }
+            for diagnostic in runtime.workflow_runner.diagnostics() {
+                eprintln!("workflow load warning: {diagnostic}");
+            }
+        }
+        WorkflowCommands::Run { id } => {
+            let run = runtime.workflow_runner.run_once(&id).await?;
+            println!(
+                "workflow {} completed run {} ({})",
+                run.workflow_id, run.run_id, run.status
+            );
+            if let Some(output) = run.output {
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_mcp(subcommand: McpCommands) -> Result<()> {
+    let paths = resolve_paths();
+    paths.bootstrap_directories()?;
+    let runtime = ChatRuntime::start(&paths).await?;
+
+    match subcommand {
+        McpCommands::Status => {
+            let statuses = runtime.mcp_manager.get_statuses().await;
+            if statuses.is_empty() {
+                println!("No MCP servers configured.");
+            } else {
+                for status in statuses {
+                    println!(
+                        "{}\t{}\t{} tool(s){}",
+                        status.server_name,
+                        if status.connected {
+                            "connected"
+                        } else {
+                            "failed"
+                        },
+                        status.tool_count,
+                        status
+                            .error
+                            .as_ref()
+                            .map(|e| format!("\t{e}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_skills(subcommand: SkillsCommands) -> Result<()> {
+    let paths = resolve_paths();
+    paths.bootstrap_directories()?;
+    let runtime = ChatRuntime::start(&paths).await?;
+
+    match subcommand {
+        SkillsCommands::List => {
+            if runtime.skills.is_empty() {
+                println!("No skills loaded.");
+            } else {
+                for skill in runtime.skills.iter() {
+                    println!(
+                        "{}\t{}\t{} script(s)\t{}",
+                        skill.id,
+                        skill.name,
+                        skill.scripts.len(),
+                        skill.root_path
+                    );
+                }
             }
         }
     }

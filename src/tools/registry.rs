@@ -60,8 +60,7 @@ impl ToolRegistry {
 
         let agent_kind = context.agent_type;
 
-        if !iface.allowed_agent_types.is_empty()
-            && !iface.allowed_agent_types.contains(&agent_kind)
+        if !iface.allowed_agent_types.is_empty() && !iface.allowed_agent_types.contains(&agent_kind)
         {
             return Ok(ToolResult {
                 success: false,

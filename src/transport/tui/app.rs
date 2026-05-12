@@ -21,7 +21,7 @@ use super::state::{
     MAX_ACTIVITY_ENTRIES, MAX_TRANSCRIPT_ENTRIES, TICK_RATE,
 };
 use super::support::{
-    extract_agent_mention, load_agents, load_skills, rect_contains, restore_terminal,
+    extract_agent_mention, load_agents, load_skill_entries, rect_contains, restore_terminal,
     setup_terminal, trim_vec,
 };
 
@@ -39,7 +39,7 @@ impl ChatTuiApp {
         session: SessionManager,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::channel(256);
-        let skills = load_skills(Path::new(&paths.skills_dir));
+        let skills = load_skill_entries(runtime.skills.as_ref());
         let agents = load_agents(Path::new(&paths.agents_dir));
         let slash_registry = SlashRegistry::new().register_defaults(&skills);
         let mut app = Self {
@@ -90,10 +90,7 @@ impl ChatTuiApp {
             match event::poll(EVENT_POLL_TIMEOUT) {
                 Ok(true) => match event::read() {
                     Ok(ev) => {
-                        if crossterm_tx
-                            .blocking_send(AppEvent::Crossterm(ev))
-                            .is_err()
-                        {
+                        if crossterm_tx.blocking_send(AppEvent::Crossterm(ev)).is_err() {
                             break;
                         }
                     }

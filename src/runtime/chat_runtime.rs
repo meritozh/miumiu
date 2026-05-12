@@ -1,17 +1,21 @@
 use crate::agent::core::Agent;
 use crate::agent::dispatch::ToolDispatch;
-use crate::agent::types::AgentConfig;
+use crate::agent::types::{AgentConfig, AgentEvent};
 use crate::hooks::engine::HookEngine;
 use crate::house::broker::House;
 use crate::llm::router::LlmRouter;
+use crate::llm::types::ChatContentPart;
+use crate::mcp::client::McpClientManager;
 use crate::memory::db::Database;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::store::MemoryStore;
+use crate::skills::SkillPackage;
 use crate::tools::builtins;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::registry_dispatch::RegistryDispatch;
 use crate::tools::sandbox::{Sandbox, SandboxLimits};
 use crate::tools::types::AgentKind;
+use crate::workflow::WorkflowRunner;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,14 +51,94 @@ impl AgentBuilder {
 /// serializes `prompt` calls so two concurrent HTTP requests on the same
 /// session id can't interleave history.
 pub struct SessionAgent {
+    session_id: String,
     pub agent: Arc<Agent>,
+    store: Arc<MemoryStore>,
     prompt_lock: Mutex<()>,
 }
 
 impl SessionAgent {
     pub async fn run_turn(&self, input: &str) -> anyhow::Result<()> {
+        self.run_turn_parts(vec![ChatContentPart::text(input)])
+            .await
+    }
+
+    pub async fn run_turn_parts(&self, parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
         let _guard = self.prompt_lock.lock().await;
-        self.agent.prompt(input).await
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        self.store
+            .start_chat_turn(&self.session_id, &turn_id)
+            .await?;
+
+        let mut recorder_rx = self.agent.subscribe();
+        let store = self.store.clone();
+        let session_id = self.session_id.clone();
+        let recorder_turn_id = turn_id.clone();
+        let recorder = tokio::spawn(async move {
+            loop {
+                match recorder_rx.recv().await {
+                    Ok(AgentEvent::ToolStart {
+                        tool_name,
+                        tool_call_id,
+                        arguments,
+                    }) => {
+                        store
+                            .record_tool_call_start(
+                                &session_id,
+                                &recorder_turn_id,
+                                &tool_call_id,
+                                &tool_name,
+                                &arguments,
+                            )
+                            .await?;
+                    }
+                    Ok(AgentEvent::ToolEnd {
+                        tool_call_id,
+                        result,
+                        success,
+                        error,
+                        ..
+                    }) => {
+                        store
+                            .record_tool_call_end(&tool_call_id, &result, success, error.as_deref())
+                            .await?;
+                    }
+                    Ok(AgentEvent::Done { .. }) | Ok(AgentEvent::Error { .. }) => break,
+                    Ok(AgentEvent::TextDelta { .. }) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            anyhow::Ok(())
+        });
+
+        let prompt_result = self.agent.prompt_parts(parts).await;
+
+        let recorder_result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), recorder).await;
+        if let Ok(join_result) = recorder_result {
+            join_result??;
+        }
+
+        let messages = self.agent.messages().await;
+        self.store
+            .persist_session_messages(&self.session_id, &turn_id, &messages)
+            .await?;
+
+        match &prompt_result {
+            Ok(()) => {
+                self.store
+                    .finish_chat_turn(&turn_id, "completed", None)
+                    .await?;
+            }
+            Err(error) => {
+                self.store
+                    .finish_chat_turn(&turn_id, "failed", Some(&error.to_string()))
+                    .await?;
+            }
+        }
+
+        prompt_result
     }
 }
 
@@ -63,7 +147,11 @@ pub struct ChatRuntime {
     pub agent: Arc<Agent>,
     pub store: Arc<MemoryStore>,
     pub router: Arc<LlmRouter>,
+    pub mcp_manager: Arc<McpClientManager>,
+    pub skills: Arc<Vec<SkillPackage>>,
+    pub workflow_runner: Arc<WorkflowRunner>,
     builder: Arc<AgentBuilder>,
+    default_session: Arc<SessionAgent>,
     sessions: Mutex<HashMap<String, Arc<SessionAgent>>>,
 }
 
@@ -76,7 +164,12 @@ impl ChatRuntime {
             }
         };
 
-        let db = Database::open(&paths.memory_db).await?;
+        let db_path = config
+            .database
+            .path
+            .clone()
+            .unwrap_or_else(|| paths.memory_db.clone());
+        let db = Database::open(&db_path).await?;
         crate::memory::schema::init_schema(&db).await?;
         let store = Arc::new(MemoryStore::new(db));
         let router = Arc::new(LlmRouter::new(&config.llm)?);
@@ -99,34 +192,107 @@ impl ChatRuntime {
         builtins::register_builtin_interfaces(&mut registry);
         builtins::register_builtin_implementations(&mut registry, sandbox);
 
+        let mcp_manager = Arc::new(McpClientManager::new());
+        for (name, server_config) in &config.mcp.servers {
+            if let Err(error) = mcp_manager.connect(name, server_config).await {
+                tracing::warn!("failed to connect MCP server {name}: {error}");
+                mcp_manager.record_error(name, error.to_string()).await;
+            }
+        }
+        crate::mcp::bridge::register_mcp_tools(mcp_manager.clone(), &mut registry).await?;
+        let mcp_statuses = mcp_manager.get_statuses().await;
+        let mcp_tools = mcp_manager.list_tools().await;
+        if let Err(error) = store.upsert_mcp_statuses(&mcp_statuses).await {
+            tracing::warn!("failed to persist MCP statuses: {error}");
+        }
+        if let Err(error) = store.upsert_mcp_tools(&mcp_tools).await {
+            tracing::warn!("failed to persist MCP tools: {error}");
+        }
+
+        let skill_roots = if config.skills.roots.is_empty() {
+            vec![paths.skills_dir.clone()]
+        } else {
+            config.skills.roots.clone()
+        };
+        let skill_report = crate::skills::load_skill_roots(&skill_roots);
+        for diagnostic in &skill_report.diagnostics {
+            tracing::warn!(
+                "failed to load skill package at {}: {}",
+                diagnostic.path,
+                diagnostic.error
+            );
+        }
+        crate::skills::register_skill_tools(&skill_report.packages, &mut registry);
+        if let Err(error) = store.upsert_skill_packages(&skill_report.packages).await {
+            tracing::warn!("failed to persist skill packages: {error}");
+        }
+        let skills = Arc::new(skill_report.packages);
+        let registry = Arc::new(registry);
+        let workflow_paths = if config.workflows.paths.is_empty() {
+            vec![paths.workflows_dir.clone()]
+        } else {
+            config.workflows.paths.clone()
+        };
+        let workflow_runner = Arc::new(
+            WorkflowRunner::load(
+                &workflow_paths,
+                store.clone(),
+                registry.clone(),
+                router.clone(),
+            )
+            .await?,
+        );
+        for diagnostic in workflow_runner.diagnostics() {
+            tracing::warn!("failed to load workflow: {diagnostic}");
+        }
+
         let builder = Arc::new(AgentBuilder {
             router: router.clone(),
-            registry: Arc::new(registry),
+            registry,
             system_prompt: String::new(),
         });
 
         let agent = Arc::new(builder.build());
+        let default_session = Arc::new(SessionAgent {
+            session_id: "default".to_string(),
+            agent: agent.clone(),
+            store: store.clone(),
+            prompt_lock: Mutex::new(()),
+        });
 
         Ok(Self {
             agent,
             store,
             router,
+            mcp_manager,
+            skills,
+            workflow_runner,
             builder,
+            default_session,
             sessions: Mutex::new(HashMap::new()),
         })
     }
 
     pub async fn run_turn(&self, user_input: &str) -> anyhow::Result<()> {
-        self.agent.prompt(user_input).await
+        self.default_session.run_turn(user_input).await
+    }
+
+    pub async fn run_turn_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
+        self.default_session.run_turn_parts(user_parts).await
     }
 
     /// Create a fresh session and return its agent. The caller is expected to
     /// keep the returned `Arc<SessionAgent>` (or look it up by id later).
     pub async fn create_session(&self, id: &str) -> Arc<SessionAgent> {
         let session = Arc::new(SessionAgent {
+            session_id: id.to_string(),
             agent: Arc::new(self.builder.build()),
+            store: self.store.clone(),
             prompt_lock: Mutex::new(()),
         });
+        if let Err(error) = self.store.ensure_chat_session(id, "chat").await {
+            tracing::warn!("failed to persist chat session {id}: {error}");
+        }
         let mut sessions = self.sessions.lock().await;
         sessions.insert(id.to_string(), session.clone());
         session

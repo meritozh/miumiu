@@ -15,7 +15,10 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "string"}),
             required_tickets: vec!["read".into()],
-            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
+            allowed_agent_types: vec![
+                crate::tools::types::AgentKind::Main,
+                crate::tools::types::AgentKind::Subagent,
+            ],
         },
         ToolInterface {
             name: "write".into(),
@@ -30,7 +33,10 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec!["write".into()],
-            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
+            allowed_agent_types: vec![
+                crate::tools::types::AgentKind::Main,
+                crate::tools::types::AgentKind::Subagent,
+            ],
         },
         ToolInterface {
             name: "edit".into(),
@@ -46,7 +52,10 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec!["read".into(), "write".into()],
-            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
+            allowed_agent_types: vec![
+                crate::tools::types::AgentKind::Main,
+                crate::tools::types::AgentKind::Subagent,
+            ],
         },
         ToolInterface {
             name: "glob".into(),
@@ -61,7 +70,10 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "array"}),
             required_tickets: vec!["query".into()],
-            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
+            allowed_agent_types: vec![
+                crate::tools::types::AgentKind::Main,
+                crate::tools::types::AgentKind::Subagent,
+            ],
         },
         ToolInterface {
             name: "grep".into(),
@@ -76,7 +88,10 @@ pub fn register_builtin_interfaces(registry: &mut ToolRegistry) {
             }),
             output_schema: serde_json::json!({"type": "array"}),
             required_tickets: vec!["query".into()],
-            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
+            allowed_agent_types: vec![
+                crate::tools::types::AgentKind::Main,
+                crate::tools::types::AgentKind::Subagent,
+            ],
         },
         ToolInterface {
             name: "web_search".into(),

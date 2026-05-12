@@ -107,7 +107,11 @@ mod tests {
         assert_eq!(resolved.route.provider, "openrouter");
         assert_eq!(resolved.route.model, "test-model");
         assert_eq!(
-            resolved.provider_config.api_key.as_ref().map(|k| k.expose()),
+            resolved
+                .provider_config
+                .api_key
+                .as_ref()
+                .map(|k| k.expose()),
             Some("sk-test")
         );
     }

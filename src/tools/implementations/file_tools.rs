@@ -104,7 +104,14 @@ impl ToolHandler for GlobHandler {
         let mut results = Vec::new();
         let limits = self.sandbox.limits();
         let mut walked = WalkBudget::new(limits.max_walk_files, u64::MAX);
-        collect_glob(&base_resolved, pattern, &mut results, 0, limits.max_walk_depth, &mut walked);
+        collect_glob(
+            &base_resolved,
+            pattern,
+            &mut results,
+            0,
+            limits.max_walk_depth,
+            &mut walked,
+        );
         Ok(serde_json::json!({ "files": results }))
     }
 }
@@ -286,10 +293,7 @@ fn grep_files(
 
 fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
+    let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
     let tmp = dir.join(format!(".{file_name}.tmp"));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, target)?;
@@ -409,8 +413,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret"), b"PATTERN").unwrap();
-        std::os::unix::fs::symlink(outside.path().join("secret"), tmp.path().join("link"))
-            .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), tmp.path().join("link")).unwrap();
         std::fs::write(tmp.path().join("inside.txt"), b"PATTERN here").unwrap();
 
         let h = GrepHandler {

@@ -65,10 +65,7 @@ mod tests {
 
     #[async_trait]
     impl ToolHandler for EchoHandler {
-        async fn execute(
-            &self,
-            input: &serde_json::Value,
-        ) -> anyhow::Result<serde_json::Value> {
+        async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
             Ok(serde_json::json!({"echoed": input}))
         }
     }

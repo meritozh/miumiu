@@ -116,6 +116,18 @@ impl McpClientManager {
         Ok(())
     }
 
+    pub async fn record_error(&self, name: &str, error: String) {
+        let mut states = self.states.lock().await;
+        states.insert(
+            name.to_string(),
+            ConnectionState {
+                service: None,
+                tools: Vec::new(),
+                error: Some(error),
+            },
+        );
+    }
+
     // -----------------------------------------------------------------------
     // disconnect / disconnect_all
     // -----------------------------------------------------------------------

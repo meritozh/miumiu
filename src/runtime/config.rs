@@ -1,7 +1,9 @@
 use crate::llm::config::load_llm_config;
 use crate::llm::types::REQUIRED_TASK_TYPES;
+use crate::mcp::client::McpStdioConfig;
 use crate::memory::paths::RuntimePaths;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -19,6 +21,8 @@ pub enum ConfigError {
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub llm: crate::llm::types::LlmConfig,
+    #[serde(default)]
+    pub database: DatabaseConfig,
     /// Filesystem root that the LLM-driven file tools (`read`, `write`, `edit`,
     /// `glob`, `grep`) are allowed to touch. If unset, defaults to the process
     /// working directory at runtime startup.
@@ -29,6 +33,57 @@ pub struct AppConfig {
     /// write, query, carrier).
     #[serde(default)]
     pub house: Vec<crate::house::types::HousePolicy>,
+    #[serde(default)]
+    pub mcp: McpConfig,
+    #[serde(default)]
+    pub skills: SkillsConfig,
+    #[serde(default)]
+    pub workflows: WorkflowsConfig,
+    #[serde(default)]
+    pub standing_orders: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfig {
+    #[serde(default)]
+    pub servers: HashMap<String, McpStdioConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsConfig {
+    #[serde(default)]
+    pub roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowsConfig {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default = "default_workflow_tick_secs")]
+    pub tick_interval_secs: u64,
+}
+
+impl Default for WorkflowsConfig {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            tick_interval_secs: default_workflow_tick_secs(),
+        }
+    }
+}
+
+fn default_workflow_tick_secs() -> u64 {
+    60
 }
 
 pub fn default_house_policies() -> Vec<crate::house::types::HousePolicy> {
@@ -74,7 +129,21 @@ fn stub_config_json() -> serde_json::Value {
                     "model": "nvidia/nemotron-3-super-120b-a12b:free"
                 }
             }
-        }
+        },
+        "database": {
+            "path": null
+        },
+        "mcp": {
+            "servers": {}
+        },
+        "skills": {
+            "roots": []
+        },
+        "workflows": {
+            "paths": [],
+            "tickIntervalSecs": 60
+        },
+        "standingOrders": []
     })
 }
 
@@ -108,6 +177,17 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let database: DatabaseConfig = parsed
+        .get("database")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("database config: {e}"),
+        })?
+        .unwrap_or_default();
+
     let house: Vec<crate::house::types::HousePolicy> = parsed
         .get("house")
         .cloned()
@@ -116,6 +196,50 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         .map_err(|e| ConfigError::InvalidJson {
             path: paths.config.clone(),
             reason: format!("house policies: {e}"),
+        })?
+        .unwrap_or_default();
+
+    let mcp: McpConfig = parsed
+        .get("mcp")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("mcp config: {e}"),
+        })?
+        .unwrap_or_default();
+
+    let skills: SkillsConfig = parsed
+        .get("skills")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("skills config: {e}"),
+        })?
+        .unwrap_or_default();
+
+    let workflows: WorkflowsConfig = parsed
+        .get("workflows")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("workflows config: {e}"),
+        })?
+        .unwrap_or_default();
+
+    let standing_orders: Vec<serde_json::Value> = parsed
+        .get("standingOrders")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("standingOrders config: {e}"),
         })?
         .unwrap_or_default();
 
@@ -146,8 +270,13 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
 
     Ok(LoadConfigResult::Ok(AppConfig {
         llm,
+        database,
         workspace_root,
         house,
+        mcp,
+        skills,
+        workflows,
+        standing_orders,
     }))
 }
 

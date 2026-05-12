@@ -86,7 +86,10 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
             return ServiceStartResult {
                 started: false,
                 pid: None,
-                reason: Some(format!("cannot open daemon log {}: {e}", log_path.display())),
+                reason: Some(format!(
+                    "cannot open daemon log {}: {e}",
+                    log_path.display()
+                )),
             };
         }
     };

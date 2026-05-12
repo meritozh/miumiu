@@ -1,7 +1,9 @@
 use crate::agent::dispatch::ToolDispatch;
 use crate::agent::types::{AgentConfig, AgentEvent, AgentState, AgentTool};
 use crate::llm::router::LlmRouterTrait;
-use crate::llm::types::{ChatMessage, ChatRequest, StopReason, StreamChunk, TaskType};
+use crate::llm::types::{
+    ChatContentPart, ChatMessage, ChatRequest, StopReason, StreamChunk, TaskType,
+};
 use futures::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -49,13 +51,21 @@ impl Agent {
     /// Run one conversational turn. Streams the LLM response, dispatches any
     /// tool calls, and loops until the model stops calling tools.
     pub async fn prompt(&self, user_input: &str) -> anyhow::Result<()> {
+        self.prompt_message(ChatMessage::User(user_input.to_string()))
+            .await
+    }
+
+    pub async fn prompt_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
+        self.prompt_message(ChatMessage::UserParts(user_parts))
+            .await
+    }
+
+    async fn prompt_message(&self, user_message: ChatMessage) -> anyhow::Result<()> {
         self.aborted.store(false, Ordering::SeqCst);
 
         {
             let mut state = self.state.write().await;
-            state
-                .messages
-                .push(ChatMessage::User(user_input.to_string()));
+            state.messages.push(user_message);
         }
 
         for _ in 0..self.config.max_iterations {
@@ -108,9 +118,7 @@ impl Agent {
                         break;
                     }
                     StreamChunk::Error(msg) => {
-                        let _ = self
-                            .event_sender
-                            .send(AgentEvent::Error { message: msg });
+                        let _ = self.event_sender.send(AgentEvent::Error { message: msg });
                         return Ok(());
                     }
                 }
@@ -125,7 +133,9 @@ impl Agent {
 
             {
                 let mut state = self.state.write().await;
-                state.messages.push(ChatMessage::Assistant(accumulated_text));
+                state
+                    .messages
+                    .push(ChatMessage::Assistant(accumulated_text));
             }
 
             if tool_calls.is_empty() {
@@ -145,21 +155,28 @@ impl Agent {
                 let _ = self.event_sender.send(AgentEvent::ToolStart {
                     tool_name: tc.name.clone(),
                     tool_call_id: tc.id.clone(),
+                    arguments: tc.arguments.clone(),
                 });
 
-                let result_str = match self
-                    .dispatch
-                    .dispatch(&tc.name, tc.arguments.clone())
-                    .await
-                {
-                    Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| val.to_string()),
-                    Err(e) => format!("Error: {e}"),
-                };
+                let (result_str, success, error) =
+                    match self.dispatch.dispatch(&tc.name, tc.arguments.clone()).await {
+                        Ok(val) => (
+                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string()),
+                            true,
+                            None,
+                        ),
+                        Err(e) => {
+                            let error = e.to_string();
+                            (format!("Error: {error}"), false, Some(error))
+                        }
+                    };
 
                 let _ = self.event_sender.send(AgentEvent::ToolEnd {
                     tool_name: tc.name.clone(),
                     tool_call_id: tc.id.clone(),
                     result: result_str.clone(),
+                    success,
+                    error,
                 });
 
                 {
@@ -366,9 +383,9 @@ mod tests {
         let got_text = events
             .iter()
             .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "Hello world"));
-        let got_done = events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Done { stop_reason } if *stop_reason == StopReason::Stop));
+        let got_done = events.iter().any(
+            |e| matches!(e, AgentEvent::Done { stop_reason } if *stop_reason == StopReason::Stop),
+        );
         assert!(got_text);
         assert!(got_done);
     }
@@ -417,10 +434,14 @@ mod tests {
         });
         let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
 
-        let agent = Agent::new(router, dispatch, AgentConfig {
-            system_prompt: "system".into(),
-            ..Default::default()
-        });
+        let agent = Agent::new(
+            router,
+            dispatch,
+            AgentConfig {
+                system_prompt: "system".into(),
+                ..Default::default()
+            },
+        );
         let mut rx = agent.subscribe();
 
         agent.prompt("test tool").await.unwrap();
@@ -433,9 +454,7 @@ mod tests {
         let text = events
             .iter()
             .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "pong received"));
-        let done = events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Done { .. }));
+        let done = events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
 
         assert!(tool_start);
         assert!(tool_end);
@@ -444,7 +463,9 @@ mod tests {
 
         let msgs = agent.messages().await;
         assert_eq!(msgs.len(), 5);
-        assert!(matches!(&msgs[3], ChatMessage::Tool { tool_call_id, content } if tool_call_id == "tc_1" && content.contains("ping")));
+        assert!(
+            matches!(&msgs[3], ChatMessage::Tool { tool_call_id, content } if tool_call_id == "tc_1" && content.contains("ping"))
+        );
         assert!(matches!(&msgs[4], ChatMessage::Assistant(a) if a == "pong received"));
     }
 
@@ -467,9 +488,9 @@ mod tests {
         agent.prompt("call bad tool").await.unwrap();
 
         let events = drain_events(&mut rx);
-        let got_unknown = events.iter().any(|e| {
-            matches!(e, AgentEvent::ToolEnd { result, .. } if result.contains("unknown tool"))
-        });
+        let got_unknown = events.iter().any(
+            |e| matches!(e, AgentEvent::ToolEnd { result, .. } if result.contains("unknown tool")),
+        );
         assert!(got_unknown);
     }
 
@@ -517,9 +538,9 @@ mod tests {
         let saw_done_text = events
             .iter()
             .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "done"));
-        let saw_aborted_error = events.iter().any(|e| {
-            matches!(e, AgentEvent::Error { message } if message == "Aborted")
-        });
+        let saw_aborted_error = events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { message } if message == "Aborted"));
         assert!(!saw_done_text, "iter 1 should not have run");
         assert!(saw_aborted_error, "Aborted error should have been emitted");
     }
@@ -604,9 +625,9 @@ mod tests {
         agent.prompt("trigger loop").await.unwrap();
 
         let events = drain_events(&mut rx);
-        let got_limit = events.iter().any(|e| {
-            matches!(e, AgentEvent::Error { message } if message.contains("Exceeded maximum"))
-        });
+        let got_limit = events.iter().any(
+            |e| matches!(e, AgentEvent::Error { message } if message.contains("Exceeded maximum")),
+        );
         assert!(got_limit);
     }
 
@@ -692,9 +713,9 @@ mod tests {
         agent.prompt("cause error").await.unwrap();
 
         let events = drain_events(&mut rx);
-        let got_err = events.iter().any(|e| {
-            matches!(e, AgentEvent::ToolEnd { result, .. } if result.contains("tool failed"))
-        });
+        let got_err = events.iter().any(
+            |e| matches!(e, AgentEvent::ToolEnd { result, .. } if result.contains("tool failed")),
+        );
         assert!(got_err);
     }
 

@@ -34,7 +34,10 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn new(root: PathBuf, limits: SandboxLimits) -> anyhow::Result<Arc<Self>> {
         let canonical = root.canonicalize().map_err(|e| {
-            anyhow::anyhow!("workspace root {} cannot be canonicalized: {e}", root.display())
+            anyhow::anyhow!(
+                "workspace root {} cannot be canonicalized: {e}",
+                root.display()
+            )
         })?;
         Ok(Arc::new(Self {
             root: canonical,
@@ -130,7 +133,10 @@ mod tests {
         let err = sb.jail(&candidate).unwrap_err();
         let msg = err.to_string();
         let _ = std::fs::remove_file(&outside);
-        assert!(msg.contains("escapes"), "expected escape rejection, got: {msg}");
+        assert!(
+            msg.contains("escapes"),
+            "expected escape rejection, got: {msg}"
+        );
     }
 
     #[test]
@@ -138,8 +144,7 @@ mod tests {
         let (_tmp, sb) = fixture();
         let err = sb.jail("/etc/passwd").unwrap_err();
         assert!(
-            err.to_string().contains("escapes")
-                || err.to_string().contains("does not resolve")
+            err.to_string().contains("escapes") || err.to_string().contains("does not resolve")
         );
     }
 

@@ -17,6 +17,7 @@ pub struct RuntimePaths {
     pub pid_file: String,
     pub daemon_log: String,
     pub skills_dir: String,
+    pub workflows_dir: String,
     pub hooks_dir: String,
 }
 
@@ -47,6 +48,7 @@ impl RuntimePaths {
             pid_file: run_dir.join("miumiu.pid").to_string_lossy().to_string(),
             daemon_log: run_dir.join("daemon.log").to_string_lossy().to_string(),
             skills_dir: root_path.join("skills").to_string_lossy().to_string(),
+            workflows_dir: root_path.join("workflows").to_string_lossy().to_string(),
             hooks_dir: root_path.join("hooks").to_string_lossy().to_string(),
         }
     }
@@ -65,6 +67,7 @@ impl RuntimePaths {
             &self.conversations_dir,
             &self.run_dir,
             &self.skills_dir,
+            &self.workflows_dir,
             &self.hooks_dir,
         ];
         for dir in &dirs_to_create {
@@ -99,6 +102,7 @@ mod tests {
         assert_eq!(paths.pid_file, "/tmp/miumiu/run/miumiu.pid");
         assert_eq!(paths.daemon_log, "/tmp/miumiu/run/daemon.log");
         assert_eq!(paths.skills_dir, "/tmp/miumiu/skills");
+        assert_eq!(paths.workflows_dir, "/tmp/miumiu/workflows");
         assert_eq!(paths.hooks_dir, "/tmp/miumiu/hooks");
     }
 
@@ -114,6 +118,7 @@ mod tests {
         assert!(std::path::Path::new(&paths.conversations_dir).exists());
         assert!(std::path::Path::new(&paths.run_dir).exists());
         assert!(std::path::Path::new(&paths.skills_dir).exists());
+        assert!(std::path::Path::new(&paths.workflows_dir).exists());
         assert!(std::path::Path::new(&paths.hooks_dir).exists());
     }
 }

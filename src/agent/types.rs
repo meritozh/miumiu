@@ -8,11 +8,14 @@ pub enum AgentEvent {
     ToolStart {
         tool_name: String,
         tool_call_id: String,
+        arguments: serde_json::Value,
     },
     ToolEnd {
         tool_name: String,
         tool_call_id: String,
         result: String,
+        success: bool,
+        error: Option<String>,
     },
     Done {
         stop_reason: crate::llm::types::StopReason,

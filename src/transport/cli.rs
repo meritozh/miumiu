@@ -23,6 +23,18 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: EvolutionCommands,
     },
+    Workflow {
+        #[command(subcommand)]
+        subcommand: WorkflowCommands,
+    },
+    Mcp {
+        #[command(subcommand)]
+        subcommand: McpCommands,
+    },
+    Skills {
+        #[command(subcommand)]
+        subcommand: SkillsCommands,
+    },
     Help,
 }
 
@@ -39,6 +51,22 @@ pub enum ServiceCommands {
 #[derive(Subcommand)]
 pub enum EvolutionCommands {
     History,
+}
+
+#[derive(Subcommand)]
+pub enum WorkflowCommands {
+    List,
+    Run { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum McpCommands {
+    Status,
+}
+
+#[derive(Subcommand)]
+pub enum SkillsCommands {
+    List,
 }
 
 pub fn parse_args() -> Cli {
