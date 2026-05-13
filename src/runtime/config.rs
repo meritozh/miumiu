@@ -101,7 +101,7 @@ pub fn default_house_policies() -> Vec<crate::house::types::HousePolicy> {
 
 #[derive(Debug)]
 pub enum LoadConfigResult {
-    Ok(AppConfig),
+    Ok(Box<AppConfig>),
     StubWritten { path: String },
 }
 
@@ -268,7 +268,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         }
     }
 
-    Ok(LoadConfigResult::Ok(AppConfig {
+    Ok(LoadConfigResult::Ok(Box::new(AppConfig {
         llm,
         database,
         workspace_root,
@@ -277,7 +277,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         skills,
         workflows,
         standing_orders,
-    }))
+    })))
 }
 
 #[cfg(test)]

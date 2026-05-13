@@ -35,7 +35,6 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: SkillsCommands,
     },
-    Help,
 }
 
 #[derive(Subcommand)]
@@ -95,4 +94,15 @@ pub fn format_help() -> String {
     let mut buf = Vec::new();
     Cli::command().write_long_help(&mut buf).unwrap_or(());
     String::from_utf8(buf).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_definition_builds_without_duplicate_subcommands() {
+        Cli::command().debug_assert();
+    }
 }

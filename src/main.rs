@@ -11,7 +11,7 @@ use miumiu::memory::store::MemoryStore;
 use miumiu::runtime::chat_runtime::ChatRuntime;
 use miumiu::runtime::{memory_context, memory_writeback};
 use miumiu::transport::cli::{
-    format_help, parse_args_help, Cli, Commands, EvolutionCommands, McpCommands, ServiceCommands,
+    parse_args_help, Cli, Commands, EvolutionCommands, McpCommands, ServiceCommands,
     SkillsCommands, WorkflowCommands,
 };
 use miumiu::transport::session::SessionManager;
@@ -39,10 +39,6 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
-        Commands::Help => {
-            print!("{}", format_help());
-            Ok(())
-        }
     }
 }
 

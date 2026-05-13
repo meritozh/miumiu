@@ -418,23 +418,21 @@ impl LlmRouter {
                     Ok(event) => match event {
                         MessagesStreamEvent::ContentBlockStart {
                             index,
-                            content_block,
+                            content_block: MessageContent::ToolUse(tu),
                         } => {
-                            if let MessageContent::ToolUse(tu) = content_block {
-                                accumulators.insert(
-                                    index,
-                                    AnthropicToolCallAccumulator {
-                                        id: tu.id,
-                                        name: tu.name,
-                                        // args will remain empty — the library (async-anthropic
-                                        // 0.4.0) only exposes ContentBlockDelta::TextDelta;
-                                        // InputJsonDelta is not yet modeled, so no delta
-                                        // accumulation is possible. finalize_anthropic_tool_calls
-                                        // maps empty args → serde_json::json!({}).
-                                        args: String::new(),
-                                    },
-                                );
-                            }
+                            accumulators.insert(
+                                index,
+                                AnthropicToolCallAccumulator {
+                                    id: tu.id,
+                                    name: tu.name,
+                                    // args will remain empty — the library (async-anthropic
+                                    // 0.4.0) only exposes ContentBlockDelta::TextDelta;
+                                    // InputJsonDelta is not yet modeled, so no delta
+                                    // accumulation is possible. finalize_anthropic_tool_calls
+                                    // maps empty args → serde_json::json!({}).
+                                    args: String::new(),
+                                },
+                            );
                         }
                         MessagesStreamEvent::ContentBlockDelta { delta, .. } => match delta {
                             ContentBlockDelta::TextDelta { text } => {

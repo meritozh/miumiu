@@ -303,16 +303,16 @@ impl WorkflowRunner {
 
                 match attempt_result {
                     Ok(output) => {
-                        persist_workflow_step(
-                            self.store.as_ref(),
-                            &run_id,
+                        persist_workflow_step(WorkflowStepRunRecord {
+                            store: self.store.as_ref(),
+                            run_id: &run_id,
                             definition,
                             step,
                             idx,
-                            "completed",
-                            Some(&output),
-                            None,
-                        )
+                            status: "completed",
+                            output: Some(&output),
+                            error: None,
+                        })
                         .await?;
                         outputs.push(json!({
                             "stepId": step.id(idx),
@@ -329,16 +329,16 @@ impl WorkflowRunner {
             }
 
             if let Some(error) = last_error {
-                persist_workflow_step(
-                    self.store.as_ref(),
-                    &run_id,
+                persist_workflow_step(WorkflowStepRunRecord {
+                    store: self.store.as_ref(),
+                    run_id: &run_id,
                     definition,
                     step,
                     idx,
-                    "failed",
-                    None,
-                    Some(&error),
-                )
+                    status: "failed",
+                    output: None,
+                    error: Some(&error),
+                })
                 .await?;
                 complete_workflow_run(
                     self.store.as_ref(),
@@ -649,18 +649,21 @@ async fn complete_workflow_run(
     Ok(())
 }
 
-async fn persist_workflow_step(
-    store: &MemoryStore,
-    run_id: &str,
-    definition: &WorkflowDefinition,
-    step: &WorkflowStep,
+struct WorkflowStepRunRecord<'a> {
+    store: &'a MemoryStore,
+    run_id: &'a str,
+    definition: &'a WorkflowDefinition,
+    step: &'a WorkflowStep,
     idx: usize,
-    status: &str,
-    output: Option<&Value>,
-    error: Option<&str>,
-) -> anyhow::Result<()> {
+    status: &'a str,
+    output: Option<&'a Value>,
+    error: Option<&'a str>,
+}
+
+async fn persist_workflow_step(record: WorkflowStepRunRecord<'_>) -> anyhow::Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    store
+    record
+        .store
         .connection()
         .execute(
             r#"INSERT INTO workflow_step_runs (
@@ -668,21 +671,25 @@ async fn persist_workflow_step(
                 status, started_at_ts, completed_at_ts, output_json, error
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
             (
-                format!("{run_id}:{idx}"),
-                run_id,
-                definition.id.as_str(),
-                step.id(idx),
-                idx as i64,
-                step.kind(),
-                status,
+                format!("{}:{}", record.run_id, record.idx),
+                record.run_id,
+                record.definition.id.as_str(),
+                record.step.id(record.idx),
+                record.idx as i64,
+                record.step.kind(),
+                record.status,
                 now,
                 now,
-                output
+                record
+                    .output
                     .map(serde_json::to_string)
                     .transpose()?
                     .map(turso::Value::from)
                     .unwrap_or(turso::Value::Null),
-                error.map(turso::Value::from).unwrap_or(turso::Value::Null),
+                record
+                    .error
+                    .map(turso::Value::from)
+                    .unwrap_or(turso::Value::Null),
             ),
         )
         .await?;
