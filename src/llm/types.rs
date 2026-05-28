@@ -201,16 +201,10 @@ pub enum StopReason {
 }
 
 impl StopReason {
-    pub fn from_openai(reason: async_openai::types::FinishReason) -> Self {
-        use async_openai::types::FinishReason as Fr;
-        match reason {
-            Fr::Stop => StopReason::Stop,
-            Fr::Length => StopReason::Length,
-            Fr::ToolCalls | Fr::FunctionCall => StopReason::ToolCalls,
-            Fr::ContentFilter => StopReason::ContentFilter,
-        }
-    }
-
+    /// Parse Anthropic's `stop_reason` wire string. Kept for any caller that
+    /// inspects raw Anthropic responses outside the rig router (none today;
+    /// retained for symmetry with future provider hooks).
+    #[allow(dead_code)]
     pub fn from_anthropic(reason: &str) -> Self {
         match reason {
             "end_turn" | "stop_sequence" => StopReason::Stop,

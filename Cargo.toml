@@ -27,9 +27,9 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 # Database
 turso = "=0.6.0-pre.29"
 
-# LLM clients
-async-openai = "0.27"
-async-anthropic = "0.4"
+# LLM clients — rig owns the wire protocol (SSE decoding, tool-call accumulation,
+# multimodal content). We layer miumiu-specific types and routing on top.
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
 
 # MCP
 rmcp = { version = "1.5", features = ["client", "transport-child-process"] }
