@@ -1,5 +1,6 @@
 use crate::agent::core::Agent;
 use crate::agent::dispatch::ToolDispatch;
+use crate::agent::subagent_registry::SubAgentRegistry;
 use crate::agent::types::{AgentConfig, AgentEvent};
 use crate::hooks::engine::HookEngine;
 use crate::house::broker::House;
@@ -9,6 +10,7 @@ use crate::mcp::client::McpClientManager;
 use crate::memory::db::Database;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::store::MemoryStore;
+use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
 use crate::tools::builtins;
 use crate::tools::registry::ToolRegistry;
@@ -150,6 +152,14 @@ pub struct ChatRuntime {
     pub mcp_manager: Arc<McpClientManager>,
     pub skills: Arc<Vec<SkillPackage>>,
     pub workflow_runner: Arc<WorkflowRunner>,
+    /// Broker for background work (memory dream cycle, House-permitted shell,
+    /// MCP calls). Producers submit and report progress; the TUI right panel
+    /// subscribes for live updates.
+    pub task_broker: Arc<TaskBroker>,
+    /// Registry for child agents spawned by future tool surface (roadmap A).
+    /// Today empty; the TUI binds to it so the panel lights up the moment a
+    /// producer is wired.
+    pub sub_agents: Arc<SubAgentRegistry>,
     builder: Arc<AgentBuilder>,
     default_session: Arc<SessionAgent>,
     sessions: Mutex<HashMap<String, Arc<SessionAgent>>>,
@@ -260,6 +270,9 @@ impl ChatRuntime {
             prompt_lock: Mutex::new(()),
         });
 
+        let task_broker = Arc::new(TaskBroker::new());
+        let sub_agents = Arc::new(SubAgentRegistry::new());
+
         Ok(Self {
             agent,
             store,
@@ -267,6 +280,8 @@ impl ChatRuntime {
             mcp_manager,
             skills,
             workflow_runner,
+            task_broker,
+            sub_agents,
             builder,
             default_session,
             sessions: Mutex::new(HashMap::new()),

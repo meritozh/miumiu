@@ -8,17 +8,20 @@ use crossterm::event::{
 };
 use tokio::sync::mpsc;
 
+use crate::agent::subagent_registry::{SubAgentEvent, SubAgentStatus};
 use crate::agent::types::AgentEvent;
 use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::ChatRuntime;
 use crate::runtime::memory_writeback;
+use crate::runtime::task_broker::{TaskEvent, TaskStatus};
 use crate::transport::session::SessionManager;
 
 use super::commands::build_prompt;
 use super::slash::SlashRegistry;
 use super::state::{
-    AppEvent, ChatTuiApp, EntryRole, FocusPane, SidebarActionKind, TuiTerminal, EVENT_POLL_TIMEOUT,
-    MAX_ACTIVITY_ENTRIES, MAX_TRANSCRIPT_ENTRIES, TICK_RATE,
+    AppEvent, ChatTuiApp, EntryRole, FocusPane, TuiTerminal, EVENT_POLL_TIMEOUT,
+    MAX_ACTIVITY_ENTRIES, MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES, MAX_TRANSCRIPT_ENTRIES,
+    TICK_RATE,
 };
 use super::support::{
     extract_agent_mention, load_agents, load_skill_entries, rect_contains, restore_terminal,
@@ -42,6 +45,11 @@ impl ChatTuiApp {
         let skills = load_skill_entries(runtime.skills.as_ref());
         let agents = load_agents(Path::new(&paths.agents_dir));
         let slash_registry = SlashRegistry::new().register_defaults(&skills);
+        // Seed runtime panes from broker/registry snapshots so reopened TUIs
+        // (or future reconnects) don't start blank if producers are already
+        // running.
+        let tasks = runtime.task_broker.snapshot();
+        let sub_agents = runtime.sub_agents.snapshot();
         let mut app = Self {
             runtime,
             layout: Default::default(),
@@ -49,10 +57,12 @@ impl ChatTuiApp {
             events_rx,
             transcript: Vec::new(),
             activity: Vec::new(),
+            tasks,
+            sub_agents,
             input: String::new(),
             cursor: 0,
             conversation_scroll: 0,
-            sidebar_scroll: 0,
+            right_panel_scroll: 0,
             focus: FocusPane::Input,
             session,
             active_skill: None,
@@ -66,10 +76,39 @@ impl ChatTuiApp {
             slash_selected: 0,
         };
         app.push_system_message(
-            "Welcome to the classic chat TUI. Use `/help` for commands, `@agent` to route a turn, and mouse wheel or arrow keys to scroll.",
+            "Welcome to miumiu chat. Right panel shows sub-agents, background tasks, and runtime activity. Type `/help` for commands or `@agent` to route a turn.",
         );
         app.refresh_slash_matches();
+        app.spawn_runtime_subscribers();
         app
+    }
+
+    /// Spawn long-lived subscribers that fan-in TaskBroker and SubAgentRegistry
+    /// broadcast events into the same `AppEvent` channel the rest of the TUI
+    /// uses. These live for the duration of the app; the per-turn `Agent`
+    /// subscriber in `start_turn` is separate and terminates on `Done`/`Error`.
+    fn spawn_runtime_subscribers(&self) {
+        let broker_rx = self.runtime.task_broker.subscribe();
+        let broker_tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let mut rx = broker_rx;
+            while let Ok(event) = rx.recv().await {
+                if broker_tx.send(AppEvent::Task(event)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let agents_rx = self.runtime.sub_agents.subscribe();
+        let agents_tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let mut rx = agents_rx;
+            while let Ok(event) = rx.recv().await {
+                if agents_tx.send(AppEvent::SubAgent(event)).await.is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     async fn run(&mut self) -> Result<()> {
@@ -123,6 +162,8 @@ impl ChatTuiApp {
     async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
         match event {
             AppEvent::Agent(agent_event) => self.handle_agent_event(agent_event),
+            AppEvent::Task(task_event) => self.apply_task_event(task_event),
+            AppEvent::SubAgent(subagent_event) => self.apply_subagent_event(subagent_event),
             AppEvent::TurnFinished(result) => {
                 self.pending = false;
                 if let Err(error) = result {
@@ -153,8 +194,8 @@ impl ChatTuiApp {
                 } else {
                     self.focus = match self.focus {
                         FocusPane::Conversation => FocusPane::Input,
-                        FocusPane::Input => FocusPane::Sidebar,
-                        FocusPane::Sidebar => FocusPane::Conversation,
+                        FocusPane::Input => FocusPane::RightPanel,
+                        FocusPane::RightPanel => FocusPane::Conversation,
                     };
                 }
             }
@@ -248,9 +289,8 @@ impl ChatTuiApp {
                     return Ok(());
                 }
 
-                if rect_contains(self.layout.sidebar, position) {
-                    self.focus = FocusPane::Sidebar;
-                    self.handle_sidebar_click(mouse.row).await?;
+                if rect_contains(self.layout.right_panel, position) {
+                    self.focus = FocusPane::RightPanel;
                 }
             }
             MouseEventKind::ScrollUp => self.scroll_by_pointer(position, true),
@@ -272,42 +312,6 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    async fn handle_sidebar_click(&mut self, row: u16) -> Result<()> {
-        if row <= self.layout.sidebar.y {
-            return Ok(());
-        }
-
-        let local_row = row
-            .saturating_sub(self.layout.sidebar.y + 1)
-            .saturating_add(self.sidebar_scroll);
-        let action = self
-            .layout
-            .sidebar_actions
-            .iter()
-            .find(|item| item.line_index == usize::from(local_row))
-            .map(|item| item.action.clone());
-
-        match action {
-            Some(SidebarActionKind::Command(command)) => {
-                self.input = command;
-                self.cursor = self.input.len();
-                self.focus = FocusPane::Input;
-            }
-            Some(SidebarActionKind::Skill(name)) => {
-                self.handle_command(&format!("/skill {name}")).await?;
-            }
-            Some(SidebarActionKind::Agent(name)) => {
-                self.apply_agent_target(Some(name));
-            }
-            Some(SidebarActionKind::Tool(name)) => {
-                self.handle_command(&format!("/tool {name}")).await?;
-            }
-            None => {}
-        }
-
-        Ok(())
-    }
-
     fn scroll_by_pointer(&mut self, position: (u16, u16), up: bool) {
         if rect_contains(self.layout.conversation, position) {
             self.focus = FocusPane::Conversation;
@@ -319,12 +323,12 @@ impl ChatTuiApp {
             return;
         }
 
-        if rect_contains(self.layout.sidebar, position) {
-            self.focus = FocusPane::Sidebar;
+        if rect_contains(self.layout.right_panel, position) {
+            self.focus = FocusPane::RightPanel;
             if up {
-                self.sidebar_scroll = self.sidebar_scroll.saturating_sub(1);
+                self.right_panel_scroll = self.right_panel_scroll.saturating_sub(1);
             } else {
-                self.sidebar_scroll = self.sidebar_scroll.saturating_add(1);
+                self.right_panel_scroll = self.right_panel_scroll.saturating_add(1);
             }
         }
     }
@@ -334,7 +338,9 @@ impl ChatTuiApp {
             FocusPane::Conversation => {
                 self.conversation_scroll = self.conversation_scroll.saturating_sub(1)
             }
-            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_sub(1),
+            FocusPane::RightPanel => {
+                self.right_panel_scroll = self.right_panel_scroll.saturating_sub(1)
+            }
             FocusPane::Input => {}
         }
     }
@@ -344,7 +350,9 @@ impl ChatTuiApp {
             FocusPane::Conversation => {
                 self.conversation_scroll = self.conversation_scroll.saturating_add(1)
             }
-            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_add(1),
+            FocusPane::RightPanel => {
+                self.right_panel_scroll = self.right_panel_scroll.saturating_add(1)
+            }
             FocusPane::Input => {}
         }
     }
@@ -354,7 +362,9 @@ impl ChatTuiApp {
             FocusPane::Conversation => {
                 self.conversation_scroll = self.conversation_scroll.saturating_sub(8)
             }
-            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_sub(8),
+            FocusPane::RightPanel => {
+                self.right_panel_scroll = self.right_panel_scroll.saturating_sub(8)
+            }
             FocusPane::Input => {}
         }
     }
@@ -364,7 +374,9 @@ impl ChatTuiApp {
             FocusPane::Conversation => {
                 self.conversation_scroll = self.conversation_scroll.saturating_add(8)
             }
-            FocusPane::Sidebar => self.sidebar_scroll = self.sidebar_scroll.saturating_add(8),
+            FocusPane::RightPanel => {
+                self.right_panel_scroll = self.right_panel_scroll.saturating_add(8)
+            }
             FocusPane::Input => {}
         }
     }
@@ -482,6 +494,62 @@ impl ChatTuiApp {
         }
     }
 
+    fn apply_task_event(&mut self, event: TaskEvent) {
+        match event {
+            TaskEvent::Started(info) => {
+                // Insert newest-first to match TaskBroker::snapshot ordering.
+                self.tasks.insert(0, info);
+                evict_tasks(&mut self.tasks);
+            }
+            TaskEvent::Progress { id, message } => {
+                if let Some(entry) = self.tasks.iter_mut().find(|entry| entry.id == id) {
+                    entry.progress = Some(message);
+                }
+            }
+            TaskEvent::Finished { id, status, error } => {
+                if let Some(entry) = self.tasks.iter_mut().find(|entry| entry.id == id) {
+                    entry.status = status;
+                    entry.error = error;
+                    entry.finished_at_ts = Some(chrono::Utc::now().timestamp_millis());
+                }
+                evict_tasks(&mut self.tasks);
+            }
+        }
+    }
+
+    fn apply_subagent_event(&mut self, event: SubAgentEvent) {
+        match event {
+            SubAgentEvent::Registered(info) => {
+                self.sub_agents.insert(0, info);
+                evict_sub_agents(&mut self.sub_agents);
+            }
+            SubAgentEvent::Status { id, status } => {
+                if let Some(entry) = self.sub_agents.iter_mut().find(|entry| entry.id == id) {
+                    entry.status = status;
+                }
+            }
+            SubAgentEvent::Text { id, delta } => {
+                if let Some(entry) = self.sub_agents.iter_mut().find(|entry| entry.id == id) {
+                    let merged = match &entry.last_text {
+                        Some(existing) => format!("{existing}{delta}"),
+                        None => delta,
+                    };
+                    // Mirror the registry's tail-keeping behavior — cap at ~240 chars
+                    // by character count to avoid unbounded growth in the TUI mirror.
+                    entry.last_text = Some(truncate_tail(&merged, 240));
+                }
+            }
+            SubAgentEvent::Finished { id, status, error } => {
+                if let Some(entry) = self.sub_agents.iter_mut().find(|entry| entry.id == id) {
+                    entry.status = status;
+                    entry.error = error;
+                    entry.finished_at_ts = Some(chrono::Utc::now().timestamp_millis());
+                }
+                evict_sub_agents(&mut self.sub_agents);
+            }
+        }
+    }
+
     pub(super) fn push_user_message(&mut self, body: &str) {
         self.push_entry(EntryRole::User, "You", body, false);
     }
@@ -530,4 +598,43 @@ impl ChatTuiApp {
     fn scroll_to_latest(&mut self) {
         self.conversation_scroll = u16::MAX / 2;
     }
+}
+
+/// Drop oldest finished tasks when the mirror exceeds `MAX_TASKS_ENTRIES`.
+/// Running tasks are never evicted.
+fn evict_tasks(entries: &mut Vec<crate::runtime::task_broker::TaskInfo>) {
+    while entries.len() > MAX_TASKS_ENTRIES {
+        let position = entries
+            .iter()
+            .rposition(|entry| !matches!(entry.status, TaskStatus::Running));
+        match position {
+            Some(idx) => {
+                entries.remove(idx);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Same as `evict_tasks` but for the sub-agent mirror.
+fn evict_sub_agents(entries: &mut Vec<crate::agent::subagent_registry::SubAgentInfo>) {
+    while entries.len() > MAX_SUB_AGENTS_ENTRIES {
+        let position = entries.iter().rposition(|entry| {
+            matches!(entry.status, SubAgentStatus::Done | SubAgentStatus::Failed)
+        });
+        match position {
+            Some(idx) => {
+                entries.remove(idx);
+            }
+            None => break,
+        }
+    }
+}
+
+fn truncate_tail(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let skip = s.chars().count() - max;
+    s.chars().skip(skip).collect()
 }

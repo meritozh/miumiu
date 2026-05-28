@@ -151,11 +151,6 @@ impl SlashRegistry {
         results
     }
 
-    pub(super) fn command_entries(&self) -> impl Iterator<Item = &SlashEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| matches!(entry.kind, SlashEntryKind::Command(_)))
-    }
 }
 
 #[cfg(test)]

@@ -9,17 +9,21 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
+use crate::agent::subagent_registry::{SubAgentEvent, SubAgentInfo};
 use crate::agent::types::AgentEvent;
 use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::transport::session::SessionManager;
 
 use super::slash::SlashRegistry;
 
-pub(super) const SIDEBAR_WIDTH: u16 = 34;
+pub(super) const RIGHT_PANEL_WIDTH: u16 = 38;
 pub(super) const TICK_RATE: Duration = Duration::from_millis(16);
 pub(super) const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
 pub(super) const MAX_TRANSCRIPT_ENTRIES: usize = 256;
 pub(super) const MAX_ACTIVITY_ENTRIES: usize = 64;
+pub(super) const MAX_TASKS_ENTRIES: usize = 32;
+pub(super) const MAX_SUB_AGENTS_ENTRIES: usize = 32;
 
 pub(super) type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -31,25 +35,11 @@ pub(super) struct SkillEntry {
     pub(super) content: String,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct SidebarAction {
-    pub(super) line_index: usize,
-    pub(super) action: SidebarActionKind,
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum SidebarActionKind {
-    Command(String),
-    Skill(String),
-    Agent(String),
-    Tool(String),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FocusPane {
     Conversation,
     Input,
-    Sidebar,
+    RightPanel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,14 +60,15 @@ pub(super) struct TranscriptEntry {
 #[derive(Debug, Clone, Default)]
 pub(super) struct LayoutState {
     pub(super) conversation: Rect,
-    pub(super) sidebar: Rect,
+    pub(super) right_panel: Rect,
     pub(super) input: Rect,
     pub(super) slash_popup: Rect,
-    pub(super) sidebar_actions: Vec<SidebarAction>,
 }
 
 pub(super) enum AppEvent {
     Agent(AgentEvent),
+    Task(TaskEvent),
+    SubAgent(SubAgentEvent),
     TurnFinished(Result<()>),
     Crossterm(crossterm::event::Event),
 }
@@ -89,10 +80,12 @@ pub(super) struct ChatTuiApp {
     pub(super) events_rx: mpsc::Receiver<AppEvent>,
     pub(super) transcript: Vec<TranscriptEntry>,
     pub(super) activity: Vec<String>,
+    pub(super) tasks: Vec<TaskInfo>,
+    pub(super) sub_agents: Vec<SubAgentInfo>,
     pub(super) input: String,
     pub(super) cursor: usize,
     pub(super) conversation_scroll: u16,
-    pub(super) sidebar_scroll: u16,
+    pub(super) right_panel_scroll: u16,
     pub(super) focus: FocusPane,
     pub(super) session: SessionManager,
     pub(super) active_skill: Option<String>,
