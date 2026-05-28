@@ -3,7 +3,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use super::state::{ChatTuiApp, FocusPane, SidebarAction, SidebarActionKind, SIDEBAR_WIDTH};
+use crate::agent::subagent_registry::{SubAgentInfo, SubAgentStatus};
+use crate::runtime::task_broker::{TaskInfo, TaskKind, TaskStatus};
+
+use super::state::{ChatTuiApp, FocusPane, RIGHT_PANEL_WIDTH};
 use super::support::truncate;
 
 impl ChatTuiApp {
@@ -19,16 +22,16 @@ impl ChatTuiApp {
 
         let middle = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(40), Constraint::Length(SIDEBAR_WIDTH)])
+            .constraints([Constraint::Min(40), Constraint::Length(RIGHT_PANEL_WIDTH)])
             .split(outer[1]);
 
         self.layout.conversation = middle[0];
-        self.layout.sidebar = middle[1];
+        self.layout.right_panel = middle[1];
         self.layout.input = outer[2];
 
         self.draw_status(frame, outer[0]);
         self.draw_conversation(frame, middle[0]);
-        self.draw_sidebar(frame, middle[1]);
+        self.draw_right_panel(frame, middle[1]);
         self.draw_input(frame, outer[2]);
     }
 
@@ -39,7 +42,7 @@ impl ChatTuiApp {
         let focus = match self.focus {
             FocusPane::Conversation => "conversation",
             FocusPane::Input => "input",
-            FocusPane::Sidebar => "sidebar",
+            FocusPane::RightPanel => "right",
         };
         let line = Line::from(vec![
             Span::styled(
@@ -57,8 +60,7 @@ impl ChatTuiApp {
                 focus
             )),
         ]);
-        let help =
-            Line::from("Enter send  Tab focus  Mouse click focus  Wheel scroll  Ctrl+C quit");
+        let help = Line::from("Enter send  Tab focus  Wheel scroll  /<cmd> commands  Ctrl+C quit");
         let widget = Paragraph::new(Text::from(vec![line, help]))
             .block(Block::default().borders(Borders::ALL).title("Status"));
         frame.render_widget(widget, area);
@@ -78,18 +80,63 @@ impl ChatTuiApp {
         frame.render_widget(widget, area);
     }
 
-    fn draw_sidebar(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let title = if self.focus == FocusPane::Sidebar {
-            "Slash / @ / Skills *"
+    fn draw_right_panel(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(35),
+                Constraint::Percentage(35),
+                Constraint::Min(6),
+            ])
+            .split(area);
+
+        let focused = self.focus == FocusPane::RightPanel;
+        let scroll = self.right_panel_scroll;
+
+        self.draw_panel_section(
+            frame,
+            sections[0],
+            "Sub-agents",
+            focused,
+            sub_agents_lines(&self.sub_agents),
+            scroll,
+        );
+        self.draw_panel_section(
+            frame,
+            sections[1],
+            "Background Tasks",
+            focused,
+            tasks_lines(&self.tasks),
+            scroll,
+        );
+        self.draw_panel_section(
+            frame,
+            sections[2],
+            "Activity",
+            focused,
+            activity_lines(&self.activity),
+            scroll,
+        );
+    }
+
+    fn draw_panel_section(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        title: &str,
+        focused: bool,
+        lines: Vec<Line<'static>>,
+        scroll: u16,
+    ) {
+        let title = if focused {
+            format!("{title} *")
         } else {
-            "Slash / @ / Skills"
+            title.to_string()
         };
-        let (lines, actions) = self.sidebar_lines();
-        self.layout.sidebar_actions = actions;
         let widget = Paragraph::new(Text::from(lines))
             .block(Block::default().borders(Borders::ALL).title(title))
             .wrap(Wrap { trim: false })
-            .scroll((self.sidebar_scroll, 0));
+            .scroll((scroll, 0));
         frame.render_widget(widget, area);
     }
 
@@ -102,7 +149,7 @@ impl ChatTuiApp {
         let mut lines = vec![
             Line::from(self.input.as_str()),
             Line::from(""),
-            Line::from("/help  /clear  /new  /skills  /skill <name>  /agents  /agent <name>"),
+            Line::from("/help  /clear  /new  /agents  /agent <name>  /skills  /tools"),
         ];
         if self.pending {
             lines[1] = Line::from("Assistant is responding...");
@@ -154,89 +201,6 @@ impl ChatTuiApp {
 
         lines
     }
-
-    fn sidebar_lines(&self) -> (Vec<Line<'static>>, Vec<SidebarAction>) {
-        let mut lines = Vec::new();
-        let mut actions = Vec::new();
-
-        lines.push(section_title("Slash Commands"));
-        for entry in self.slash_registry.command_entries() {
-            let line_index = lines.len();
-            lines.push(Line::from(vec![
-                Span::styled(format!("/{}", entry.name), Style::default().fg(Color::Cyan)),
-                Span::raw(format!("  {}", entry.description)),
-            ]));
-            actions.push(SidebarAction {
-                line_index,
-                action: SidebarActionKind::Command(format!("/{}", entry.name)),
-            });
-        }
-
-        lines.push(Line::from(""));
-        lines.push(section_title("Agents"));
-        for agent in &self.agents {
-            let marker = match self.active_agent.as_deref() == Some(agent.as_str()) {
-                true => "*",
-                false => " ",
-            };
-            let line_index = lines.len();
-            lines.push(Line::from(format!("{marker} @{agent}")));
-            actions.push(SidebarAction {
-                line_index,
-                action: SidebarActionKind::Agent(agent.clone()),
-            });
-        }
-
-        lines.push(Line::from(""));
-        lines.push(section_title("Skills"));
-        if self.skills.is_empty() {
-            lines.push(Line::from("No skills found in ~/.miumiu/skills"));
-        } else {
-            for skill in &self.skills {
-                let marker = match self.active_skill.as_deref() == Some(skill.name.as_str()) {
-                    true => "*",
-                    false => " ",
-                };
-                let line_index = lines.len();
-                lines.push(Line::from(format!(
-                    "{marker} {}  {}",
-                    skill.name,
-                    truncate(&skill.preview, 16)
-                )));
-                actions.push(SidebarAction {
-                    line_index,
-                    action: SidebarActionKind::Skill(skill.name.clone()),
-                });
-            }
-        }
-
-        lines.push(Line::from(""));
-        lines.push(section_title("Tools"));
-        for tool in self.runtime.agent.tool_definitions() {
-            let line_index = lines.len();
-            lines.push(Line::from(format!(
-                "{}  {}",
-                tool.name,
-                truncate(&tool.description, 16)
-            )));
-            actions.push(SidebarAction {
-                line_index,
-                action: SidebarActionKind::Tool(tool.name.clone()),
-            });
-        }
-
-        lines.push(Line::from(""));
-        lines.push(section_title("Activity"));
-        if self.activity.is_empty() {
-            lines.push(Line::from("No tool or runtime events yet."));
-        } else {
-            for item in self.activity.iter().rev().take(8).rev() {
-                lines.push(Line::from(truncate(item, 30)));
-            }
-        }
-
-        (lines, actions)
-    }
 }
 
 impl ChatTuiApp {
@@ -277,11 +241,121 @@ impl ChatTuiApp {
     }
 }
 
-fn section_title(title: &str) -> Line<'static> {
-    Line::from(vec![Span::styled(
-        title.to_string(),
-        Style::default()
-            .fg(Color::Magenta)
-            .add_modifier(Modifier::BOLD),
-    )])
+fn sub_agents_lines(entries: &[SubAgentInfo]) -> Vec<Line<'static>> {
+    if entries.is_empty() {
+        return vec![Line::from(Span::styled(
+            "No sub-agents.",
+            Style::default().fg(Color::DarkGray),
+        ))];
+    }
+    let mut lines = Vec::with_capacity(entries.len() * 2);
+    for entry in entries {
+        let (badge, color) = subagent_badge(entry.status);
+        let id_tail = short_id(&entry.id);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("[{badge}] "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(truncate(&entry.label, 28)),
+            Span::styled(
+                format!("  {id_tail}"),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        if let Some(text) = entry.last_text.as_deref() {
+            let snippet = truncate(text, 32);
+            lines.push(Line::from(format!("  {snippet}")));
+        }
+        if let Some(error) = entry.error.as_deref() {
+            lines.push(Line::from(vec![Span::styled(
+                format!("  ! {}", truncate(error, 30)),
+                Style::default().fg(Color::Red),
+            )]));
+        }
+    }
+    lines
+}
+
+fn tasks_lines(entries: &[TaskInfo]) -> Vec<Line<'static>> {
+    if entries.is_empty() {
+        return vec![Line::from(Span::styled(
+            "No background tasks.",
+            Style::default().fg(Color::DarkGray),
+        ))];
+    }
+    let mut lines = Vec::with_capacity(entries.len() * 2);
+    for entry in entries {
+        let (badge, color) = task_badge(entry.status);
+        let kind = task_kind_label(&entry.kind);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("[{badge}] "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{kind} "),
+                Style::default().fg(Color::Magenta),
+            ),
+            Span::raw(truncate(&entry.label, 22)),
+        ]));
+        if let Some(progress) = entry.progress.as_deref() {
+            lines.push(Line::from(format!("  {}", truncate(progress, 32))));
+        }
+        if let Some(error) = entry.error.as_deref() {
+            lines.push(Line::from(vec![Span::styled(
+                format!("  ! {}", truncate(error, 30)),
+                Style::default().fg(Color::Red),
+            )]));
+        }
+    }
+    lines
+}
+
+fn activity_lines(activity: &[String]) -> Vec<Line<'static>> {
+    if activity.is_empty() {
+        return vec![Line::from(Span::styled(
+            "No tool or runtime events yet.",
+            Style::default().fg(Color::DarkGray),
+        ))];
+    }
+    activity
+        .iter()
+        .rev()
+        .take(12)
+        .rev()
+        .map(|item| Line::from(truncate(item, 34)))
+        .collect()
+}
+
+fn subagent_badge(status: SubAgentStatus) -> (&'static str, Color) {
+    match status {
+        SubAgentStatus::Spawning => ("..", Color::DarkGray),
+        SubAgentStatus::Running => ("rn", Color::Cyan),
+        SubAgentStatus::Done => ("ok", Color::Green),
+        SubAgentStatus::Failed => ("xx", Color::Red),
+    }
+}
+
+fn task_badge(status: TaskStatus) -> (&'static str, Color) {
+    match status {
+        TaskStatus::Pending => ("..", Color::DarkGray),
+        TaskStatus::Running => ("rn", Color::Cyan),
+        TaskStatus::Completed => ("ok", Color::Green),
+        TaskStatus::Failed => ("xx", Color::Red),
+    }
+}
+
+fn task_kind_label(kind: &TaskKind) -> String {
+    match kind {
+        TaskKind::Shell => "shell".to_string(),
+        TaskKind::MemoryDream => "dream".to_string(),
+        TaskKind::Mcp => "mcp".to_string(),
+        TaskKind::Workflow => "flow".to_string(),
+        TaskKind::Other(name) => truncate(name, 8),
+    }
+}
+
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
 }
