@@ -4,6 +4,7 @@ use crate::agent::subagent_registry::SubAgentRegistry;
 use crate::agent::types::{AgentConfig, AgentEvent};
 use crate::hooks::engine::HookEngine;
 use crate::house::broker::House;
+use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
 use crate::llm::types::ChatContentPart;
 use crate::mcp::client::McpClientManager;
@@ -160,6 +161,10 @@ pub struct ChatRuntime {
     /// Today empty; the TUI binds to it so the panel lights up the moment a
     /// producer is wired.
     pub sub_agents: Arc<SubAgentRegistry>,
+    /// Model catalog + per-task routing resolution. The router uses it to
+    /// pick providers; the TUI right panel reads it to render the Providers
+    /// section.
+    pub llm_registry: Arc<LlmRegistry>,
     builder: Arc<AgentBuilder>,
     default_session: Arc<SessionAgent>,
     sessions: Mutex<HashMap<String, Arc<SessionAgent>>>,
@@ -182,7 +187,10 @@ impl ChatRuntime {
         let db = Database::open(&db_path).await?;
         crate::memory::schema::init_schema(&db).await?;
         let store = Arc::new(MemoryStore::new(db));
-        let router = Arc::new(LlmRouter::new(&config.llm)?);
+
+        let catalog = crate::llm::catalog::load_catalog(paths)?;
+        let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
+        let router = Arc::new(LlmRouter::new(llm_registry.clone()));
 
         let hook_engine = Arc::new(HookEngine::new());
         let policies = if config.house.is_empty() {
@@ -282,6 +290,7 @@ impl ChatRuntime {
             workflow_runner,
             task_broker,
             sub_agents,
+            llm_registry,
             builder,
             default_session,
             sessions: Mutex::new(HashMap::new()),

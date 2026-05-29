@@ -35,6 +35,11 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: SkillsCommands,
     },
+    /// Manage the model catalog (capabilities, context length, modalities, cost).
+    Catalog {
+        #[command(subcommand)]
+        subcommand: CatalogCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -66,6 +71,24 @@ pub enum McpCommands {
 #[derive(Subcommand)]
 pub enum SkillsCommands {
     List,
+}
+
+#[derive(Subcommand)]
+pub enum CatalogCommands {
+    /// Print the effective catalog (counts per provider and full entries).
+    Show {
+        /// Limit output to a single provider.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Fetch models.dev, transform, and atomically write the user catalog
+    /// file at `~/.miumiu/catalog/catalog.json`.
+    Refresh,
+    /// Restore the bundled default catalog, overwriting the user file.
+    Reset,
+    /// Show models that would be added/updated/removed if you ran `refresh`,
+    /// without writing anything.
+    Diff,
 }
 
 pub fn parse_args() -> Cli {

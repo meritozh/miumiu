@@ -14,6 +14,8 @@ pub(super) enum SlashCommand {
     Agent,
     Skills,
     Skill,
+    Providers,
+    Models,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +112,18 @@ impl SlashRegistry {
             false,
         );
         self.register_command("skill", "Set the active skill", SlashCommand::Skill, true);
+        self.register_command(
+            "providers",
+            "List providers with key source",
+            SlashCommand::Providers,
+            false,
+        );
+        self.register_command(
+            "models",
+            "List catalog models (optionally filtered by provider)",
+            SlashCommand::Models,
+            true,
+        );
 
         for skill in skills {
             self.register_skill(skill);

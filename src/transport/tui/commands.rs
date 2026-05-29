@@ -25,18 +25,9 @@ impl ChatTuiApp {
                     "Commands: /help, /model, /clear, /new, /session, /tools, /tool <name>, /skills, /skill <name|off>, /agents, /agent <name|off>, /exit",
                 );
             }
-            SlashEntryKind::Command(SlashCommand::Model) => match tail.trim() {
-                "" => {
-                    self.push_system_message(
-                        "Model switching is not wired yet. The current runtime uses the configured router model.",
-                    );
-                }
-                requested => {
-                    self.push_system_message(&format!(
-                        "Requested model '{requested}', but live model switching is not implemented yet."
-                    ));
-                }
-            },
+            SlashEntryKind::Command(SlashCommand::Model) => self.handle_model_command(tail.trim()),
+            SlashEntryKind::Command(SlashCommand::Providers) => self.handle_providers_command(),
+            SlashEntryKind::Command(SlashCommand::Models) => self.handle_models_command(tail.trim()),
             SlashEntryKind::Command(SlashCommand::Exit) => {
                 self.should_quit = true;
             }
@@ -206,6 +197,140 @@ impl ChatTuiApp {
         Ok(())
     }
 
+    fn handle_providers_command(&mut self) {
+        let lines: Vec<String> = self
+            .runtime
+            .llm_registry
+            .list_providers()
+            .into_iter()
+            .map(|p| {
+                let key = match &p.key_source {
+                    crate::llm::registry::KeySource::None => "no key".to_string(),
+                    crate::llm::registry::KeySource::Env(name) => format!("env {name}"),
+                    crate::llm::registry::KeySource::Config => "config".to_string(),
+                };
+                let state = if p.enabled { "enabled" } else { "disabled" };
+                format!(
+                    "{:14}  {:7}  {:>3} models  {key}",
+                    p.id.as_route_name(),
+                    state,
+                    p.model_count,
+                )
+            })
+            .collect();
+        self.push_system_message(&lines.join("\n"));
+    }
+
+    fn handle_models_command(&mut self, filter: &str) {
+        use crate::llm::types::ProviderId;
+        let filter_id = if filter.is_empty() {
+            None
+        } else {
+            ProviderId::from_route_name(filter)
+        };
+        let models = self.runtime.llm_registry.list_models(filter_id);
+        if models.is_empty() {
+            self.push_system_message(if filter.is_empty() {
+                "No models in catalog."
+            } else {
+                "No models for that provider."
+            });
+            return;
+        }
+        let lines: Vec<String> = models
+            .into_iter()
+            .map(|m| {
+                let modalities: String = m
+                    .info
+                    .capabilities
+                    .modalities
+                    .input
+                    .iter()
+                    .map(|x| x.badge())
+                    .collect();
+                let cost = m
+                    .info
+                    .cost
+                    .as_ref()
+                    .map(|c| format!("${:.2}/${:.2}", c.input, c.output))
+                    .unwrap_or_else(|| "—".to_string());
+                format!(
+                    "  {:14}/{:32}  ctx={:>7}  out={:>6}  [{}]  {}{}{}  {}",
+                    m.info.provider.as_route_name(),
+                    truncate_str(&m.info.id, 32),
+                    m.info.limit.context,
+                    m.info.limit.output,
+                    modalities,
+                    if m.info.capabilities.tools { "tool " } else { "" },
+                    if m.info.capabilities.reasoning { "R " } else { "" },
+                    if m.info.capabilities.attachment {
+                        "attach "
+                    } else {
+                        ""
+                    },
+                    cost,
+                )
+            })
+            .collect();
+        self.push_system_message(&lines.join("\n"));
+    }
+
+    fn handle_model_command(&mut self, tail: &str) {
+        use crate::llm::types::{ProviderId, RouteConfig, TaskType};
+
+        match tail {
+            "" => {
+                // Print the current chat route.
+                if let Some(route) = self.runtime.llm_registry.routing().get(&TaskType::Chat) {
+                    self.push_system_message(&format!(
+                        "Chat route: {}/{}",
+                        route.provider, route.model
+                    ));
+                } else {
+                    self.push_system_message("No chat route configured.");
+                }
+            }
+            requested => {
+                let Some((provider, model)) = requested.split_once('/') else {
+                    self.push_system_message(
+                        "Usage: /model <provider>/<model-id>  (e.g. anthropic/claude-sonnet-4-6)",
+                    );
+                    return;
+                };
+                let Some(pid) = ProviderId::from_route_name(provider) else {
+                    self.push_system_message(&format!("Unknown provider '{provider}'."));
+                    return;
+                };
+                if self.runtime.llm_registry.get_model(pid, model).is_none()
+                    && pid != ProviderId::OpenRouter
+                {
+                    self.push_system_message(&format!(
+                        "Model {provider}/{model} not in registry. Use `/models {provider}` to list.",
+                    ));
+                    return;
+                }
+                let entry = self.runtime.llm_registry.provider(pid);
+                if entry.is_some_and(|p| p.api_key.is_none()) {
+                    self.push_system_message(&format!(
+                        "Provider {provider} has no API key configured — set providers.{provider}.apiKey or export {}.",
+                        pid.env_var_name(),
+                    ));
+                    return;
+                }
+                // Live route switching is not yet plumbed — the registry is
+                // built once at startup. For now, document the swap and let
+                // the user restart with updated config.
+                let _placeholder = RouteConfig {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                };
+                self.push_system_message(&format!(
+                    "Route preview: chat → {provider}/{model}. Live switching arrives with the registry hot-reload follow-up; for now, update routing.chat in config.json and restart.",
+                ));
+            }
+        }
+    }
+
     pub(super) fn apply_agent_target(&mut self, target: Option<String>) {
         self.active_agent = target;
         match self.active_agent.as_deref() {
@@ -291,6 +416,15 @@ impl ChatTuiApp {
         }
         self.slash_selected = index;
         self.apply_selected_slash_completion()
+    }
+}
+
+fn truncate_str(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        s.to_string()
+    } else {
+        let kept: String = s.chars().take(width.saturating_sub(1)).collect();
+        format!("{kept}…")
     }
 }
 

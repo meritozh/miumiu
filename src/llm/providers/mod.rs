@@ -6,14 +6,9 @@
 //! / `StreamChunk` types. The conversion code is in `convert.rs` (request)
 //! and `stream.rs` (streamed response).
 //!
-//! Provider strings accepted in config:
-//!
-//! - `"anthropic"`      → rig `anthropic::Client`
-//! - `"openai"`         → rig `openai::CompletionsClient` (Chat Completions)
-//! - `"openrouter"`     → `openai::CompletionsClient` with OpenRouter base URL
-//! - `"deepseek"`       → rig `deepseek::Client`
-//! - `"zai"`            → rig `zai::Client` (OpenAI-compatible)
-//! - `"zai-anthropic"`  → rig `zai::AnthropicClient` (Anthropic-compatible)
+//! Routing decisions (which provider, which model, which key) come from the
+//! `Registry`; each `dispatch_*` call receives a `RoutedModel<'_>` that
+//! carries the resolved provider entry, model info, and route.
 
 pub mod anthropic;
 pub mod convert;
@@ -25,92 +20,45 @@ pub mod stream;
 pub mod zai;
 pub mod zai_anthropic;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::llm::config::ResolvedRoute;
-use crate::llm::types::{AssistantMessage, ChatRequest, StreamChunk};
+use crate::llm::registry::RoutedModel;
+use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId, StreamChunk};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderKind {
-    Anthropic,
-    OpenAi,
-    OpenRouter,
-    DeepSeek,
-    ZAi,
-    ZAiAnthropic,
-}
-
-impl ProviderKind {
-    pub fn parse(name: &str) -> Result<Self> {
-        Ok(match name {
-            "anthropic" => Self::Anthropic,
-            "openai" => Self::OpenAi,
-            "openrouter" => Self::OpenRouter,
-            "deepseek" => Self::DeepSeek,
-            "zai" => Self::ZAi,
-            "zai-anthropic" | "zai_anthropic" => Self::ZAiAnthropic,
-            other => bail!(
-                "Unknown LLM provider: '{}'. Accepted: anthropic, openai, openrouter, deepseek, zai, zai-anthropic",
-                other
-            ),
-        })
-    }
-}
+/// Internal alias for `ProviderId` used at the dispatch boundary. Keeping a
+/// distinct type lets each provider's wrapper hold its own routing logic
+/// without leaking the public `ProviderId` into its signature.
+pub type ProviderKind = ProviderId;
 
 pub async fn dispatch_chat(
     kind: ProviderKind,
-    resolved: &ResolvedRoute,
+    routed: &RoutedModel<'_>,
     api_key: &str,
     req: ChatRequest,
 ) -> Result<AssistantMessage> {
     match kind {
-        ProviderKind::Anthropic => anthropic::chat(resolved, api_key, req).await,
-        ProviderKind::OpenAi => openai::chat(resolved, api_key, req).await,
-        ProviderKind::OpenRouter => openrouter::chat(resolved, api_key, req).await,
-        ProviderKind::DeepSeek => deepseek::chat(resolved, api_key, req).await,
-        ProviderKind::ZAi => zai::chat(resolved, api_key, req).await,
-        ProviderKind::ZAiAnthropic => zai_anthropic::chat(resolved, api_key, req).await,
+        ProviderId::Anthropic => anthropic::chat(routed, api_key, req).await,
+        ProviderId::OpenAi => openai::chat(routed, api_key, req).await,
+        ProviderId::OpenRouter => openrouter::chat(routed, api_key, req).await,
+        ProviderId::DeepSeek => deepseek::chat(routed, api_key, req).await,
+        ProviderId::ZAi => zai::chat(routed, api_key, req).await,
+        ProviderId::ZAiAnthropic => zai_anthropic::chat(routed, api_key, req).await,
     }
 }
 
 pub async fn dispatch_stream(
     kind: ProviderKind,
-    resolved: &ResolvedRoute,
+    routed: &RoutedModel<'_>,
     api_key: &str,
     req: ChatRequest,
 ) -> Result<ReceiverStream<StreamChunk>> {
     match kind {
-        ProviderKind::Anthropic => anthropic::stream(resolved, api_key, req).await,
-        ProviderKind::OpenAi => openai::stream(resolved, api_key, req).await,
-        ProviderKind::OpenRouter => openrouter::stream(resolved, api_key, req).await,
-        ProviderKind::DeepSeek => deepseek::stream(resolved, api_key, req).await,
-        ProviderKind::ZAi => zai::stream(resolved, api_key, req).await,
-        ProviderKind::ZAiAnthropic => zai_anthropic::stream(resolved, api_key, req).await,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_known_providers() {
-        for (s, k) in [
-            ("anthropic", ProviderKind::Anthropic),
-            ("openai", ProviderKind::OpenAi),
-            ("openrouter", ProviderKind::OpenRouter),
-            ("deepseek", ProviderKind::DeepSeek),
-            ("zai", ProviderKind::ZAi),
-            ("zai-anthropic", ProviderKind::ZAiAnthropic),
-            ("zai_anthropic", ProviderKind::ZAiAnthropic),
-        ] {
-            assert_eq!(ProviderKind::parse(s).unwrap(), k);
-        }
-    }
-
-    #[test]
-    fn parse_unknown_provider_rejected() {
-        assert!(ProviderKind::parse("nope").is_err());
+        ProviderId::Anthropic => anthropic::stream(routed, api_key, req).await,
+        ProviderId::OpenAi => openai::stream(routed, api_key, req).await,
+        ProviderId::OpenRouter => openrouter::stream(routed, api_key, req).await,
+        ProviderId::DeepSeek => deepseek::stream(routed, api_key, req).await,
+        ProviderId::ZAi => zai::stream(routed, api_key, req).await,
+        ProviderId::ZAiAnthropic => zai_anthropic::stream(routed, api_key, req).await,
     }
 }

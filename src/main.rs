@@ -11,8 +11,8 @@ use miumiu::memory::store::MemoryStore;
 use miumiu::runtime::chat_runtime::ChatRuntime;
 use miumiu::runtime::{memory_context, memory_writeback};
 use miumiu::transport::cli::{
-    parse_args_help, Cli, Commands, EvolutionCommands, McpCommands, ServiceCommands,
-    SkillsCommands, WorkflowCommands,
+    parse_args_help, CatalogCommands, Cli, Commands, EvolutionCommands, McpCommands,
+    ServiceCommands, SkillsCommands, WorkflowCommands,
 };
 use miumiu::transport::session::SessionManager;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -39,6 +39,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
+        Commands::Catalog { subcommand } => run_catalog(subcommand).await,
     }
 }
 
@@ -276,6 +277,140 @@ async fn run_skills(subcommand: SkillsCommands) -> Result<()> {
                         skill.root_path
                     );
                 }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
+    let paths = resolve_paths();
+    paths.bootstrap_directories()?;
+
+    match subcommand {
+        CatalogCommands::Show { provider } => {
+            let entries = miumiu::llm::catalog::load_catalog(&paths)?;
+            let filter = provider
+                .as_deref()
+                .and_then(miumiu::llm::types::ProviderId::from_route_name);
+            let visible: Vec<_> = entries
+                .iter()
+                .filter(|m| filter.is_none_or(|p| m.provider == p))
+                .collect();
+            if visible.is_empty() {
+                println!("No catalog entries{}.", match &provider {
+                    Some(p) => format!(" for provider '{p}'"),
+                    None => String::new(),
+                });
+                return Ok(());
+            }
+            // Counts per provider header.
+            let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
+            for m in &visible {
+                *counts.entry(m.provider.as_route_name()).or_default() += 1;
+            }
+            let total: usize = counts.values().sum();
+            println!("catalog: {total} entries");
+            for (p, n) in &counts {
+                println!("  {p:18}  {n:3}");
+            }
+            println!();
+            for m in &visible {
+                let modalities: String = m
+                    .capabilities
+                    .modalities
+                    .input
+                    .iter()
+                    .map(|m| m.badge())
+                    .collect();
+                println!(
+                    "  [{:13}] {:36}  ctx={:>7}  out={:>6}  in=[{}]  {}{}{}",
+                    m.provider.as_route_name(),
+                    m.id,
+                    m.limit.context,
+                    m.limit.output,
+                    modalities,
+                    if m.capabilities.tools { "tool " } else { "" },
+                    if m.capabilities.reasoning { "R " } else { "" },
+                    if m.capabilities.attachment { "attach " } else { "" },
+                );
+            }
+        }
+        CatalogCommands::Refresh => {
+            println!("Fetching models.dev...");
+            let summary = miumiu::llm::catalog::refresh::refresh(&paths).await?;
+            println!("Wrote {} entries to {}", summary.total, paths.catalog);
+            if !summary.added.is_empty() {
+                println!("+ added ({}):", summary.added.len());
+                for k in &summary.added {
+                    println!("    + {k}");
+                }
+            }
+            if !summary.updated.is_empty() {
+                println!("~ updated ({}):", summary.updated.len());
+                for k in &summary.updated {
+                    println!("    ~ {k}");
+                }
+            }
+            if !summary.removed.is_empty() {
+                println!("- removed ({}):", summary.removed.len());
+                for k in &summary.removed {
+                    println!("    - {k}");
+                }
+            }
+            if summary.added.is_empty() && summary.updated.is_empty() && summary.removed.is_empty()
+            {
+                println!("(no changes — catalog already up to date)");
+            }
+        }
+        CatalogCommands::Reset => {
+            miumiu::llm::catalog::refresh::reset(&paths)?;
+            println!("Catalog restored from bundled default at {}", paths.catalog);
+        }
+        CatalogCommands::Diff => {
+            println!("Fetching models.dev...");
+            let raw = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?
+                .get("https://models.dev/api.json")
+                .send()
+                .await?
+                .json::<serde_json::Value>()
+                .await?;
+            let next = miumiu::llm::catalog::refresh::transform(&raw)?;
+            // Diff without writing: compare against current file.
+            let prev: Vec<miumiu::llm::types::ModelInfo> =
+                if std::path::Path::new(&paths.catalog).exists() {
+                    serde_json::from_str(&std::fs::read_to_string(&paths.catalog)?)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+            let prev_keys: std::collections::BTreeSet<String> = prev
+                .iter()
+                .map(|m| format!("{}/{}", m.provider, m.id))
+                .collect();
+            let next_keys: std::collections::BTreeSet<String> = next
+                .iter()
+                .map(|m| format!("{}/{}", m.provider, m.id))
+                .collect();
+            let added: Vec<_> = next_keys.difference(&prev_keys).cloned().collect();
+            let removed: Vec<_> = prev_keys.difference(&next_keys).cloned().collect();
+            if added.is_empty() && removed.is_empty() {
+                println!("(no structural changes — catalog already up to date)");
+            } else {
+                for k in &added {
+                    println!("+ {k}");
+                }
+                for k in &removed {
+                    println!("- {k}");
+                }
+                println!(
+                    "\nWould add {} and remove {}. Run `miumiu catalog refresh` to apply.",
+                    added.len(),
+                    removed.len(),
+                );
             }
         }
     }

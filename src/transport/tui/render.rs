@@ -4,9 +4,10 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::agent::subagent_registry::{SubAgentInfo, SubAgentStatus};
+use crate::llm::registry::KeySource;
 use crate::runtime::task_broker::{TaskInfo, TaskKind, TaskStatus};
 
-use super::state::{ChatTuiApp, FocusPane, RIGHT_PANEL_WIDTH};
+use super::state::{ChatTuiApp, FocusPane, ProviderSummary, RIGHT_PANEL_WIDTH};
 use super::support::truncate;
 
 impl ChatTuiApp {
@@ -84,9 +85,10 @@ impl ChatTuiApp {
         let sections = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Percentage(35),
-                Constraint::Percentage(35),
-                Constraint::Min(6),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Min(4),
             ])
             .split(area);
 
@@ -112,6 +114,14 @@ impl ChatTuiApp {
         self.draw_panel_section(
             frame,
             sections[2],
+            "Providers",
+            focused,
+            providers_lines(&self.providers),
+            scroll,
+        );
+        self.draw_panel_section(
+            frame,
+            sections[3],
             "Activity",
             focused,
             activity_lines(&self.activity),
@@ -310,6 +320,49 @@ fn tasks_lines(entries: &[TaskInfo]) -> Vec<Line<'static>> {
         }
     }
     lines
+}
+
+fn providers_lines(providers: &[ProviderSummary]) -> Vec<Line<'static>> {
+    if providers.is_empty() {
+        return vec![Line::from(Span::styled(
+            "No providers in registry.",
+            Style::default().fg(Color::DarkGray),
+        ))];
+    }
+    let mut lines = Vec::with_capacity(providers.len());
+    for entry in providers {
+        let (badge, color) = key_source_badge(&entry.key_source);
+        let name_style = if entry.enabled {
+            Style::default()
+        } else {
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::CROSSED_OUT)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("[{badge}] "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:14}", entry.id.as_route_name()),
+                name_style,
+            ),
+            Span::styled(
+                format!("  {:>3} models", entry.model_count),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    }
+    lines
+}
+
+fn key_source_badge(source: &KeySource) -> (&'static str, Color) {
+    match source {
+        KeySource::None => ("---", Color::DarkGray),
+        KeySource::Env(_) => ("env", Color::Cyan),
+        KeySource::Config => ("cfg", Color::Green),
+    }
 }
 
 fn activity_lines(activity: &[String]) -> Vec<Line<'static>> {
