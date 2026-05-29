@@ -19,6 +19,8 @@ pub struct RuntimePaths {
     pub skills_dir: String,
     pub workflows_dir: String,
     pub hooks_dir: String,
+    pub catalog_dir: String,
+    pub catalog: String,
 }
 
 impl RuntimePaths {
@@ -28,6 +30,7 @@ impl RuntimePaths {
         let data_dir = root_path.join("data");
         let memory_dir = data_dir.join("memory");
         let run_dir = root_path.join("run");
+        let catalog_dir = root_path.join("catalog");
 
         Self {
             root: root.to_string(),
@@ -50,6 +53,11 @@ impl RuntimePaths {
             skills_dir: root_path.join("skills").to_string_lossy().to_string(),
             workflows_dir: root_path.join("workflows").to_string_lossy().to_string(),
             hooks_dir: root_path.join("hooks").to_string_lossy().to_string(),
+            catalog_dir: catalog_dir.to_string_lossy().to_string(),
+            catalog: catalog_dir
+                .join("catalog.json")
+                .to_string_lossy()
+                .to_string(),
         }
     }
 
@@ -69,6 +77,7 @@ impl RuntimePaths {
             &self.skills_dir,
             &self.workflows_dir,
             &self.hooks_dir,
+            &self.catalog_dir,
         ];
         for dir in &dirs_to_create {
             std::fs::create_dir_all(dir)?;
@@ -104,6 +113,8 @@ mod tests {
         assert_eq!(paths.skills_dir, "/tmp/miumiu/skills");
         assert_eq!(paths.workflows_dir, "/tmp/miumiu/workflows");
         assert_eq!(paths.hooks_dir, "/tmp/miumiu/hooks");
+        assert_eq!(paths.catalog_dir, "/tmp/miumiu/catalog");
+        assert_eq!(paths.catalog, "/tmp/miumiu/catalog/catalog.json");
     }
 
     #[test]
@@ -120,5 +131,6 @@ mod tests {
         assert!(std::path::Path::new(&paths.skills_dir).exists());
         assert!(std::path::Path::new(&paths.workflows_dir).exists());
         assert!(std::path::Path::new(&paths.hooks_dir).exists());
+        assert!(std::path::Path::new(&paths.catalog_dir).exists());
     }
 }

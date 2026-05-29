@@ -50,6 +50,17 @@ impl ChatTuiApp {
         // running.
         let tasks = runtime.task_broker.snapshot();
         let sub_agents = runtime.sub_agents.snapshot();
+        let providers: Vec<super::state::ProviderSummary> = runtime
+            .llm_registry
+            .list_providers()
+            .into_iter()
+            .map(|p| super::state::ProviderSummary {
+                id: p.id,
+                key_source: p.key_source.clone(),
+                enabled: p.enabled,
+                model_count: p.model_count,
+            })
+            .collect();
         let mut app = Self {
             runtime,
             layout: Default::default(),
@@ -59,6 +70,7 @@ impl ChatTuiApp {
             activity: Vec::new(),
             tasks,
             sub_agents,
+            providers,
             input: String::new(),
             cursor: 0,
             conversation_scroll: 0,

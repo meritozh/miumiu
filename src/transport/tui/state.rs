@@ -11,13 +11,15 @@ use tokio::sync::mpsc;
 
 use crate::agent::subagent_registry::{SubAgentEvent, SubAgentInfo};
 use crate::agent::types::AgentEvent;
+use crate::llm::registry::KeySource;
+use crate::llm::types::ProviderId;
 use crate::runtime::chat_runtime::ChatRuntime;
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::transport::session::SessionManager;
 
 use super::slash::SlashRegistry;
 
-pub(super) const RIGHT_PANEL_WIDTH: u16 = 38;
+pub(super) const RIGHT_PANEL_WIDTH: u16 = 42;
 pub(super) const TICK_RATE: Duration = Duration::from_millis(16);
 pub(super) const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
 pub(super) const MAX_TRANSCRIPT_ENTRIES: usize = 256;
@@ -57,6 +59,14 @@ pub(super) struct TranscriptEntry {
     pub(super) streaming: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ProviderSummary {
+    pub(super) id: ProviderId,
+    pub(super) key_source: KeySource,
+    pub(super) enabled: bool,
+    pub(super) model_count: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct LayoutState {
     pub(super) conversation: Rect,
@@ -82,6 +92,9 @@ pub(super) struct ChatTuiApp {
     pub(super) activity: Vec<String>,
     pub(super) tasks: Vec<TaskInfo>,
     pub(super) sub_agents: Vec<SubAgentInfo>,
+    /// Provider snapshot built once from the registry at startup. Phase 2 has
+    /// no hot reload — config changes still require restart.
+    pub(super) providers: Vec<ProviderSummary>,
     pub(super) input: String,
     pub(super) cursor: usize,
     pub(super) conversation_scroll: u16,

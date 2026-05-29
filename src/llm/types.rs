@@ -34,6 +34,18 @@ pub struct LlmProviderConfig {
     pub api_key: Option<SecretString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// User overrides for catalog models, keyed by model id. Partial — each
+    /// non-`None` field deep-merges onto the matching catalog entry; if no
+    /// catalog entry matches, the partial must be complete enough to stand
+    /// alone (and registers as `ModelSource::UserAdded`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub models: HashMap<String, PartialModelInfo>,
+    /// If set, only these model ids are exposed from this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitelist: Option<Vec<String>>,
+    /// Model ids to hide from this provider regardless of catalog content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blacklist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +53,221 @@ pub struct LlmConfig {
     #[serde(default)]
     pub providers: HashMap<String, LlmProviderConfig>,
     pub routing: HashMap<TaskType, RouteConfig>,
+    /// If set, only these providers are exposed regardless of catalog content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_providers: Option<Vec<ProviderId>>,
+    /// Providers to hide regardless of catalog content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_providers: Vec<ProviderId>,
+}
+
+// ── Provider id ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ProviderId {
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+    #[serde(rename = "deepseek")]
+    DeepSeek,
+    #[serde(rename = "zai")]
+    ZAi,
+    #[serde(rename = "zai-anthropic", alias = "zai_anthropic")]
+    ZAiAnthropic,
+}
+
+impl ProviderId {
+    pub const ALL: [ProviderId; 6] = [
+        ProviderId::Anthropic,
+        ProviderId::OpenAi,
+        ProviderId::OpenRouter,
+        ProviderId::DeepSeek,
+        ProviderId::ZAi,
+        ProviderId::ZAiAnthropic,
+    ];
+
+    /// Canonical string used in `RouteConfig::provider` and on the wire.
+    pub fn as_route_name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::DeepSeek => "deepseek",
+            Self::ZAi => "zai",
+            Self::ZAiAnthropic => "zai-anthropic",
+        }
+    }
+
+    pub fn from_route_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "anthropic" => Self::Anthropic,
+            "openai" => Self::OpenAi,
+            "openrouter" => Self::OpenRouter,
+            "deepseek" => Self::DeepSeek,
+            "zai" => Self::ZAi,
+            "zai-anthropic" | "zai_anthropic" => Self::ZAiAnthropic,
+            _ => return None,
+        })
+    }
+
+    /// Environment variable scanned for an API key when no config override is
+    /// present.
+    pub fn env_var_name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::OpenRouter => "OPENROUTER_API_KEY",
+            Self::DeepSeek => "DEEPSEEK_API_KEY",
+            // Both z.ai transports share one credential.
+            Self::ZAi | Self::ZAiAnthropic => "ZAI_API_KEY",
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_route_name())
+    }
+}
+
+// ── Catalog model metadata ───────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub provider: ProviderId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    pub limit: ModelLimit,
+    pub capabilities: Capabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+    #[serde(default = "ModelStatus::default")]
+    pub status: ModelStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelLimit {
+    /// Maximum total context window (input + output) in tokens.
+    pub context: u32,
+    /// Maximum generated output tokens per request.
+    pub output: u32,
+    /// Maximum input tokens, if separate from `context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub tools: bool,
+    pub reasoning: bool,
+    pub attachment: bool,
+    pub modalities: Modalities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Modalities {
+    pub input: Vec<Modality>,
+    pub output: Vec<Modality>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modality {
+    Text,
+    Image,
+    Audio,
+    Video,
+    Pdf,
+}
+
+impl Modality {
+    /// One-character badge for compact TUI rendering: T / I / A / V / P.
+    pub fn badge(self) -> char {
+        match self {
+            Self::Text => 'T',
+            Self::Image => 'I',
+            Self::Audio => 'A',
+            Self::Video => 'V',
+            Self::Pdf => 'P',
+        }
+    }
+}
+
+/// Pricing in USD per million tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cost {
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cache_read: f64,
+    #[serde(default)]
+    pub cache_write: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelStatus {
+    #[default]
+    Active,
+    Beta,
+    Deprecated,
+}
+
+// ── Partial overlays for user overrides ──────────────────────────────
+
+/// Mirror of `ModelInfo` with every field optional. Used in
+/// `LlmProviderConfig::models` so users only specify what they override.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PartialModelInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<PartialModelLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<PartialCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ModelStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PartialModelLimit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PartialCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<PartialModalities>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PartialModalities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Vec<Modality>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<Modality>>,
 }
 
 // ── Chat request / message types ─────────────────────────────────────
