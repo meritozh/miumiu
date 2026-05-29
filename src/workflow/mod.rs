@@ -411,7 +411,9 @@ impl WorkflowRunner {
                     match event {
                         AgentEvent::TextDelta { delta } => text.push_str(&delta),
                         AgentEvent::Done { .. } | AgentEvent::Error { .. } => break,
-                        AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } => {}
+                        AgentEvent::ToolStart { .. }
+                        | AgentEvent::ToolEnd { .. }
+                        | AgentEvent::Reasoning { .. } => {}
                     }
                 }
                 Ok(json!({ "text": text }))

@@ -1,17 +1,15 @@
-//! OpenRouter provider wrapper. OpenRouter exposes an OpenAI-compatible
-//! `/v1/chat/completions` endpoint, so we reuse rig's `openai::CompletionsClient`
-//! with the OpenRouter base URL as the default. Users can still override
-//! `base_url` from config.
+//! OpenRouter provider wrapper. OpenAI-compatible `/v1/chat/completions` with
+//! the OpenRouter base URL as default.
 
 use anyhow::Result;
 use rig_core::client::CompletionClient;
 use rig_core::providers::openai;
-use tokio_stream::wrappers::ReceiverStream;
 
-use crate::llm::registry::RoutedModel;
+use crate::llm::providers::agent_loop::{run_agent_with_model, AgentRunOutput, AgentRunParams};
 use crate::llm::providers::convert::chat_request_to_rig;
-use crate::llm::providers::helpers::{run_chat, run_stream};
-use crate::llm::types::{AssistantMessage, ChatRequest, StreamChunk};
+use crate::llm::providers::helpers::run_chat;
+use crate::llm::registry::RoutedModel;
+use crate::llm::types::{AssistantMessage, ChatRequest};
 
 const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
@@ -39,13 +37,12 @@ pub async fn chat(
     run_chat(model, rig_req).await
 }
 
-pub async fn stream(
+pub async fn run_agent(
     routed: &RoutedModel<'_>,
     api_key: &str,
-    req: ChatRequest,
-) -> Result<ReceiverStream<StreamChunk>> {
+    params: AgentRunParams,
+) -> Result<AgentRunOutput> {
     let client = build_client(routed, api_key)?;
     let model = client.completion_model(&routed.route.model);
-    let rig_req = chat_request_to_rig(&req, &routed.route.model)?;
-    run_stream(model, rig_req).await
+    run_agent_with_model(model, params).await
 }

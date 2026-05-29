@@ -483,6 +483,11 @@ impl ChatTuiApp {
                 self.append_assistant_delta(&delta);
                 self.scroll_to_latest();
             }
+            AgentEvent::Reasoning { .. } => {
+                // Reasoning text is surfaced as a transient activity ping for
+                // now; a dedicated thinking pane can come later.
+                self.push_activity("reasoning…".to_string());
+            }
             AgentEvent::ToolStart { tool_name, .. } => {
                 self.push_activity(format!("tool start: {tool_name}"));
             }

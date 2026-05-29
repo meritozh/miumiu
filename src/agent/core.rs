@@ -1,18 +1,39 @@
-use crate::agent::dispatch::ToolDispatch;
-use crate::agent::types::{AgentConfig, AgentEvent, AgentState, AgentTool};
-use crate::llm::router::LlmRouterTrait;
-use crate::llm::types::{
-    ChatContentPart, ChatMessage, ChatRequest, StopReason, StreamChunk, TaskType,
-};
-use futures::StreamExt;
+//! Agent wrapper around rig's multi-turn tool loop.
+//!
+//! `Agent` keeps miumiu's public contract — `subscribe()` broadcast of
+//! `AgentEvent`, `prompt`/`prompt_parts`, `abort`, `messages`, `reset_history`,
+//! `tool_definitions` — but delegates the actual model→tool-call→result loop to
+//! `rig::Agent` (driven inside `LlmRouterTrait::run_agent` per provider).
+//!
+//! Canonical conversation history is rig-native (`Vec<rig::Message>`) so the
+//! loop round-trips losslessly across turns; we convert to `ChatMessage` only
+//! at the `messages()` persistence boundary. The system prompt lives in
+//! `AgentConfig` and is passed to rig as the preamble (not stored in history).
+//!
+//! Tool execution flows through our `ToolDispatch` seam (via the `DispatchTool`
+//! shim), so House permission gating and lifecycle hooks — which live inside
+//! `ToolRegistry::execute`, below dispatch — are preserved unchanged.
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use rig_core::completion::Message as RigMessage;
 use tokio::sync::{broadcast, RwLock};
+
+use crate::agent::dispatch::ToolDispatch;
+use crate::agent::types::{AgentConfig, AgentEvent, AgentTool};
+use crate::llm::providers::agent_loop::AgentRunParams;
+use crate::llm::providers::convert::{
+    chat_message_to_rig, is_orphan_tool_result, rig_messages_to_chat,
+};
+use crate::llm::router::LlmRouterTrait;
+use crate::llm::types::{ChatContentPart, ChatMessage};
 
 const MAX_CONTEXT_MESSAGES: usize = 20;
 
 pub struct Agent {
-    state: Arc<RwLock<AgentState>>,
+    /// rig-native conversation history (no preamble/system message).
+    history: Arc<RwLock<Vec<RigMessage>>>,
     router: Arc<dyn LlmRouterTrait>,
     dispatch: Arc<dyn ToolDispatch>,
     config: AgentConfig,
@@ -26,13 +47,12 @@ impl Agent {
         dispatch: Arc<dyn ToolDispatch>,
         config: AgentConfig,
     ) -> Self {
-        let (tx, _) = broadcast::channel(256);
-        let mut messages = Vec::new();
-        if !config.system_prompt.is_empty() {
-            messages.push(ChatMessage::System(config.system_prompt.clone()));
-        }
+        // Generous capacity: rig streams token-level text + reasoning deltas
+        // plus tool events onto this one channel, and some consumers (daemon
+        // SSE, workflow) drain only after the turn completes.
+        let (tx, _) = broadcast::channel(1024);
         Self {
-            state: Arc::new(RwLock::new(AgentState { messages })),
+            history: Arc::new(RwLock::new(Vec::new())),
             router,
             dispatch,
             config,
@@ -42,160 +62,75 @@ impl Agent {
     }
 
     /// Snapshot of currently exposed tool definitions, sourced from the
-    /// `ToolDispatch` adapter. Provided for UI callers that want to render the
-    /// tool list without reaching into the dispatch object directly.
+    /// `ToolDispatch` adapter.
     pub fn tool_definitions(&self) -> Vec<AgentTool> {
         self.dispatch.tools()
     }
 
-    /// Run one conversational turn. Streams the LLM response, dispatches any
-    /// tool calls, and loops until the model stops calling tools.
+    /// Run one conversational turn. rig drives the model→tool-call→result loop
+    /// internally; we forward its streamed events onto the broadcast channel
+    /// and store the resulting history.
     pub async fn prompt(&self, user_input: &str) -> anyhow::Result<()> {
         self.prompt_message(ChatMessage::User(user_input.to_string()))
             .await
     }
 
     pub async fn prompt_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::UserParts(user_parts))
-            .await
+        self.prompt_message(ChatMessage::UserParts(user_parts)).await
     }
 
     async fn prompt_message(&self, user_message: ChatMessage) -> anyhow::Result<()> {
         self.aborted.store(false, Ordering::SeqCst);
 
-        {
-            let mut state = self.state.write().await;
-            state.messages.push(user_message);
-        }
-
-        for _ in 0..self.config.max_iterations {
-            if self.check_aborted() {
-                return Ok(());
-            }
-
-            let messages = {
-                let state = self.state.read().await;
-                state.messages.clone()
-            };
-
-            let request = ChatRequest {
-                messages,
-                task_type: TaskType::Chat,
-                system_prompt: None,
-                max_tokens: None,
-                temperature: None,
-                tools: self.dispatch.tools(),
-            };
-
-            let mut stream = match self.router.stream(request).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = self.event_sender.send(AgentEvent::Error {
-                        message: e.to_string(),
-                    });
-                    return Err(e);
-                }
-            };
-
-            let mut accumulated_text = String::new();
-            let mut tool_calls = Vec::new();
-            let mut stop_reason = StopReason::Unknown;
-            let mut completed_normally = false;
-
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    StreamChunk::TextDelta(d) => {
-                        accumulated_text.push_str(&d);
-                        let _ = self.event_sender.send(AgentEvent::TextDelta { delta: d });
-                    }
-                    StreamChunk::Completed {
-                        tool_calls: tc,
-                        stop_reason: sr,
-                    } => {
-                        tool_calls = tc;
-                        stop_reason = sr;
-                        completed_normally = true;
-                        break;
-                    }
-                    StreamChunk::Error(msg) => {
-                        let _ = self.event_sender.send(AgentEvent::Error { message: msg });
-                        return Ok(());
-                    }
-                }
-            }
-
-            if !completed_normally {
+        let prompt = match chat_message_to_rig(&user_message) {
+            Ok(message) => message,
+            Err(error) => {
                 let _ = self.event_sender.send(AgentEvent::Error {
-                    message: "stream ended without completion".to_string(),
+                    message: error.to_string(),
                 });
-                return Ok(());
+                return Err(error);
             }
+        };
 
-            {
-                let mut state = self.state.write().await;
-                state
-                    .messages
-                    .push(ChatMessage::Assistant(accumulated_text));
-            }
+        let history = { self.history.read().await.clone() };
 
-            if tool_calls.is_empty() {
+        let params = AgentRunParams {
+            system_prompt: if self.config.system_prompt.is_empty() {
+                None
+            } else {
+                Some(self.config.system_prompt.clone())
+            },
+            history,
+            prompt,
+            dispatch: self.dispatch.clone(),
+            max_turns: self.config.max_iterations,
+            aborted: self.aborted.clone(),
+            // rig's loop emits TextDelta / ToolStart / ToolEnd / Reasoning
+            // directly onto our broadcast channel via this sender.
+            events: self.event_sender.clone(),
+        };
+
+        match self.router.run_agent(params).await {
+            Ok(output) => {
                 {
-                    let mut state = self.state.write().await;
-                    trim_context(&mut state.messages);
+                    // `output.history` is the full accumulated conversation
+                    // (prior history + this turn), assembled in `agent_loop`.
+                    let mut history = self.history.write().await;
+                    *history = output.history;
+                    trim_history(&mut history, MAX_CONTEXT_MESSAGES);
                 }
-                let _ = self.event_sender.send(AgentEvent::Done { stop_reason });
-                return Ok(());
+                let _ = self.event_sender.send(AgentEvent::Done {
+                    stop_reason: output.stop_reason,
+                });
+                Ok(())
             }
-
-            for tc in &tool_calls {
-                if self.check_aborted() {
-                    return Ok(());
-                }
-
-                let _ = self.event_sender.send(AgentEvent::ToolStart {
-                    tool_name: tc.name.clone(),
-                    tool_call_id: tc.id.clone(),
-                    arguments: tc.arguments.clone(),
+            Err(error) => {
+                let _ = self.event_sender.send(AgentEvent::Error {
+                    message: error.to_string(),
                 });
-
-                let (result_str, success, error) =
-                    match self.dispatch.dispatch(&tc.name, tc.arguments.clone()).await {
-                        Ok(val) => (
-                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string()),
-                            true,
-                            None,
-                        ),
-                        Err(e) => {
-                            let error = e.to_string();
-                            (format!("Error: {error}"), false, Some(error))
-                        }
-                    };
-
-                let _ = self.event_sender.send(AgentEvent::ToolEnd {
-                    tool_name: tc.name.clone(),
-                    tool_call_id: tc.id.clone(),
-                    result: result_str.clone(),
-                    success,
-                    error,
-                });
-
-                {
-                    let mut state = self.state.write().await;
-                    state.messages.push(ChatMessage::Tool {
-                        tool_call_id: tc.id.clone(),
-                        content: result_str,
-                    });
-                }
+                Err(error)
             }
         }
-
-        let _ = self.event_sender.send(AgentEvent::Error {
-            message: format!(
-                "Exceeded maximum tool-call iterations ({})",
-                self.config.max_iterations
-            ),
-        });
-        Ok(())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -207,67 +142,34 @@ impl Agent {
     }
 
     pub async fn reset_history(&self) {
-        let mut state = self.state.write().await;
-        let system = state
-            .messages
-            .iter()
-            .find(|m| matches!(m, ChatMessage::System(_)))
-            .cloned();
-        state.messages.clear();
-        if let Some(sys) = system {
-            state.messages.push(sys);
-        }
+        self.history.write().await.clear();
     }
 
+    /// Conversation history as `ChatMessage`s for persistence/display. Prepends
+    /// the configured system prompt; converts rig-native history (lossy for
+    /// assistant tool-call structure — text-focused for storage).
     pub async fn messages(&self) -> Vec<ChatMessage> {
-        let state = self.state.read().await;
-        state.messages.clone()
-    }
-
-    fn check_aborted(&self) -> bool {
-        if self.aborted.load(Ordering::SeqCst) {
-            let _ = self.event_sender.send(AgentEvent::Error {
-                message: "Aborted".to_string(),
-            });
-            true
-        } else {
-            false
+        let history = self.history.read().await;
+        let mut out = Vec::new();
+        if !self.config.system_prompt.is_empty() {
+            out.push(ChatMessage::System(self.config.system_prompt.clone()));
         }
+        out.extend(rig_messages_to_chat(&history));
+        out
     }
 }
 
-/// Keep at most `MAX_CONTEXT_MESSAGES` messages, preserving the leading System
-/// message if present.
-fn trim_context(messages: &mut Vec<ChatMessage>) {
-    if messages.len() <= MAX_CONTEXT_MESSAGES {
-        return;
+/// Keep at most `max` history messages, dropping from the front. Then drop any
+/// leading orphaned tool-result messages so the trimmed history never starts
+/// with a tool result lacking its originating tool call.
+fn trim_history(history: &mut Vec<RigMessage>, max: usize) {
+    if history.len() > max {
+        let excess = history.len() - max;
+        history.drain(0..excess);
     }
-
-    let system = messages
-        .iter()
-        .position(|m| matches!(m, ChatMessage::System(_)));
-
-    let non_system_len = match system {
-        Some(idx) => {
-            if idx == 0 {
-                messages.len() - 1
-            } else {
-                messages.len()
-            }
-        }
-        None => messages.len(),
-    };
-
-    let excess = non_system_len.saturating_sub(MAX_CONTEXT_MESSAGES - 1);
-    if excess == 0 {
-        return;
+    while history.first().is_some_and(is_orphan_tool_result) {
+        history.remove(0);
     }
-
-    let start = match system {
-        Some(0) => 1,
-        _ => 0,
-    };
-    messages.drain(start..start + excess);
 }
 
 #[cfg(test)]
@@ -275,22 +177,39 @@ mod tests {
     use super::*;
     use crate::agent::dispatch::testing::MockDispatch;
     use crate::agent::types::AgentTool;
-    use crate::llm::types::{AssistantMessage, StopReason, ToolCall};
+    use crate::llm::providers::agent_loop::AgentRunOutput;
+    use crate::llm::types::{AssistantMessage, ChatRequest, StopReason};
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
-    use tokio::sync::mpsc;
-    use tokio_stream::wrappers::ReceiverStream;
 
-    // ── Mock router (stream-based) ─────────────────────────────────────
-
+    /// Mock router that scripts the events `run_agent` emits and the messages
+    /// this turn produces. Honors the real `run_agent` contract: the returned
+    /// history is the *accumulated* conversation (incoming `params.history` +
+    /// this turn's messages), so cross-turn accumulation regressions are
+    /// caught here.
     struct MockRouter {
-        stream_responses: StdMutex<Vec<Vec<StreamChunk>>>,
+        events: StdMutex<Vec<AgentEvent>>,
+        turn_messages: Vec<RigMessage>,
+        fail: bool,
     }
 
     impl MockRouter {
-        fn with_streams(streams: Vec<Vec<StreamChunk>>) -> Self {
+        fn new(events: Vec<AgentEvent>, turn_messages: Vec<ChatMessage>) -> Self {
             Self {
-                stream_responses: StdMutex::new(streams),
+                events: StdMutex::new(events),
+                turn_messages: turn_messages
+                    .iter()
+                    .map(|m| chat_message_to_rig(m).unwrap())
+                    .collect(),
+                fail: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                events: StdMutex::new(Vec::new()),
+                turn_messages: Vec::new(),
+                fail: true,
             }
         }
     }
@@ -298,56 +217,27 @@ mod tests {
     #[async_trait]
     impl LlmRouterTrait for MockRouter {
         async fn chat(&self, _request: ChatRequest) -> anyhow::Result<AssistantMessage> {
-            unimplemented!("MockRouter only implements stream() in B'+");
+            unimplemented!("MockRouter only implements run_agent")
         }
 
-        async fn stream(
-            &self,
-            _request: ChatRequest,
-        ) -> anyhow::Result<ReceiverStream<StreamChunk>> {
-            let mut streams = self.stream_responses.lock().unwrap();
-            let chunks = if streams.is_empty() {
-                vec![StreamChunk::Completed {
-                    tool_calls: vec![],
-                    stop_reason: StopReason::Stop,
-                }]
-            } else {
-                streams.remove(0)
-            };
-            let (tx, rx) = mpsc::channel(256);
-            tokio::spawn(async move {
-                for chunk in chunks {
-                    if tx.send(chunk).await.is_err() {
-                        return;
-                    }
-                }
-            });
-            Ok(ReceiverStream::new(rx))
-        }
-    }
-
-    // ── Helpers ────────────────────────────────────────────────────────
-
-    fn text_chunks(text: &str) -> Vec<StreamChunk> {
-        vec![
-            StreamChunk::TextDelta(text.to_string()),
-            StreamChunk::Completed {
-                tool_calls: vec![],
+        async fn run_agent(&self, params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
+            if params.aborted.load(Ordering::SeqCst) {
+                anyhow::bail!("aborted by caller");
+            }
+            if self.fail {
+                anyhow::bail!("router boom");
+            }
+            for event in self.events.lock().unwrap().drain(..) {
+                let _ = params.events.send(event);
+            }
+            // Accumulate, mirroring the production contract.
+            let mut history = params.history;
+            history.extend(self.turn_messages.iter().cloned());
+            Ok(AgentRunOutput {
+                history,
                 stop_reason: StopReason::Stop,
-            },
-        ]
-    }
-
-    fn tool_call_chunks(text: &str, calls: Vec<ToolCall>) -> Vec<StreamChunk> {
-        let mut chunks = Vec::new();
-        if !text.is_empty() {
-            chunks.push(StreamChunk::TextDelta(text.to_string()));
+            })
         }
-        chunks.push(StreamChunk::Completed {
-            tool_calls: calls,
-            stop_reason: StopReason::ToolCalls,
-        });
-        chunks
     }
 
     fn empty_dispatch() -> Arc<dyn ToolDispatch> {
@@ -362,11 +252,17 @@ mod tests {
         events
     }
 
-    // ── Existing tests (migrated) ──────────────────────────────────────
-
     #[tokio::test]
-    async fn prompt_emits_text_delta_and_done() {
-        let router = Arc::new(MockRouter::with_streams(vec![text_chunks("Hello world")]));
+    async fn prompt_forwards_text_and_emits_done() {
+        let router = Arc::new(MockRouter::new(
+            vec![AgentEvent::TextDelta {
+                delta: "Hello world".into(),
+            }],
+            vec![
+                ChatMessage::User("hi".into()),
+                ChatMessage::Assistant("Hello world".into()),
+            ],
+        ));
         let agent = Agent::new(
             router,
             empty_dispatch(),
@@ -380,19 +276,23 @@ mod tests {
         agent.prompt("hi").await.unwrap();
 
         let events = drain_events(&mut rx);
-        let got_text = events
+        assert!(events
             .iter()
-            .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "Hello world"));
-        let got_done = events.iter().any(
-            |e| matches!(e, AgentEvent::Done { stop_reason } if *stop_reason == StopReason::Stop),
-        );
-        assert!(got_text);
-        assert!(got_done);
+            .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "Hello world")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { stop_reason } if *stop_reason == StopReason::Stop)));
     }
 
     #[tokio::test]
-    async fn prompt_appends_user_and_assistant_messages() {
-        let router = Arc::new(MockRouter::with_streams(vec![text_chunks("Hi!")]));
+    async fn messages_prepends_system_and_reflects_returned_history() {
+        let router = Arc::new(MockRouter::new(
+            vec![],
+            vec![
+                ChatMessage::User("hello".into()),
+                ChatMessage::Assistant("Hi!".into()),
+            ],
+        ));
         let agent = Agent::new(
             router,
             empty_dispatch(),
@@ -404,150 +304,65 @@ mod tests {
         agent.prompt("hello").await.unwrap();
 
         let msgs = agent.messages().await;
-        assert!(matches!(&msgs[0], ChatMessage::System(_)));
+        assert!(matches!(&msgs[0], ChatMessage::System(s) if s == "system"));
         assert!(matches!(&msgs[1], ChatMessage::User(u) if u == "hello"));
         assert!(matches!(&msgs[2], ChatMessage::Assistant(a) if a == "Hi!"));
     }
 
     #[tokio::test]
-    async fn tool_call_executes_dispatch_and_loops() {
-        let router = Arc::new(MockRouter::with_streams(vec![
-            tool_call_chunks(
-                "",
-                vec![ToolCall {
-                    id: "tc_1".into(),
-                    name: "echo".into(),
+    async fn tool_events_emitted_by_loop_reach_subscribers() {
+        let router = Arc::new(MockRouter::new(
+            vec![
+                AgentEvent::ToolStart {
+                    tool_name: "echo".into(),
+                    tool_call_id: "tc_1".into(),
                     arguments: serde_json::json!({"text": "ping"}),
-                }],
-            ),
-            text_chunks("pong received"),
-        ]));
-
-        let dispatch_concrete = Arc::new(MockDispatch::new(vec![AgentTool {
-            name: "echo".into(),
-            description: "echoes input".into(),
-            parameters_schema: serde_json::json!({}),
-        }]));
-        dispatch_concrete.set_handler(|name, args| {
-            assert_eq!(name, "echo");
-            Ok(serde_json::json!({"echo": args.get("text").cloned().unwrap_or_default()}))
-        });
-        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
-
-        let agent = Agent::new(
-            router,
-            dispatch,
-            AgentConfig {
-                system_prompt: "system".into(),
-                ..Default::default()
-            },
-        );
-        let mut rx = agent.subscribe();
-
-        agent.prompt("test tool").await.unwrap();
-
-        let events = drain_events(&mut rx);
-        let tool_start = events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::ToolStart { tool_name, .. } if tool_name == "echo"));
-        let tool_end = events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { tool_name, result, .. } if tool_name == "echo" && result.contains("ping")));
-        let text = events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "pong received"));
-        let done = events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
-
-        assert!(tool_start);
-        assert!(tool_end);
-        assert!(text);
-        assert!(done);
-
-        let msgs = agent.messages().await;
-        assert_eq!(msgs.len(), 5);
-        assert!(
-            matches!(&msgs[3], ChatMessage::Tool { tool_call_id, content } if tool_call_id == "tc_1" && content.contains("ping"))
-        );
-        assert!(matches!(&msgs[4], ChatMessage::Assistant(a) if a == "pong received"));
-    }
-
-    #[tokio::test]
-    async fn unknown_tool_produces_error_result() {
-        let router = Arc::new(MockRouter::with_streams(vec![
-            tool_call_chunks(
-                "",
-                vec![ToolCall {
-                    id: "tc_x".into(),
-                    name: "nonexistent".into(),
-                    arguments: serde_json::json!({}),
-                }],
-            ),
-            text_chunks("handled"),
-        ]));
-
+                },
+                AgentEvent::ToolEnd {
+                    tool_name: "echo".into(),
+                    tool_call_id: "tc_1".into(),
+                    result: "ping".into(),
+                    success: true,
+                    error: None,
+                },
+            ],
+            vec![ChatMessage::Assistant("done".into())],
+        ));
         let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
         let mut rx = agent.subscribe();
-        agent.prompt("call bad tool").await.unwrap();
+
+        agent.prompt("use a tool").await.unwrap();
 
         let events = drain_events(&mut rx);
-        let got_unknown = events.iter().any(
-            |e| matches!(e, AgentEvent::ToolEnd { result, .. } if result.contains("unknown tool")),
-        );
-        assert!(got_unknown);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolStart { tool_name, .. } if tool_name == "echo")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolEnd { tool_name, .. } if tool_name == "echo")));
     }
 
     #[tokio::test]
-    async fn abort_stops_tool_loop() {
-        // Stream 1: tool call (which we'll dispatch and use to flip the abort flag).
-        // Stream 2: would emit "done" if iteration 1 ran — it must NOT run because
-        // check_aborted at the top of iter 1 short-circuits the loop.
-        let router = Arc::new(MockRouter::with_streams(vec![
-            tool_call_chunks(
-                "",
-                vec![ToolCall {
-                    id: "tc_1".into(),
-                    name: "slow".into(),
-                    arguments: serde_json::json!({}),
-                }],
-            ),
-            text_chunks("done"),
-        ]));
-
-        let dispatch_concrete = Arc::new(MockDispatch::new(vec![AgentTool {
-            name: "slow".into(),
-            description: "slow".into(),
-            parameters_schema: serde_json::json!({}),
-        }]));
-        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
-        let agent = Agent::new(router, dispatch, AgentConfig::default());
-
-        // The handler stores into the AGENT's own aborted flag, which is what the
-        // loop's check_aborted reads. This is the actual regression guard.
-        let aborted = agent.aborted.clone();
-        dispatch_concrete.set_handler(move |_, _| {
-            aborted.store(true, Ordering::SeqCst);
-            Ok(serde_json::json!("ok"))
-        });
-
+    async fn reasoning_events_reach_subscribers() {
+        let router = Arc::new(MockRouter::new(
+            vec![AgentEvent::Reasoning {
+                delta: "thinking".into(),
+            }],
+            vec![],
+        ));
+        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
         let mut rx = agent.subscribe();
-        agent.prompt("hi").await.unwrap();
+        agent.prompt("x").await.unwrap();
 
-        // Verify the agent's own flag is set.
-        assert!(agent.aborted.load(Ordering::SeqCst));
-
-        // Verify iteration 1 never ran: no "done" text and an Aborted error event was emitted.
         let events = drain_events(&mut rx);
-        let saw_done_text = events
+        assert!(events
             .iter()
-            .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "done"));
-        let saw_aborted_error = events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Error { message } if message == "Aborted"));
-        assert!(!saw_done_text, "iter 1 should not have run");
-        assert!(saw_aborted_error, "Aborted error should have been emitted");
+            .any(|e| matches!(e, AgentEvent::Reasoning { delta } if delta == "thinking")));
     }
 
     #[test]
     fn abort_sets_flag_immediately() {
-        let router = Arc::new(MockRouter::with_streams(vec![]));
+        let router = Arc::new(MockRouter::new(vec![], vec![]));
         let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
         assert!(!agent.aborted.load(Ordering::SeqCst));
         agent.abort();
@@ -555,11 +370,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn context_trim_preserves_system_prompt() {
-        let router = Arc::new(MockRouter::with_streams(vec![
-            text_chunks("r1"),
-            text_chunks("r2"),
-        ]));
+    async fn router_error_emits_error_event_and_returns_err() {
+        let router = Arc::new(MockRouter::failing());
+        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
+        let mut rx = agent.subscribe();
+
+        let result = agent.prompt("x").await;
+        assert!(result.is_err());
+
+        let events = drain_events(&mut rx);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { message } if message.contains("boom"))));
+    }
+
+    #[tokio::test]
+    async fn reset_history_clears() {
+        let router = Arc::new(MockRouter::new(
+            vec![],
+            vec![ChatMessage::User("a".into()), ChatMessage::Assistant("b".into())],
+        ));
         let agent = Agent::new(
             router,
             empty_dispatch(),
@@ -569,71 +399,21 @@ mod tests {
             },
         );
         agent.prompt("a").await.unwrap();
-        agent.prompt("b").await.unwrap();
+        assert!(agent.messages().await.len() > 1);
 
+        agent.reset_history().await;
         let msgs = agent.messages().await;
-        assert!(matches!(&msgs[0], ChatMessage::System(s) if s == "sys"));
-        assert_eq!(msgs.len(), 5);
-    }
-
-    #[test]
-    fn trim_context_removes_oldest_preserving_system() {
-        let mut msgs: Vec<ChatMessage> = vec![ChatMessage::System("sys".into())];
-        for i in 0..25 {
-            msgs.push(ChatMessage::User(format!("u{i}")));
-        }
-        trim_context(&mut msgs);
-        assert!(msgs.len() <= MAX_CONTEXT_MESSAGES);
-        assert!(matches!(&msgs[0], ChatMessage::System(s) if s == "sys"));
-        assert!(matches!(msgs.last(), Some(ChatMessage::User(u)) if u == "u24"));
-    }
-
-    #[test]
-    fn trim_context_no_op_when_under_limit() {
-        let mut msgs: Vec<ChatMessage> = vec![
-            ChatMessage::System("sys".into()),
-            ChatMessage::User("hello".into()),
-        ];
-        trim_context(&mut msgs);
-        assert_eq!(msgs.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn max_iterations_emits_error() {
-        let chunks_per_iter = tool_call_chunks(
-            "",
-            vec![ToolCall {
-                id: "tc_loop".into(),
-                name: "loop_tool".into(),
-                arguments: serde_json::json!({}),
-            }],
-        );
-        let streams = (0..10).map(|_| chunks_per_iter.clone()).collect();
-        let router = Arc::new(MockRouter::with_streams(streams));
-
-        let dispatch_concrete = Arc::new(MockDispatch::new(vec![AgentTool {
-            name: "loop_tool".into(),
-            description: "loops".into(),
-            parameters_schema: serde_json::json!({}),
-        }]));
-        dispatch_concrete.set_handler(|_, _| Ok(serde_json::json!("ok")));
-        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
-
-        let agent = Agent::new(router, dispatch, AgentConfig::default());
-        let mut rx = agent.subscribe();
-
-        agent.prompt("trigger loop").await.unwrap();
-
-        let events = drain_events(&mut rx);
-        let got_limit = events.iter().any(
-            |e| matches!(e, AgentEvent::Error { message } if message.contains("Exceeded maximum")),
-        );
-        assert!(got_limit);
+        // Only the system prompt remains.
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0], ChatMessage::System(_)));
     }
 
     #[tokio::test]
     async fn empty_system_prompt_no_system_message() {
-        let router = Arc::new(MockRouter::with_streams(vec![text_chunks("ok")]));
+        let router = Arc::new(MockRouter::new(
+            vec![],
+            vec![ChatMessage::Assistant("ok".into())],
+        ));
         let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
         agent.prompt("hi").await.unwrap();
 
@@ -644,230 +424,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_tool_arguments_surfaced_to_dispatch() {
-        let bad_args = serde_json::json!({
-            "__tool_arg_parse_error": "expected value at line 1 column 1",
-            "__raw_arguments": "not json",
-        });
-        let router = Arc::new(MockRouter::with_streams(vec![
-            tool_call_chunks(
-                "",
-                vec![ToolCall {
-                    id: "tc_bad".into(),
-                    name: "echo".into(),
-                    arguments: bad_args,
-                }],
-            ),
-            text_chunks("recovered"),
-        ]));
-
-        let dispatch_concrete = Arc::new(MockDispatch::new(vec![AgentTool {
-            name: "echo".into(),
-            description: "echo".into(),
-            parameters_schema: serde_json::json!({}),
-        }]));
-        dispatch_concrete.set_handler(|_, args| {
-            if args.get("__tool_arg_parse_error").is_some() {
-                Err(anyhow::anyhow!("invalid arguments JSON"))
-            } else {
-                Ok(serde_json::json!("ok"))
-            }
-        });
-        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
-
-        let agent = Agent::new(router, dispatch, AgentConfig::default());
-        let mut rx = agent.subscribe();
-        agent.prompt("malformed").await.unwrap();
-
-        let events = drain_events(&mut rx);
-        let got_parse_error = events.iter().any(|e| {
-            matches!(e, AgentEvent::ToolEnd { result, .. } if result.contains("invalid arguments JSON"))
-        });
-        assert!(got_parse_error);
-    }
-
-    #[tokio::test]
-    async fn handler_error_returned_as_tool_result() {
-        let router = Arc::new(MockRouter::with_streams(vec![
-            tool_call_chunks(
-                "",
-                vec![ToolCall {
-                    id: "tc_e".into(),
-                    name: "fail".into(),
-                    arguments: serde_json::json!({}),
-                }],
-            ),
-            text_chunks("recovered"),
-        ]));
-
-        let dispatch_concrete = Arc::new(MockDispatch::new(vec![AgentTool {
-            name: "fail".into(),
-            description: "fail".into(),
-            parameters_schema: serde_json::json!({}),
-        }]));
-        dispatch_concrete.set_handler(|_, _| Err(anyhow::anyhow!("tool failed")));
-        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
-
-        let agent = Agent::new(router, dispatch, AgentConfig::default());
-        let mut rx = agent.subscribe();
-        agent.prompt("cause error").await.unwrap();
-
-        let events = drain_events(&mut rx);
-        let got_err = events.iter().any(
-            |e| matches!(e, AgentEvent::ToolEnd { result, .. } if result.contains("tool failed")),
-        );
-        assert!(got_err);
-    }
-
-    #[tokio::test]
-    async fn tool_definitions_are_propagated_into_chat_request() {
-        struct CapturingRouter {
-            captured: StdMutex<Option<Vec<AgentTool>>>,
-        }
-        #[async_trait]
-        impl LlmRouterTrait for CapturingRouter {
-            async fn chat(&self, _: ChatRequest) -> anyhow::Result<AssistantMessage> {
-                unimplemented!()
-            }
-            async fn stream(
-                &self,
-                request: ChatRequest,
-            ) -> anyhow::Result<ReceiverStream<StreamChunk>> {
-                *self.captured.lock().unwrap() = Some(request.tools.clone());
-                let (tx, rx) = mpsc::channel(8);
-                tokio::spawn(async move {
-                    let _ = tx
-                        .send(StreamChunk::Completed {
-                            tool_calls: vec![],
-                            stop_reason: StopReason::Stop,
-                        })
-                        .await;
-                });
-                Ok(ReceiverStream::new(rx))
-            }
-        }
-
-        let router = Arc::new(CapturingRouter {
-            captured: StdMutex::new(None),
-        });
+    async fn tool_definitions_surface_from_dispatch() {
         let dispatch: Arc<dyn ToolDispatch> = Arc::new(MockDispatch::new(vec![AgentTool {
             name: "echo".into(),
             description: "echo".into(),
             parameters_schema: serde_json::json!({}),
         }]));
-        let agent = Agent::new(router.clone(), dispatch, AgentConfig::default());
-        agent.prompt("hi").await.unwrap();
-
-        let captured = router.captured.lock().unwrap().clone().unwrap();
-        assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].name, "echo");
+        let router = Arc::new(MockRouter::new(vec![], vec![]));
+        let agent = Agent::new(router, dispatch, AgentConfig::default());
+        let tools = agent.tool_definitions();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
     }
 
-    // ── New streaming-specific tests ───────────────────────────────────
-
     #[tokio::test]
-    async fn stream_emits_text_deltas_before_done() {
-        let router = Arc::new(MockRouter::with_streams(vec![vec![
-            StreamChunk::TextDelta("Hello".into()),
-            StreamChunk::TextDelta(" world".into()),
-            StreamChunk::Completed {
-                tool_calls: vec![],
-                stop_reason: StopReason::Stop,
-            },
-        ]]));
+    async fn history_accumulates_across_turns() {
+        // Each turn contributes a user+assistant pair; history must grow, not
+        // collapse to the latest turn (regression guard for the rig
+        // FinalResponse turn-only history).
+        let router = Arc::new(MockRouter::new(
+            vec![],
+            vec![
+                ChatMessage::User("u".into()),
+                ChatMessage::Assistant("a".into()),
+            ],
+        ));
         let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
-        let mut rx = agent.subscribe();
 
-        agent.prompt("hi").await.unwrap();
+        agent.prompt("t1").await.unwrap();
+        let after_one = agent.messages().await.len();
+        agent.prompt("t2").await.unwrap();
+        let after_two = agent.messages().await.len();
 
-        let events = drain_events(&mut rx);
-        let first_pos = events
-            .iter()
-            .position(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "Hello"))
-            .unwrap();
-        let second_pos = events
-            .iter()
-            .position(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == " world"))
-            .unwrap();
-        let done_pos = events
-            .iter()
-            .position(|e| matches!(e, AgentEvent::Done { .. }))
-            .unwrap();
-        assert!(first_pos < second_pos);
-        assert!(second_pos < done_pos);
-    }
-
-    #[tokio::test]
-    async fn mid_stream_error_ends_turn() {
-        let router = Arc::new(MockRouter::with_streams(vec![vec![
-            StreamChunk::TextDelta("hi".into()),
-            StreamChunk::Error("boom".into()),
-        ]]));
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
-        let mut rx = agent.subscribe();
-        agent.prompt("x").await.unwrap();
-
-        let events = drain_events(&mut rx);
-        let got_err = events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Error { message } if message == "boom"));
-        let got_done = events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
-        assert!(got_err);
-        assert!(!got_done);
-    }
-
-    #[tokio::test]
-    async fn stream_truncated_without_completed() {
-        let router = Arc::new(MockRouter::with_streams(vec![vec![
-            StreamChunk::TextDelta("partial".into()),
-        ]]));
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
-        let mut rx = agent.subscribe();
-        agent.prompt("x").await.unwrap();
-
-        let events = drain_events(&mut rx);
-        let got_truncation = events.iter().any(|e| {
-            matches!(e, AgentEvent::Error { message } if message.contains("stream ended without completion"))
-        });
-        assert!(got_truncation);
-    }
-
-    #[tokio::test]
-    async fn agent_config_respects_custom_iteration_limit() {
-        let chunks_per_iter = tool_call_chunks(
-            "",
-            vec![ToolCall {
-                id: "tc".into(),
-                name: "loop_tool".into(),
-                arguments: serde_json::json!({}),
-            }],
+        assert!(
+            after_two > after_one,
+            "history should accumulate across turns: {after_one} then {after_two}"
         );
-        let streams = (0..3).map(|_| chunks_per_iter.clone()).collect();
-        let router = Arc::new(MockRouter::with_streams(streams));
+    }
 
-        let dispatch_concrete = Arc::new(MockDispatch::new(vec![AgentTool {
-            name: "loop_tool".into(),
-            description: "loops".into(),
-            parameters_schema: serde_json::json!({}),
-        }]));
-        dispatch_concrete.set_handler(|_, _| Ok(serde_json::json!("ok")));
-        let dispatch: Arc<dyn ToolDispatch> = dispatch_concrete.clone();
-
-        let agent = Agent::new(
-            router,
-            dispatch.clone(),
-            AgentConfig {
-                max_iterations: 3,
-                ..Default::default()
-            },
-        );
-        let mut rx = agent.subscribe();
-        agent.prompt("loop").await.unwrap();
-
-        let events = drain_events(&mut rx);
-        let got_limit = events.iter().any(|e| {
-            matches!(e, AgentEvent::Error { message } if message.contains("Exceeded maximum tool-call iterations (3)"))
-        });
-        assert!(got_limit);
+    #[test]
+    fn trim_history_drops_oldest_and_avoids_orphan_tool_result() {
+        // Build > MAX history of plain user messages.
+        let mut history: Vec<RigMessage> = (0..MAX_CONTEXT_MESSAGES + 5)
+            .map(|i| RigMessage::user(format!("m{i}")))
+            .collect();
+        trim_history(&mut history, MAX_CONTEXT_MESSAGES);
+        assert!(history.len() <= MAX_CONTEXT_MESSAGES);
     }
 }

@@ -1,36 +1,36 @@
 //! Provider dispatch.
 //!
-//! Each provider module under here builds a rig client, calls
-//! `completion()`/`stream()` on the resulting `CompletionModel`, and lets the
-//! shared helpers translate the result back into miumiu's `AssistantMessage`
-//! / `StreamChunk` types. The conversion code is in `convert.rs` (request)
-//! and `stream.rs` (streamed response).
+//! Two paths per provider:
+//! - `chat` — single-shot completion (memory judge/extract) via
+//!   `helpers::run_chat` + `convert::chat_request_to_rig`.
+//! - `run_agent` — the multi-turn agent loop via `agent_loop::run_agent_with_model`,
+//!   which drives `rig::Agent` over the `DispatchTool` shim.
 //!
 //! Routing decisions (which provider, which model, which key) come from the
 //! `Registry`; each `dispatch_*` call receives a `RoutedModel<'_>` that
 //! carries the resolved provider entry, model info, and route.
 
+pub mod agent_loop;
+pub mod agent_tools;
 pub mod anthropic;
 pub mod convert;
 pub mod deepseek;
 pub mod helpers;
 pub mod openai;
 pub mod openrouter;
-pub mod stream;
 pub mod zai;
 pub mod zai_anthropic;
 
 use anyhow::Result;
-use tokio_stream::wrappers::ReceiverStream;
 
+use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
 use crate::llm::registry::RoutedModel;
-use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId, StreamChunk};
+use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId};
 
-/// Internal alias for `ProviderId` used at the dispatch boundary. Keeping a
-/// distinct type lets each provider's wrapper hold its own routing logic
-/// without leaking the public `ProviderId` into its signature.
+/// Internal alias for `ProviderId` used at the dispatch boundary.
 pub type ProviderKind = ProviderId;
 
+/// Single-shot completion (no tool loop) — memory judge/extract.
 pub async fn dispatch_chat(
     kind: ProviderKind,
     routed: &RoutedModel<'_>,
@@ -47,18 +47,19 @@ pub async fn dispatch_chat(
     }
 }
 
-pub async fn dispatch_stream(
+/// Multi-turn agent loop driven by rig::Agent — the main chat path.
+pub async fn dispatch_run_agent(
     kind: ProviderKind,
     routed: &RoutedModel<'_>,
     api_key: &str,
-    req: ChatRequest,
-) -> Result<ReceiverStream<StreamChunk>> {
+    params: AgentRunParams,
+) -> Result<AgentRunOutput> {
     match kind {
-        ProviderId::Anthropic => anthropic::stream(routed, api_key, req).await,
-        ProviderId::OpenAi => openai::stream(routed, api_key, req).await,
-        ProviderId::OpenRouter => openrouter::stream(routed, api_key, req).await,
-        ProviderId::DeepSeek => deepseek::stream(routed, api_key, req).await,
-        ProviderId::ZAi => zai::stream(routed, api_key, req).await,
-        ProviderId::ZAiAnthropic => zai_anthropic::stream(routed, api_key, req).await,
+        ProviderId::Anthropic => anthropic::run_agent(routed, api_key, params).await,
+        ProviderId::OpenAi => openai::run_agent(routed, api_key, params).await,
+        ProviderId::OpenRouter => openrouter::run_agent(routed, api_key, params).await,
+        ProviderId::DeepSeek => deepseek::run_agent(routed, api_key, params).await,
+        ProviderId::ZAi => zai::run_agent(routed, api_key, params).await,
+        ProviderId::ZAiAnthropic => zai_anthropic::run_agent(routed, api_key, params).await,
     }
 }

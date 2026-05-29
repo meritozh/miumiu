@@ -276,18 +276,17 @@ impl ChatTuiApp {
     }
 
     fn handle_model_command(&mut self, tail: &str) {
-        use crate::llm::types::{ProviderId, RouteConfig, TaskType};
+        use crate::llm::types::TaskType;
 
         match tail {
             "" => {
                 // Print the current chat route.
-                if let Some(route) = self.runtime.llm_registry.routing().get(&TaskType::Chat) {
-                    self.push_system_message(&format!(
+                match self.runtime.llm_registry.route_for(TaskType::Chat) {
+                    Some(route) => self.push_system_message(&format!(
                         "Chat route: {}/{}",
                         route.provider, route.model
-                    ));
-                } else {
-                    self.push_system_message("No chat route configured.");
+                    )),
+                    None => self.push_system_message("No chat route configured."),
                 }
             }
             requested => {
@@ -297,38 +296,24 @@ impl ChatTuiApp {
                     );
                     return;
                 };
-                let Some(pid) = ProviderId::from_route_name(provider) else {
-                    self.push_system_message(&format!("Unknown provider '{provider}'."));
-                    return;
-                };
-                if self.runtime.llm_registry.get_model(pid, model).is_none()
-                    && pid != ProviderId::OpenRouter
-                {
-                    self.push_system_message(&format!(
-                        "Model {provider}/{model} not in registry. Use `/models {provider}` to list.",
-                    ));
-                    return;
+                // The registry validates provider/model/key and swaps the
+                // chat route atomically; the next turn uses it. No restart.
+                match self.runtime.llm_registry.set_chat_route(provider, model) {
+                    Ok(()) => self.push_system_message(&format!(
+                        "Chat route switched to {provider}/{model}. Next turn uses it."
+                    )),
+                    Err(error) => self.push_system_message(&format!("Cannot switch model: {error}")),
                 }
-                let entry = self.runtime.llm_registry.provider(pid);
-                if entry.is_some_and(|p| p.api_key.is_none()) {
-                    self.push_system_message(&format!(
-                        "Provider {provider} has no API key configured — set providers.{provider}.apiKey or export {}.",
-                        pid.env_var_name(),
-                    ));
-                    return;
-                }
-                // Live route switching is not yet plumbed — the registry is
-                // built once at startup. For now, document the swap and let
-                // the user restart with updated config.
-                let _placeholder = RouteConfig {
-                    provider: provider.to_string(),
-                    model: model.to_string(),
-                };
-                self.push_system_message(&format!(
-                    "Route preview: chat → {provider}/{model}. Live switching arrives with the registry hot-reload follow-up; for now, update routing.chat in config.json and restart.",
-                ));
             }
         }
+    }
+
+    /// Active chat model label for the status bar, e.g. "anthropic/claude-…".
+    pub(super) fn active_chat_model(&self) -> Option<String> {
+        self.runtime
+            .llm_registry
+            .route_for(crate::llm::types::TaskType::Chat)
+            .map(|r| format!("{}/{}", r.provider, r.model))
     }
 
     pub(super) fn apply_agent_target(&mut self, target: Option<String>) {

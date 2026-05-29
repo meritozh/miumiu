@@ -191,6 +191,9 @@ async fn chat_handler(
                         AgentEvent::TextDelta { delta } => {
                             Event::default().event("text_delta").data(delta.clone())
                         }
+                        AgentEvent::Reasoning { delta } => {
+                            Event::default().event("reasoning").data(delta.clone())
+                        }
                         AgentEvent::ToolStart {
                             tool_name,
                             tool_call_id,

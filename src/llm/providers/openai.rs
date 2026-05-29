@@ -1,18 +1,15 @@
 //! OpenAI provider wrapper. Uses rig's `CompletionsClient` (Chat Completions
-//! endpoint), which is the broadest-compatibility choice — works with all
-//! current OpenAI models and any OpenAI-compatible third party that exposes
-//! `/v1/chat/completions`. Callers who specifically want the Responses API
-//! can configure `base_url` directly or wait for phase 2's catalog.
+//! endpoint) for broadest compatibility.
 
 use anyhow::Result;
 use rig_core::client::CompletionClient;
 use rig_core::providers::openai;
-use tokio_stream::wrappers::ReceiverStream;
 
-use crate::llm::registry::RoutedModel;
+use crate::llm::providers::agent_loop::{run_agent_with_model, AgentRunOutput, AgentRunParams};
 use crate::llm::providers::convert::chat_request_to_rig;
-use crate::llm::providers::helpers::{run_chat, run_stream};
-use crate::llm::types::{AssistantMessage, ChatRequest, StreamChunk};
+use crate::llm::providers::helpers::run_chat;
+use crate::llm::registry::RoutedModel;
+use crate::llm::types::{AssistantMessage, ChatRequest};
 
 fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<openai::CompletionsClient> {
     let mut builder = openai::CompletionsClient::builder().api_key(api_key);
@@ -35,13 +32,12 @@ pub async fn chat(
     run_chat(model, rig_req).await
 }
 
-pub async fn stream(
+pub async fn run_agent(
     routed: &RoutedModel<'_>,
     api_key: &str,
-    req: ChatRequest,
-) -> Result<ReceiverStream<StreamChunk>> {
+    params: AgentRunParams,
+) -> Result<AgentRunOutput> {
     let client = build_client(routed, api_key)?;
     let model = client.completion_model(&routed.route.model);
-    let rig_req = chat_request_to_rig(&req, &routed.route.model)?;
-    run_stream(model, rig_req).await
+    run_agent_with_model(model, params).await
 }
