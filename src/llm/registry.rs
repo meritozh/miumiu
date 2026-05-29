@@ -3,6 +3,7 @@
 //! asks for provider summaries.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
 
 use anyhow::{bail, Result};
 
@@ -57,14 +58,19 @@ pub struct ResolvedModel {
 pub struct Registry {
     providers: HashMap<ProviderId, ProviderEntry>,
     models: BTreeMap<(ProviderId, String), ResolvedModel>,
-    routing: HashMap<TaskType, RouteConfig>,
+    /// Per-task routing. Behind a lock so `/model` can swap a route at runtime
+    /// without rebuilding the registry. `providers` and `models` stay
+    /// immutable for the registry's lifetime.
+    routing: RwLock<HashMap<TaskType, RouteConfig>>,
 }
 
 #[derive(Debug)]
 pub struct RoutedModel<'a> {
     pub provider: &'a ProviderEntry,
     pub model: &'a ResolvedModel,
-    pub route: &'a RouteConfig,
+    /// Owned (not borrowed) so it can outlive the routing read-lock guard.
+    /// `RouteConfig` is two `String`s — cheap to clone.
+    pub route: RouteConfig,
 }
 
 impl Registry {
@@ -147,15 +153,20 @@ impl Registry {
         Ok(Self {
             providers,
             models,
-            routing: cfg.routing.clone(),
+            routing: RwLock::new(cfg.routing.clone()),
         })
     }
 
     pub fn resolve_route(&self, task: TaskType) -> Result<RoutedModel<'_>> {
-        let route = self
-            .routing
-            .get(&task)
-            .ok_or_else(|| anyhow::anyhow!("no route configured for {task:?}"))?;
+        // Clone the RouteConfig out from under the read lock so it can outlive
+        // the guard; provider/model are borrows from the immutable maps.
+        let route = {
+            let routing = self.routing.read().expect("routing lock poisoned");
+            routing
+                .get(&task)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no route configured for {task:?}"))?
+        };
         let pid = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
             anyhow::anyhow!("route {task:?} provider '{}' unknown", route.provider)
         })?;
@@ -183,6 +194,43 @@ impl Registry {
         })
     }
 
+    /// Swap the chat task's route at runtime (the `/model` command). Validates
+    /// that the target model exists (or the provider is OpenRouter, which is
+    /// permissive) and that the provider has an API key, before committing.
+    pub fn set_chat_route(&self, provider: &str, model: &str) -> Result<()> {
+        let pid = ProviderId::from_route_name(provider)
+            .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider}'"))?;
+        let entry = self
+            .providers
+            .get(&pid)
+            .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
+        if !entry.enabled {
+            bail!("provider {pid} is disabled by config");
+        }
+        if entry.api_key.is_none() {
+            bail!(
+                "provider {pid} has no API key — set providers.{}.apiKey or export {}",
+                pid.as_route_name(),
+                pid.env_var_name()
+            );
+        }
+        if self.get_model(pid, model).is_none() && pid != ProviderId::OpenRouter {
+            bail!(
+                "model {pid}/{model} not in registry — add it under providers.{}.models",
+                pid.as_route_name()
+            );
+        }
+        let mut routing = self.routing.write().expect("routing lock poisoned");
+        routing.insert(
+            TaskType::Chat,
+            RouteConfig {
+                provider: provider.to_string(),
+                model: model.to_string(),
+            },
+        );
+        Ok(())
+    }
+
     pub fn provider(&self, id: ProviderId) -> Option<&ProviderEntry> {
         self.providers.get(&id)
     }
@@ -204,8 +252,14 @@ impl Registry {
         self.models.get(&(p, m.to_string()))
     }
 
-    pub fn routing(&self) -> &HashMap<TaskType, RouteConfig> {
-        &self.routing
+    /// Current route for a task, if configured. Clones out from under the
+    /// read lock.
+    pub fn route_for(&self, task: TaskType) -> Option<RouteConfig> {
+        self.routing
+            .read()
+            .expect("routing lock poisoned")
+            .get(&task)
+            .cloned()
     }
 }
 
@@ -572,5 +626,80 @@ mod tests {
         cfg.providers.insert("openai".into(), pcfg);
         let err = Registry::build(catalog_sample(), &cfg).unwrap_err();
         assert!(err.to_string().contains("not in the catalog"));
+    }
+
+    /// Build a registry where both anthropic and openai carry config keys, so
+    /// `set_chat_route` can validate a switch between them.
+    fn keyed_registry() -> Registry {
+        let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
+        cfg.providers.insert(
+            "anthropic".into(),
+            LlmProviderConfig {
+                api_key: Some(SecretString::from("k1")),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "openai".into(),
+            LlmProviderConfig {
+                api_key: Some(SecretString::from("k2")),
+                ..Default::default()
+            },
+        );
+        Registry::build(catalog_sample(), &cfg).unwrap()
+    }
+
+    #[test]
+    fn set_chat_route_swaps_and_resolve_reflects_it() {
+        let registry = keyed_registry();
+        assert_eq!(
+            registry.resolve_route(TaskType::Chat).unwrap().model.info.id,
+            "claude-sonnet-4-6"
+        );
+
+        registry.set_chat_route("openai", "gpt-5.2").unwrap();
+
+        let routed = registry.resolve_route(TaskType::Chat).unwrap();
+        assert_eq!(routed.model.info.id, "gpt-5.2");
+        assert_eq!(routed.route.provider, "openai");
+        // Non-chat tasks are unaffected by a chat-route swap.
+        assert_eq!(
+            registry
+                .resolve_route(TaskType::General)
+                .unwrap()
+                .model
+                .info
+                .id,
+            "claude-sonnet-4-6"
+        );
+    }
+
+    #[test]
+    fn set_chat_route_rejects_unknown_model() {
+        let registry = keyed_registry();
+        let err = registry.set_chat_route("anthropic", "ghost").unwrap_err();
+        assert!(err.to_string().contains("not in registry"));
+        // Original route is untouched on failure.
+        assert_eq!(
+            registry.resolve_route(TaskType::Chat).unwrap().model.info.id,
+            "claude-sonnet-4-6"
+        );
+    }
+
+    #[test]
+    fn set_chat_route_rejects_keyless_provider() {
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        let registry = keyed_registry(); // deepseek has no key here
+        let err = registry
+            .set_chat_route("deepseek", "deepseek-chat")
+            .unwrap_err();
+        assert!(err.to_string().contains("no API key"));
+    }
+
+    #[test]
+    fn set_chat_route_rejects_unknown_provider() {
+        let registry = keyed_registry();
+        let err = registry.set_chat_route("nope", "x").unwrap_err();
+        assert!(err.to_string().contains("unknown provider"));
     }
 }

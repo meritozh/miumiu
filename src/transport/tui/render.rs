@@ -39,6 +39,7 @@ impl ChatTuiApp {
     fn draw_status(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let skill = self.active_skill.as_deref().unwrap_or("none");
         let agent = self.active_agent.as_deref().unwrap_or("main");
+        let model = self.active_chat_model().unwrap_or_else(|| "none".to_string());
         let status = if self.pending { "streaming" } else { "idle" };
         let focus = match self.focus {
             FocusPane::Conversation => "conversation",
@@ -53,9 +54,10 @@ impl ChatTuiApp {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
-                "  session {}  status {}  agent {}  skill {}  focus {}",
+                "  session {}  status {}  model {}  agent {}  skill {}  focus {}",
                 self.session.session_id(),
                 status,
+                model,
                 agent,
                 skill,
                 focus

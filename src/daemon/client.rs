@@ -34,6 +34,9 @@ fn parse_agent_event(event_type: &str, data: &str) -> AgentEvent {
         "text_delta" => AgentEvent::TextDelta {
             delta: data.to_string(),
         },
+        "reasoning" => AgentEvent::Reasoning {
+            delta: data.to_string(),
+        },
         "tool_start" => {
             let parsed: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
             AgentEvent::ToolStart {

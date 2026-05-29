@@ -107,7 +107,7 @@ impl SessionAgent {
                             .await?;
                     }
                     Ok(AgentEvent::Done { .. }) | Ok(AgentEvent::Error { .. }) => break,
-                    Ok(AgentEvent::TextDelta { .. }) => {}
+                    Ok(AgentEvent::TextDelta { .. }) | Ok(AgentEvent::Reasoning { .. }) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

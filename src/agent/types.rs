@@ -5,6 +5,12 @@ pub enum AgentEvent {
     TextDelta {
         delta: String,
     },
+    /// Streamed reasoning/thinking text (providers that emit it). Surfaced so
+    /// the TUI can render a thinking indicator; consumers that don't care can
+    /// ignore it.
+    Reasoning {
+        delta: String,
+    },
     ToolStart {
         tool_name: String,
         tool_call_id: String,
@@ -23,11 +29,6 @@ pub enum AgentEvent {
     Error {
         message: String,
     },
-}
-
-#[derive(Debug, Clone)]
-pub struct AgentState {
-    pub messages: Vec<crate::llm::types::ChatMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

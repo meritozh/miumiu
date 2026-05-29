@@ -5,8 +5,8 @@
 //! rig migration. All provider HTTP/SSE/tool-arg-accumulation work moves into
 //! the upstream rig crate.
 //!
-//! Wire direction: miumiu → rig. (rig → miumiu lives in `stream.rs` for
-//! streaming responses, and inline in each provider's `chat()` for unary.)
+//! Wire direction: miumiu → rig (`chat_message_to_rig`, `chat_request_to_rig`),
+//! plus rig → miumiu (`rig_messages_to_chat`) at the persistence boundary.
 
 use anyhow::{bail, Result};
 use base64::Engine;
@@ -75,7 +75,7 @@ fn leading_message_is_system(messages: &[ChatMessage]) -> bool {
     matches!(messages.first(), Some(ChatMessage::System(_)))
 }
 
-fn chat_message_to_rig(msg: &ChatMessage) -> Result<RigMessage> {
+pub fn chat_message_to_rig(msg: &ChatMessage) -> Result<RigMessage> {
     Ok(match msg {
         ChatMessage::System(text) => RigMessage::System {
             content: text.clone(),
@@ -162,6 +162,89 @@ pub fn content_part_to_user_content(part: &ChatContentPart) -> Result<UserConten
             })),
         }),
     })
+}
+
+/// Reverse direction: rig `Message`s → our `ChatMessage`s. Best-effort and
+/// text-focused — used at the persistence/display boundary (`Agent::messages`),
+/// NOT for the loop's own history (which stays rig-native). Assistant tool-call
+/// structure collapses to text here; that is acceptable because the canonical
+/// loop history is rig's own `Vec<Message>`.
+pub fn rig_messages_to_chat(messages: &[RigMessage]) -> Vec<ChatMessage> {
+    let mut out = Vec::new();
+    for message in messages {
+        match message {
+            RigMessage::System { content } => out.push(ChatMessage::System(content.clone())),
+            RigMessage::User { content } => {
+                // Emit any leading text as one User message, then tool results,
+                // preserving relative order (text-before-tool, not inverted).
+                let mut text_parts = Vec::new();
+                let flush_text = |parts: &mut Vec<String>, out: &mut Vec<ChatMessage>| {
+                    if !parts.is_empty() {
+                        out.push(ChatMessage::User(std::mem::take(parts).join("\n")));
+                    }
+                };
+                for item in content.iter() {
+                    match item {
+                        UserContent::Text(t) => text_parts.push(t.text.clone()),
+                        UserContent::ToolResult(tr) => {
+                            flush_text(&mut text_parts, &mut out);
+                            out.push(ChatMessage::Tool {
+                                tool_call_id: tr.id.clone(),
+                                content: tool_result_content_text(&tr.content),
+                            });
+                        }
+                        // Multimodal user parts are summarized as placeholders
+                        // for storage.
+                        UserContent::Image(_) => text_parts.push("[image]".to_string()),
+                        UserContent::Audio(_) => text_parts.push("[audio]".to_string()),
+                        UserContent::Video(_) => text_parts.push("[video]".to_string()),
+                        UserContent::Document(_) => text_parts.push("[document]".to_string()),
+                    }
+                }
+                flush_text(&mut text_parts, &mut out);
+            }
+            RigMessage::Assistant { content, .. } => {
+                let mut text = String::new();
+                for item in content.iter() {
+                    match item {
+                        RigAssistantContent::Text(t) => text.push_str(&t.text),
+                        RigAssistantContent::ToolCall(tc) => {
+                            // Note the call inline for persistence/display.
+                            text.push_str(&format!(
+                                "\n[tool call: {}({})]",
+                                tc.function.name, tc.function.arguments
+                            ));
+                        }
+                        RigAssistantContent::Reasoning(_) | RigAssistantContent::Image(_) => {}
+                    }
+                }
+                out.push(ChatMessage::Assistant(text));
+            }
+        }
+    }
+    out
+}
+
+/// True if `msg` is a User message whose leading content is a tool result.
+/// Used to avoid trimming history to a point that starts with an orphaned tool
+/// result (which providers reject without a preceding assistant tool call).
+pub fn is_orphan_tool_result(msg: &RigMessage) -> bool {
+    matches!(
+        msg,
+        RigMessage::User { content }
+            if matches!(content.first(), UserContent::ToolResult(_))
+    )
+}
+
+fn tool_result_content_text(content: &OneOrMany<ToolResultContent>) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolResultContent::Text(t) => Some(t.text.clone()),
+            ToolResultContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 fn content_part_to_tool_result_content(part: &ChatContentPart) -> Result<ToolResultContent> {

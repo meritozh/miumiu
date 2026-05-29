@@ -455,7 +455,9 @@ async fn print_agent_output(
                 eprintln!("error: {message}");
                 break;
             }
-            AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } => {}
+            AgentEvent::ToolStart { .. }
+            | AgentEvent::ToolEnd { .. }
+            | AgentEvent::Reasoning { .. } => {}
         }
     }
 

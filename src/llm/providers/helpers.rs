@@ -1,19 +1,14 @@
-//! Provider-agnostic helpers that run a rig `CompletionModel` and convert its
-//! results into our internal `AssistantMessage` / `ReceiverStream<StreamChunk>`
-//! shapes.
-//!
-//! Each provider module is a thin wrapper that constructs a rig client, picks
-//! the model, builds the rig request via [`crate::llm::providers::convert`],
-//! and calls one of [`run_chat`] / [`run_stream`].
+//! Provider-agnostic helper that runs a rig `CompletionModel` for the
+//! single-shot `chat` path (memory judge/extract) and converts the response
+//! into our internal `AssistantMessage`. The multi-turn agent path lives in
+//! [`crate::llm::providers::agent_loop`].
 
 use anyhow::Result;
 use rig_core::completion::{
     AssistantContent as RigAssistantContent, CompletionModel, CompletionRequest,
 };
-use tokio_stream::wrappers::ReceiverStream;
 
-use crate::llm::providers::stream::rig_stream_to_chunks;
-use crate::llm::types::{AssistantMessage, StopReason, StreamChunk, ToolCall};
+use crate::llm::types::{AssistantMessage, StopReason, ToolCall};
 use rig_core::OneOrMany;
 
 /// Run a non-streaming completion against `model` and convert the response.
@@ -23,18 +18,6 @@ pub async fn run_chat<M: CompletionModel>(
 ) -> Result<AssistantMessage> {
     let response = model.completion(request).await?;
     Ok(aggregate_to_assistant_message(&response.choice))
-}
-
-/// Run a streaming completion against `model` and adapt the rig stream.
-pub async fn run_stream<M: CompletionModel + 'static>(
-    model: M,
-    request: CompletionRequest,
-) -> Result<ReceiverStream<StreamChunk>>
-where
-    M::StreamingResponse: Send + Sync + 'static,
-{
-    let stream = model.stream(request).await?;
-    Ok(rig_stream_to_chunks(stream))
 }
 
 /// Read rig's aggregated assistant `choice` and project it onto our
