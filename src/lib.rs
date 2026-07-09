@@ -1,6 +1,5 @@
 pub mod agent;
 pub mod daemon;
-pub mod hooks;
 pub mod house;
 pub mod llm;
 pub mod mcp;

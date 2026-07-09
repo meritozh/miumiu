@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::mcp::client::McpClientManager;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, ToolHandler, ToolImplementation, ToolInterface};
+use crate::tools::types::{AgentKind, Tool, ToolHandler};
 
 struct McpToolHandler {
     qualified_name: String,
@@ -28,28 +28,19 @@ pub async fn register_mcp_tools(
     let tools = manager.list_tools().await;
 
     for tool in &tools {
-        let iface = ToolInterface {
-            name: tool.qualified_name.clone(),
-            description: tool.description.clone(),
-            input_schema: tool.input_schema.clone(),
-            output_schema: serde_json::json!({"type": "object"}),
-            required_tickets: vec!["carrier".to_string()],
-            allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
-        };
-        registry.register_interface(iface);
-
         let handler = McpToolHandler {
             qualified_name: tool.qualified_name.clone(),
             manager: manager.clone(),
         };
 
-        let imp = ToolImplementation {
-            interface_name: tool.qualified_name.clone(),
+        registry.register(Tool {
             name: tool.qualified_name.clone(),
-            priority: 10,
-            handler: Box::new(handler),
-        };
-        registry.register_implementation(imp);
+            description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
+            required_tickets: vec!["carrier".to_string()],
+            allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
+            handler: Arc::new(handler),
+        });
     }
 
     Ok(())

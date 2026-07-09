@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -11,7 +12,7 @@ use miumiu::memory::store::MemoryStore;
 use miumiu::runtime::chat_runtime::ChatRuntime;
 use miumiu::runtime::{memory_context, memory_writeback};
 use miumiu::transport::cli::{
-    parse_args_help, CatalogCommands, Cli, Commands, EvolutionCommands, McpCommands,
+    parse_args_help, CatalogCommands, Cli, Commands, EvolutionCommands, LogCommands, McpCommands,
     ServiceCommands, SkillsCommands, WorkflowCommands,
 };
 use miumiu::transport::session::SessionManager;
@@ -31,6 +32,15 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    // Initialize tracing subscriber so all tracing::info!/warn!/error! calls
+    // produce output. Without this, every tracing macro is a no-op.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+
     match cli.command {
         Commands::Chat { plain } => run_chat(plain).await,
         Commands::Service { subcommand } => run_service(subcommand).await,
@@ -40,6 +50,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
         Commands::Catalog { subcommand } => run_catalog(subcommand).await,
+        Commands::Log { subcommand } => run_log(subcommand).await,
     }
 }
 
@@ -77,16 +88,17 @@ async fn run_chat(plain: bool) -> Result<()> {
             break;
         }
 
-        let prefix = memory_context::build_memory_prefix(&runtime.store, input).await;
+        let prefix = memory_context::build_memory_prefix(&runtime.store, input, Some(&runtime.embedding_service)).await;
         let enriched = enrich_input(&prefix, input);
 
         let mut subscriber = runtime.agent.subscribe();
         runtime.run_turn(&enriched).await?;
         print_agent_output(&mut subscriber).await?;
 
-        let _ = memory_writeback::run_writeback(&runtime.store, input, &session_id).await;
+        let _ = memory_writeback::run_writeback(&runtime.store, input, &session_id, Some(&runtime.embedding_service), Some(&runtime.router)).await;
     }
 
+    runtime.shutdown(Duration::from_secs(10)).await?;
     Ok(())
 }
 
@@ -106,9 +118,58 @@ async fn run_service(subcommand: ServiceCommands) -> Result<()> {
             Some(_) => {
                 let (tx, rx) = tokio::sync::watch::channel(false);
 
+                // Watch for both SIGINT (Ctrl+C) and SIGTERM so the daemon
+                // shuts down cleanly when stopped via `kill` or systemd.
+                let tx_clone = tx.clone();
                 tokio::spawn(async move {
-                    tokio::signal::ctrl_c().await.unwrap_or_default();
-                    let _ = tx.send(true);
+                    let mut sigint = match tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::interrupt(),
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!("failed to install SIGINT handler: {e} — shutdown will rely on SIGTERM only");
+                            // Fall through: we'll still wait on sigterm below.
+                            // Create a never-resolving future for sigint by
+                            // returning early from this arm.
+                            // Instead, just install sigterm alone.
+                            let mut sigterm = match tokio::signal::unix::signal(
+                                tokio::signal::unix::SignalKind::terminate(),
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    tracing::error!(
+                                        "failed to install any signal handlers: {e}"
+                                    );
+                                    return;
+                                }
+                            };
+                            let _ = sigterm.recv().await;
+                            tracing::info!("SIGTERM received");
+                            let _ = tx_clone.send(true);
+                            return;
+                        }
+                    };
+                    let mut sigterm = match tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!("failed to install SIGTERM handler: {e} — shutdown will rely on SIGINT only");
+                            let _ = sigint.recv().await;
+                            tracing::info!("SIGINT received");
+                            let _ = tx_clone.send(true);
+                            return;
+                        }
+                    };
+                    tokio::select! {
+                        _ = sigint.recv() => {
+                            tracing::info!("SIGINT received");
+                        }
+                        _ = sigterm.recv() => {
+                            tracing::info!("SIGTERM received");
+                        }
+                    }
+                    let _ = tx_clone.send(true);
                 });
 
                 r#loop::run_daemon_loop(paths, rx).await?;
@@ -160,7 +221,7 @@ async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
         EvolutionCommands::History => {
             let paths = resolve_paths();
             let db = Database::open(&paths.memory_db).await?;
-            let store = MemoryStore::new(db);
+            let store = MemoryStore::new(Arc::new(db));
             let actions = store.get_recent_evolution_actions(20).await?;
 
             if actions.is_empty() {
@@ -174,6 +235,21 @@ async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
                     action.action_id, action.action_type, action.detail_json,
                 );
             }
+        }
+        EvolutionCommands::Dream { batch_size } => {
+            let paths = resolve_paths();
+            let db = Database::open(&paths.memory_db).await?;
+            let store = MemoryStore::new(Arc::new(db));
+            let result = miumiu::memory::dream_cycle::run_dream_cycle(&store, batch_size).await?;
+            println!(
+                "Dream cycle complete: {} processed, {} merged, {} promoted, {} downgraded, {} pruned, {} tier changes",
+                result.processed,
+                result.merged,
+                result.promoted,
+                result.downgraded,
+                result.pruned,
+                result.tier_changes
+            );
         }
     }
 
@@ -418,6 +494,88 @@ async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
     Ok(())
 }
 
+async fn run_log(subcommand: LogCommands) -> Result<()> {
+    let paths = resolve_paths();
+    let db = Database::open(&paths.memory_db).await?;
+    let store = MemoryStore::new(Arc::new(db));
+
+    match subcommand {
+        LogCommands::Turns { limit } => {
+            let turns = store.list_recent_turns(limit).await?;
+            if turns.is_empty() {
+                println!("No chat turns recorded yet.");
+                return Ok(());
+            }
+            println!("{:<40} {:<12} {:<10} {}", "TURN ID", "STATUS", "SESSION", "STARTED");
+            println!("{}", "-".repeat(90));
+            for turn in &turns {
+                let started = format_ts(turn.started_at_ts);
+                let session = short_id(&turn.session_id);
+                let status = match &turn.error {
+                    Some(e) => format!("{} ({})", turn.status, truncate(e, 40)),
+                    None => turn.status.clone(),
+                };
+                println!(
+                    "{:<40} {:<12} {:<10} {}",
+                    short_id(&turn.turn_id),
+                    status,
+                    session,
+                    started,
+                );
+            }
+        }
+        LogCommands::Tools { limit } => {
+            let calls = store.list_recent_tool_calls(limit).await?;
+            if calls.is_empty() {
+                println!("No tool calls recorded yet.");
+                return Ok(());
+            }
+            println!("{:<30} {:<10} {}", "TOOL", "STATUS", "WHEN");
+            println!("{}", "-".repeat(70));
+            for call in &calls {
+                let when = format_ts(call.started_at_ts);
+                let status = match &call.error {
+                    Some(e) => format!("{} ({})", call.status, truncate(e, 30)),
+                    None => call.status.clone(),
+                };
+                println!("{:<30} {:<10} {}", call.tool_name, status, when);
+                if let Some(args) = &call.arguments_json {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
+                        println!("  args: {}", truncate(&parsed.to_string(), 100));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn format_ts(ts: u64) -> String {
+    let secs = ts as i64 / 1000;
+    let dt = chrono::DateTime::from_timestamp(secs, 0);
+    match dt {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => format!("{}ms ago", ts),
+    }
+}
+
+fn short_id(id: &str) -> String {
+    if id.len() <= 12 {
+        id.to_string()
+    } else {
+        format!("{}…", &id[..10])
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
 fn resolve_paths() -> RuntimePaths {
     RuntimePaths::resolve(&RuntimePaths::default_root())
 }
@@ -457,7 +615,8 @@ async fn print_agent_output(
             }
             AgentEvent::ToolStart { .. }
             | AgentEvent::ToolEnd { .. }
-            | AgentEvent::Reasoning { .. } => {}
+            | AgentEvent::Reasoning { .. }
+            | AgentEvent::TurnStart { .. } => {}
         }
     }
 

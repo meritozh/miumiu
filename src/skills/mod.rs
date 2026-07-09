@@ -1,7 +1,8 @@
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, ToolHandler, ToolImplementation, ToolInterface};
+use crate::tools::types::{AgentKind, Tool, ToolHandler};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,9 +168,12 @@ pub fn register_skill_tools(packages: &[SkillPackage], registry: &mut ToolRegist
     for package in packages {
         for script in package.scripts.iter().filter(|script| script.executable) {
             let tool_name = format!("skill:{}:{}", package.id, script.name);
-            registry.register_interface(ToolInterface {
-                name: tool_name.clone(),
-                description: format!("Run skill script {} from {}", script.name, package.name),
+            registry.register(Tool {
+                name: tool_name,
+                description: format!(
+                    "Run skill script {} from {}",
+                    script.name, package.name
+                ),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -179,15 +183,9 @@ pub fn register_skill_tools(packages: &[SkillPackage], registry: &mut ToolRegist
                         }
                     }
                 }),
-                output_schema: serde_json::json!({"type": "object"}),
                 required_tickets: vec!["carrier".to_string()],
                 allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
-            });
-            registry.register_implementation(ToolImplementation {
-                interface_name: tool_name.clone(),
-                name: tool_name,
-                priority: 0,
-                handler: Box::new(SkillScriptHandler {
+                handler: Arc::new(SkillScriptHandler {
                     script_path: script.path.clone(),
                     root_path: package.root_path.clone(),
                 }),
@@ -200,6 +198,10 @@ struct SkillScriptHandler {
     script_path: String,
     root_path: String,
 }
+
+/// Maximum wall-clock seconds a skill script subprocess may run before
+/// being timed out.
+const SKILL_SCRIPT_TIMEOUT_SECS: u64 = 120;
 
 #[async_trait::async_trait]
 impl ToolHandler for SkillScriptHandler {
@@ -215,12 +217,26 @@ impl ToolHandler for SkillScriptHandler {
             })
             .unwrap_or_default();
 
-        let output = tokio::process::Command::new(&self.script_path)
+        // Bound subprocess execution time so a hung skill script can't
+        // pin a tool call (and the agent turn) forever.
+        let subprocess = tokio::process::Command::new(&self.script_path)
             .args(args)
             .current_dir(&self.root_path)
             .env_clear()
-            .output()
-            .await?;
+            .output();
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(SKILL_SCRIPT_TIMEOUT_SECS),
+            subprocess,
+        )
+        .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => anyhow::bail!("skill script execution failed: {e}"),
+            Err(_) => anyhow::bail!(
+                "skill script timed out after {}s",
+                SKILL_SCRIPT_TIMEOUT_SECS
+            ),
+        };
 
         Ok(serde_json::json!({
             "status": output.status.code(),

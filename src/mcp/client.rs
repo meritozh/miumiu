@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rmcp::model::CallToolRequestParams;
@@ -52,9 +53,12 @@ pub struct McpConnectionStatus {
 // ---------------------------------------------------------------------------
 
 struct ConnectionState {
+    config: McpStdioConfig,
     service: Option<rmcp::service::RunningService<RoleClient, ()>>,
     tools: Vec<McpToolInfo>,
     error: Option<String>,
+    reconnect_attempts: u32,
+    last_reconnect: Option<Instant>,
 }
 
 // ---------------------------------------------------------------------------
@@ -83,49 +87,168 @@ impl McpClientManager {
     /// Connect to an MCP server via stdio transport, discover its tools, and
     /// cache them under `name`.
     pub async fn connect(&self, name: &str, config: &McpStdioConfig) -> Result<()> {
-        let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args);
-        // Hard isolation: never let the daemon's env (containing API keys for
-        // OpenRouter, Anthropic, etc.) leak into MCP child processes. Only the
-        // explicitly-listed env vars from config.env reach the child.
-        cmd.env_clear();
-        for (k, v) in &config.env {
-            cmd.env(k, v);
-        }
-
-        let transport =
-            TokioChildProcess::new(cmd).context(format!("failed to spawn MCP server '{name}'"))?;
-
-        let service = ()
-            .serve(transport)
-            .await
-            .context(format!("failed to connect to MCP server '{name}'"))?;
-
+        let service = Self::spawn_service(name, config).await?;
         let tools = Self::fetch_tools(&service, name).await?;
 
         let mut states = self.states.lock().await;
         states.insert(
             name.to_string(),
             ConnectionState {
+                config: config.clone(),
                 service: Some(service),
                 tools,
                 error: None,
+                reconnect_attempts: 0,
+                last_reconnect: None,
             },
         );
 
         Ok(())
     }
 
+    /// Spawn a new MCP service from the given config.
+    async fn spawn_service(
+        name: &str,
+        config: &McpStdioConfig,
+    ) -> Result<rmcp::service::RunningService<RoleClient, ()>> {
+        let mut cmd = Command::new(&config.command);
+        cmd.args(&config.args);
+        cmd.env_clear();
+        for (k, v) in &config.env {
+            cmd.env(k, v);
+        }
+
+        let transport = TokioChildProcess::new(cmd)
+            .context(format!("failed to spawn MCP server '{name}'"))?;
+
+        let service = ()
+            .serve(transport)
+            .await
+            .context(format!("failed to connect to MCP server '{name}'"))?;
+
+        Ok(service)
+    }
+
     pub async fn record_error(&self, name: &str, error: String) {
         let mut states = self.states.lock().await;
-        states.insert(
-            name.to_string(),
-            ConnectionState {
-                service: None,
-                tools: Vec::new(),
-                error: Some(error),
-            },
-        );
+        if let Some(state) = states.get_mut(name) {
+            state.service = None;
+            state.tools = Vec::new();
+            state.error = Some(error);
+        } else {
+            // Unknown server — can't reconnect without a config.
+            states.insert(
+                name.to_string(),
+                ConnectionState {
+                    config: McpStdioConfig {
+                        command: String::new(),
+                        args: Vec::new(),
+                        env: HashMap::new(),
+                    },
+                    service: None,
+                    tools: Vec::new(),
+                    error: Some(error),
+                    reconnect_attempts: 0,
+                    last_reconnect: None,
+                },
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // reconnection
+    // -----------------------------------------------------------------------
+
+    /// Attempt to reconnect a single server by name. Returns the new tool list
+    /// on success so callers can re-register them.
+    pub async fn reconnect(&self, name: &str) -> Result<Vec<McpToolInfo>> {
+        let config = {
+            let mut states = self.states.lock().await;
+            let state = states
+                .get_mut(name)
+                .context(format!("server '{name}' not found"))?;
+
+            if state.config.command.is_empty() {
+                anyhow::bail!("no config stored for server '{name}'");
+            }
+
+            // Cancel any stale service before reconnecting.
+            if let Some(svc) = state.service.take() {
+                let _ = svc.cancel().await;
+            }
+
+            state.reconnect_attempts += 1;
+            state.last_reconnect = Some(Instant::now());
+            state.config.clone()
+        };
+
+        let service = Self::spawn_service(name, &config).await?;
+        let tools = Self::fetch_tools(&service, name).await?;
+
+        let mut states = self.states.lock().await;
+        if let Some(state) = states.get_mut(name) {
+            state.service = Some(service);
+            state.tools = tools.clone();
+            state.error = None;
+        }
+
+        Ok(tools)
+    }
+
+    /// Reconnect every server that is currently disconnected. Returns a map of
+    /// server name → new tool list for servers that successfully reconnected.
+    ///
+    /// Uses exponential backoff: skips servers whose last reconnect attempt was
+    /// too recent based on `min_interval_secs * 2^attempts` (capped at 300s).
+    pub async fn reconnect_failed(&self) -> HashMap<String, Vec<McpToolInfo>> {
+        let mut reconnected = HashMap::new();
+        let names: Vec<String> = {
+            let states = self.states.lock().await;
+            states
+                .iter()
+                .filter(|(_, s)| s.service.is_none() && !s.config.command.is_empty())
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+
+        for name in names {
+            // Check backoff.
+            {
+                let states = self.states.lock().await;
+                if let Some(state) = states.get(&name) {
+                    if let Some(last) = state.last_reconnect {
+                        let backoff = Self::reconnect_backoff_secs(state.reconnect_attempts);
+                        if last.elapsed().as_secs() < backoff {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            match self.reconnect(&name).await {
+                Ok(tools) => {
+                    tracing::info!("reconnected MCP server '{name}' ({} tools)", tools.len());
+                    reconnected.insert(name, tools);
+                }
+                Err(e) => {
+                    tracing::warn!("failed to reconnect MCP server '{name}': {e}");
+                    // Update error message.
+                    let mut states = self.states.lock().await;
+                    if let Some(state) = states.get_mut(&name) {
+                        state.error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+
+        reconnected
+    }
+
+    /// Exponential backoff: 5s * 2^attempts, capped at 300s.
+    fn reconnect_backoff_secs(attempts: u32) -> u64 {
+        let base: u64 = 5;
+        let factor: u32 = attempts.min(6); // cap at 2^6 = 64 → 320s, but we cap at 300
+        (base * (1u64 << factor)).min(300)
     }
 
     // -----------------------------------------------------------------------
@@ -188,23 +311,39 @@ impl McpClientManager {
 
         let tool_name = tool_name.to_string();
 
-        let states = self.states.lock().await;
-        let state = states
-            .get(server_name)
-            .context(format!("server '{server_name}' not found"))?;
-        let service = state
-            .service
-            .as_ref()
-            .context(format!("server '{server_name}' not connected"))?;
+        // Try the call. If it fails with a connection error, mark the server as
+        // disconnected so the background reconnection task will pick it up.
+        let result = {
+            let states = self.states.lock().await;
+            let state = states
+                .get(server_name)
+                .context(format!("server '{server_name}' not found"))?;
+            let service = state
+                .service
+                .as_ref()
+                .context(format!("server '{server_name}' not connected"))?;
 
-        let arguments = args.as_object().cloned().unwrap_or_default();
-        let result = service
-            .call_tool(CallToolRequestParams::new(tool_name).with_arguments(arguments))
-            .await
-            .context(format!("tool call '{qualified_name}' failed"))?;
+            let arguments = args.as_object().cloned().unwrap_or_default();
+            service
+                .call_tool(CallToolRequestParams::new(tool_name).with_arguments(arguments))
+                .await
+        };
 
-        let output = serde_json::to_value(&result)?;
-        Ok(output)
+        match result {
+            Ok(result) => {
+                let output = serde_json::to_value(&result)?;
+                Ok(output)
+            }
+            Err(e) => {
+                // Mark as disconnected — the reconnection task will attempt to
+                // bring it back.
+                let msg = e.to_string();
+                self.record_error(server_name, msg.clone()).await;
+                Err(anyhow::anyhow!(
+                    "tool call '{qualified_name}' failed (server disconnected): {msg}"
+                ))
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
