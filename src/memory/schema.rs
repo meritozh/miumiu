@@ -1,6 +1,6 @@
 use crate::memory::db::Database;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS memory_records (
@@ -92,6 +92,15 @@ CREATE INDEX IF NOT EXISTS idx_memory_records_kind_tier_status ON memory_records
 CREATE INDEX IF NOT EXISTS idx_memory_records_last_used ON memory_records(last_used_at_ts);
 CREATE INDEX IF NOT EXISTS idx_memory_usage_memory_created ON memory_usage(memory_id, created_at_ts);
 CREATE INDEX IF NOT EXISTS idx_memory_evolution_actions_created ON memory_evolution_actions(created_at_ts DESC);
+
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+  memory_id TEXT PRIMARY KEY,
+  vector_blob BLOB NOT NULL,
+  dimensions INTEGER NOT NULL,
+  model_id TEXT NOT NULL,
+  created_at_ts INTEGER NOT NULL,
+  FOREIGN KEY(memory_id) REFERENCES memory_records(memory_id) ON DELETE CASCADE
+);
 "#;
 
 const FTS_DDL: &str = r#"

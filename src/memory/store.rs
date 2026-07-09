@@ -6,14 +6,46 @@ use crate::memory::types::{
     MemoryTier,
 };
 use crate::skills::SkillPackage;
+use serde::Serialize;
+use std::sync::Arc;
+
+/// A single chat turn record for audit log display.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatTurnEntry {
+    pub turn_id: String,
+    pub session_id: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub started_at_ts: u64,
+    pub completed_at_ts: Option<u64>,
+}
+
+/// A single tool call record for audit log display.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallEntry {
+    pub tool_call_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub tool_name: String,
+    pub arguments_json: Option<String>,
+    pub result_json: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub started_at_ts: u64,
+    pub completed_at_ts: Option<u64>,
+}
 
 pub struct MemoryStore {
-    db: Database,
+    db: Arc<Database>,
 }
 
 impl MemoryStore {
-    pub fn new(db: Database) -> Self {
+    pub fn new(db: Arc<Database>) -> Self {
         Self { db }
+    }
+
+    pub fn db(&self) -> &Arc<Database> {
+        &self.db
     }
 
     pub(crate) fn connection(&self) -> &turso::Connection {
@@ -145,6 +177,36 @@ impl MemoryStore {
             (status.to_string(), memory_id),
         )
         .await?;
+
+        self.record_audit(
+            "system",
+            None,
+            "memory_status_changed",
+            Some(memory_id),
+            Some(serde_json::json!({ "new_status": status.to_string() })),
+        )
+        .await;
+
+        Ok(())
+    }
+
+    pub async fn update_tier(&self, memory_id: &str, tier: MemoryTier) -> anyhow::Result<()> {
+        let conn = self.db.connection();
+        conn.execute(
+            "UPDATE memory_records SET tier = ? WHERE memory_id = ?",
+            (tier.to_string(), memory_id),
+        )
+        .await?;
+
+        self.record_audit(
+            "system",
+            None,
+            "memory_tier_changed",
+            Some(memory_id),
+            Some(serde_json::json!({ "new_tier": tier.to_string() })),
+        )
+        .await;
+
         Ok(())
     }
 
@@ -252,6 +314,121 @@ impl MemoryStore {
             ),
         )
         .await?;
+
+        // Also record in the audit table for a complete trail.
+        self.record_audit(
+            action.session_id.as_deref().unwrap_or("system"),
+            None,
+            "evolution_action",
+            action.memory_id.as_deref(),
+            Some(serde_json::json!({
+                "action_type": action.action_type.to_string(),
+                "action_id": action.action_id,
+            })),
+        )
+        .await;
+
+        Ok(())
+    }
+
+    /// Record an entry in the memory_audit table. Fire-and-forget: failures
+    /// are logged but never propagated so audit logging never breaks the
+    /// primary operation.
+    pub async fn record_audit(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+        audit_type: &str,
+        memory_id: Option<&str>,
+        detail: Option<serde_json::Value>,
+    ) {
+        let audit_id = uuid::Uuid::new_v4().to_string();
+        let now_ts = chrono::Utc::now().timestamp_millis();
+        let detail_json = detail.and_then(|v| serde_json::to_string(&v).ok());
+
+        let result = self
+            .db
+            .connection()
+            .execute(
+                r#"INSERT INTO memory_audit (
+                    audit_id, session_id, turn_id, audit_type, memory_id, detail_json, created_at_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+                (
+                    audit_id,
+                    session_id,
+                    turn_id,
+                    audit_type,
+                    memory_id,
+                    detail_json,
+                    now_ts,
+                ),
+            )
+            .await;
+
+        if let Err(e) = result {
+            tracing::warn!("failed to write memory_audit entry: {e}");
+        }
+    }
+
+    /// Convenience wrapper around [`Self::record_audit`] with a simpler
+    /// signature suited for callers that don't have session/turn context.
+    ///
+    /// `agent_type` is folded into `detail_json` (the audit table has no
+    /// dedicated agent_type column) so it is still queryable.
+    ///
+    /// Like `record_audit`, this is fire-and-forget: failures are logged but
+    /// never propagated.
+    pub async fn insert_audit_entry(
+        &self,
+        action: &str,
+        memory_id: Option<&str>,
+        details_json: Option<serde_json::Value>,
+        agent_type: &str,
+    ) {
+        // Merge agent_type into the detail JSON so it survives in the audit trail.
+        let detail = match details_json {
+            Some(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "agent_type".to_string(),
+                        serde_json::Value::String(agent_type.to_string()),
+                    );
+                }
+                Some(v)
+            }
+            None => Some(serde_json::json!({ "agent_type": agent_type })),
+        };
+
+        self.record_audit("system", None, action, memory_id, detail)
+            .await;
+    }
+
+    /// Delete a memory record and write an audit entry for the deletion.
+    pub async fn delete_record(&self, memory_id: &str) -> anyhow::Result<()> {
+        let conn = self.db.connection();
+
+        // Capture the record before deletion so we can log what was removed.
+        let existing = self.get_record(memory_id).await?;
+        let kind = existing.as_ref().map(|r| r.kind.to_string());
+        let tier = existing.as_ref().map(|r| r.tier.to_string());
+
+        conn.execute(
+            "DELETE FROM memory_records WHERE memory_id = ?",
+            [memory_id],
+        )
+        .await?;
+
+        self.insert_audit_entry(
+            "memory_deleted",
+            Some(memory_id),
+            Some(serde_json::json!({
+                "kind": kind,
+                "tier": tier,
+            })),
+            "system",
+        )
+        .await;
+
         Ok(())
     }
 
@@ -407,33 +584,54 @@ impl MemoryStore {
         messages: &[ChatMessage],
     ) -> anyhow::Result<()> {
         let conn = self.db.connection();
-        conn.execute(
-            "DELETE FROM chat_messages WHERE session_id = ?",
-            [session_id],
-        )
-        .await?;
 
-        let now = chrono::Utc::now().timestamp_millis();
-        for (idx, message) in messages.iter().enumerate() {
+        // Use an explicit transaction so the DELETE + all INSERTs are atomic:
+        // a crash mid-write won't leave the session with partial or missing history.
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+
+        let result: anyhow::Result<()> = async {
             conn.execute(
-                r#"INSERT INTO chat_messages (
-                    message_id, session_id, turn_id, message_index, role,
-                    content_json, content_text, created_at_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
-                (
-                    format!("{session_id}:{idx}"),
-                    session_id,
-                    turn_id,
-                    idx as i64,
-                    message.role(),
-                    serde_json::to_string(message)?,
-                    message.text_for_storage(),
-                    now + idx as i64,
-                ),
+                "DELETE FROM chat_messages WHERE session_id = ?",
+                [session_id],
             )
             .await?;
+
+            let now = chrono::Utc::now().timestamp_millis();
+            for (idx, message) in messages.iter().enumerate() {
+                conn.execute(
+                    r#"INSERT INTO chat_messages (
+                        message_id, session_id, turn_id, message_index, role,
+                        content_json, content_text, created_at_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+                    (
+                        format!("{session_id}:{idx}"),
+                        session_id,
+                        turn_id,
+                        idx as i64,
+                        message.role(),
+                        serde_json::to_string(message)?,
+                        message.text_for_storage(),
+                        now + idx as i64,
+                    ),
+                )
+                .await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+
+        match result {
+            Ok(()) => {
+                conn.execute("COMMIT", ()).await?;
+                Ok(())
+            }
+            Err(e) => {
+                // Best-effort rollback; if it fails, the connection-level error
+                // is the one we care about.
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn record_tool_call_start(
@@ -494,6 +692,72 @@ impl MemoryStore {
             )
             .await?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // audit log queries
+    // -----------------------------------------------------------------------
+
+    /// List recent chat turns, most recent first.
+    pub async fn list_recent_turns(&self, limit: usize) -> anyhow::Result<Vec<ChatTurnEntry>> {
+        let conn = self.db.connection();
+        let mut rows = conn
+            .query(
+                r#"SELECT turn_id, session_id, status, error, started_at_ts, completed_at_ts
+                   FROM chat_turns ORDER BY started_at_ts DESC LIMIT ?"#,
+                (limit as i64,),
+            )
+            .await?;
+
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let started: i64 = row.get(4)?;
+            let completed: Option<i64> = row.get(5)?;
+            entries.push(ChatTurnEntry {
+                turn_id: row.get(0)?,
+                session_id: row.get(1)?,
+                status: row.get(2)?,
+                error: row.get(3)?,
+                started_at_ts: started as u64,
+                completed_at_ts: completed.map(|v| v as u64),
+            });
+        }
+        Ok(entries)
+    }
+
+    /// List recent tool calls, most recent first.
+    pub async fn list_recent_tool_calls(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ToolCallEntry>> {
+        let conn = self.db.connection();
+        let mut rows = conn
+            .query(
+                r#"SELECT tool_call_id, session_id, turn_id, tool_name, arguments_json,
+                          result_json, status, error, started_at_ts, completed_at_ts
+                   FROM chat_tool_calls ORDER BY started_at_ts DESC LIMIT ?"#,
+                (limit as i64,),
+            )
+            .await?;
+
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let started: i64 = row.get(8)?;
+            let completed: Option<i64> = row.get(9)?;
+            entries.push(ToolCallEntry {
+                tool_call_id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                tool_name: row.get(3)?,
+                arguments_json: row.get(4)?,
+                result_json: row.get(5)?,
+                status: row.get(6)?,
+                error: row.get(7)?,
+                started_at_ts: started as u64,
+                completed_at_ts: completed.map(|v| v as u64),
+            });
+        }
+        Ok(entries)
     }
 
     pub async fn upsert_mcp_statuses(
@@ -641,7 +905,7 @@ mod tests {
         let db_path = tmp.path().join("test.db");
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
         schema::init_schema(&db).await.unwrap();
-        let store = MemoryStore::new(db);
+        let store = MemoryStore::new(Arc::new(db));
         (tmp, store)
     }
 

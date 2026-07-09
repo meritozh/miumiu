@@ -7,6 +7,25 @@ pub trait DreamStore {
     fn update_status(&mut self, memory_id: &str, status: MemoryStatus);
 }
 
+/// In-memory implementation of `DreamStore` backed by a `HashMap`. Used to run
+/// the dream algorithm synchronously before persisting changes back to the real
+/// database.
+impl DreamStore for HashMap<String, MemoryRecord> {
+    fn upsert_record(&mut self, record: &MemoryRecord) {
+        self.insert(record.memory_id.clone(), record.clone());
+    }
+
+    fn get_record(&self, memory_id: &str) -> Option<MemoryRecord> {
+        self.get(memory_id).cloned()
+    }
+
+    fn update_status(&mut self, memory_id: &str, status: MemoryStatus) {
+        if let Some(rec) = self.get_mut(memory_id) {
+            rec.status = status;
+        }
+    }
+}
+
 struct SynonymRule {
     words: &'static [&'static str],
     replacement: &'static str,
@@ -299,6 +318,8 @@ pub struct DreamBatchResult {
     pub merged_count: usize,
     pub superseded_count: usize,
     pub processed_ids: Vec<String>,
+    /// IDs of memories that were marked as Merged (duplicates absorbed into a canonical record).
+    pub merged_ids: Vec<String>,
 }
 
 pub fn run_dream_batch<S: DreamStore>(store: &mut S, candidate_ids: &[String]) -> DreamBatchResult {
@@ -389,6 +410,7 @@ pub fn run_dream_batch<S: DreamStore>(store: &mut S, candidate_ids: &[String]) -
         merged_count,
         superseded_count,
         processed_ids: candidate_ids.to_vec(),
+        merged_ids: merged_ids.into_iter().collect(),
     }
 }
 

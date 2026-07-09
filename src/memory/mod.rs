@@ -1,5 +1,7 @@
 pub mod db;
 pub mod dream;
+pub mod dream_cycle;
+pub mod embeddings;
 pub mod evolution;
 pub mod extractor;
 pub mod judge;
