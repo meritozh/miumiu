@@ -11,6 +11,10 @@ pub enum AgentEvent {
     Reasoning {
         delta: String,
     },
+    /// Fired at the start of each model turn (before a completion request).
+    TurnStart {
+        turn: usize,
+    },
     ToolStart {
         tool_name: String,
         tool_call_id: String,
@@ -25,10 +29,21 @@ pub enum AgentEvent {
     },
     Done {
         stop_reason: crate::llm::types::StopReason,
+        usage: TokenUsage,
     },
     Error {
         message: String,
     },
+}
+
+/// Token usage for one agent turn. Mirrors rig's `Usage` shape closely enough
+/// for our display and accounting needs without taking a dependency on its
+/// exact type.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +58,14 @@ pub struct AgentTool {
 pub struct AgentConfig {
     pub system_prompt: String,
     pub max_iterations: usize,
+    /// Soft cap on estimated tokens in the conversation history before old
+    /// messages are trimmed. `None` falls back to message-count trimming only.
+    /// Estimation uses a simple 4-chars-per-token heuristic.
+    pub max_context_tokens: Option<usize>,
+    /// Agent kind used for tool permission filtering. `Main` agents can use
+    /// all tools including `delegate`; `Subagent` agents are blocked from
+    /// delegating to prevent infinite recursion.
+    pub agent_kind: crate::tools::types::AgentKind,
 }
 
 impl Default for AgentConfig {
@@ -50,6 +73,8 @@ impl Default for AgentConfig {
         Self {
             system_prompt: String::new(),
             max_iterations: 10,
+            max_context_tokens: None,
+            agent_kind: crate::tools::types::AgentKind::Main,
         }
     }
 }

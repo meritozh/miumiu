@@ -10,9 +10,9 @@
 //! at the `messages()` persistence boundary. The system prompt lives in
 //! `AgentConfig` and is passed to rig as the preamble (not stored in history).
 //!
-//! Tool execution flows through our `ToolDispatch` seam (via the `DispatchTool`
-//! shim), so House permission gating and lifecycle hooks — which live inside
-//! `ToolRegistry::execute`, below dispatch — are preserved unchanged.
+//! Tool execution flows through `MiumiuTool` (in `tools::rig_bridge`), which
+//! delegates to `ToolRegistry::execute` so House permission gating runs
+//! unchanged.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,7 +20,6 @@ use std::sync::Arc;
 use rig_core::completion::Message as RigMessage;
 use tokio::sync::{broadcast, RwLock};
 
-use crate::agent::dispatch::ToolDispatch;
 use crate::agent::types::{AgentConfig, AgentEvent, AgentTool};
 use crate::llm::providers::agent_loop::AgentRunParams;
 use crate::llm::providers::convert::{
@@ -28,6 +27,9 @@ use crate::llm::providers::convert::{
 };
 use crate::llm::router::LlmRouterTrait;
 use crate::llm::types::{ChatContentPart, ChatMessage};
+use crate::tools::registry::ToolRegistry;
+use crate::tools::rig_bridge::list_tool_definitions;
+use crate::tools::types::AgentKind;
 
 const MAX_CONTEXT_MESSAGES: usize = 20;
 
@@ -35,16 +37,20 @@ pub struct Agent {
     /// rig-native conversation history (no preamble/system message).
     history: Arc<RwLock<Vec<RigMessage>>>,
     router: Arc<dyn LlmRouterTrait>,
-    dispatch: Arc<dyn ToolDispatch>,
+    registry: Arc<ToolRegistry>,
     config: AgentConfig,
     event_sender: broadcast::Sender<AgentEvent>,
     aborted: Arc<AtomicBool>,
+    /// Rolling summary of older conversation messages that were trimmed.
+    /// Prepended to the system prompt so context is preserved across long
+    /// conversations.
+    conversation_summary: Arc<RwLock<Option<String>>>,
 }
 
 impl Agent {
     pub fn new(
         router: Arc<dyn LlmRouterTrait>,
-        dispatch: Arc<dyn ToolDispatch>,
+        registry: Arc<ToolRegistry>,
         config: AgentConfig,
     ) -> Self {
         // Generous capacity: rig streams token-level text + reasoning deltas
@@ -54,17 +60,17 @@ impl Agent {
         Self {
             history: Arc::new(RwLock::new(Vec::new())),
             router,
-            dispatch,
+            registry,
             config,
             event_sender: tx,
             aborted: Arc::new(AtomicBool::new(false)),
+            conversation_summary: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// Snapshot of currently exposed tool definitions, sourced from the
-    /// `ToolDispatch` adapter.
+    /// Snapshot of currently exposed tool definitions.
     pub fn tool_definitions(&self) -> Vec<AgentTool> {
-        self.dispatch.tools()
+        list_tool_definitions(self.registry.clone(), AgentKind::Main)
     }
 
     /// Run one conversational turn. rig drives the model→tool-call→result loop
@@ -94,33 +100,148 @@ impl Agent {
 
         let history = { self.history.read().await.clone() };
 
+        // Build system prompt, appending the rolling conversation summary if
+        // we have one (from prior message trims).
+        let system_prompt = {
+            let summary = self.conversation_summary.read().await;
+            let mut prompt = self.config.system_prompt.clone();
+            if let Some(s) = summary.as_deref() {
+                if !prompt.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str("Earlier conversation summary:\n");
+                prompt.push_str(s);
+            }
+            if prompt.is_empty() { None } else { Some(prompt) }
+        };
+
         let params = AgentRunParams {
-            system_prompt: if self.config.system_prompt.is_empty() {
-                None
-            } else {
-                Some(self.config.system_prompt.clone())
-            },
+            system_prompt,
             history,
             prompt,
-            dispatch: self.dispatch.clone(),
+            registry: self.registry.clone(),
             max_turns: self.config.max_iterations,
             aborted: self.aborted.clone(),
-            // rig's loop emits TextDelta / ToolStart / ToolEnd / Reasoning
-            // directly onto our broadcast channel via this sender.
             events: self.event_sender.clone(),
+            model_output_limit: 0, // Set by LlmRouter::run_agent after resolving the route
+            agent_kind: self.config.agent_kind,
         };
 
         match self.router.run_agent(params).await {
             Ok(output) => {
                 {
                     // `output.history` is the full accumulated conversation
-                    // (prior history + this turn), assembled in `agent_loop`.
+                    // (prior history + this turn).
                     let mut history = self.history.write().await;
                     *history = output.history;
+
+                    // Capture messages that will be dropped so we can
+                    // summarize them instead of losing context. We clone
+                    // before trimming because both trim functions drop
+                    // from the front (oldest first).
+                    let pre_trim = history.clone();
+                    let pre_trim_len = history.len();
+                    let pre_trim_tokens = total_estimated_tokens(&history);
+
                     trim_history(&mut history, MAX_CONTEXT_MESSAGES);
+                    if let Some(max_tokens) = self.config.max_context_tokens {
+                        trim_history_by_tokens(&mut history, max_tokens);
+                    }
+
+                    // How many messages were actually dropped (count-based +
+                    // token-based + orphan tool-result cleanup).
+                    let dropped = pre_trim_len - history.len();
+                    if dropped > 0 && pre_trim_tokens > 0 {
+                        // Extract text from the messages that were removed.
+                        // Since both trims drop from index 0, the dropped
+                        // messages are exactly the first `dropped` entries
+                        // in the pre-trim clone.
+                        let dropped_msgs: Vec<String> = pre_trim
+                            .iter()
+                            .take(dropped)
+                            .map(|m| {
+                                let role = match m {
+                                    rig_core::completion::Message::User { .. } => "User",
+                                    rig_core::completion::Message::Assistant { .. } => "Assistant",
+                                    rig_core::completion::Message::System { .. } => "System",
+                                };
+                                format!("{role}: {}", message_text_estimate(m))
+                            })
+                            .collect();
+                        let dropped_text = dropped_msgs.join("\n");
+                        let dropped_tokens_est: usize = pre_trim
+                            .iter()
+                            .take(dropped)
+                            .map(|m| estimate_tokens(&message_text_estimate(m)))
+                            .sum();
+
+                        // Trigger summarization in the background so it
+                        // doesn't block the response.
+                        let summary_store = self.conversation_summary.clone();
+                        let router = self.router.clone();
+                        let existing_summary = self
+                            .conversation_summary
+                            .read()
+                            .await
+                            .clone();
+                        tokio::spawn(async move {
+                            let new_summary = summarize_dropped_messages(
+                                &router,
+                                &dropped_text,
+                                existing_summary.as_deref(),
+                            )
+                            .await;
+
+                            let mut summary = summary_store.write().await;
+                            match new_summary {
+                                Ok(text) if !text.is_empty() => {
+                                    let timestamp =
+                                        chrono::Utc::now().format("%Y-%m-%d %H:%M");
+                                    let entry = format!(
+                                        "[{timestamp}] Summary of condensed messages:\n{text}"
+                                    );
+                                    match summary.as_ref() {
+                                        Some(existing) if !existing.is_empty() => {
+                                            *summary =
+                                                Some(format!("{existing}\n\n{entry}"));
+                                        }
+                                        _ => {
+                                            *summary = Some(entry);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    // Fallback: text-note heuristic if LLM
+                                    // summarization fails or returns empty.
+                                    let note = format!(
+                                        "{} messages (est. {} tokens) were condensed from the earlier conversation.",
+                                        dropped, dropped_tokens_est
+                                    );
+                                    let existing = summary.take().unwrap_or_default();
+                                    let new_entry = format!(
+                                        "{} {} condensed from earlier turns.",
+                                        chrono::Utc::now().format("%Y-%m-%d %H:%M"),
+                                        note
+                                    );
+                                    *summary = if existing.is_empty() {
+                                        Some(new_entry)
+                                    } else {
+                                        Some(format!("{existing}\n{new_entry}"))
+                                    };
+                                }
+                            }
+                            // Keep the summary bounded.
+                            if let Some(s) = summary.as_mut() {
+                                if s.len() > 4000 {
+                                    *s = s[s.len() - 4000..].to_string();
+                                }
+                            }
+                        });
+                    }
                 }
                 let _ = self.event_sender.send(AgentEvent::Done {
                     stop_reason: output.stop_reason,
+                    usage: output.usage,
                 });
                 Ok(())
             }
@@ -141,13 +262,19 @@ impl Agent {
         self.aborted.store(true, Ordering::SeqCst);
     }
 
+    /// Expose the cooperative-cancellation flag so external code (e.g. the
+    /// sub-agent registry) can register it for cross-agent abort propagation.
+    pub fn abort_handle(&self) -> Arc<AtomicBool> {
+        self.aborted.clone()
+    }
+
     pub async fn reset_history(&self) {
         self.history.write().await.clear();
+        *self.conversation_summary.write().await = None;
     }
 
     /// Conversation history as `ChatMessage`s for persistence/display. Prepends
-    /// the configured system prompt; converts rig-native history (lossy for
-    /// assistant tool-call structure — text-focused for storage).
+    /// the configured system prompt; converts rig-native history.
     pub async fn messages(&self) -> Vec<ChatMessage> {
         let history = self.history.read().await;
         let mut out = Vec::new();
@@ -172,21 +299,142 @@ fn trim_history(history: &mut Vec<RigMessage>, max: usize) {
     }
 }
 
+/// Rough token estimate: ~4 characters per token for English text. This is a
+/// heuristic, not an exact tokenizer count, but good enough for context-window
+/// management when a real tokenizer isn't available.
+fn estimate_tokens(text: &str) -> usize {
+    // ceil division by 4
+    (text.len() + 3) / 4
+}
+
+/// Extract a best-effort text representation from a rig message for token
+/// estimation. Covers user text, assistant text, tool calls, and tool results.
+fn message_text_estimate(msg: &RigMessage) -> String {
+    use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
+    use rig_core::completion::Message;
+
+    match msg {
+        Message::User { content } => {
+            let mut parts = Vec::new();
+            for item in content.iter() {
+                match item {
+                    UserContent::Text(t) => parts.push(t.text.clone()),
+                    UserContent::ToolResult(tr) => {
+                        for c in tr.content.iter() {
+                            if let ToolResultContent::Text(t) = c {
+                                parts.push(t.text.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            parts.join(" ")
+        }
+        Message::Assistant { content, .. } => {
+            let mut parts = Vec::new();
+            for item in content.iter() {
+                match item {
+                    AssistantContent::Text(t) => parts.push(t.text.clone()),
+                    AssistantContent::ToolCall(tc) => {
+                        parts.push(tc.function.name.clone());
+                        parts.push(tc.function.arguments.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            parts.join(" ")
+        }
+        Message::System { content } => content.clone(),
+    }
+}
+
+/// Total estimated tokens across all messages in the history.
+fn total_estimated_tokens(history: &[RigMessage]) -> usize {
+    history
+        .iter()
+        .map(|msg| estimate_tokens(&message_text_estimate(msg)))
+        .sum()
+}
+
+/// Drop messages from the front until the estimated token count is at or below
+/// `max_tokens`. Always keeps the most recent message so the conversation
+/// doesn't become empty. After dropping, also removes orphan tool-result
+/// leaders (same invariant as `trim_history`).
+fn trim_history_by_tokens(history: &mut Vec<RigMessage>, max_tokens: usize) {
+    if history.len() <= 1 {
+        return;
+    }
+    while total_estimated_tokens(history) > max_tokens && history.len() > 1 {
+        history.remove(0);
+    }
+    while history.first().is_some_and(is_orphan_tool_result) {
+        history.remove(0);
+    }
+}
+
+/// Use the LLM (via `TaskType::General`) to produce a concise summary of
+/// dropped conversation messages. If `existing_summary` is present, the LLM
+/// is asked to update it rather than start from scratch. Returns the summary
+/// text on success, or an error if the LLM call fails.
+async fn summarize_dropped_messages(
+    router: &Arc<dyn crate::llm::router::LlmRouterTrait>,
+    dropped_text: &str,
+    existing_summary: Option<&str>,
+) -> anyhow::Result<String> {
+    use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
+
+    let system_prompt = match existing_summary {
+        Some(prev) if !prev.is_empty() => format!(
+            "You are a conversation memory manager. Your job is to update the \
+             existing conversation summary with new information from the messages \
+             that were just condensed from the context window.\n\n\
+             EXISTING SUMMARY:\n{prev}\n\n\
+             Produce an updated summary that preserves important information from \
+             both the existing summary and the new messages. Focus on: key facts, \
+             decisions made, action items, user preferences, and unresolved \
+             questions. Keep it concise (under 300 words) and well-organized. \
+             Output only the updated summary, no preamble."
+        ),
+        _ => {
+            "You are a conversation summarizer. Given the following dialogue \
+             excerpt (messages that were condensed from the context window), \
+             produce a concise summary that captures the key information, \
+             decisions, user preferences, and action items. Focus on what would \
+             be useful to remember for continuing the conversation later. \
+             Keep it under 300 words. Output only the summary, no preamble."
+                .to_string()
+        }
+    };
+
+    let request = ChatRequest {
+        messages: vec![ChatMessage::User(format!(
+            "Messages to summarize:\n---\n{dropped_text}\n---"
+        ))],
+        task_type: TaskType::General,
+        system_prompt: Some(system_prompt),
+        max_tokens: Some(500),
+        temperature: Some(0.3),
+        tools: Vec::new(),
+    };
+
+    let response = router.chat(request).await?;
+    Ok(response.content.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::dispatch::testing::MockDispatch;
-    use crate::agent::types::AgentTool;
+    use crate::agent::types::TokenUsage;
+    use crate::house::broker::House;
     use crate::llm::providers::agent_loop::AgentRunOutput;
     use crate::llm::types::{AssistantMessage, ChatRequest, StopReason};
+    use crate::tools::registry::ToolRegistry;
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 
     /// Mock router that scripts the events `run_agent` emits and the messages
-    /// this turn produces. Honors the real `run_agent` contract: the returned
-    /// history is the *accumulated* conversation (incoming `params.history` +
-    /// this turn's messages), so cross-turn accumulation regressions are
-    /// caught here.
+    /// this turn produces.
     struct MockRouter {
         events: StdMutex<Vec<AgentEvent>>,
         turn_messages: Vec<RigMessage>,
@@ -230,18 +478,18 @@ mod tests {
             for event in self.events.lock().unwrap().drain(..) {
                 let _ = params.events.send(event);
             }
-            // Accumulate, mirroring the production contract.
             let mut history = params.history;
             history.extend(self.turn_messages.iter().cloned());
             Ok(AgentRunOutput {
                 history,
                 stop_reason: StopReason::Stop,
+                usage: TokenUsage::default(),
             })
         }
     }
 
-    fn empty_dispatch() -> Arc<dyn ToolDispatch> {
-        Arc::new(MockDispatch::new(vec![]))
+    fn empty_registry() -> Arc<ToolRegistry> {
+        Arc::new(ToolRegistry::new(Arc::new(House::new(vec![]))))
     }
 
     fn drain_events(rx: &mut broadcast::Receiver<AgentEvent>) -> Vec<AgentEvent> {
@@ -265,7 +513,7 @@ mod tests {
         ));
         let agent = Agent::new(
             router,
-            empty_dispatch(),
+            empty_registry(),
             AgentConfig {
                 system_prompt: "You are a helper.".into(),
                 ..Default::default()
@@ -281,7 +529,7 @@ mod tests {
             .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "Hello world")));
         assert!(events
             .iter()
-            .any(|e| matches!(e, AgentEvent::Done { stop_reason } if *stop_reason == StopReason::Stop)));
+            .any(|e| matches!(e, AgentEvent::Done { stop_reason, .. } if *stop_reason == StopReason::Stop)));
     }
 
     #[tokio::test]
@@ -295,7 +543,7 @@ mod tests {
         ));
         let agent = Agent::new(
             router,
-            empty_dispatch(),
+            empty_registry(),
             AgentConfig {
                 system_prompt: "system".into(),
                 ..Default::default()
@@ -328,7 +576,7 @@ mod tests {
             ],
             vec![ChatMessage::Assistant("done".into())],
         ));
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
         let mut rx = agent.subscribe();
 
         agent.prompt("use a tool").await.unwrap();
@@ -350,7 +598,7 @@ mod tests {
             }],
             vec![],
         ));
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
         let mut rx = agent.subscribe();
         agent.prompt("x").await.unwrap();
 
@@ -363,7 +611,7 @@ mod tests {
     #[test]
     fn abort_sets_flag_immediately() {
         let router = Arc::new(MockRouter::new(vec![], vec![]));
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
         assert!(!agent.aborted.load(Ordering::SeqCst));
         agent.abort();
         assert!(agent.aborted.load(Ordering::SeqCst));
@@ -372,7 +620,7 @@ mod tests {
     #[tokio::test]
     async fn router_error_emits_error_event_and_returns_err() {
         let router = Arc::new(MockRouter::failing());
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
         let mut rx = agent.subscribe();
 
         let result = agent.prompt("x").await;
@@ -392,7 +640,7 @@ mod tests {
         ));
         let agent = Agent::new(
             router,
-            empty_dispatch(),
+            empty_registry(),
             AgentConfig {
                 system_prompt: "sys".into(),
                 ..Default::default()
@@ -403,7 +651,6 @@ mod tests {
 
         agent.reset_history().await;
         let msgs = agent.messages().await;
-        // Only the system prompt remains.
         assert_eq!(msgs.len(), 1);
         assert!(matches!(&msgs[0], ChatMessage::System(_)));
     }
@@ -414,7 +661,7 @@ mod tests {
             vec![],
             vec![ChatMessage::Assistant("ok".into())],
         ));
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
         agent.prompt("hi").await.unwrap();
 
         let msgs = agent.messages().await;
@@ -424,24 +671,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_definitions_surface_from_dispatch() {
-        let dispatch: Arc<dyn ToolDispatch> = Arc::new(MockDispatch::new(vec![AgentTool {
-            name: "echo".into(),
-            description: "echo".into(),
-            parameters_schema: serde_json::json!({}),
-        }]));
+    async fn tool_definitions_empty_for_fresh_registry() {
         let router = Arc::new(MockRouter::new(vec![], vec![]));
-        let agent = Agent::new(router, dispatch, AgentConfig::default());
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
         let tools = agent.tool_definitions();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "echo");
+        assert!(tools.is_empty());
     }
 
     #[tokio::test]
     async fn history_accumulates_across_turns() {
-        // Each turn contributes a user+assistant pair; history must grow, not
-        // collapse to the latest turn (regression guard for the rig
-        // FinalResponse turn-only history).
         let router = Arc::new(MockRouter::new(
             vec![],
             vec![
@@ -449,7 +687,7 @@ mod tests {
                 ChatMessage::Assistant("a".into()),
             ],
         ));
-        let agent = Agent::new(router, empty_dispatch(), AgentConfig::default());
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
 
         agent.prompt("t1").await.unwrap();
         let after_one = agent.messages().await.len();
@@ -464,11 +702,55 @@ mod tests {
 
     #[test]
     fn trim_history_drops_oldest_and_avoids_orphan_tool_result() {
-        // Build > MAX history of plain user messages.
         let mut history: Vec<RigMessage> = (0..MAX_CONTEXT_MESSAGES + 5)
             .map(|i| RigMessage::user(format!("m{i}")))
             .collect();
         trim_history(&mut history, MAX_CONTEXT_MESSAGES);
         assert!(history.len() <= MAX_CONTEXT_MESSAGES);
+    }
+
+    #[test]
+    fn estimate_tokens_ceil_division() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens("12345678"), 2);
+    }
+
+    #[test]
+    fn total_estimated_tokens_sums_messages() {
+        let history = vec![
+            RigMessage::user("hello world"),
+            RigMessage::assistant("hi there"),
+        ];
+        let total = total_estimated_tokens(&history);
+        // "hello world" = 11 chars → 3 tokens, "hi there" = 8 chars → 2 tokens
+        assert_eq!(total, 5);
+    }
+
+    #[test]
+    fn trim_history_by_tokens_drops_oldest() {
+        let mut history = vec![
+            RigMessage::user("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), // ~52 chars
+            RigMessage::user("bbbb"),                                                    // 4 chars
+            RigMessage::user("cccc"),                                                    // 4 chars
+        ];
+        // Total: ~60 chars = ~15 tokens. Limit to 5 tokens → drop oldest.
+        trim_history_by_tokens(&mut history, 5);
+        assert!(total_estimated_tokens(&history) <= 5);
+        // Should have kept the most recent messages
+        assert!(!history.is_empty());
+        // The first message should be gone (it had the most tokens)
+        let first_text = message_text_estimate(&history[0]);
+        assert!(!first_text.contains("aaaa"));
+    }
+
+    #[test]
+    fn trim_history_by_tokens_keeps_at_least_one() {
+        let mut history = vec![RigMessage::user(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )];
+        trim_history_by_tokens(&mut history, 1);
+        assert_eq!(history.len(), 1); // never empties history entirely
     }
 }
