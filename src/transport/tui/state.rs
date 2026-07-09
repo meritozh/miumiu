@@ -9,11 +9,11 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::agent::subagent_registry::{SubAgentEvent, SubAgentInfo};
+use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::agent::types::AgentEvent;
 use crate::llm::registry::KeySource;
 use crate::llm::types::ProviderId;
-use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::transport::session::SessionManager;
 
@@ -101,6 +101,9 @@ pub(super) struct ChatTuiApp {
     pub(super) right_panel_scroll: u16,
     pub(super) focus: FocusPane,
     pub(super) session: SessionManager,
+    /// The currently active chat session (isolated agent + history). `/new`
+    /// creates a fresh one and switches to it.
+    pub(super) active_session: Arc<SessionAgent>,
     pub(super) active_skill: Option<String>,
     pub(super) active_agent: Option<String>,
     pub(super) pending: bool,

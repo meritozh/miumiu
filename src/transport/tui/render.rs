@@ -3,7 +3,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::agent::subagent_registry::{SubAgentInfo, SubAgentStatus};
+use crate::agent::subagent::{SubAgentInfo, SubAgentStatus};
 use crate::llm::registry::KeySource;
 use crate::runtime::task_broker::{TaskInfo, TaskKind, TaskStatus};
 
@@ -55,7 +55,7 @@ impl ChatTuiApp {
             ),
             Span::raw(format!(
                 "  session {}  status {}  model {}  agent {}  skill {}  focus {}",
-                self.session.session_id(),
+                self.active_session.session_id(),
                 status,
                 model,
                 agent,
@@ -389,6 +389,7 @@ fn subagent_badge(status: SubAgentStatus) -> (&'static str, Color) {
         SubAgentStatus::Running => ("rn", Color::Cyan),
         SubAgentStatus::Done => ("ok", Color::Green),
         SubAgentStatus::Failed => ("xx", Color::Red),
+        SubAgentStatus::Aborted => ("ab", Color::Yellow),
     }
 }
 

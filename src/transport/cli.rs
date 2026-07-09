@@ -40,6 +40,27 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: CatalogCommands,
     },
+    /// View audit logs (chat turns, tool calls).
+    Log {
+        #[command(subcommand)]
+        subcommand: LogCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LogCommands {
+    /// Show recent chat turns.
+    Turns {
+        /// Maximum number of turns to show.
+        #[arg(long, default_value = "20")]
+        limit: usize,
+    },
+    /// Show recent tool calls.
+    Tools {
+        /// Maximum number of tool calls to show.
+        #[arg(long, default_value = "20")]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -55,6 +76,12 @@ pub enum ServiceCommands {
 #[derive(Subcommand)]
 pub enum EvolutionCommands {
     History,
+    /// Run the memory dream cycle (merge duplicates, evolve tiers).
+    Dream {
+        /// Maximum number of memories to process.
+        #[arg(long, default_value = "50")]
+        batch_size: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]

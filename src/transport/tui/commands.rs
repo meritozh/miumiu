@@ -22,7 +22,7 @@ impl ChatTuiApp {
         match entry.kind {
             SlashEntryKind::Command(SlashCommand::Help) => {
                 self.push_system_message(
-                    "Commands: /help, /model, /clear, /new, /session, /tools, /tool <name>, /skills, /skill <name|off>, /agents, /agent <name|off>, /exit",
+                    "Commands: /help, /model, /clear, /new, /session, /tools, /tool <name>, /skills, /skill <name|off>, /agents, /agent <name|off>, /workflows, /workflow <name>, /exit",
                 );
             }
             SlashEntryKind::Command(SlashCommand::Model) => self.handle_model_command(tail.trim()),
@@ -34,25 +34,26 @@ impl ChatTuiApp {
             SlashEntryKind::Command(SlashCommand::Clear) => {
                 self.transcript.clear();
                 self.activity.clear();
-                self.runtime.agent.reset_history().await;
+                self.active_session.agent.reset_history().await;
                 self.push_system_message("Transcript cleared and agent history reset.");
             }
             SlashEntryKind::Command(SlashCommand::New) => {
-                let session_id = self.session.create_session().to_string();
+                let new_id = uuid::Uuid::new_v4().to_string();
+                let new_session = self.runtime.create_session(&new_id).await;
+                self.active_session = new_session;
                 self.transcript.clear();
                 self.activity.clear();
-                self.runtime.agent.reset_history().await;
-                self.push_system_message(&format!("Started a new session: {session_id}"));
+                self.push_system_message(&format!("Started a new session: {new_id}"));
             }
             SlashEntryKind::Command(SlashCommand::Session) => {
                 self.push_system_message(&format!(
                     "Current session: {}",
-                    self.session.session_id()
+                    self.active_session.session_id()
                 ));
             }
             SlashEntryKind::Command(SlashCommand::Tools) => {
                 let body = self
-                    .runtime
+                    .active_session
                     .agent
                     .tool_definitions()
                     .iter()
@@ -64,7 +65,7 @@ impl ChatTuiApp {
             SlashEntryKind::Command(SlashCommand::Tool) => {
                 let name = tail.trim();
                 match self
-                    .runtime
+                    .active_session
                     .agent
                     .tool_definitions()
                     .iter()
@@ -138,7 +139,70 @@ impl ChatTuiApp {
                         .await?;
                 }
             },
+            SlashEntryKind::Command(SlashCommand::Workflows) => {
+                let scripts = self.runtime.workflow_runner.rhai_scripts();
+                if scripts.is_empty() {
+                    self.push_system_message("No Rhai workflow scripts found. Place .rhai files in your workflows directory.");
+                } else {
+                    let body = scripts
+                        .iter()
+                        .map(|s| format!("- {} ({})", s.name, s.path))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.push_system_message(&format!("Rhai workflows:\n{body}"));
+                }
+            }
+            SlashEntryKind::Command(SlashCommand::Workflow) => {
+                let name = tail.trim();
+                if name.is_empty() {
+                    self.push_system_message("Usage: /workflow <name>  — run a Rhai workflow script");
+                } else {
+                    self.start_workflow_run(name.to_string()).await?;
+                }
+            },
         }
+
+        Ok(())
+    }
+
+    async fn start_workflow_run(&mut self, name: String) -> Result<()> {
+        if self.pending {
+            self.push_system_message("A turn is already running. Wait for the stream to finish.");
+            return Ok(());
+        }
+
+        self.pending = true;
+        self.push_user_message(&format!("/workflow {name}"));
+        self.push_assistant_placeholder();
+
+        let runtime = self.runtime.clone();
+        let events_tx = self.events_tx.clone();
+
+        let rt = runtime.clone();
+        runtime.spawn_tracked(async move {
+            let result = async {
+                let output = rt.workflow_runner.run_rhai(&name).await?;
+                let text = if output.is_null() {
+                    format!("Workflow '{name}' completed.")
+                } else {
+                    format!("Workflow '{name}' output:\n{}", serde_json::to_string_pretty(&output).unwrap_or_default())
+                };
+                // Send the result as if the agent produced it
+                let _ = events_tx.send(AppEvent::Agent(
+                    crate::agent::types::AgentEvent::TextDelta { delta: text },
+                )).await;
+                let _ = events_tx.send(AppEvent::Agent(
+                    crate::agent::types::AgentEvent::Done {
+                        stop_reason: crate::llm::types::StopReason::Stop,
+                        usage: Default::default(),
+                    },
+                )).await;
+                Ok(())
+            }
+            .await;
+
+            let _ = events_tx.send(AppEvent::TurnFinished(result)).await;
+        }).await;
 
         Ok(())
     }
@@ -154,7 +218,8 @@ impl ChatTuiApp {
         self.push_assistant_placeholder();
 
         let runtime = self.runtime.clone();
-        let session_id = self.session.session_id().to_string();
+        let active_session = self.active_session.clone();
+        let session_id = active_session.session_id().to_string();
         let active_skill = self
             .skills
             .iter()
@@ -163,8 +228,9 @@ impl ChatTuiApp {
         let routed_agent = self.active_agent.clone();
         let events_tx = self.events_tx.clone();
 
-        tokio::spawn(async move {
-            let mut subscriber = runtime.agent.subscribe();
+        let rt = runtime.clone();
+        runtime.spawn_tracked(async move {
+            let mut subscriber = active_session.agent.subscribe();
             let subscriber_tx = events_tx.clone();
             let subscriber_task = tokio::spawn(async move {
                 while let Ok(event) = subscriber.recv().await {
@@ -182,17 +248,17 @@ impl ChatTuiApp {
                 }
             });
 
-            let prompt_text = build_prompt(&runtime, &prompt, active_skill, routed_agent).await;
+            let prompt_text = build_prompt(&rt, &prompt, active_skill, routed_agent).await;
             let turn_result = async {
-                runtime.run_turn(&prompt_text).await?;
-                let _ = memory_writeback::run_writeback(&runtime.store, &prompt, &session_id).await;
+                active_session.run_turn(&prompt_text).await?;
+                let _ = memory_writeback::run_writeback(&rt.store, &prompt, &session_id, Some(&rt.embedding_service), Some(&rt.router)).await;
                 Ok(())
             }
             .await;
 
             let _ = subscriber_task.await;
             let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
-        });
+        }).await;
 
         Ok(())
     }
@@ -421,7 +487,7 @@ pub(super) async fn build_prompt(
 ) -> String {
     let mut parts = Vec::new();
 
-    let memory_prefix = memory_context::build_memory_prefix(&runtime.store, user_input).await;
+    let memory_prefix = memory_context::build_memory_prefix(&runtime.store, user_input, Some(&runtime.embedding_service)).await;
     if !memory_prefix.is_empty() {
         parts.push(memory_prefix);
     }

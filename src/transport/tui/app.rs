@@ -8,7 +8,7 @@ use crossterm::event::{
 };
 use tokio::sync::mpsc;
 
-use crate::agent::subagent_registry::{SubAgentEvent, SubAgentStatus};
+use crate::agent::subagent::{SubAgentEvent, SubAgentStatus};
 use crate::agent::types::AgentEvent;
 use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::ChatRuntime;
@@ -31,8 +31,10 @@ use super::support::{
 pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
     let runtime = Arc::new(ChatRuntime::start(&paths).await?);
     let session = SessionManager::new();
-    let mut app = ChatTuiApp::new(runtime, paths, session);
-    app.run().await
+    let mut app = ChatTuiApp::new(runtime.clone(), paths, session);
+    let result = app.run().await;
+    runtime.shutdown(std::time::Duration::from_secs(10)).await?;
+    result
 }
 
 impl ChatTuiApp {
@@ -62,7 +64,7 @@ impl ChatTuiApp {
             })
             .collect();
         let mut app = Self {
-            runtime,
+            runtime: runtime.clone(),
             layout: Default::default(),
             events_tx,
             events_rx,
@@ -77,6 +79,7 @@ impl ChatTuiApp {
             right_panel_scroll: 0,
             focus: FocusPane::Input,
             session,
+            active_session: runtime.default_session().clone(),
             active_skill: None,
             active_agent: None,
             pending: false,
@@ -195,6 +198,12 @@ impl ChatTuiApp {
 
     async fn handle_key_event(&mut self, key: KeyEvent) -> Result<()> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            // Abort any in-flight turn before quitting so the agent stops
+            // making LLM calls and tool executions during shutdown.
+            if self.pending {
+                self.active_session.agent.abort();
+                self.push_system_message("Aborting current turn…");
+            }
             self.should_quit = true;
             return Ok(());
         }
@@ -436,7 +445,8 @@ impl ChatTuiApp {
         self.push_assistant_placeholder();
 
         let runtime = self.runtime.clone();
-        let session_id = self.session.session_id().to_string();
+        let active_session = self.active_session.clone();
+        let session_id = active_session.session_id().to_string();
         let active_skill = self
             .active_skill
             .as_deref()
@@ -444,8 +454,9 @@ impl ChatTuiApp {
             .map(|skill| (skill.name.clone(), skill.content.clone()));
         let events_tx = self.events_tx.clone();
 
-        tokio::spawn(async move {
-            let mut subscriber = runtime.agent.subscribe();
+        let rt = runtime.clone();
+        runtime.spawn_tracked(async move {
+            let mut subscriber = active_session.agent.subscribe();
             let subscriber_tx = events_tx.clone();
             let subscriber_task = tokio::spawn(async move {
                 while let Ok(event) = subscriber.recv().await {
@@ -460,11 +471,11 @@ impl ChatTuiApp {
                 }
             });
 
-            let prompt = build_prompt(&runtime, &cleaned_input, active_skill, routed_agent).await;
+            let prompt = build_prompt(&rt, &cleaned_input, active_skill, routed_agent).await;
             let turn_result = async {
-                runtime.run_turn(&prompt).await?;
+                active_session.run_turn(&prompt).await?;
                 let _ =
-                    memory_writeback::run_writeback(&runtime.store, &cleaned_input, &session_id)
+                    memory_writeback::run_writeback(&rt.store, &cleaned_input, &session_id, Some(&rt.embedding_service), Some(&rt.router))
                         .await;
                 Ok(())
             }
@@ -472,7 +483,7 @@ impl ChatTuiApp {
 
             let _ = subscriber_task.await;
             let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
-        });
+        }).await;
 
         Ok(())
     }
@@ -499,7 +510,10 @@ impl ChatTuiApp {
                     super::support::truncate(&result.replace('\n', " "), 60)
                 ));
             }
-            AgentEvent::Done { stop_reason } => {
+            AgentEvent::TurnStart { .. } => {
+                self.push_activity("model turn start".to_string());
+            }
+            AgentEvent::Done { stop_reason, .. } => {
                 self.finish_streaming_assistant();
                 self.push_activity(format!("done: {stop_reason}"));
             }
@@ -634,10 +648,10 @@ fn evict_tasks(entries: &mut Vec<crate::runtime::task_broker::TaskInfo>) {
 }
 
 /// Same as `evict_tasks` but for the sub-agent mirror.
-fn evict_sub_agents(entries: &mut Vec<crate::agent::subagent_registry::SubAgentInfo>) {
+fn evict_sub_agents(entries: &mut Vec<crate::agent::subagent::SubAgentInfo>) {
     while entries.len() > MAX_SUB_AGENTS_ENTRIES {
         let position = entries.iter().rposition(|entry| {
-            matches!(entry.status, SubAgentStatus::Done | SubAgentStatus::Failed)
+            matches!(entry.status, SubAgentStatus::Done | SubAgentStatus::Failed | SubAgentStatus::Aborted)
         });
         match position {
             Some(idx) => {

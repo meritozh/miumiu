@@ -16,6 +16,8 @@ pub(super) enum SlashCommand {
     Skill,
     Providers,
     Models,
+    Workflows,
+    Workflow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +124,18 @@ impl SlashRegistry {
             "models",
             "List catalog models (optionally filtered by provider)",
             SlashCommand::Models,
+            true,
+        );
+        self.register_command(
+            "workflows",
+            "List available Rhai workflow scripts",
+            SlashCommand::Workflows,
+            false,
+        );
+        self.register_command(
+            "workflow",
+            "Run a Rhai workflow script by name",
+            SlashCommand::Workflow,
             true,
         );
 
