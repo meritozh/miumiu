@@ -1,10 +1,11 @@
 use crate::memory::paths::RuntimePaths;
+use crate::runtime::config::load_config;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::Arc;
 use tokio::sync::watch;
 
-const DREAM_CYCLE_INTERVAL_SECS: u64 = 300;
-const DEFAULT_PORT: u16 = 3141;
+const DREAM_CYCLE_INTERVAL_SECS: u64 = 1800; // 30 minutes
 
 pub async fn run_daemon_loop(
     paths: RuntimePaths,
@@ -36,20 +37,88 @@ pub async fn run_daemon_loop(
         Err(e) => return Err(e.into()),
     }
 
-    let runtime = crate::runtime::chat_runtime::ChatRuntime::start(&paths).await?;
+    // Read config for daemon settings (port, auth token).
+    let daemon_config = match load_config(&paths)? {
+        crate::runtime::config::LoadConfigResult::Ok(cfg) => cfg.daemon.clone(),
+        crate::runtime::config::LoadConfigResult::StubWritten { .. } => {
+            anyhow::bail!("config stub written — please edit config.json with your API keys");
+        }
+    };
+
+    let runtime = Arc::new(crate::runtime::chat_runtime::ChatRuntime::start(&paths).await?);
     let store = runtime.store.clone();
     let workflow_runner = runtime.workflow_runner.clone();
     let workflow_interval_secs = 60;
 
+    // Set up event bus for Rhai workflow event sources.
+    // Scripts with `// @schedule N` in their header get a timer source.
+    let mut event_bus = crate::workflow::event_sources::EventBus::new();
+    let scheduled = crate::workflow::event_sources::auto_discover_timers(
+        workflow_runner.rhai_scripts(),
+        &mut event_bus,
+    );
+    if !scheduled.is_empty() {
+        for (name, interval) in &scheduled {
+            tracing::info!(
+                "scheduled Rhai workflow '{name}' every {interval}s via @schedule annotation"
+            );
+        }
+    }
+    event_bus.start(workflow_runner.clone());
+
+    // Auth token: prefer explicit config, fall back to MIUMIU_DAEMON_TOKEN
+    // env var so secrets don't have to live in the config file.
+    let auth_token = daemon_config
+        .auth_token
+        .clone()
+        .or_else(|| match std::env::var("MIUMIU_DAEMON_TOKEN") {
+            Ok(val) if !val.is_empty() => {
+                tracing::info!("auth token loaded from MIUMIU_DAEMON_TOKEN environment variable");
+                Some(val)
+            }
+            _ => None,
+        });
+
     let (tx, rx) = watch::channel(false);
-    let server = crate::daemon::server::ChatServer::start(runtime, DEFAULT_PORT, rx).await?;
+    let server = crate::daemon::server::ChatServer::start(
+        runtime.clone(),
+        daemon_config.port,
+        auth_token,
+        rx,
+    )
+    .await?;
 
     tracing::info!("miumiu daemon started on port {}", server.port);
 
+    // Dream cycle: consolidate and evolve memories. The ChatRuntime already
+    // spawns its own background dream cycle in start(), so this is the daemon's
+    // explicit cycle with a longer interval to avoid double-processing.
     let mut dream_interval =
         tokio::time::interval(std::time::Duration::from_secs(DREAM_CYCLE_INTERVAL_SECS));
+    dream_interval.tick().await; // skip first immediate tick
     let mut workflow_interval =
         tokio::time::interval(std::time::Duration::from_secs(workflow_interval_secs));
+    workflow_interval.tick().await; // skip first immediate tick
+    let mut session_cleanup_interval = tokio::time::interval(
+        std::time::Duration::from_secs(daemon_config.session_cleanup_interval_secs),
+    );
+    session_cleanup_interval.tick().await; // skip first immediate tick
+    let session_idle_timeout =
+        std::time::Duration::from_secs(daemon_config.session_idle_timeout_secs);
+
+    // Optional SIGHUP handler for config reload. If registration fails (e.g.
+    // in environments without signal support), we log and continue without
+    // this capability rather than aborting startup.
+    let mut sighup: Option<tokio::signal::unix::Signal> =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(
+                    "failed to install SIGHUP handler: {e} — config reload via signal unavailable"
+                );
+                None
+            }
+        };
 
     loop {
         tokio::select! {
@@ -57,6 +126,22 @@ pub async fn run_daemon_loop(
                 tracing::info!("shutdown signal received");
                 let _ = tx.send(true);
                 break;
+            }
+            _ = async {
+                match sighup.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                tracing::info!("SIGHUP received — reloading configuration");
+                match runtime.reload_config().await {
+                    Ok(result) => tracing::info!("config reload: {result}"),
+                    Err(e) => tracing::warn!("config reload failed: {e}"),
+                }
             }
             _ = dream_interval.tick() => {
                 let now_ts = chrono::Utc::now().timestamp_millis();
@@ -86,7 +171,19 @@ pub async fn run_daemon_loop(
                     }
                 }
             }
+            _ = session_cleanup_interval.tick() => {
+                let removed = runtime.cleanup_idle_sessions(session_idle_timeout).await;
+                if removed > 0 {
+                    tracing::info!("idle session cleanup removed {removed} session(s)");
+                }
+            }
         }
+    }
+
+    // Run cleanup: WAL checkpoint, MCP disconnect, etc.
+    event_bus.shutdown().await;
+    if let Err(e) = runtime.shutdown(std::time::Duration::from_secs(10)).await {
+        tracing::warn!("runtime shutdown error: {e}");
     }
 
     // Only remove the PID file if it still names this process. Avoids racing
