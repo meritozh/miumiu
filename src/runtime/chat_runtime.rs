@@ -1,8 +1,6 @@
 use crate::agent::core::Agent;
-use crate::agent::dispatch::ToolDispatch;
-use crate::agent::subagent_registry::SubAgentRegistry;
+use crate::agent::subagent::SubAgentRegistry;
 use crate::agent::types::{AgentConfig, AgentEvent};
-use crate::hooks::engine::HookEngine;
 use crate::house::broker::House;
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
@@ -15,14 +13,46 @@ use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
 use crate::tools::builtins;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::registry_dispatch::RegistryDispatch;
 use crate::tools::sandbox::{Sandbox, SandboxLimits};
-use crate::tools::types::AgentKind;
 use crate::workflow::WorkflowRunner;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+
+/// Format standing orders from config into a human-readable block suitable for
+/// inclusion in the agent system prompt. Each entry can be a plain string or
+/// an object with a `text` (or `content`) field.
+fn format_standing_orders(orders: &[serde_json::Value]) -> String {
+    if orders.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = orders
+        .iter()
+        .filter_map(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Object(map) => map
+                .get("text")
+                .or_else(|| map.get("content"))
+                .or_else(|| map.get("instruction"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            _ => None,
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Standing orders (follow these in every response):\n{}",
+        lines
+            .iter()
+            .map(|l| format!("- {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
 
 /// Builds fresh `Agent` instances pre-wired with the registered tool handlers.
 /// Cloned cheaply via `Arc`; each call to `build()` produces a new isolated
@@ -30,23 +60,26 @@ use tokio::sync::Mutex;
 pub struct AgentBuilder {
     router: Arc<LlmRouter>,
     registry: Arc<ToolRegistry>,
-    system_prompt: String,
+    system_prompt: std::sync::RwLock<String>,
 }
 
 impl AgentBuilder {
     pub fn build(&self) -> Agent {
-        let dispatch: Arc<dyn ToolDispatch> = Arc::new(RegistryDispatch::new(
-            self.registry.clone(),
-            AgentKind::Main,
-        ));
+        let prompt = self.system_prompt.read().unwrap().clone();
         Agent::new(
             self.router.clone(),
-            dispatch,
+            self.registry.clone(),
             AgentConfig {
-                system_prompt: self.system_prompt.clone(),
+                system_prompt: prompt,
                 ..Default::default()
             },
         )
+    }
+
+    /// Update the system prompt used for newly-built agents. Takes effect for
+    /// the next `build()` call; existing agents are unaffected.
+    pub fn set_system_prompt(&self, prompt: String) {
+        *self.system_prompt.write().unwrap() = prompt;
     }
 }
 
@@ -57,18 +90,44 @@ pub struct SessionAgent {
     session_id: String,
     pub agent: Arc<Agent>,
     store: Arc<MemoryStore>,
+    house: Arc<House>,
+    dynamic_context: Arc<crate::runtime::dynamic_context::DynamicContext>,
+    metrics: Arc<crate::runtime::metrics::Metrics>,
     prompt_lock: Mutex<()>,
+    /// Timestamp of last activity (turn start). Used for LRU eviction.
+    last_active: std::sync::atomic::AtomicU64,
 }
 
 impl SessionAgent {
+    /// The unique identifier for this session.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub async fn run_turn(&self, input: &str) -> anyhow::Result<()> {
         self.run_turn_parts(vec![ChatContentPart::text(input)])
             .await
     }
 
-    pub async fn run_turn_parts(&self, parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
+    pub async fn run_turn_parts(&self, mut parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
         let _guard = self.prompt_lock.lock().await;
+
+        // Mark this session as recently active for LRU eviction.
+        self.last_active
+            .store(chrono::Utc::now().timestamp() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        // Inject per-turn dynamic context (current time, workspace, etc.) as a
+        // text prefix so the model has situational awareness.
+        let ctx_prefix = self.dynamic_context.render();
+        if !ctx_prefix.is_empty() {
+            parts.insert(0, ChatContentPart::text(ctx_prefix));
+        }
+
         let turn_id = uuid::Uuid::new_v4().to_string();
+        self.metrics.turn_started();
+        let _turn_guard = TurnGuard::new(&self.metrics, &turn_id, &self.session_id);
+        tracing::info!(turn_id = %turn_id, session_id = %self.session_id, "starting turn");
+
         self.store
             .start_chat_turn(&self.session_id, &turn_id)
             .await?;
@@ -107,7 +166,9 @@ impl SessionAgent {
                             .await?;
                     }
                     Ok(AgentEvent::Done { .. }) | Ok(AgentEvent::Error { .. }) => break,
-                    Ok(AgentEvent::TextDelta { .. }) | Ok(AgentEvent::Reasoning { .. }) => {}
+                    Ok(AgentEvent::TextDelta { .. })
+                    | Ok(AgentEvent::Reasoning { .. })
+                    | Ok(AgentEvent::TurnStart { .. }) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -130,6 +191,7 @@ impl SessionAgent {
 
         match &prompt_result {
             Ok(()) => {
+                self.metrics.inc_turns();
                 self.store
                     .finish_chat_turn(&turn_id, "completed", None)
                     .await?;
@@ -141,7 +203,44 @@ impl SessionAgent {
             }
         }
 
+        // Release House ticket counters for this turn so they don't accumulate
+        // unbounded in memory (see house::broker::turn_ticket_counts).
+        self.house.end_turn("main", &turn_id).await;
+
         prompt_result
+    }
+}
+
+/// RAII guard that decrements the active-turn counter on drop. Ensures the
+/// counter is always decremented even if a turn exits via `?` or panic.
+struct TurnGuard<'a> {
+    metrics: &'a crate::runtime::metrics::Metrics,
+    turn_id: &'a str,
+    session_id: &'a str,
+}
+
+impl<'a> TurnGuard<'a> {
+    fn new(
+        metrics: &'a crate::runtime::metrics::Metrics,
+        turn_id: &'a str,
+        session_id: &'a str,
+    ) -> Self {
+        Self {
+            metrics,
+            turn_id,
+            session_id,
+        }
+    }
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics.turn_finished();
+        tracing::info!(
+            turn_id = %self.turn_id,
+            session_id = %self.session_id,
+            "turn finished"
+        );
     }
 }
 
@@ -157,17 +256,37 @@ pub struct ChatRuntime {
     /// MCP calls). Producers submit and report progress; the TUI right panel
     /// subscribes for live updates.
     pub task_broker: Arc<TaskBroker>,
-    /// Registry for child agents spawned by future tool surface (roadmap A).
-    /// Today empty; the TUI binds to it so the panel lights up the moment a
-    /// producer is wired.
+    /// Registry for child agents spawned by tool surface. The TUI right panel
+    /// subscribes for live updates; today empty until agents-as-tools is wired.
     pub sub_agents: Arc<SubAgentRegistry>,
     /// Model catalog + per-task routing resolution. The router uses it to
     /// pick providers; the TUI right panel reads it to render the Providers
     /// section.
     pub llm_registry: Arc<LlmRegistry>,
+    /// Embedding service for vector similarity search over memories. Disabled
+    /// (no-op) when no embedding model is configured.
+    pub embedding_service: Arc<crate::memory::embeddings::EmbeddingService>,
+    /// Per-turn situational context (current time, workspace, etc.).
+    pub dynamic_context: Arc<crate::runtime::dynamic_context::DynamicContext>,
+    /// Runtime metrics counters.
+    pub metrics: Arc<crate::runtime::metrics::Metrics>,
+    /// Tool registry (interior-mutable for hot-reload).
+    pub tool_registry: Arc<ToolRegistry>,
+    /// Resolved paths for config, database, etc.
+    paths: RuntimePaths,
     builder: Arc<AgentBuilder>,
     default_session: Arc<SessionAgent>,
     sessions: Mutex<HashMap<String, Arc<SessionAgent>>>,
+    max_sessions: usize,
+    /// Tracks spawned turn tasks (daemon SSE, TUI) so we can await their
+    /// completion during graceful shutdown after sending abort signals.
+    turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
+    /// Background MCP reconnection task handle. Aborted during shutdown so
+    /// the task doesn't try to reconnect servers after we've disconnected them.
+    mcp_reconnect_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Limits concurrent SSE connections to prevent resource exhaustion.
+    /// Each chat_handler acquires a permit before spawning the turn task.
+    pub sse_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl ChatRuntime {
@@ -186,29 +305,29 @@ impl ChatRuntime {
             .unwrap_or_else(|| paths.memory_db.clone());
         let db = Database::open(&db_path).await?;
         crate::memory::schema::init_schema(&db).await?;
-        let store = Arc::new(MemoryStore::new(db));
+        let db = Arc::new(db);
+        let store = Arc::new(MemoryStore::new(db.clone()));
 
         let catalog = crate::llm::catalog::load_catalog(paths)?;
         let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
         let router = Arc::new(LlmRouter::new(llm_registry.clone()));
 
-        let hook_engine = Arc::new(HookEngine::new());
         let policies = if config.house.is_empty() {
             crate::runtime::config::default_house_policies()
         } else {
             config.house.clone()
         };
-        let house = Arc::new(House::new(policies, hook_engine.clone()));
+        let house = Arc::new(House::new(policies));
 
         let workspace_root = match config.workspace_root.as_deref() {
             Some(p) => PathBuf::from(p),
             None => std::env::current_dir()?,
         };
+        let workspace_path_str = workspace_root.to_string_lossy().to_string();
         let sandbox = Sandbox::new(workspace_root, SandboxLimits::default())?;
 
-        let mut registry = ToolRegistry::new(house, hook_engine);
-        builtins::register_builtin_interfaces(&mut registry);
-        builtins::register_builtin_implementations(&mut registry, sandbox);
+        let mut registry = ToolRegistry::new(house);
+        builtins::register_builtin_tools(&mut registry, sandbox);
 
         let mcp_manager = Arc::new(McpClientManager::new());
         for (name, server_config) in &config.mcp.servers {
@@ -245,7 +364,24 @@ impl ChatRuntime {
             tracing::warn!("failed to persist skill packages: {error}");
         }
         let skills = Arc::new(skill_report.packages);
+
+        let standing_orders_text = format_standing_orders(&config.standing_orders);
+        let sub_agents = Arc::new(crate::agent::subagent::SubAgentRegistry::new());
+
         let registry = Arc::new(registry);
+
+        // Register the delegate tool via interior mutability — it needs
+        // runtime state (router, sub-agent registry) not available at init.
+        {
+            let delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(
+                router.clone(),
+                registry.clone(),
+                sub_agents.clone(),
+                standing_orders_text.clone(),
+            );
+            registry.register_shared(delegate);
+        }
+
         let workflow_paths = if config.workflows.paths.is_empty() {
             vec![paths.workflows_dir.clone()]
         } else {
@@ -266,22 +402,41 @@ impl ChatRuntime {
 
         let builder = Arc::new(AgentBuilder {
             router: router.clone(),
-            registry,
-            system_prompt: String::new(),
+            registry: registry.clone(),
+            system_prompt: std::sync::RwLock::new(standing_orders_text),
         });
 
         let agent = Arc::new(builder.build());
+
+        let dynamic_context = Arc::new(
+            crate::runtime::dynamic_context::DynamicContext::with_defaults(
+                workspace_path_str,
+            )
+        );
+
+        let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
+
         let default_session = Arc::new(SessionAgent {
             session_id: "default".to_string(),
             agent: agent.clone(),
             store: store.clone(),
+            house: registry.house().clone(),
+            dynamic_context: dynamic_context.clone(),
+            metrics: metrics.clone(),
             prompt_lock: Mutex::new(()),
+            last_active: std::sync::atomic::AtomicU64::new(
+                chrono::Utc::now().timestamp() as u64
+            ),
         });
 
         let task_broker = Arc::new(TaskBroker::new());
-        let sub_agents = Arc::new(SubAgentRegistry::new());
 
-        Ok(Self {
+        let embedding_service = Arc::new(
+            crate::memory::embeddings::EmbeddingService::new(config.embeddings.clone(), db.clone())
+                .await?,
+        );
+
+        let runtime = Self {
             agent,
             store,
             router,
@@ -294,7 +449,129 @@ impl ChatRuntime {
             builder,
             default_session,
             sessions: Mutex::new(HashMap::new()),
-        })
+            max_sessions: config.daemon.max_sessions,
+            embedding_service,
+            dynamic_context,
+            metrics,
+            tool_registry: registry.clone(),
+            paths: paths.clone(),
+            turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
+            mcp_reconnect_task: tokio::sync::Mutex::new(None),
+            sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
+        };
+
+        // NOTE: Dream cycle scheduling is handled by the daemon loop
+        // (`daemon/loop.rs`) in daemon mode. For TUI/CLI single-user mode,
+        // dreams can be triggered via the `/dream` slash command or a
+        // future periodic TUI timer. We intentionally do NOT spawn a
+        // background dream cycle here to avoid double-processing.
+
+        // Spawn background MCP reconnection: periodically tries to reconnect
+        // any MCP servers that have disconnected, with exponential backoff.
+        let mcp_manager = runtime.mcp_manager.clone();
+        let reconnect_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.tick().await; // skip first tick
+            loop {
+                interval.tick().await;
+                let reconnected = mcp_manager.reconnect_failed().await;
+                if !reconnected.is_empty() {
+                    let total_tools: usize = reconnected.values().map(|t| t.len()).sum();
+                    tracing::info!(
+                        "MCP reconnection: {} server(s) reconnected, {} tools available",
+                        reconnected.len(),
+                        total_tools
+                    );
+                }
+            }
+        });
+        *runtime.mcp_reconnect_task.lock().await = Some(reconnect_handle);
+
+        Ok(runtime)
+    }
+
+    /// Hot-reload configuration from disk. Re-reads `config.json` and applies
+    /// changes that are safe to apply at runtime:
+    /// - House permission policies (updated immediately)
+    /// - Standing orders (applied to newly-built agents)
+    /// - MCP servers (new ones connected, removed ones disconnected)
+    ///
+    /// Returns a summary of what was reloaded.
+    pub async fn reload_config(&self) -> anyhow::Result<serde_json::Value> {
+        use crate::runtime::config::load_config;
+        use crate::runtime::config::LoadConfigResult;
+
+        tracing::info!("reloading configuration from {}", self.paths.config);
+
+        let config = match load_config(&self.paths)? {
+            LoadConfigResult::Ok(c) => c,
+            LoadConfigResult::StubWritten { .. } => {
+                anyhow::bail!("config stub written during reload — unexpected");
+            }
+        };
+
+        let mut changes: Vec<&str> = Vec::new();
+
+        // 1. Reload house policies
+        let policies = if config.house.is_empty() {
+            crate::runtime::config::default_house_policies()
+        } else {
+            config.house.clone()
+        };
+        self.tool_registry.house().reload_policies(policies);
+        changes.push("house_policies");
+
+        // 2. Reload standing orders (affects new agents built after this call)
+        let new_orders = format_standing_orders(&config.standing_orders);
+        self.builder.set_system_prompt(new_orders);
+        changes.push("standing_orders");
+
+        // 3. Handle MCP server changes
+        let current_statuses = self.mcp_manager.get_statuses().await;
+        let current_names: std::collections::HashSet<String> = current_statuses
+            .iter()
+            .map(|s| s.server_name.clone())
+            .collect();
+        let new_names: std::collections::HashSet<String> =
+            config.mcp.servers.keys().cloned().collect();
+
+        // Connect new servers
+        for name in new_names.difference(&current_names) {
+            if let Some(cfg) = config.mcp.servers.get(name) {
+                match self.mcp_manager.connect(name, cfg).await {
+                    Ok(()) => {
+                        tracing::info!("connected new MCP server '{name}'");
+                        changes.push("mcp_connected");
+                    }
+                    Err(e) => {
+                        tracing::warn!("failed to connect MCP server '{name}': {e}");
+                        self.mcp_manager.record_error(name, e.to_string()).await;
+                    }
+                }
+            }
+        }
+
+        // Disconnect removed servers
+        for name in current_names.difference(&new_names) {
+            match self.mcp_manager.disconnect(name).await {
+                Ok(()) => {
+                    tracing::info!("disconnected removed MCP server '{name}'");
+                    changes.push("mcp_disconnected");
+                }
+                Err(e) => tracing::warn!("failed to disconnect MCP server '{name}': {e}"),
+            }
+        }
+
+        tracing::info!("config reload complete: {:?}", changes);
+        Ok(serde_json::json!({
+            "status": "ok",
+            "changes": changes,
+        }))
+    }
+
+    /// The default session used by single-user transports (TUI, CLI).
+    pub fn default_session(&self) -> &Arc<SessionAgent> {
+        &self.default_session
     }
 
     pub async fn run_turn(&self, user_input: &str) -> anyhow::Result<()> {
@@ -308,16 +585,35 @@ impl ChatRuntime {
     /// Create a fresh session and return its agent. The caller is expected to
     /// keep the returned `Arc<SessionAgent>` (or look it up by id later).
     pub async fn create_session(&self, id: &str) -> Arc<SessionAgent> {
+        let now = chrono::Utc::now().timestamp() as u64;
         let session = Arc::new(SessionAgent {
             session_id: id.to_string(),
             agent: Arc::new(self.builder.build()),
             store: self.store.clone(),
+            house: self.tool_registry.house().clone(),
+            dynamic_context: self.dynamic_context.clone(),
+            metrics: self.metrics.clone(),
             prompt_lock: Mutex::new(()),
+            last_active: std::sync::atomic::AtomicU64::new(now),
         });
         if let Err(error) = self.store.ensure_chat_session(id, "chat").await {
             tracing::warn!("failed to persist chat session {id}: {error}");
         }
         let mut sessions = self.sessions.lock().await;
+
+        // Evict LRU session if at capacity (but never evict the default session).
+        if sessions.len() >= self.max_sessions {
+            if let Some(evict_id) = sessions
+                .values()
+                .filter(|s| s.session_id != "default")
+                .min_by_key(|s| s.last_active.load(std::sync::atomic::Ordering::Relaxed))
+                .map(|s| s.session_id.clone())
+            {
+                tracing::info!("evicting LRU session {evict_id} to make room for new session");
+                sessions.remove(&evict_id);
+            }
+        }
+
         sessions.insert(id.to_string(), session.clone());
         session
     }
@@ -334,8 +630,170 @@ impl ChatRuntime {
         sessions.remove(id).is_some()
     }
 
+    /// Number of named sessions currently tracked (excludes the default session).
+    pub async fn session_count(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
+
+    /// Evict sessions that have been idle for longer than `idle_timeout`.
+    /// Returns the number of sessions removed. The default session is never
+    /// evicted.
+    ///
+    /// Before removing a session, its agent is aborted so any in-flight
+    /// work stops promptly. This avoids the race where a turn starts just
+    /// before cleanup reads `last_active`.
+    pub async fn cleanup_idle_sessions(&self, idle_timeout: std::time::Duration) -> usize {
+        let now = chrono::Utc::now().timestamp() as u64;
+        let timeout_secs = idle_timeout.as_secs();
+        let mut sessions = self.sessions.lock().await;
+        let before = sessions.len();
+
+        // Identify sessions to evict and abort their agents first so any
+        // in-flight turns stop before we drop the session Arc.
+        let mut to_evict: Vec<String> = Vec::new();
+        for (id, s) in sessions.iter() {
+            if id == "default" {
+                continue;
+            }
+            let last = s.last_active.load(std::sync::atomic::Ordering::Relaxed);
+            let idle = now.saturating_sub(last);
+            if idle > timeout_secs {
+                tracing::info!(
+                    "evicting idle session {id} (idle for {idle}s, timeout {timeout_secs}s)"
+                );
+                s.agent.abort();
+                to_evict.push(id.clone());
+            }
+        }
+
+        for id in &to_evict {
+            sessions.remove(id);
+        }
+
+        before - sessions.len()
+    }
+
+    /// Spawn a background task and track it in the JoinSet for graceful
+    /// shutdown. Use this for turn-driving tasks (daemon SSE, TUI turns) so
+    /// `shutdown()` can await their completion after aborting.
+    pub async fn spawn_tracked<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self.turn_tasks.lock().await;
+        tasks.spawn(future);
+    }
+
+    /// Signal all in-flight turns (across default session + all named sessions)
+    /// to abort by setting their cooperative cancellation flags. Returns
+    /// immediately; use `shutdown()` to also wait for tasks to drain.
+    pub async fn abort_all_turns(&self) {
+        tracing::info!("aborting all in-flight turns");
+
+        // Abort the default session agent.
+        self.default_session.agent.abort();
+
+        // Abort every named session's agent.
+        let sessions = self.sessions.lock().await;
+        for session in sessions.values() {
+            session.agent.abort();
+        }
+
+        // Also abort any running sub-agents spawned by the delegate tool.
+        // These run as independent tokio tasks and won't see the parent
+        // agent's abort flag unless we explicitly cancel them.
+        self.sub_agents.abort_all();
+    }
+
+    /// Graceful shutdown: flush database (WAL checkpoint), disconnect MCP
+    /// servers, and stop background tasks. Returns after cleanup completes or
+    /// `timeout` elapses, whichever comes first.
+    pub async fn shutdown(&self, timeout: std::time::Duration) -> anyhow::Result<()> {
+        tracing::info!("shutting down miumiu runtime");
+
+        let shutdown = async {
+            // 1. Abort all in-flight turns so they stop making LLM calls and
+            //    tool executions. This is cooperative: the AbortHook checks
+            //    the flag before each model call, tool call, and text delta.
+            self.abort_all_turns().await;
+
+            // 2. Wait for tracked turn tasks to drain (with a generous
+            //    sub-timeout so we don't block forever on stuck turns).
+            let drain_timeout =
+                std::time::Duration::min(timeout.mul_f64(0.5), std::time::Duration::from_secs(15));
+            {
+                let mut task_guard = self.turn_tasks.lock().await;
+                if !task_guard.is_empty() {
+                    tracing::info!("waiting for {} tracked task(s) to drain", task_guard.len());
+                    // Extract the JoinSet so we can mutate it during drain.
+                    let mut tasks = std::mem::take(&mut *task_guard);
+                    let deadline = tokio::time::Instant::now() + drain_timeout;
+                    let mut completed = 0usize;
+                    while !tasks.is_empty() {
+                        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+                            Ok(Some(result)) => {
+                                if let Err(e) = result {
+                                    tracing::warn!("tracked task panicked: {e}");
+                                }
+                                completed += 1;
+                            }
+                            Ok(None) => break, // JoinSet empty
+                            Err(_) => {
+                                tracing::warn!(
+                                    "tracked tasks did not complete within {:?} ({} done, {} remaining); aborting",
+                                    drain_timeout,
+                                    completed,
+                                    tasks.len()
+                                );
+                                tasks.abort_all();
+                                // Drain aborted tasks so they don't leak.
+                                while tasks.join_next().await.is_some() {}
+                                break;
+                            }
+                        }
+                    }
+                    tracing::info!("drained {completed} tracked task(s)");
+                }
+            }
+
+            // 3. Stop the MCP reconnection background task so it doesn't try
+            //    to reconnect servers we're about to disconnect.
+            {
+                let mut task_guard = self.mcp_reconnect_task.lock().await;
+                if let Some(handle) = task_guard.take() {
+                    handle.abort();
+                    tracing::debug!("aborted MCP reconnection task");
+                }
+            }
+
+            // 4. Disconnect all MCP servers so stdio pipes are closed cleanly.
+            if let Err(e) = self.mcp_manager.disconnect_all().await {
+                tracing::warn!("MCP disconnect error: {e}");
+            }
+
+            // 5. WAL checkpoint: flush all pending writes from the WAL into the
+            //    main database file so we don't lose data on next open.
+            let conn = self.store.db().connection();
+            match conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+                Ok(_) => tracing::debug!("WAL checkpoint completed"),
+                Err(e) => tracing::warn!("WAL checkpoint failed: {e}"),
+            }
+
+            tracing::info!("shutdown complete");
+            Ok(())
+        };
+
+        match tokio::time::timeout(timeout, shutdown).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!("shutdown timed out after {:?}", timeout);
+                Ok(())
+            }
+        }
+    }
+
     pub async fn dispose(self) -> anyhow::Result<()> {
-        Ok(())
+        self.shutdown(std::time::Duration::from_secs(10)).await
     }
 }
 
@@ -417,9 +875,6 @@ mod tests {
         let b = runtime.create_session("sess-b").await;
 
         let mut rx_b = b.agent.subscribe();
-        // Inject a synthetic event on a's broadcast channel via a real event type
-        // is not directly possible without a router; instead assert no cross-talk
-        // via subscribe receiver counts.
         let count_a = a.agent.subscribe().len();
         let count_b = rx_b.try_recv();
         assert!(matches!(
@@ -429,5 +884,33 @@ mod tests {
         assert_eq!(count_a, 0);
         // Compile-time evidence that subscribe returns the expected event type.
         let _ = std::any::type_name_of_val::<tokio::sync::broadcast::Receiver<AgentEvent>>;
+    }
+
+    #[test]
+    fn format_standing_orders_empty_returns_empty() {
+        assert!(format_standing_orders(&[]).is_empty());
+    }
+
+    #[test]
+    fn format_standing_orders_string_entries() {
+        let orders = vec![
+            serde_json::json!("Always respond in Chinese"),
+            serde_json::json!("Be concise"),
+        ];
+        let formatted = format_standing_orders(&orders);
+        assert!(formatted.contains("Standing orders"));
+        assert!(formatted.contains("Always respond in Chinese"));
+        assert!(formatted.contains("Be concise"));
+    }
+
+    #[test]
+    fn format_standing_orders_object_entries_with_text() {
+        let orders = vec![
+            serde_json::json!({"text": "Use markdown tables", "priority": 1}),
+            serde_json::json!({"content": "Avoid jargon"}),
+        ];
+        let formatted = format_standing_orders(&orders);
+        assert!(formatted.contains("Use markdown tables"));
+        assert!(formatted.contains("Avoid jargon"));
     }
 }

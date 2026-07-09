@@ -41,6 +41,39 @@ pub struct AppConfig {
     pub workflows: WorkflowsConfig,
     #[serde(default)]
     pub standing_orders: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub embeddings: EmbeddingsConfig,
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingsConfig {
+    /// Provider for the embedding model (e.g. "openrouter", "openai").
+    /// If empty, embeddings-based memory search is disabled.
+    #[serde(default)]
+    pub provider: String,
+    /// Model ID for embeddings (e.g. "text-embedding-3-small").
+    #[serde(default)]
+    pub model: String,
+    /// Maximum number of memories to return from vector search.
+    #[serde(default = "default_embeddings_top_k")]
+    pub top_k: usize,
+}
+
+impl Default for EmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            provider: String::new(),
+            model: String::new(),
+            top_k: default_embeddings_top_k(),
+        }
+    }
+}
+
+fn default_embeddings_top_k() -> usize {
+    5
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +117,59 @@ impl Default for WorkflowsConfig {
 
 fn default_workflow_tick_secs() -> u64 {
     60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonConfig {
+    /// Optional bearer token for HTTP authentication. When set, all daemon
+    /// endpoints require `Authorization: Bearer <token>`. Leave empty to
+    /// disable auth (only safe on single-user machines with no remote access).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    /// TCP port for the daemon HTTP server.
+    #[serde(default = "default_daemon_port")]
+    pub port: u16,
+    /// Maximum number of concurrent chat sessions before eviction kicks in.
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
+    /// How long (seconds) a session can be idle before it's evicted by the
+    /// periodic cleanup. Sessions are marked active on each turn start.
+    /// Defaults to 3600 (1 hour).
+    #[serde(default = "default_session_idle_timeout_secs")]
+    pub session_idle_timeout_secs: u64,
+    /// How often (seconds) the daemon runs idle-session cleanup.
+    /// Defaults to 300 (5 minutes).
+    #[serde(default = "default_session_cleanup_interval_secs")]
+    pub session_cleanup_interval_secs: u64,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            port: default_daemon_port(),
+            max_sessions: default_max_sessions(),
+            session_idle_timeout_secs: default_session_idle_timeout_secs(),
+            session_cleanup_interval_secs: default_session_cleanup_interval_secs(),
+        }
+    }
+}
+
+fn default_daemon_port() -> u16 {
+    3141
+}
+
+fn default_max_sessions() -> usize {
+    50
+}
+
+fn default_session_idle_timeout_secs() -> u64 {
+    3600
+}
+
+fn default_session_cleanup_interval_secs() -> u64 {
+    300
 }
 
 pub fn default_house_policies() -> Vec<crate::house::types::HousePolicy> {
@@ -143,12 +229,46 @@ fn stub_config_json() -> serde_json::Value {
             "paths": [],
             "tickIntervalSecs": 60
         },
-        "standingOrders": []
+        "standingOrders": [],
+        "embeddings": {
+            "provider": "",
+            "model": "",
+            "topK": 5
+        },
+        "daemon": {
+            "port": 3141,
+            "maxSessions": 50,
+            "sessionIdleTimeoutSecs": 3600,
+            "sessionCleanupIntervalSecs": 300
+        }
     })
 }
 
 fn env_key_name(provider: &str) -> String {
     format!("{}_API_KEY", provider.to_uppercase().replace('-', "_"))
+}
+
+/// Recursively validate a route config: model must be non-empty, provider
+/// must be non-empty, and fallback routes (if any) must also be valid.
+fn validate_route(
+    route: &crate::llm::types::RouteConfig,
+    task_type: crate::llm::types::TaskType,
+    config_path: &str,
+) -> Result<(), ConfigError> {
+    if route.provider.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "routing.{task_type:?}.provider must not be empty in {config_path}"
+        )));
+    }
+    if route.model.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "routing.{task_type:?}.model must not be empty in {config_path}"
+        )));
+    }
+    if let Some(ref fallback) = route.fallback {
+        validate_route(fallback, task_type, config_path)?;
+    }
+    Ok(())
 }
 
 pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError> {
@@ -243,11 +363,97 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         })?
         .unwrap_or_default();
 
+    let embeddings: EmbeddingsConfig = parsed
+        .get("embeddings")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("embeddings config: {e}"),
+        })?
+        .unwrap_or_default();
+
+    let daemon: DaemonConfig = parsed
+        .get("daemon")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("daemon config: {e}"),
+        })?
+        .unwrap_or_default();
+
+    // Validate numeric config bounds.
+    if embeddings.top_k == 0 || embeddings.top_k > 100 {
+        return Err(ConfigError::Validation(format!(
+            "embeddings.topK must be between 1 and 100, got {}",
+            embeddings.top_k
+        )));
+    }
+    if workflows.tick_interval_secs == 0 || workflows.tick_interval_secs > 86400 {
+        return Err(ConfigError::Validation(format!(
+            "workflows.tickIntervalSecs must be between 1 and 86400, got {}",
+            workflows.tick_interval_secs
+        )));
+    }
+    if daemon.port == 0 {
+        return Err(ConfigError::Validation(
+            "daemon.port must be a valid port (1-65535)".into(),
+        ));
+    }
+    if daemon.max_sessions == 0 || daemon.max_sessions > 1000 {
+        return Err(ConfigError::Validation(format!(
+            "daemon.maxSessions must be between 1 and 1000, got {}",
+            daemon.max_sessions
+        )));
+    }
+    if let Some(ref token) = daemon.auth_token {
+        if token.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "daemon.authToken must not be empty when set".into(),
+            ));
+        }
+    }
+    if daemon.session_idle_timeout_secs == 0 || daemon.session_idle_timeout_secs > 86400 * 7 {
+        return Err(ConfigError::Validation(format!(
+            "daemon.sessionIdleTimeoutSecs must be between 1 and 604800, got {}",
+            daemon.session_idle_timeout_secs
+        )));
+    }
+    if daemon.session_cleanup_interval_secs == 0 || daemon.session_cleanup_interval_secs > 3600 {
+        return Err(ConfigError::Validation(format!(
+            "daemon.sessionCleanupIntervalSecs must be between 1 and 3600, got {}",
+            daemon.session_cleanup_interval_secs
+        )));
+    }
+
+    // Validate workspace_root is safe (not "/").
+    if let Some(ref root) = workspace_root {
+        let canonical = std::fs::canonicalize(root).map_err(|e| {
+            ConfigError::Validation(format!(
+                "workspaceRoot '{}' cannot be canonicalized: {e}",
+                root
+            ))
+        })?;
+        if canonical == std::path::Path::new("/") {
+            return Err(ConfigError::Validation(
+                "workspaceRoot cannot be '/' — refusing to grant access to entire filesystem".into(),
+            ));
+        }
+    }
+
     for task_type in REQUIRED_TASK_TYPES {
-        let route = llm
-            .routing
-            .get(&task_type)
-            .expect("load_llm_config validates required task types");
+        let route = llm.routing.get(&task_type).ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "missing routing for required task type '{task_type:?}'"
+            ))
+        })?;
+
+        // Validate the route (model non-empty, fallback valid, etc.).
+        validate_route(route, task_type, &paths.config)?;
+
         let provider = &route.provider;
         let api_key = llm
             .providers
@@ -268,6 +474,13 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         }
     }
 
+    // Embeddings: if provider is set, model must also be set.
+    if !embeddings.provider.is_empty() && embeddings.model.is_empty() {
+        return Err(ConfigError::Validation(
+            "embeddings.model must be set when embeddings.provider is configured".into(),
+        ));
+    }
+
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
         llm,
         database,
@@ -277,6 +490,8 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         skills,
         workflows,
         standing_orders,
+        embeddings,
+        daemon,
     })))
 }
 
