@@ -1,17 +1,19 @@
 use crate::agent::core::Agent;
-use crate::agent::dispatch::ToolDispatch;
 use crate::agent::types::{AgentConfig, AgentEvent};
 use crate::llm::router::LlmRouter;
 use crate::memory::store::MemoryStore;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::registry_dispatch::RegistryDispatch;
 use crate::tools::types::{AgentKind, ToolInvocationContext};
+use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+
+
+pub mod event_sources;
+pub mod rhai_runtime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,7 +173,10 @@ pub struct WorkflowRunner {
     store: Arc<MemoryStore>,
     registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
-    locks: Arc<Mutex<HashSet<String>>>,
+    locks: Arc<std::sync::Mutex<HashSet<String>>>,
+    rhai: Arc<RhaiWorkflowEngine>,
+    rhai_scripts: Arc<Vec<rhai_runtime::RhaiScriptInfo>>,
+    rhai_paths: Arc<Vec<String>>,
 }
 
 impl WorkflowRunner {
@@ -186,13 +191,23 @@ impl WorkflowRunner {
             persist_workflow_definition(store.as_ref(), definition).await?;
         }
 
+        let rhai = Arc::new(RhaiWorkflowEngine::new(
+            store.clone(),
+            registry.clone(),
+            router.clone(),
+        ));
+        let rhai_scripts = Arc::new(RhaiWorkflowEngine::list_scripts(paths));
+
         Ok(Self {
             definitions: Arc::new(report.definitions),
             diagnostics: Arc::new(report.diagnostics),
             store,
             registry,
             router,
-            locks: Arc::new(Mutex::new(HashSet::new())),
+            locks: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            rhai,
+            rhai_scripts,
+            rhai_paths: Arc::new(paths.to_vec()),
         })
     }
 
@@ -202,6 +217,34 @@ impl WorkflowRunner {
 
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
+    }
+
+    /// List discovered Rhai workflow scripts.
+    pub fn rhai_scripts(&self) -> &[rhai_runtime::RhaiScriptInfo] {
+        &self.rhai_scripts
+    }
+
+    /// Execute a named Rhai workflow script.
+    pub async fn run_rhai(&self, name: &str) -> anyhow::Result<serde_json::Value> {
+        for path in self.rhai_paths.iter() {
+            let dir = PathBuf::from(path);
+            let script_path = dir.join(format!("{name}.rhai"));
+            if script_path.exists() {
+                let script = tokio::fs::read_to_string(&script_path).await?;
+                return self.rhai.execute_script(&script, name).await;
+            }
+        }
+        anyhow::bail!("rhai workflow not found: {name}")
+    }
+
+    /// Execute an inline Rhai script string.
+    pub async fn run_rhai_inline(&self, script: &str) -> anyhow::Result<serde_json::Value> {
+        self.rhai.execute_script(script, "inline").await
+    }
+
+    /// Access the underlying Rhai engine (for advanced use / testing).
+    pub fn rhai_engine(&self) -> &Arc<RhaiWorkflowEngine> {
+        &self.rhai
     }
 
     pub async fn run_due(&self) -> Vec<anyhow::Result<WorkflowRunSummary>> {
@@ -257,17 +300,14 @@ impl WorkflowRunner {
         &self,
         definition: &WorkflowDefinition,
     ) -> anyhow::Result<WorkflowRunSummary> {
-        {
-            let mut locks = self.locks.lock().await;
-            if !locks.insert(definition.id.clone()) {
-                anyhow::bail!("workflow {} is already running", definition.id);
-            }
-        }
+        // RAII guard: inserts the workflow ID into the lock set on creation
+        // and removes it on drop — even if the future is cancelled or panics.
+        let _lock_guard = WorkflowLockGuard::acquire(
+            self.locks.clone(),
+            definition.id.clone(),
+        )?;
 
-        let result = self.run_workflow_locked(definition).await;
-        let mut locks = self.locks.lock().await;
-        locks.remove(&definition.id);
-        result
+        self.run_workflow_locked(definition).await
     }
 
     async fn run_workflow_locked(
@@ -389,6 +429,7 @@ impl WorkflowRunner {
                         input,
                         &ToolInvocationContext {
                             agent_type: AgentKind::Main,
+                            turn_id: None,
                         },
                     )
                     .await?;
@@ -399,11 +440,11 @@ impl WorkflowRunner {
                 }
             }
             WorkflowStep::Agent { prompt, .. } => {
-                let dispatch: Arc<dyn ToolDispatch> = Arc::new(RegistryDispatch::new(
+                let agent = Agent::new(
+                    self.router.clone(),
                     self.registry.clone(),
-                    AgentKind::Main,
-                ));
-                let agent = Agent::new(self.router.clone(), dispatch, AgentConfig::default());
+                    AgentConfig::default(),
+                );
                 let mut rx = agent.subscribe();
                 agent.prompt(prompt).await?;
                 let mut text = String::new();
@@ -413,7 +454,8 @@ impl WorkflowRunner {
                         AgentEvent::Done { .. } | AgentEvent::Error { .. } => break,
                         AgentEvent::ToolStart { .. }
                         | AgentEvent::ToolEnd { .. }
-                        | AgentEvent::Reasoning { .. } => {}
+                        | AgentEvent::Reasoning { .. }
+                        | AgentEvent::TurnStart { .. } => {}
                     }
                 }
                 Ok(json!({ "text": text }))
@@ -494,10 +536,10 @@ impl WorkflowRunner {
         definition: &WorkflowDefinition,
         tool: &str,
     ) -> anyhow::Result<()> {
-        let Some(iface) = self.registry.get_interface(tool) else {
+        let Some(tool_def) = self.registry.get(tool) else {
             return Ok(());
         };
-        for domain in &iface.required_tickets {
+        for domain in &tool_def.required_tickets {
             ensure_permission(definition, domain)?;
         }
         Ok(())
@@ -793,6 +835,47 @@ fn default_http_method() -> String {
 
 fn default_memory_kind() -> String {
     "workflow".to_string()
+}
+
+/// RAII guard for workflow execution locks. Acquires the lock in `acquire`
+/// and releases it on `Drop`, ensuring the lock is always freed even if the
+/// surrounding future is cancelled or panics.
+///
+/// Uses `std::sync::Mutex` (not tokio) so the lock can be released
+/// synchronously in `Drop` — avoiding a race condition where a deferred
+/// `tokio::spawn` removal task runs *after* a new `acquire()` for the same
+/// ID, causing a false "already running" rejection. The lock is held only
+/// briefly for HashSet insert/remove, so a std Mutex is appropriate.
+struct WorkflowLockGuard {
+    locks: Arc<std::sync::Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl WorkflowLockGuard {
+    fn acquire(
+        locks: Arc<std::sync::Mutex<HashSet<String>>>,
+        id: String,
+    ) -> anyhow::Result<Self> {
+        {
+            let mut set = locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !set.insert(id.clone()) {
+                anyhow::bail!("workflow {id} is already running");
+            }
+        }
+        Ok(Self { locks, id })
+    }
+}
+
+impl Drop for WorkflowLockGuard {
+    fn drop(&mut self) {
+        let mut set = self
+            .locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.id);
+    }
 }
 
 #[cfg(test)]
