@@ -12,6 +12,8 @@ pub struct TicketRequest {
     pub agent_type: String,
     pub domain: String,
     pub scope: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
