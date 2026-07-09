@@ -1,5 +1,6 @@
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{ToolHandler, ToolImplementation};
+use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use std::sync::Arc;
 
 struct WebSearchHandler;
 #[async_trait::async_trait]
@@ -29,17 +30,33 @@ impl ToolHandler for WebFetchHandler {
     }
 }
 
+/// Register search tools (web_search, web_fetch) as complete `Tool` structs.
 pub fn register_search_tools(registry: &mut ToolRegistry) {
-    registry.register_implementation(ToolImplementation {
-        interface_name: "web_search".to_string(),
-        name: "web_search_default".to_string(),
-        priority: 0,
-        handler: Box::new(WebSearchHandler),
+    let main_only = vec![AgentKind::Main];
+
+    registry.register(Tool {
+        name: "web_search".into(),
+        description: "Web search".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": { "query": { "type": "string" } },
+            "required": ["query"],
+        }),
+        required_tickets: vec!["carrier".into()],
+        allowed_agent_types: main_only.clone(),
+        handler: Arc::new(WebSearchHandler),
     });
-    registry.register_implementation(ToolImplementation {
-        interface_name: "web_fetch".to_string(),
-        name: "web_fetch_default".to_string(),
-        priority: 0,
-        handler: Box::new(WebFetchHandler),
+
+    registry.register(Tool {
+        name: "web_fetch".into(),
+        description: "Fetch URL content".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": { "url": { "type": "string" } },
+            "required": ["url"],
+        }),
+        required_tickets: vec!["carrier".into()],
+        allowed_agent_types: main_only,
+        handler: Arc::new(WebFetchHandler),
     });
 }

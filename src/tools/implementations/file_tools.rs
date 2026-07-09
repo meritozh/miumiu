@@ -1,6 +1,7 @@
 use crate::tools::registry::ToolRegistry;
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{ToolHandler, ToolImplementation};
+use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,13 +15,31 @@ impl ToolHandler for ReadHandler {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing path"))?;
         let resolved = self.sandbox.jail(path)?;
-        // Refuse non-regular files (devices, fifos, sockets) — they can hang.
         let meta = std::fs::symlink_metadata(&resolved)?;
         if !meta.file_type().is_file() {
             anyhow::bail!("not a regular file: {}", resolved.display());
         }
-        let content = std::fs::read_to_string(&resolved)?;
-        Ok(serde_json::json!({ "content": content }))
+
+        let max = self.sandbox.limits().max_read_bytes as usize;
+        let file_size = meta.len() as usize;
+        let truncated = file_size > max;
+
+        let file = std::fs::File::open(&resolved)?;
+        let mut content = String::new();
+        let bytes_to_read = if truncated { max } else { file_size };
+        file.take(bytes_to_read as u64)
+            .read_to_string(&mut content)?;
+
+        if truncated {
+            content.push_str(&format!(
+                "\n\n... [truncated: file is {file_size} bytes, only first {max} bytes shown]"
+            ));
+        }
+        Ok(serde_json::json!({
+            "content": content,
+            "truncated": truncated,
+            "file_size_bytes": file_size,
+        }))
     }
 }
 
@@ -47,6 +66,17 @@ impl ToolHandler for WriteHandler {
         }
 
         let resolved = self.sandbox.jail(path)?;
+        // Guard against writing to special files (devices, pipes, etc.) if they
+        // somehow exist inside the workspace boundary.
+        if resolved.exists() {
+            let meta = std::fs::symlink_metadata(&resolved)?;
+            if !meta.is_file() {
+                anyhow::bail!(
+                    "refusing to write to non-regular file: {}",
+                    resolved.display()
+                );
+            }
+        }
         if let Some(parent) = resolved.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -71,6 +101,16 @@ impl ToolHandler for EditHandler {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing newText"))?;
         let resolved = self.sandbox.jail(path)?;
+        // Guard against reading from special files inside the workspace.
+        if resolved.exists() {
+            let meta = std::fs::symlink_metadata(&resolved)?;
+            if !meta.is_file() {
+                anyhow::bail!(
+                    "refusing to edit non-regular file: {}",
+                    resolved.display()
+                );
+            }
+        }
         let content = std::fs::read_to_string(&resolved)?;
         if !content.contains(old_text) {
             anyhow::bail!("oldText not found in {}", resolved.display());
@@ -183,7 +223,6 @@ fn collect_glob(
             continue;
         }
         let path = entry.path();
-        // Use symlink_metadata so we don't follow symlinks.
         let ft = match entry.file_type() {
             Ok(t) => t,
             Err(_) => continue,
@@ -266,14 +305,22 @@ fn grep_files(
         if size > budget.bytes_remaining {
             continue;
         }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        // Stream line-by-line instead of reading the whole file into memory,
+        // so a single large file within the walk budget doesn't cause OOM.
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(_) => continue,
         };
+        let reader = std::io::BufReader::new(file);
+        use std::io::BufRead;
         budget.bytes_remaining = budget.bytes_remaining.saturating_sub(size);
         budget.files_remaining = budget.files_remaining.saturating_sub(1);
 
-        for (i, line) in content.lines().enumerate() {
+        for (i, line) in reader.lines().enumerate() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break, // binary/encoding issue, skip rest of file
+            };
             if line.contains(pattern) {
                 results.push(serde_json::json!({
                     "file": path.to_string_lossy(),
@@ -300,46 +347,96 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Register file tools (read, write, edit, glob, grep) as complete `Tool` structs.
 pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
-    let entries: Vec<(&str, Box<dyn ToolHandler>)> = vec![
-        (
-            "read",
-            Box::new(ReadHandler {
+    let all_agents = vec![AgentKind::Main, AgentKind::Subagent];
+
+    let tools: Vec<Tool> = vec![
+        Tool {
+            name: "read".into(),
+            description: "Read file contents".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"],
+            }),
+            required_tickets: vec!["read".into()],
+            allowed_agent_types: all_agents.clone(),
+            handler: Arc::new(ReadHandler {
                 sandbox: sandbox.clone(),
             }),
-        ),
-        (
-            "write",
-            Box::new(WriteHandler {
+        },
+        Tool {
+            name: "write".into(),
+            description: "Create or overwrite files".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                },
+                "required": ["path", "content"],
+            }),
+            required_tickets: vec!["write".into()],
+            allowed_agent_types: all_agents.clone(),
+            handler: Arc::new(WriteHandler {
                 sandbox: sandbox.clone(),
             }),
-        ),
-        (
-            "edit",
-            Box::new(EditHandler {
+        },
+        Tool {
+            name: "edit".into(),
+            description: "Search-and-replace edits".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "oldText": { "type": "string" },
+                    "newText": { "type": "string" },
+                },
+                "required": ["path", "oldText", "newText"],
+            }),
+            required_tickets: vec!["read".into(), "write".into()],
+            allowed_agent_types: all_agents.clone(),
+            handler: Arc::new(EditHandler {
                 sandbox: sandbox.clone(),
             }),
-        ),
-        (
-            "glob",
-            Box::new(GlobHandler {
+        },
+        Tool {
+            name: "glob".into(),
+            description: "File pattern matching".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                },
+                "required": ["pattern"],
+            }),
+            required_tickets: vec!["query".into()],
+            allowed_agent_types: all_agents.clone(),
+            handler: Arc::new(GlobHandler {
                 sandbox: sandbox.clone(),
             }),
-        ),
-        (
-            "grep",
-            Box::new(GrepHandler {
-                sandbox: sandbox.clone(),
+        },
+        Tool {
+            name: "grep".into(),
+            description: "Content search".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                },
+                "required": ["pattern"],
             }),
-        ),
+            required_tickets: vec!["query".into()],
+            allowed_agent_types: all_agents,
+            handler: Arc::new(GrepHandler { sandbox }),
+        },
     ];
-    for (name, handler) in entries {
-        registry.register_implementation(ToolImplementation {
-            interface_name: name.to_string(),
-            name: format!("{name}_default"),
-            priority: 0,
-            handler,
-        });
+
+    for tool in tools {
+        registry.register(tool);
     }
 }
 
@@ -363,8 +460,6 @@ mod tests {
             .await
             .unwrap_err();
         let msg = err.to_string();
-        // Either rejection mode is acceptable: an explicit "escapes" verdict,
-        // or the parent directory failing to resolve outside the sandbox.
         assert!(
             msg.contains("escapes") || msg.contains("does not resolve"),
             "expected sandbox rejection, got: {msg}"
@@ -399,7 +494,6 @@ mod tests {
             .unwrap();
         let p = tmp.path().join("out.txt");
         assert_eq!(std::fs::read_to_string(p).unwrap(), "hello");
-        // Tmp scratch file should be cleaned up.
         let entries: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -424,7 +518,6 @@ mod tests {
             .await
             .unwrap();
         let matches = out["matches"].as_array().unwrap();
-        // Only the in-tree file should match; the symlink is skipped.
         assert_eq!(matches.len(), 1);
         assert!(matches[0]["file"].as_str().unwrap().contains("inside.txt"));
     }

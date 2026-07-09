@@ -1,6 +1,13 @@
-/// Which kind of agent is allowed to invoke a tool. Replaces the previous
-/// `Vec<String>` of stringly-typed agent labels — a typo in the string
-/// silently denied every call.
+//! Tool type system.
+//!
+//! A `Tool` is the unit of tool definition: name, description, input schema,
+//! permission metadata, and the handler that executes it. This replaces the
+//! old `ToolInterface` + `ToolImplementation` split — a tool carries everything
+//! it needs in one struct so `ToolRegistry` is just a `HashMap<String, Tool>`.
+
+use std::sync::Arc;
+
+/// Which kind of agent is allowed to invoke a tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
@@ -23,47 +30,48 @@ impl std::fmt::Display for AgentKind {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ToolInterface {
-    pub name: String,
-    pub description: String,
-    pub input_schema: serde_json::Value,
-    pub output_schema: serde_json::Value,
-    pub required_tickets: Vec<String>,
-    pub allowed_agent_types: Vec<AgentKind>,
-}
-
-/// Typed invocation context passed to `ToolRegistry::execute`. Replaces the
-/// hand-built `json!({"agentType": "main"})` payload that callers used to
-/// stuff into a `serde_json::Value`.
+/// Typed invocation context passed to `ToolRegistry::execute`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvocationContext {
     pub agent_type: AgentKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
-pub struct ToolImplementation {
-    pub interface_name: String,
-    pub name: String,
-    pub priority: i32,
-    pub handler: Box<dyn ToolHandler>,
-}
-
-impl std::fmt::Debug for ToolImplementation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolImplementation")
-            .field("interface_name", &self.interface_name)
-            .field("name", &self.name)
-            .field("priority", &self.priority)
-            .finish()
-    }
-}
-
+/// Async handler trait — the actual logic a tool executes.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
     async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value>;
 }
 
+/// A single tool: schema + permissions + handler, all in one struct.
+///
+/// This replaces the old `ToolInterface` + `ToolImplementation` split. Every
+/// tool has a name (unique key), human-readable description, JSON input schema,
+/// optional permission tickets, allowed agent types, and the async handler.
+#[derive(Clone)]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    pub required_tickets: Vec<String>,
+    pub allowed_agent_types: Vec<AgentKind>,
+    pub handler: Arc<dyn ToolHandler>,
+}
+
+impl std::fmt::Debug for Tool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tool")
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("required_tickets", &self.required_tickets)
+            .field("allowed_agent_types", &self.allowed_agent_types)
+            .finish()
+    }
+}
+
+/// Result of a tool execution.
 #[derive(Debug, Clone)]
 pub struct ToolResult {
     pub success: bool,

@@ -1,0 +1,640 @@
+//! Bridge between `ToolRegistry` and rig's `ToolDyn` trait.
+//!
+//! `MiumiuTool` wraps one `Tool` from the registry, delegating execution to
+//! `ToolRegistry::execute` so House permission gating runs unchanged. Each
+//! shim carries the definition of the single tool it represents and emits
+//! `AgentEvent::ToolStart`/`ToolEnd` around the call.
+//!
+//! Transient tool failures are retried with exponential backoff (see
+//! `MAX_RETRIES` and `retry_delay`). Permanent failures (schema errors,
+//! permission denied, explicit tool error) are returned immediately.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rig_core::completion::ToolDefinition;
+use rig_core::tool::{ToolDyn, ToolError};
+use rig_core::wasm_compat::WasmBoxedFuture;
+use tokio::sync::broadcast;
+
+use crate::agent::types::{AgentEvent, AgentTool};
+
+/// Maximum characters in a serialized tool result before it is truncated.
+/// Prevents oversized tool output (e.g. grep over a large codebase) from
+/// exhausting the model's context window on the next turn.
+const MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
+use crate::tools::registry::ToolRegistry;
+use crate::tools::types::{AgentKind, Tool, ToolInvocationContext};
+
+/// Maximum number of retry attempts for transient tool failures.
+const MAX_RETRIES: u32 = 2;
+
+/// Base delay for exponential backoff (doubles each retry).
+const RETRY_BASE_DELAY_MS: u64 = 500;
+
+/// Compute the delay before the next retry attempt.
+fn retry_delay(attempt: u32) -> Duration {
+    let ms = RETRY_BASE_DELAY_MS * (1u64 << attempt.min(10));
+    Duration::from_millis(ms)
+}
+
+/// Validate tool arguments against the tool's JSON Schema definition.
+fn validate_tool_arguments(
+    tool_name: &str,
+    schema: &serde_json::Value,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    let has_structure = schema.get("properties").is_some()
+        || schema.get("type").is_some()
+        || schema.get("required").is_some();
+    if !has_structure {
+        return Ok(());
+    }
+
+    let compiled = jsonschema::Validator::new(schema)
+        .map_err(|e| format!("tool '{tool_name}' has invalid input schema: {e}"))?;
+
+    match compiled.validate(args) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(format!(
+            "tool '{tool_name}' arguments failed schema validation: {error}"
+        )),
+    }
+}
+
+/// One rig tool backed by `ToolRegistry::execute`.
+pub struct MiumiuTool {
+    registry: Arc<ToolRegistry>,
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+    agent_kind: AgentKind,
+    turn_id: Option<String>,
+    events: Option<broadcast::Sender<AgentEvent>>,
+}
+
+impl MiumiuTool {
+    pub fn new(registry: Arc<ToolRegistry>, tool: &Tool, agent_kind: AgentKind) -> Self {
+        Self {
+            registry,
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.input_schema.clone(),
+            agent_kind,
+            turn_id: None,
+            events: None,
+        }
+    }
+
+    /// Attach an event sender so ToolStart/ToolEnd are emitted around execution.
+    pub fn with_events(mut self, events: broadcast::Sender<AgentEvent>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// Associate this tool instance with a specific agent turn for House
+    /// `max_tickets_per_turn` enforcement.
+    pub fn with_turn_id(mut self, turn_id: String) -> Self {
+        self.turn_id = Some(turn_id);
+        self
+    }
+
+    pub fn to_agent_tool(&self) -> AgentTool {
+        AgentTool {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters_schema: self.parameters.clone(),
+        }
+    }
+}
+
+impl ToolDyn for MiumiuTool {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn definition<'a>(&'a self, _prompt: String) -> WasmBoxedFuture<'a, ToolDefinition> {
+        let def = ToolDefinition {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters: self.parameters.clone(),
+        };
+        Box::pin(async move { def })
+    }
+
+    fn call<'a>(&'a self, args: String) -> WasmBoxedFuture<'a, Result<String, ToolError>> {
+        Box::pin(async move {
+            let id = uuid::Uuid::new_v4().to_string();
+            let name = self.name.clone();
+            let turn_id = self.turn_id.clone();
+
+            let parsed = serde_json::from_str::<serde_json::Value>(&args);
+            let start_args = parsed
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|_| serde_json::Value::String(args.clone()));
+
+            tracing::debug!(
+                tool_name = %name,
+                tool_call_id = %id,
+                turn_id = ?turn_id,
+                "tool call started"
+            );
+
+            if let Some(ref events) = self.events {
+                let _ = events.send(AgentEvent::ToolStart {
+                    tool_name: name.clone(),
+                    tool_call_id: id.clone(),
+                    arguments: start_args,
+                });
+            }
+
+            let value = match parsed {
+                Ok(value) => value,
+                Err(error) => {
+                    let message = format!("invalid arguments JSON: {error}");
+                    let result = format_tool_error(&name, &message, 0);
+                    if let Some(ref events) = self.events {
+                        let _ = events.send(AgentEvent::ToolEnd {
+                            tool_name: name,
+                            tool_call_id: id,
+                            result: result.clone(),
+                            success: false,
+                            error: Some(message),
+                        });
+                    }
+                    return Ok(result);
+                }
+            };
+
+            if let Err(error) = validate_tool_arguments(&name, &self.parameters, &value) {
+                let message = error.clone();
+                let result = format_tool_error(&name, &message, 0);
+                if let Some(ref events) = self.events {
+                    let _ = events.send(AgentEvent::ToolEnd {
+                        tool_name: name,
+                        tool_call_id: id,
+                        result: result.clone(),
+                        success: false,
+                        error: Some(error),
+                    });
+                }
+                return Ok(result);
+            }
+
+            let ctx = ToolInvocationContext {
+                agent_type: self.agent_kind,
+                turn_id: self.turn_id.clone(),
+            };
+
+            let mut last_error: Option<String> = None;
+            for attempt in 0..=MAX_RETRIES {
+                if attempt > 0 {
+                    let delay = retry_delay(attempt);
+                    tracing::debug!(
+                        "retrying tool '{name}' (attempt {}/{}) after {:.1}s",
+                        attempt,
+                        MAX_RETRIES,
+                        delay.as_secs_f64()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+
+                match self.registry.execute(&name, &value, &ctx).await {
+                    Ok(tool_result) if tool_result.success => {
+                        let raw_result = match &tool_result.output {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => {
+                                serde_json::to_string(other).unwrap_or_else(|_| other.to_string())
+                            }
+                        };
+
+                        // Truncate oversized results to protect the model's
+                        // context window. Append a note so the model knows
+                        // the output was cut.
+                        let result = if raw_result.chars().count() > MAX_TOOL_OUTPUT_CHARS {
+                            let truncated: String =
+                                raw_result.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
+                            let total = raw_result.chars().count();
+                            tracing::warn!(
+                                tool_name = %name,
+                                total_chars = total,
+                                limit = MAX_TOOL_OUTPUT_CHARS,
+                                "tool result truncated"
+                            );
+                            format!(
+                                "{truncated}\n\n... [truncated: {total} chars total, showing first {MAX_TOOL_OUTPUT_CHARS}]"
+                            )
+                        } else {
+                            raw_result
+                        };
+
+                        tracing::debug!(
+                            tool_name = %name,
+                            tool_call_id = %id,
+                            turn_id = ?turn_id,
+                            "tool call succeeded"
+                        );
+                        if let Some(ref events) = self.events {
+                            let _ = events.send(AgentEvent::ToolEnd {
+                                tool_name: name,
+                                tool_call_id: id,
+                                result: result.clone(),
+                                success: true,
+                                error: None,
+                            });
+                        }
+                        return Ok(result);
+                    }
+                    Ok(tool_result) => {
+                        let message = tool_result.error.unwrap_or_else(|| "tool failed".into());
+                        let result = format_tool_error(&name, &message, 0);
+                        if let Some(ref events) = self.events {
+                            let _ = events.send(AgentEvent::ToolEnd {
+                                tool_name: name,
+                                tool_call_id: id,
+                                result: result.clone(),
+                                success: false,
+                                error: Some(message),
+                            });
+                        }
+                        return Ok(result);
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        let is_permanent = is_permanent_tool_error(&message);
+                        tracing::warn!(
+                            tool_name = %name,
+                            tool_call_id = %id,
+                            turn_id = ?turn_id,
+                            attempt = attempt,
+                            permanent = is_permanent,
+                            "tool call error: {message}"
+                        );
+                        if is_permanent || attempt == MAX_RETRIES {
+                            let result = format_tool_error(&name, &message, attempt);
+                            if let Some(ref events) = self.events {
+                                let _ = events.send(AgentEvent::ToolEnd {
+                                    tool_name: name,
+                                    tool_call_id: id,
+                                    result: result.clone(),
+                                    success: false,
+                                    error: Some(message),
+                                });
+                            }
+                            return Ok(result);
+                        }
+                        last_error = Some(message);
+                    }
+                }
+            }
+
+            let msg = last_error.unwrap_or_else(|| "tool failed".into());
+            Ok(format_tool_error(&name, &msg, 0))
+        })
+    }
+}
+
+fn is_permanent_tool_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("invalid argument")
+        || lower.contains("schema validation")
+        || lower.contains("unsupported")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+}
+
+fn categorize_tool_error(message: &str) -> &'static str {
+    let lower = message.to_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        "permission"
+    } else if lower.contains("not found") || lower.contains("no such file") {
+        "not_found"
+    } else if lower.contains("invalid argument")
+        || lower.contains("schema validation")
+        || lower.contains("invalid arguments")
+    {
+        "invalid_args"
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        "timeout"
+    } else if lower.contains("network") || lower.contains("connection") {
+        "network"
+    } else {
+        "execution"
+    }
+}
+
+fn error_suggestion(category: &str) -> Option<&'static str> {
+    match category {
+        "permission" => Some("Request permission from the user or try a different approach."),
+        "not_found" => Some("Check the path exists or try a different location."),
+        "invalid_args" => Some("Fix the arguments and try again."),
+        "timeout" => Some("The operation timed out. Try again with a smaller scope."),
+        "network" => Some("Network issue. Check connectivity and retry."),
+        _ => None,
+    }
+}
+
+fn format_tool_error(tool_name: &str, message: &str, retries: u32) -> String {
+    let category = categorize_tool_error(message);
+    let suggestion = error_suggestion(category);
+
+    let mut obj = serde_json::json!({
+        "error": true,
+        "tool": tool_name,
+        "category": category,
+        "message": message,
+    });
+
+    if let Some(sug) = suggestion {
+        obj["suggestion"] = serde_json::Value::String(sug.to_string());
+    }
+    if retries > 0 {
+        obj["retries"] = serde_json::Value::Number(retries.into());
+    }
+
+    serde_json::to_string(&obj).unwrap_or_else(|_| format!("Error: {message}"))
+}
+
+/// Build the full set of rig tools from a `ToolRegistry` for a given agent kind.
+pub fn build_tool_set(
+    registry: Arc<ToolRegistry>,
+    agent_kind: AgentKind,
+    turn_id: Option<String>,
+    events: Option<broadcast::Sender<AgentEvent>>,
+) -> Vec<Box<dyn ToolDyn>> {
+    registry
+        .list_tools()
+        .into_iter()
+        .filter(|tool| {
+            tool.allowed_agent_types.is_empty()
+                || tool.allowed_agent_types.contains(&agent_kind)
+        })
+        .map(|tool| {
+            let mut rig_tool = MiumiuTool::new(registry.clone(), &tool, agent_kind);
+            if let Some(ref tid) = turn_id {
+                rig_tool = rig_tool.with_turn_id(tid.clone());
+            }
+            if let Some(ref tx) = events {
+                rig_tool = rig_tool.with_events(tx.clone());
+            }
+            Box::new(rig_tool) as Box<dyn ToolDyn>
+        })
+        .collect()
+}
+
+/// Build tool definitions for display/inspection (without event wiring).
+pub fn list_tool_definitions(registry: Arc<ToolRegistry>, agent_kind: AgentKind) -> Vec<AgentTool> {
+    registry
+        .list_tools()
+        .into_iter()
+        .filter(|tool| {
+            tool.allowed_agent_types.is_empty()
+                || tool.allowed_agent_types.contains(&agent_kind)
+        })
+        .map(|tool| MiumiuTool::new(registry.clone(), &tool, agent_kind).to_agent_tool())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::house::broker::House;
+    use crate::tools::registry::ToolRegistry;
+    use crate::tools::types::ToolHandler;
+
+    struct EchoHandler;
+
+    #[async_trait::async_trait]
+    impl ToolHandler for EchoHandler {
+        async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::json!({ "echoed": input }))
+        }
+    }
+
+    fn build_registry() -> Arc<ToolRegistry> {
+        let house = Arc::new(House::new(vec![]));
+        let mut registry = ToolRegistry::new(house);
+        registry.register(Tool {
+            name: "echo".into(),
+            description: "echoes input".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            required_tickets: vec![],
+            allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
+            handler: Arc::new(EchoHandler),
+        });
+        Arc::new(registry)
+    }
+
+    #[tokio::test]
+    async fn build_tool_set_creates_one_tool_per_interface() {
+        let registry = build_registry();
+        let tools = build_tool_set(registry, AgentKind::Main, None, None);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), "echo");
+    }
+
+    #[tokio::test]
+    async fn call_round_trips_and_emits_events() {
+        let registry = build_registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        let tools = build_tool_set(registry, AgentKind::Main, None, Some(tx));
+        let out = tools[0].call(r#"{"x":1}"#.to_string()).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["echoed"]["x"], 1);
+
+        let mut saw_start = false;
+        let mut saw_end = false;
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                AgentEvent::ToolStart { tool_name, .. } if tool_name == "echo" => saw_start = true,
+                AgentEvent::ToolEnd { success, .. } => saw_end = success,
+                _ => {}
+            }
+        }
+        assert!(saw_start);
+        assert!(saw_end);
+    }
+
+    #[tokio::test]
+    async fn list_tool_definitions_returns_shapes() {
+        let registry = build_registry();
+        let defs = list_tool_definitions(registry, AgentKind::Main);
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "echo");
+    }
+
+    #[tokio::test]
+    async fn schema_validation_rejects_missing_required_fields() {
+        let house = Arc::new(House::new(vec![]));
+        let mut registry = ToolRegistry::new(house);
+        registry.register(Tool {
+            name: "greet".into(),
+            description: "greets someone".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "age": { "type": "integer" }
+                },
+                "required": ["name"]
+            }),
+            required_tickets: vec![],
+            allowed_agent_types: vec![AgentKind::Main],
+            handler: Arc::new(EchoHandler),
+        });
+        let registry = Arc::new(registry);
+        let tools = build_tool_set(registry, AgentKind::Main, None, None);
+
+        let out = tools[0].call(r#"{"age": 30}"#.to_string()).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["error"], true, "expected error, got: {out}");
+        assert_eq!(parsed["category"], "invalid_args", "expected invalid_args, got: {out}");
+        assert!(
+            parsed["message"].as_str().unwrap().contains("schema validation"),
+            "expected schema validation error, got: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_validation_accepts_valid_args() {
+        let house = Arc::new(House::new(vec![]));
+        let mut registry = ToolRegistry::new(house);
+        registry.register(Tool {
+            name: "greet".into(),
+            description: "greets someone".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }),
+            required_tickets: vec![],
+            allowed_agent_types: vec![AgentKind::Main],
+            handler: Arc::new(EchoHandler),
+        });
+        let registry = Arc::new(registry);
+        let tools = build_tool_set(registry, AgentKind::Main, None, None);
+
+        let out = tools[0]
+            .call(r#"{"name": "World"}"#.to_string())
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["echoed"]["name"], "World");
+    }
+
+    #[test]
+    fn is_permanent_tool_error_detects_permission_denied() {
+        assert!(is_permanent_tool_error("permission denied: write"));
+        assert!(is_permanent_tool_error("Permission Denied"));
+    }
+
+    #[test]
+    fn is_permanent_tool_error_detects_not_found() {
+        assert!(is_permanent_tool_error("file not found"));
+        assert!(is_permanent_tool_error("No such file or directory"));
+    }
+
+    #[test]
+    fn is_permanent_tool_error_detects_schema_errors() {
+        assert!(is_permanent_tool_error(
+            "schema validation failed: missing required field"
+        ));
+    }
+
+    #[test]
+    fn is_permanent_tool_error_allows_transient_errors() {
+        assert!(!is_permanent_tool_error("connection timed out"));
+        assert!(!is_permanent_tool_error("network error"));
+        assert!(!is_permanent_tool_error("internal error"));
+    }
+
+    #[test]
+    fn retry_delay_increases_exponentially() {
+        let d0 = retry_delay(0);
+        let d1 = retry_delay(1);
+        let d2 = retry_delay(2);
+        assert_eq!(d0, Duration::from_millis(500));
+        assert_eq!(d1, Duration::from_millis(1000));
+        assert_eq!(d2, Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn retry_delay_caps_at_safe_value() {
+        let d = retry_delay(100);
+        assert!(d.as_secs() < 3600);
+    }
+
+    #[test]
+    fn categorize_tool_error_permission() {
+        assert_eq!(categorize_tool_error("permission denied: write"), "permission");
+        assert_eq!(categorize_tool_error("Unauthorized access"), "permission");
+    }
+
+    #[test]
+    fn categorize_tool_error_not_found() {
+        assert_eq!(categorize_tool_error("file not found"), "not_found");
+        assert_eq!(
+            categorize_tool_error("No such file or directory"),
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn categorize_tool_error_invalid_args() {
+        assert_eq!(
+            categorize_tool_error("schema validation failed"),
+            "invalid_args"
+        );
+    }
+
+    #[test]
+    fn categorize_tool_error_timeout() {
+        assert_eq!(categorize_tool_error("operation timed out"), "timeout");
+    }
+
+    #[test]
+    fn categorize_tool_error_generic() {
+        assert_eq!(categorize_tool_error("something went wrong"), "execution");
+    }
+
+    #[test]
+    fn format_tool_error_returns_valid_json() {
+        let out = format_tool_error("read_file", "permission denied: /root", 0);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["error"], true);
+        assert_eq!(parsed["tool"], "read_file");
+        assert_eq!(parsed["category"], "permission");
+        assert!(parsed["suggestion"].is_string());
+    }
+
+    #[test]
+    fn format_tool_error_includes_retries() {
+        let out = format_tool_error("my_tool", "connection failed", 2);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["retries"], 2);
+    }
+
+    #[test]
+    fn format_tool_error_no_retries_omits_field() {
+        let out = format_tool_error("my_tool", "error", 0);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(parsed.get("retries").is_none());
+    }
+
+    #[test]
+    fn error_suggestion_for_known_categories() {
+        assert!(error_suggestion("permission").is_some());
+        assert!(error_suggestion("not_found").is_some());
+        assert!(error_suggestion("invalid_args").is_some());
+        assert!(error_suggestion("execution").is_none());
+    }
+}

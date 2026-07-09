@@ -1,54 +1,81 @@
-use crate::hooks::engine::HookEngine;
+//! Tool registry: a flat map of `Tool` by name.
+//!
+//! Replaces the old two-map design (`interfaces` + `implementations`) with a
+//! single `HashMap<String, Tool>`. Tools carry their schema, permission
+//! metadata, and handler together. House permission gating happens in
+//! `execute`, so every caller — rig agent loop, Rhai workflow engine, direct
+//! API — goes through the same enforcement path.
+
 use crate::house::broker::House;
-use crate::tools::types::{ToolImplementation, ToolInterface, ToolInvocationContext, ToolResult};
+use crate::tools::types::{Tool, ToolInvocationContext, ToolResult};
+use futures::FutureExt;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::RwLock;
 
 pub struct ToolRegistry {
-    interfaces: HashMap<String, ToolInterface>,
-    implementations: HashMap<String, Vec<ToolImplementation>>,
+    tools: RwLock<HashMap<String, Tool>>,
     house: Arc<House>,
-    hook_engine: Arc<HookEngine>,
 }
 
 impl ToolRegistry {
-    pub fn new(house: Arc<House>, hook_engine: Arc<HookEngine>) -> Self {
+    pub fn new(house: Arc<House>) -> Self {
         Self {
-            interfaces: HashMap::new(),
-            implementations: HashMap::new(),
+            tools: RwLock::new(HashMap::new()),
             house,
-            hook_engine,
         }
     }
 
-    pub fn register_interface(&mut self, iface: ToolInterface) {
-        self.interfaces.insert(iface.name.clone(), iface);
+    /// Register a tool (requires `&mut self` — use during initialization).
+    pub fn register(&mut self, tool: Tool) {
+        self.tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tool.name.clone(), tool);
     }
 
-    pub fn register_implementation(&mut self, imp: ToolImplementation) {
-        self.implementations
-            .entry(imp.interface_name.clone())
-            .or_default()
-            .push(imp);
+    /// Register a tool through a shared reference. Uses interior mutability
+    /// so tools can be added after the registry is wrapped in `Arc` (e.g.
+    /// the delegate tool, which needs runtime state like the router).
+    pub fn register_shared(&self, tool: Tool) {
+        self.tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tool.name.clone(), tool);
     }
 
-    pub fn get_interface(&self, name: &str) -> Option<&ToolInterface> {
-        self.interfaces.get(name)
+    /// Look up a tool by name.
+    pub fn get(&self, name: &str) -> Option<Tool> {
+        self.tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 
-    fn resolve_implementation(&self, interface_name: &str) -> Option<&ToolImplementation> {
-        let imp_list = self.implementations.get(interface_name)?;
-        imp_list.iter().max_by_key(|i| i.priority)
+    /// Access the House permission broker for runtime policy updates.
+    pub fn house(&self) -> &Arc<House> {
+        &self.house
     }
 
+    /// Execute a tool by name, with House permission checks and agent-type
+    /// filtering. Returns `ToolResult` (never an `Err`) so callers can inspect
+    /// `success` / `error` uniformly.
     pub async fn execute(
         &self,
         tool_name: &str,
         input: &serde_json::Value,
         context: &ToolInvocationContext,
     ) -> anyhow::Result<ToolResult> {
-        let iface = match self.interfaces.get(tool_name) {
-            Some(i) => i,
+        let tool = match self
+            .tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tool_name)
+            .cloned()
+        {
+            Some(t) => t,
             None => {
                 return Ok(ToolResult {
                     success: false,
@@ -60,7 +87,8 @@ impl ToolRegistry {
 
         let agent_kind = context.agent_type;
 
-        if !iface.allowed_agent_types.is_empty() && !iface.allowed_agent_types.contains(&agent_kind)
+        if !tool.allowed_agent_types.is_empty()
+            && !tool.allowed_agent_types.contains(&agent_kind)
         {
             return Ok(ToolResult {
                 success: false,
@@ -71,95 +99,79 @@ impl ToolRegistry {
             });
         }
 
-        let imp = match self.resolve_implementation(tool_name) {
-            Some(i) => i,
-            None => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: serde_json::Value::Null,
-                    error: Some(format!(
-                        "no implementation available for tool '{tool_name}'"
-                    )),
-                });
-            }
-        };
-
-        if !iface.required_tickets.is_empty() {
-            let request = crate::house::types::TicketRequest {
-                agent_type: agent_kind.to_string(),
-                domain: iface.required_tickets[0].clone(),
-                scope: None,
-            };
-            let result = self.house.request_ticket(&request).await;
-            if let crate::house::types::TicketResult::Denied { reason } = result {
-                return Ok(ToolResult {
-                    success: false,
-                    output: serde_json::Value::Null,
-                    error: Some(format!("permission denied: {reason}")),
-                });
+        // House permission check — each required ticket must be granted.
+        if !tool.required_tickets.is_empty() {
+            for domain in &tool.required_tickets {
+                let request = crate::house::types::TicketRequest {
+                    agent_type: agent_kind.to_string(),
+                    domain: domain.clone(),
+                    scope: None,
+                    turn_id: context.turn_id.clone(),
+                };
+                let result = self.house.request_ticket(&request).await;
+                if let crate::house::types::TicketResult::Denied { reason } = result {
+                    tracing::warn!(
+                        tool = %tool_name,
+                        agent_type = %agent_kind,
+                        domain = %domain,
+                        "tool permission denied: {reason}"
+                    );
+                    return Ok(ToolResult {
+                        success: false,
+                        output: serde_json::Value::Null,
+                        error: Some(format!("permission denied: {reason}")),
+                    });
+                }
             }
         }
 
-        // Hook engine still receives a JSON value (since hook scripts are
-        // schema-less) but it's now built via serde so the camelCase keys
-        // come from the typed structs, not hand-written string literals.
-        let context_json = serde_json::to_value(context).unwrap_or_default();
-        let payload = serde_json::json!({
-            "toolName": tool_name,
-            "input": input,
-            "context": context_json,
-        });
-
-        let before_result = self.hook_engine.emit_before("tool:before", &payload).await;
-        if before_result.cancelled {
-            return Ok(ToolResult {
+        // Wrap handler execution in catch_unwind so a panic in any tool
+        // handler degrades to a clean error result rather than crashing the
+        // agent turn. The AssertUnwindSafe wrapper is acceptable here: we
+        // treat the tool handler as a black box and don't rely on any
+        // invariants being preserved across a panic.
+        let handler_future = AssertUnwindSafe(tool.handler.execute(input));
+        match handler_future.catch_unwind().await {
+            Ok(Ok(output)) => Ok(ToolResult {
+                success: true,
+                output,
+                error: None,
+            }),
+            Ok(Err(err)) => Ok(ToolResult {
                 success: false,
                 output: serde_json::Value::Null,
-                error: Some(format!(
-                    "cancelled by hook: {}",
-                    before_result.reason.unwrap_or_default()
-                )),
-            });
-        }
-
-        self.hook_engine.emit("tool:before", &payload).await;
-
-        match imp.handler.execute(input).await {
-            Ok(output) => {
-                let after_payload = serde_json::json!({
-                    "toolName": tool_name,
-                    "input": input,
-                    "context": &context_json,
-                    "result": &output,
-                });
-                self.hook_engine.emit("tool:after", &after_payload).await;
-                Ok(ToolResult {
-                    success: true,
-                    output,
-                    error: None,
-                })
-            }
-            Err(err) => {
-                let after_payload = serde_json::json!({
-                    "toolName": tool_name,
-                    "input": input,
-                    "context": &context_json,
-                    "error": err.to_string(),
-                });
-                self.hook_engine.emit("tool:after", &after_payload).await;
+                error: Some(err.to_string()),
+            }),
+            Err(panic_payload) => {
+                let panic_msg = panic_payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| {
+                        panic_payload
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                tracing::error!(
+                    tool = %tool_name,
+                    "tool handler panicked: {panic_msg}"
+                );
                 Ok(ToolResult {
                     success: false,
                     output: serde_json::Value::Null,
-                    error: Some(err.to_string()),
+                    error: Some(format!("tool handler panicked: {panic_msg}")),
                 })
             }
         }
     }
 
-    pub fn list_available(&self) -> Vec<&ToolInterface> {
-        self.interfaces
+    /// List all registered tools (for building rig tool sets or TUI display).
+    pub fn list_tools(&self) -> Vec<Tool> {
+        self.tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|iface| self.resolve_implementation(&iface.name).is_some())
+            .cloned()
             .collect()
     }
 }
