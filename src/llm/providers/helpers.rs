@@ -11,13 +11,36 @@ use rig_core::completion::{
 use crate::llm::types::{AssistantMessage, StopReason, ToolCall};
 use rig_core::OneOrMany;
 
+/// Threshold (0.0–1.0) of output tokens vs model limit at which we consider
+/// the response likely truncated (`StopReason::Length`).
+const LENGTH_THRESHOLD_RATIO: f64 = 0.95;
+
 /// Run a non-streaming completion against `model` and convert the response.
+/// `model_output_limit` is the model's max output tokens (from catalog), used
+/// to detect `StopReason::Length` (truncation).
 pub async fn run_chat<M: CompletionModel>(
     model: M,
     request: CompletionRequest,
+    model_output_limit: u32,
 ) -> Result<AssistantMessage> {
     let response = model.completion(request).await?;
-    Ok(aggregate_to_assistant_message(&response.choice))
+    let output_tokens = response.usage.output_tokens;
+    let mut msg = aggregate_to_assistant_message(&response.choice);
+    // Override stop_reason with Length detection if the model hit its limit.
+    if msg.stop_reason == StopReason::Stop
+        && is_likely_truncated(output_tokens, model_output_limit)
+    {
+        msg.stop_reason = StopReason::Length;
+    }
+    Ok(msg)
+}
+
+/// Heuristic: did the response likely hit the max-tokens limit?
+pub fn is_likely_truncated(output_tokens: u64, model_output_limit: u32) -> bool {
+    if model_output_limit == 0 {
+        return false;
+    }
+    output_tokens as f64 >= model_output_limit as f64 * LENGTH_THRESHOLD_RATIO
 }
 
 /// Read rig's aggregated assistant `choice` and project it onto our

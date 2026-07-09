@@ -226,6 +226,7 @@ impl Registry {
             RouteConfig {
                 provider: provider.to_string(),
                 model: model.to_string(),
+                fallback: None,
             },
         );
         Ok(())
@@ -250,6 +251,38 @@ impl Registry {
 
     pub fn get_model(&self, p: ProviderId, m: &str) -> Option<&ResolvedModel> {
         self.models.get(&(p, m.to_string()))
+    }
+
+    /// Resolve an arbitrary (provider, model) pair into a `RoutedModel`,
+    /// without looking at the per-task routing table. Used for fallback
+    /// routes that aren't the primary configured task route.
+    pub fn resolve_provider_model<'a>(
+        &'a self,
+        pid: ProviderId,
+        model_id: &str,
+    ) -> Result<RoutedModel<'a>> {
+        let provider = self
+            .providers
+            .get(&pid)
+            .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
+        if !provider.enabled {
+            bail!("provider {pid} is disabled by config");
+        }
+        let model = self.models.get(&(pid, model_id.to_string())).ok_or_else(|| {
+            anyhow::anyhow!(
+                "model {pid}/{model_id} not in registry — add it under providers.{}.models",
+                pid.as_route_name()
+            )
+        })?;
+        Ok(RoutedModel {
+            provider,
+            model,
+            route: RouteConfig {
+                provider: pid.as_route_name().to_string(),
+                model: model_id.to_string(),
+                fallback: None,
+            },
+        })
     }
 
     /// Current route for a task, if configured. Clones out from under the
@@ -496,6 +529,7 @@ mod tests {
                 RouteConfig {
                     provider: provider.into(),
                     model: model.into(),
+                    fallback: None,
                 },
             );
         }

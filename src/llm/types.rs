@@ -25,6 +25,10 @@ pub const REQUIRED_TASK_TYPES: [TaskType; 4] = [
 pub struct RouteConfig {
     pub provider: String,
     pub model: String,
+    /// Optional fallback provider+model to try if the primary route fails
+    /// after retries. Useful for resilience when a provider is down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Box<RouteConfig>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -366,7 +370,7 @@ pub enum ImageSource {
     Base64 { mime_type: String, data: String },
 }
 
-fn content_parts_text(parts: &[ChatContentPart]) -> String {
+pub(crate) fn content_parts_text(parts: &[ChatContentPart]) -> String {
     parts
         .iter()
         .map(|part| match part {

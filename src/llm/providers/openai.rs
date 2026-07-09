@@ -29,7 +29,7 @@ pub async fn chat(
     let client = build_client(routed, api_key)?;
     let model = client.completion_model(&routed.route.model);
     let rig_req = chat_request_to_rig(&req, &routed.route.model)?;
-    run_chat(model, rig_req).await
+    run_chat(model, rig_req, routed.model.info.limit.output).await
 }
 
 pub async fn run_agent(

@@ -4,14 +4,13 @@
 //! - `chat` — single-shot completion (memory judge/extract) via
 //!   `helpers::run_chat` + `convert::chat_request_to_rig`.
 //! - `run_agent` — the multi-turn agent loop via `agent_loop::run_agent_with_model`,
-//!   which drives `rig::Agent` over the `DispatchTool` shim.
+//!   which drives `rig::Agent` over `MiumiuTool` tools.
 //!
 //! Routing decisions (which provider, which model, which key) come from the
 //! `Registry`; each `dispatch_*` call receives a `RoutedModel<'_>` that
 //! carries the resolved provider entry, model info, and route.
 
 pub mod agent_loop;
-pub mod agent_tools;
 pub mod anthropic;
 pub mod convert;
 pub mod deepseek;
