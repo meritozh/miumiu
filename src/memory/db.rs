@@ -16,7 +16,12 @@ impl Database {
             .await?;
         let conn = db.connect()?;
 
-        let _ = conn.query("PRAGMA journal_mode = WAL", ()).await?;
+        // Fully consume query results before calling execute_batch; otherwise
+        // the live prepared statement can make Turso's prepare_first (used by
+        // execute_batch) silently skip the DDL.
+        let mut rows = conn.query("PRAGMA journal_mode = WAL", ()).await?;
+        while rows.next().await?.is_some() {}
+        drop(rows);
         conn.execute_batch("PRAGMA foreign_keys = ON;").await?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;").await?;
 

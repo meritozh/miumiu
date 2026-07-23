@@ -244,8 +244,15 @@ pub async fn init_schema(db: &Database) -> anyhow::Result<()> {
         Some(row) => row.get::<i64>(0)?,
         None => 0,
     };
+    // Consume remaining rows and drop the handle so the prepared statement
+    // is fully released before we run execute_batch below. Turso's
+    // prepare_first (used by execute_batch) can silently return None when a
+    // previously-prepared statement is still alive on the connection.
+    while rows.next().await?.is_some() {}
+    drop(rows);
 
-    if current_version < SCHEMA_VERSION && existing_memory_schema(conn).await? {
+    let had_existing_schema = existing_memory_schema(conn).await?;
+    if current_version < SCHEMA_VERSION && had_existing_schema {
         create_turso_migration_backup(db.path())?;
     }
 
@@ -273,7 +280,11 @@ async fn existing_memory_schema(conn: &turso::Connection) -> anyhow::Result<bool
             (),
         )
         .await?;
-    Ok(rows.next().await?.is_some())
+    let exists = rows.next().await?.is_some();
+    // Fully consume and drop the handle before any subsequent execute_batch.
+    while rows.next().await?.is_some() {}
+    drop(rows);
+    Ok(exists)
 }
 
 fn create_turso_migration_backup(path: &str) -> anyhow::Result<()> {
@@ -295,4 +306,75 @@ fn create_turso_migration_backup(path: &str) -> anyhow::Result<()> {
     let backup_path = db_path.with_file_name(format!("{file_name}.turso-backup-{stamp}"));
     std::fs::copy(db_path, backup_path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::db::Database;
+
+    #[tokio::test]
+    async fn init_schema_creates_all_runtime_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+
+        // init_schema must work as the first operation on a fresh database.
+        // Previously, unconsumed query results (Rows) held prepared statements
+        // alive, causing Turso's execute_batch/prepare_first to silently skip
+        // all DDL statements.
+        init_schema(&db).await.unwrap();
+
+        let conn = db.connection();
+        let mut rows = conn
+            .query(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut tables = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            tables.push(row.get::<String>(0).unwrap());
+        }
+        drop(rows);
+
+        for expected in [
+            "memory_records",
+            "chat_sessions",
+            "chat_turns",
+            "chat_messages",
+            "chat_tool_calls",
+            "mcp_servers",
+            "mcp_tools",
+            "skills",
+            "workflows",
+            "workflow_runs",
+            "workflow_step_runs",
+            "datasource_cursors",
+        ] {
+            assert!(
+                tables.contains(&expected.to_string()),
+                "table '{expected}' missing! tables: {tables:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn init_schema_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+
+        init_schema(&db).await.unwrap();
+        // Running init_schema again must not fail (IF NOT EXISTS everywhere).
+        init_schema(&db).await.unwrap();
+
+        let conn = db.connection();
+        let mut rows = conn
+            .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_sessions'", ())
+            .await
+            .unwrap();
+        assert!(rows.next().await.unwrap().is_some());
+    }
 }
