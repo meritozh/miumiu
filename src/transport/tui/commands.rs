@@ -394,10 +394,13 @@ impl ChatTuiApp {
         let Some(query) = self.current_slash_query() else {
             self.slash_matches.clear();
             self.slash_selected = 0;
+            self.slash_scroll = 0;
             return;
         };
 
         self.slash_matches = self.slash_registry.suggestions(query);
+        // Reset scroll and selection whenever the match list changes.
+        self.slash_scroll = 0;
         if self.slash_matches.is_empty() {
             self.slash_selected = 0;
         } else {

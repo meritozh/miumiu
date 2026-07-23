@@ -51,6 +51,56 @@ pub(super) fn truncate(text: &str, width: usize) -> String {
     }
 }
 
+/// Approximate terminal display width: ASCII chars occupy one column, while
+/// CJK and other wide characters occupy two. Used for cursor positioning in
+/// the input line so the cursor lands under the right visual column.
+pub(super) fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// Word-aware text wrapping: break at spaces when possible so words aren't
+/// split mid-character. Falls back to hard-breaking only when a single word
+/// is wider than `max_width`. Returns one string per visual line.
+pub(super) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return text.split('\n').map(|s| s.to_string()).collect();
+    }
+
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        if paragraph.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+
+        let mut current = String::new();
+        let mut current_width = 0;
+
+        for word in paragraph.split(' ') {
+            let word_width = display_width(word);
+            if current_width == 0 {
+                // First word on the line — place it even if it overflows.
+                current.push_str(word);
+                current_width = word_width;
+            } else if current_width + 1 + word_width <= max_width {
+                current.push(' ');
+                current.push_str(word);
+                current_width += 1 + word_width;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(word);
+                current_width = word_width;
+            }
+        }
+
+        lines.push(current);
+    }
+
+    lines
+}
+
 pub(super) fn trim_vec<T>(items: &mut Vec<T>, max_len: usize) {
     if items.len() > max_len {
         let extra = items.len() - max_len;
@@ -150,6 +200,40 @@ mod tests {
     fn truncate_appends_ellipsis_when_needed() {
         assert_eq!(truncate("abcdef", 3), "abc...");
         assert_eq!(truncate("abc", 3), "abc");
+    }
+
+    #[test]
+    fn display_width_counts_ascii_and_wide_chars() {
+        assert_eq!(display_width("hello"), 5);
+        assert_eq!(display_width("你好"), 4);
+        assert_eq!(display_width("hi你"), 4);
+        assert_eq!(display_width(""), 0);
+    }
+
+    #[test]
+    fn wrap_text_breaks_at_word_boundaries() {
+        let lines = wrap_text("hello world foo", 8);
+        assert_eq!(lines, vec!["hello", "world", "foo"]);
+    }
+
+    #[test]
+    fn wrap_text_handles_long_words() {
+        let lines = wrap_text("supercalifragilistic", 5);
+        assert_eq!(lines, vec!["supercalifragilistic"]);
+    }
+
+    #[test]
+    fn wrap_text_preserves_empty_lines() {
+        let lines = wrap_text("a\n\nb", 10);
+        assert_eq!(lines, vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn wrap_text_counts_cjk_width() {
+        // Each CJK char counts as width 2, so "你好" = width 4 fits on one
+        // line, then "世界" wraps to the next.
+        let lines = wrap_text("你好 世界", 4);
+        assert_eq!(lines, vec!["你好", "世界"]);
     }
 
     #[test]

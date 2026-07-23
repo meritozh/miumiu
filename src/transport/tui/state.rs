@@ -27,6 +27,11 @@ pub(super) const MAX_ACTIVITY_ENTRIES: usize = 64;
 pub(super) const MAX_TASKS_ENTRIES: usize = 32;
 pub(super) const MAX_SUB_AGENTS_ENTRIES: usize = 32;
 
+/// Maximum number of slash completion items shown in the popup at once.
+/// The popup is a virtual list: if there are more matches, the user can
+/// scroll through them with Up/Down (or the mouse wheel).
+pub(super) const SLASH_MAX_VISIBLE: usize = 10;
+
 pub(super) type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
 #[derive(Debug, Clone)]
@@ -97,8 +102,20 @@ pub(super) struct ChatTuiApp {
     pub(super) providers: Vec<ProviderSummary>,
     pub(super) input: String,
     pub(super) cursor: usize,
-    pub(super) conversation_scroll: u16,
-    pub(super) right_panel_scroll: u16,
+    /// First visible logical line in the conversation view. Clamped to
+    /// `[0, conversation_max_scroll]` during draw.
+    pub(super) conversation_scroll: usize,
+    /// Cached upper bound for `conversation_scroll`, computed each draw so the
+    /// scroll methods can clamp without re-measuring the transcript.
+    pub(super) conversation_max_scroll: usize,
+    pub(super) right_panel_scroll: usize,
+    /// When true, new assistant output auto-scrolls the conversation to the
+    /// bottom. Set to false when the user manually scrolls up; back to true
+    /// when they scroll to the bottom again.
+    pub(super) follow_latest: bool,
+    /// Whether the right-hand panel (sub-agents, tasks, providers, activity)
+    /// is expanded. Collapsed by default for a clean chat view.
+    pub(super) panel_visible: bool,
     pub(super) focus: FocusPane,
     pub(super) session: SessionManager,
     /// The currently active chat session (isolated agent + history). `/new`
@@ -113,4 +130,9 @@ pub(super) struct ChatTuiApp {
     pub(super) slash_registry: SlashRegistry,
     pub(super) slash_matches: Vec<super::slash::SlashEntry>,
     pub(super) slash_selected: usize,
+    /// First visible item in the slash completion popup's scroll window.
+    /// The popup is a virtual list: only a window of up to
+    /// `SLASH_MAX_VISIBLE` items is rendered, and this offset tracks which
+    /// item the window starts at.
+    pub(super) slash_scroll: usize,
 }

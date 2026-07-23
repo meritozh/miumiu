@@ -32,10 +32,27 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    // Initialize tracing subscriber so all tracing::info!/warn!/error! calls
-    // produce output. Without this, every tracing macro is a no-op.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    // In TUI mode the terminal is in alternate-screen raw mode and ratatui
+    // owns stdout. If tracing also wrote to stdout, every log line would
+    // corrupt the rendered frame (raw log lines bleeding into the chat view).
+    // So for the TUI we redirect all tracing output to a log file instead.
+    if matches!(cli.command, Commands::Chat { plain: false }) {
+        let paths = resolve_paths();
+        paths.bootstrap_directories()?;
+        let log_path = std::path::Path::new(&paths.root).join("miumiu.log");
+        let file = std::fs::File::create(&log_path)?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(std::sync::Arc::new(file))
+            .init();
+        return miumiu::transport::tui::run(paths).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
