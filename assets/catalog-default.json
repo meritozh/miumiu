@@ -2619,5 +2619,35 @@
       "cache_read": 0.24,
       "cache_write": 0.0
     }
+  },
+  {
+    "id": "opensource/glm5.2",
+    "provider": "openai",
+    "name": "GLM 5.2 (super-relay)",
+    "limit": {
+      "context": 200000,
+      "output": 131072
+    },
+    "capabilities": {
+      "tools": true,
+      "reasoning": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "status": "active",
+    "family": "glm",
+    "cost": {
+      "input": 0.0,
+      "output": 0.0,
+      "cache_read": 0.0,
+      "cache_write": 0.0
+    }
   }
 ]
