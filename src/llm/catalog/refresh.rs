@@ -89,7 +89,10 @@ async fn fetch_models_dev() -> Result<serde_json::Value> {
             response.status()
         );
     }
-    let raw: serde_json::Value = response.json().await.context("models.dev JSON parse failed")?;
+    let raw: serde_json::Value = response
+        .json()
+        .await
+        .context("models.dev JSON parse failed")?;
     Ok(raw)
 }
 
@@ -109,7 +112,9 @@ pub fn transform(raw: &serde_json::Value) -> Result<Vec<ModelInfo>> {
         ("zai", ProviderId::ZAi),
         ("openrouter", ProviderId::OpenRouter),
     ] {
-        let Some(provider) = root.get(key) else { continue };
+        let Some(provider) = root.get(key) else {
+            continue;
+        };
         let Some(models) = provider.get("models").and_then(|v| v.as_object()) else {
             continue;
         };
@@ -126,9 +131,7 @@ pub fn transform(raw: &serde_json::Value) -> Result<Vec<ModelInfo>> {
             }
             match transform_model(target, raw_model) {
                 Ok(model) => entries.push(model),
-                Err(error) => tracing::warn!(
-                    "skipping models.dev entry {key}/{mid}: {error}"
-                ),
+                Err(error) => tracing::warn!("skipping models.dev entry {key}/{mid}: {error}"),
             }
         }
     }
@@ -182,7 +185,10 @@ fn transform_model(provider: ProviderId, raw: &serde_json::Value) -> Result<Mode
         .get("output")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| anyhow::anyhow!("missing limit.output"))? as u32;
-    let input = limit_raw.get("input").and_then(|v| v.as_u64()).map(|v| v as u32);
+    let input = limit_raw
+        .get("input")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
 
     let modalities_raw = raw
         .get("modalities")
@@ -219,9 +225,18 @@ fn transform_model(provider: ProviderId, raw: &serde_json::Value) -> Result<Mode
             input,
         },
         capabilities: Capabilities {
-            tools: raw.get("tool_call").and_then(|v| v.as_bool()).unwrap_or(false),
-            reasoning: raw.get("reasoning").and_then(|v| v.as_bool()).unwrap_or(false),
-            attachment: raw.get("attachment").and_then(|v| v.as_bool()).unwrap_or(false),
+            tools: raw
+                .get("tool_call")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            reasoning: raw
+                .get("reasoning")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            attachment: raw
+                .get("attachment")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             modalities: Modalities {
                 input: parse_modalities("input"),
                 output: parse_modalities("output"),
@@ -368,7 +383,9 @@ mod tests {
         let entries = transform(&raw).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().any(|e| e.provider == ProviderId::ZAi));
-        assert!(entries.iter().any(|e| e.provider == ProviderId::ZAiAnthropic));
+        assert!(entries
+            .iter()
+            .any(|e| e.provider == ProviderId::ZAiAnthropic));
     }
 
     #[test]
@@ -386,7 +403,11 @@ mod tests {
     fn diff_detects_add_update_remove() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("c.json");
-        let prev = vec![tiny_model("keep"), tiny_model("remove"), tiny_model("update")];
+        let prev = vec![
+            tiny_model("keep"),
+            tiny_model("remove"),
+            tiny_model("update"),
+        ];
         std::fs::write(&path, serde_json::to_string(&prev).unwrap()).unwrap();
         let mut updated = tiny_model("update");
         updated.limit.context = 999999;

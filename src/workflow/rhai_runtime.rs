@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use rhai::{Dynamic, Engine, Map, Array, EvalAltResult, FnPtr, NativeCallContext};
+use rhai::{Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext};
 use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
@@ -125,10 +125,8 @@ impl RhaiWorkflowEngine {
                     }
                     let current_depth = AGENT_DEPTH.with(|c| c.get());
                     if current_depth >= max_depth {
-                        let err: Box<EvalAltResult> = format!(
-                            "agent() recursion depth limit ({max_depth}) reached"
-                        )
-                        .into();
+                        let err: Box<EvalAltResult> =
+                            format!("agent() recursion depth limit ({max_depth}) reached").into();
                         return Err(err);
                     }
                     AGENT_DEPTH.with(|c| c.set(current_depth + 1));
@@ -144,8 +142,7 @@ impl RhaiWorkflowEngine {
                     // Restore depth on return.
                     AGENT_DEPTH.with(|c| c.set(current_depth));
 
-                    result
-                    .map_err(|e| format!("agent() failed: {e}").into())
+                    result.map_err(|e| format!("agent() failed: {e}").into())
                 },
             );
         }
@@ -174,9 +171,9 @@ impl RhaiWorkflowEngine {
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
                     let store = store.clone();
-                    rt.block_on(async move {
-                        run_memory_search(store, &query, limit as usize).await
-                    })
+                    rt.block_on(
+                        async move { run_memory_search(store, &query, limit as usize).await },
+                    )
                     .map_err(|e| format!("memory_search() failed: {e}").into())
                 },
             );
@@ -190,9 +187,9 @@ impl RhaiWorkflowEngine {
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
                     let store = store.clone();
-                    rt.block_on(async move {
-                        run_memory_search(store, &query, limit as usize).await
-                    })
+                    rt.block_on(
+                        async move { run_memory_search(store, &query, limit as usize).await },
+                    )
                     .map_err(|e| format!("memory_query() failed: {e}").into())
                 },
             );
@@ -229,24 +226,20 @@ impl RhaiWorkflowEngine {
         // ── sleep(seconds) ───────────────────────────────────────────
         // Capped at MAX_SLEEP_SECS to prevent scripts from blocking the
         // thread pool for too long.
-        engine.register_fn(
-            "sleep",
-            |seconds: i64| -> Result<(), Box<EvalAltResult>> {
-                let capped = seconds.max(0).min(Self::MAX_SLEEP_SECS as i64);
-                if capped != seconds {
-                    tracing::warn!(
-                        "[workflow] sleep({seconds}s) capped at {}s",
-                        Self::MAX_SLEEP_SECS
-                    );
-                }
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(capped as u64))
-                        .await;
-                });
-                Ok(())
-            },
-        );
+        engine.register_fn("sleep", |seconds: i64| -> Result<(), Box<EvalAltResult>> {
+            let capped = seconds.max(0).min(Self::MAX_SLEEP_SECS as i64);
+            if capped != seconds {
+                tracing::warn!(
+                    "[workflow] sleep({seconds}s) capped at {}s",
+                    Self::MAX_SLEEP_SECS
+                );
+            }
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(capped as u64)).await;
+            });
+            Ok(())
+        });
 
         // ── trigger(id, data) ───────────────────────────────────────
         engine.register_fn(
@@ -259,13 +252,10 @@ impl RhaiWorkflowEngine {
         );
 
         // ── emit(data) ──────────────────────────────────────────────
-        engine.register_fn(
-            "emit",
-            |_data: Dynamic| -> Result<(), Box<EvalAltResult>> {
-                tracing::info!("[workflow] emit event");
-                Ok(())
-            },
-        );
+        engine.register_fn("emit", |_data: Dynamic| -> Result<(), Box<EvalAltResult>> {
+            tracing::info!("[workflow] emit event");
+            Ok(())
+        });
 
         // ── log(msg) ────────────────────────────────────────────────
         engine.register_fn("log", |msg: String| {
@@ -301,7 +291,9 @@ impl RhaiWorkflowEngine {
         // async work, so real threads give genuine parallelism.
         engine.register_fn(
             "all",
-            |ctx: NativeCallContext, handle: ParallelTasks| -> Result<Dynamic, Box<EvalAltResult>> {
+            |ctx: NativeCallContext,
+             handle: ParallelTasks|
+             -> Result<Dynamic, Box<EvalAltResult>> {
                 let tasks = handle.tasks;
                 let n = tasks.len();
 
@@ -309,15 +301,13 @@ impl RhaiWorkflowEngine {
                     let mut handles = Vec::with_capacity(n);
                     for fnptr in tasks {
                         let ctx_ref = &ctx;
-                        handles.push(s.spawn(move || {
-                            fnptr.call_within_context::<Dynamic>(ctx_ref, ())
-                        }));
+                        handles.push(
+                            s.spawn(move || fnptr.call_within_context::<Dynamic>(ctx_ref, ())),
+                        );
                     }
                     handles
                         .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| Err("thread panicked".into()))
-                        })
+                        .map(|h| h.join().unwrap_or_else(|_| Err("thread panicked".into())))
                         .collect()
                 });
 
@@ -338,17 +328,17 @@ impl RhaiWorkflowEngine {
         // ── ParallelTasks.any() ──────────────────────────────────────
         engine.register_fn(
             "any",
-            |ctx: NativeCallContext, handle: ParallelTasks| -> Result<Dynamic, Box<EvalAltResult>> {
+            |ctx: NativeCallContext,
+             handle: ParallelTasks|
+             -> Result<Dynamic, Box<EvalAltResult>> {
                 let tasks = handle.tasks;
 
                 if tasks.is_empty() {
                     return Ok(Dynamic::UNIT);
                 }
 
-                let (tx, rx) = std::sync::mpsc::channel::<(
-                    usize,
-                    Result<Dynamic, Box<EvalAltResult>>,
-                )>();
+                let (tx, rx) =
+                    std::sync::mpsc::channel::<(usize, Result<Dynamic, Box<EvalAltResult>>)>();
 
                 std::thread::scope(|s| {
                     for (i, fnptr) in tasks.into_iter().enumerate() {
@@ -385,10 +375,8 @@ impl RhaiWorkflowEngine {
              -> Result<(), Box<EvalAltResult>> {
                 let tasks = handle.tasks;
 
-                let (tx, rx) = std::sync::mpsc::channel::<(
-                    usize,
-                    Result<Dynamic, Box<EvalAltResult>>,
-                )>();
+                let (tx, rx) =
+                    std::sync::mpsc::channel::<(usize, Result<Dynamic, Box<EvalAltResult>>)>();
 
                 std::thread::scope(|s| {
                     for (i, fnptr) in tasks.into_iter().enumerate() {
@@ -431,11 +419,7 @@ impl RhaiWorkflowEngine {
     }
 
     /// Execute a Rhai workflow script in a blocking thread.
-    pub async fn execute_script(
-        &self,
-        script: &str,
-        script_name: &str,
-    ) -> anyhow::Result<Value> {
+    pub async fn execute_script(&self, script: &str, script_name: &str) -> anyhow::Result<Value> {
         let script = script.to_string();
         let name = script_name.to_string();
         let engine = self.engine.clone();

@@ -7,7 +7,9 @@ use crate::agent::subagent::{SubAgentInfo, SubAgentStatus};
 use crate::llm::registry::KeySource;
 use crate::runtime::task_broker::{TaskInfo, TaskKind, TaskStatus};
 
-use super::state::{ChatTuiApp, FocusPane, ProviderSummary, RIGHT_PANEL_WIDTH, SLASH_MAX_VISIBLE};
+use super::state::{
+    ChatTuiApp, FocusPane, ProviderSummary, FILE_MAX_VISIBLE, RIGHT_PANEL_WIDTH, SLASH_MAX_VISIBLE,
+};
 use super::support::{display_width, truncate, wrap_text};
 
 const INPUT_PROMPT: &str = "> ";
@@ -28,10 +30,7 @@ impl ChatTuiApp {
         let middle = if self.panel_visible {
             Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Min(30),
-                    Constraint::Length(RIGHT_PANEL_WIDTH),
-                ])
+                .constraints([Constraint::Min(30), Constraint::Length(RIGHT_PANEL_WIDTH)])
                 .split(chunks[1])
         } else {
             Layout::default()
@@ -61,7 +60,9 @@ impl ChatTuiApp {
     fn draw_status(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let skill = self.active_skill.as_deref().unwrap_or("none");
         let agent = self.active_agent.as_deref().unwrap_or("main");
-        let model = self.active_chat_model().unwrap_or_else(|| "none".to_string());
+        let model = self
+            .active_chat_model()
+            .unwrap_or_else(|| "none".to_string());
         let status = if self.pending { "streaming" } else { "idle" };
 
         let left = Line::from(vec![
@@ -87,10 +88,7 @@ impl ChatTuiApp {
         ));
 
         // Render left and right separately so the hints hug the right edge.
-        frame.render_widget(
-            Paragraph::new(left).style(Style::default()),
-            area,
-        );
+        frame.render_widget(Paragraph::new(left).style(Style::default()), area);
         frame.render_widget(
             Paragraph::new(right).alignment(ratatui::layout::Alignment::Right),
             area,
@@ -206,8 +204,11 @@ impl ChatTuiApp {
         let content_height = (area.height.saturating_sub(2)) as usize;
         let max_scroll = lines.len().saturating_sub(content_height);
         let scroll = scroll.min(max_scroll);
-        let visible: Vec<Line<'static>> =
-            lines.into_iter().skip(scroll).take(content_height).collect();
+        let visible: Vec<Line<'static>> = lines
+            .into_iter()
+            .skip(scroll)
+            .take(content_height)
+            .collect();
         let widget = Paragraph::new(Text::from(visible))
             .block(Block::default().borders(Borders::ALL).title(title))
             .wrap(Wrap { trim: false });
@@ -228,18 +229,17 @@ impl ChatTuiApp {
             "Assistant is responding…"
         } else if self.input.trim_start().starts_with('/') {
             "Slash command mode  —  Enter to complete or send"
+        } else if self.input.trim_start().starts_with('!') {
+            "Shell mode  —  Enter to run in the workspace"
         } else if self.input.contains('@') {
-            "Mention mode  —  @agent routes the turn"
+            "Mention mode  —  @agent routes, @path attaches a file"
         } else {
-            "Type a message, /help for commands"
+            "Type a message, /help for commands, !cmd for shell"
         };
 
         let lines = vec![
             Line::from(format!("{INPUT_PROMPT}{}", self.input)),
-            Line::from(Span::styled(
-                hint,
-                Style::default().fg(Color::DarkGray),
-            )),
+            Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
         ];
 
         let widget = Paragraph::new(Text::from(lines))
@@ -267,6 +267,8 @@ impl ChatTuiApp {
         self.layout.slash_popup = Rect::default();
         if self.slash_popup_visible() {
             self.draw_slash_popup(frame, area);
+        } else if self.file_popup_visible() {
+            self.draw_file_popup(frame, area);
         }
     }
 
@@ -393,15 +395,11 @@ impl ChatTuiApp {
         } else if self.slash_selected >= self.slash_scroll + visible_count {
             self.slash_scroll = self.slash_selected - visible_count + 1;
         }
-        self.slash_scroll = self
-            .slash_scroll
-            .min(total.saturating_sub(visible_count));
+        self.slash_scroll = self.slash_scroll.min(total.saturating_sub(visible_count));
 
         let popup_height = visible_count as u16 + 2; // +2 for top/bottom border
         let popup_width = input_area.width.min(60);
-        let popup_y = input_area
-            .y
-            .saturating_sub(popup_height.saturating_sub(1));
+        let popup_y = input_area.y.saturating_sub(popup_height.saturating_sub(1));
         let popup_area = Rect {
             x: input_area.x,
             y: popup_y,
@@ -449,6 +447,72 @@ impl ChatTuiApp {
         frame.render_widget(Clear, popup_area);
         frame.render_widget(widget, popup_area);
     }
+
+    fn draw_file_popup(&mut self, frame: &mut ratatui::Frame<'_>, input_area: Rect) {
+        let total = self.file_matches.len();
+        if total == 0 {
+            self.layout.slash_popup = Rect::default();
+            return;
+        }
+
+        let visible_count = total.min(FILE_MAX_VISIBLE);
+        if self.file_selected < self.file_scroll {
+            self.file_scroll = self.file_selected;
+        } else if self.file_selected >= self.file_scroll + visible_count {
+            self.file_scroll = self.file_selected - visible_count + 1;
+        }
+        self.file_scroll = self.file_scroll.min(total.saturating_sub(visible_count));
+
+        let popup_height = visible_count as u16 + 2;
+        let popup_width = input_area.width.min(72);
+        let popup_y = input_area.y.saturating_sub(popup_height.saturating_sub(1));
+        let popup_area = Rect {
+            x: input_area.x,
+            y: popup_y,
+            width: popup_width,
+            height: popup_height,
+        };
+        self.layout.slash_popup = popup_area;
+
+        let max_path_width = popup_width.saturating_sub(4) as usize;
+        let mut lines = Vec::with_capacity(visible_count);
+        for offset in 0..visible_count {
+            let idx = self.file_scroll + offset;
+            if idx >= total {
+                break;
+            }
+            let path = &self.file_matches[idx];
+            let style = if idx == self.file_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("@{}", truncate(path, max_path_width)),
+                style,
+            )));
+        }
+
+        let title = if total > visible_count {
+            format!(
+                "Files  {}-{}/{}",
+                self.file_scroll + 1,
+                (self.file_scroll + visible_count).min(total),
+                total
+            )
+        } else {
+            "Files".to_string()
+        };
+
+        let widget = Paragraph::new(Text::from(lines))
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(Clear, popup_area);
+        frame.render_widget(widget, popup_area);
+    }
 }
 
 fn sub_agents_lines(entries: &[SubAgentInfo]) -> Vec<Line<'static>> {
@@ -468,10 +532,7 @@ fn sub_agents_lines(entries: &[SubAgentInfo]) -> Vec<Line<'static>> {
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
             Span::raw(truncate(&entry.label, 28)),
-            Span::styled(
-                format!("  {id_tail}"),
-                Style::default().fg(Color::DarkGray),
-            ),
+            Span::styled(format!("  {id_tail}"), Style::default().fg(Color::DarkGray)),
         ]));
         if let Some(text) = entry.last_text.as_deref() {
             let snippet = truncate(text, 32);
@@ -503,10 +564,7 @@ fn tasks_lines(entries: &[TaskInfo]) -> Vec<Line<'static>> {
                 format!("[{badge}] "),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("{kind} "),
-                Style::default().fg(Color::Magenta),
-            ),
+            Span::styled(format!("{kind} "), Style::default().fg(Color::Magenta)),
             Span::raw(truncate(&entry.label, 22)),
         ]));
         if let Some(progress) = entry.progress.as_deref() {
@@ -544,10 +602,7 @@ fn providers_lines(providers: &[ProviderSummary]) -> Vec<Line<'static>> {
                 format!("[{badge}] "),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("{:14}", entry.id.as_route_name()),
-                name_style,
-            ),
+            Span::styled(format!("{:14}", entry.id.as_route_name()), name_style),
             Span::styled(
                 format!("  {:>3} models", entry.model_count),
                 Style::default().fg(Color::DarkGray),

@@ -10,8 +10,8 @@ use anyhow::{bail, Result};
 use crate::llm::secret::SecretString;
 use crate::llm::types::{
     Capabilities, Cost, LlmConfig, LlmProviderConfig, Modalities, Modality, ModelInfo, ModelLimit,
-    ModelStatus, PartialCapabilities, PartialModalities, PartialModelInfo, ProviderId,
-    RouteConfig, TaskType,
+    ModelStatus, PartialCapabilities, PartialModalities, PartialModelInfo, ProviderId, RouteConfig,
+    TaskType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +115,10 @@ impl Registry {
                 _ => true,
             };
             let (api_key, key_source) = resolve_key(id, pcfg);
-            let model_count = models.range((id, String::new())..).take_while(|((p, _), _)| *p == id).count();
+            let model_count = models
+                .range((id, String::new())..)
+                .take_while(|((p, _), _)| *p == id)
+                .count();
             providers.insert(
                 id,
                 ProviderEntry {
@@ -268,12 +271,15 @@ impl Registry {
         if !provider.enabled {
             bail!("provider {pid} is disabled by config");
         }
-        let model = self.models.get(&(pid, model_id.to_string())).ok_or_else(|| {
-            anyhow::anyhow!(
-                "model {pid}/{model_id} not in registry — add it under providers.{}.models",
-                pid.as_route_name()
-            )
-        })?;
+        let model = self
+            .models
+            .get(&(pid, model_id.to_string()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "model {pid}/{model_id} not in registry — add it under providers.{}.models",
+                    pid.as_route_name()
+                )
+            })?;
         Ok(RoutedModel {
             provider,
             model,
@@ -450,7 +456,10 @@ fn resolve_key(
     let env_name = id.env_var_name();
     if let Ok(value) = std::env::var(env_name) {
         if !value.is_empty() {
-            return (Some(SecretString::from(value)), KeySource::Env(env_name.to_string()));
+            return (
+                Some(SecretString::from(value)),
+                KeySource::Env(env_name.to_string()),
+            );
         }
     }
     (None, KeySource::None)
@@ -543,8 +552,11 @@ mod tests {
 
     #[test]
     fn build_catalog_only_succeeds_when_routing_matches() {
-        let registry = Registry::build(catalog_sample(), &cfg_routed_to("anthropic", "claude-sonnet-4-6"))
-            .unwrap();
+        let registry = Registry::build(
+            catalog_sample(),
+            &cfg_routed_to("anthropic", "claude-sonnet-4-6"),
+        )
+        .unwrap();
         let routed = registry.resolve_route(TaskType::Chat).unwrap();
         assert_eq!(routed.model.info.id, "claude-sonnet-4-6");
         assert_eq!(routed.model.source, ModelSource::Catalog);
@@ -552,7 +564,8 @@ mod tests {
 
     #[test]
     fn build_rejects_route_to_unknown_first_class_model() {
-        let err = Registry::build(catalog_sample(), &cfg_routed_to("anthropic", "ghost")).unwrap_err();
+        let err =
+            Registry::build(catalog_sample(), &cfg_routed_to("anthropic", "ghost")).unwrap_err();
         assert!(err.to_string().contains("not in the catalog"));
     }
 
@@ -687,7 +700,12 @@ mod tests {
     fn set_chat_route_swaps_and_resolve_reflects_it() {
         let registry = keyed_registry();
         assert_eq!(
-            registry.resolve_route(TaskType::Chat).unwrap().model.info.id,
+            registry
+                .resolve_route(TaskType::Chat)
+                .unwrap()
+                .model
+                .info
+                .id,
             "claude-sonnet-4-6"
         );
 
@@ -715,7 +733,12 @@ mod tests {
         assert!(err.to_string().contains("not in registry"));
         // Original route is untouched on failure.
         assert_eq!(
-            registry.resolve_route(TaskType::Chat).unwrap().model.info.id,
+            registry
+                .resolve_route(TaskType::Chat)
+                .unwrap()
+                .model
+                .info
+                .id,
             "claude-sonnet-4-6"
         );
     }

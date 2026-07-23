@@ -88,10 +88,7 @@ impl SubAgentRegistry {
     }
 
     pub fn snapshot(&self) -> Vec<SubAgentInfo> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Register a new child agent. Returns a handle the producer holds for the
@@ -131,10 +128,7 @@ impl SubAgentRegistry {
     /// can trip it. Called by the delegate tool right after constructing the
     /// child `Agent`.
     pub fn register_abort_handle(&self, id: &str, handle: Arc<AtomicBool>) {
-        let mut guard = self
-            .abort_handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.abort_handles.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(id.to_string(), handle);
     }
 
@@ -150,10 +144,7 @@ impl SubAgentRegistry {
     pub fn abort_all(&self) {
         // 1. Set every registered abort flag so the agent loops notice.
         let handles = {
-            let mut guard = self
-                .abort_handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.abort_handles.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
 
@@ -252,10 +243,7 @@ impl SubAgentRegistry {
         // Remove the abort handle — the sub-agent is no longer running so
         // there is nothing to abort.
         {
-            let mut handles = self
-                .abort_handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut handles = self.abort_handles.lock().unwrap_or_else(|e| e.into_inner());
             handles.remove(id);
         }
         let _ = self.tx.send(SubAgentEvent::Finished {
@@ -309,7 +297,8 @@ impl SubAgentHandle {
     }
 
     pub fn mark_running(&self) {
-        self.registry.record_status(&self.id, SubAgentStatus::Running);
+        self.registry
+            .record_status(&self.id, SubAgentStatus::Running);
     }
 
     pub fn push_text(&self, delta: &str) {

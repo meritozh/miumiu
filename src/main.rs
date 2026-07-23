@@ -105,14 +105,26 @@ async fn run_chat(plain: bool) -> Result<()> {
             break;
         }
 
-        let prefix = memory_context::build_memory_prefix(&runtime.store, input, Some(&runtime.embedding_service)).await;
+        let prefix = memory_context::build_memory_prefix(
+            &runtime.store,
+            input,
+            Some(&runtime.embedding_service),
+        )
+        .await;
         let enriched = enrich_input(&prefix, input);
 
         let mut subscriber = runtime.agent.subscribe();
         runtime.run_turn(&enriched).await?;
         print_agent_output(&mut subscriber).await?;
 
-        let _ = memory_writeback::run_writeback(&runtime.store, input, &session_id, Some(&runtime.embedding_service), Some(&runtime.router)).await;
+        let _ = memory_writeback::run_writeback(
+            &runtime.store,
+            input,
+            &session_id,
+            Some(&runtime.embedding_service),
+            Some(&runtime.router),
+        )
+        .await;
     }
 
     runtime.shutdown(Duration::from_secs(10)).await?;
@@ -154,9 +166,7 @@ async fn run_service(subcommand: ServiceCommands) -> Result<()> {
                             ) {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    tracing::error!(
-                                        "failed to install any signal handlers: {e}"
-                                    );
+                                    tracing::error!("failed to install any signal handlers: {e}");
                                     return;
                                 }
                             };
@@ -392,10 +402,13 @@ async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
                 .filter(|m| filter.is_none_or(|p| m.provider == p))
                 .collect();
             if visible.is_empty() {
-                println!("No catalog entries{}.", match &provider {
-                    Some(p) => format!(" for provider '{p}'"),
-                    None => String::new(),
-                });
+                println!(
+                    "No catalog entries{}.",
+                    match &provider {
+                        Some(p) => format!(" for provider '{p}'"),
+                        None => String::new(),
+                    }
+                );
                 return Ok(());
             }
             // Counts per provider header.
@@ -426,7 +439,11 @@ async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
                     modalities,
                     if m.capabilities.tools { "tool " } else { "" },
                     if m.capabilities.reasoning { "R " } else { "" },
-                    if m.capabilities.attachment { "attach " } else { "" },
+                    if m.capabilities.attachment {
+                        "attach "
+                    } else {
+                        ""
+                    },
                 );
             }
         }
@@ -473,13 +490,13 @@ async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
                 .await?;
             let next = miumiu::llm::catalog::refresh::transform(&raw)?;
             // Diff without writing: compare against current file.
-            let prev: Vec<miumiu::llm::types::ModelInfo> =
-                if std::path::Path::new(&paths.catalog).exists() {
-                    serde_json::from_str(&std::fs::read_to_string(&paths.catalog)?)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+            let prev: Vec<miumiu::llm::types::ModelInfo> = if std::path::Path::new(&paths.catalog)
+                .exists()
+            {
+                serde_json::from_str(&std::fs::read_to_string(&paths.catalog)?).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let prev_keys: std::collections::BTreeSet<String> = prev
                 .iter()
                 .map(|m| format!("{}/{}", m.provider, m.id))
@@ -523,7 +540,10 @@ async fn run_log(subcommand: LogCommands) -> Result<()> {
                 println!("No chat turns recorded yet.");
                 return Ok(());
             }
-            println!("{:<40} {:<12} {:<10} {}", "TURN ID", "STATUS", "SESSION", "STARTED");
+            println!(
+                "{:<40} {:<12} {:<10} {}",
+                "TURN ID", "STATUS", "SESSION", "STARTED"
+            );
             println!("{}", "-".repeat(90));
             for turn in &turns {
                 let started = format_ts(turn.started_at_ts);

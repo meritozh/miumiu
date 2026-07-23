@@ -466,4 +466,3 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: serde_json::Value,
 }
-

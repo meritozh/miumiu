@@ -87,9 +87,7 @@ impl ToolRegistry {
 
         let agent_kind = context.agent_type;
 
-        if !tool.allowed_agent_types.is_empty()
-            && !tool.allowed_agent_types.contains(&agent_kind)
-        {
+        if !tool.allowed_agent_types.is_empty() && !tool.allowed_agent_types.contains(&agent_kind) {
             return Ok(ToolResult {
                 success: false,
                 output: serde_json::Value::Null,
@@ -146,11 +144,7 @@ impl ToolRegistry {
                 let panic_msg = panic_payload
                     .downcast_ref::<String>()
                     .cloned()
-                    .or_else(|| {
-                        panic_payload
-                            .downcast_ref::<&str>()
-                            .map(|s| s.to_string())
-                    })
+                    .or_else(|| panic_payload.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_else(|| "unknown panic".to_string());
                 tracing::error!(
                     tool = %tool_name,

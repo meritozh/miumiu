@@ -170,10 +170,7 @@ pub fn register_skill_tools(packages: &[SkillPackage], registry: &mut ToolRegist
             let tool_name = format!("skill:{}:{}", package.id, script.name);
             registry.register(Tool {
                 name: tool_name,
-                description: format!(
-                    "Run skill script {} from {}",
-                    script.name, package.name
-                ),
+                description: format!("Run skill script {} from {}", script.name, package.name),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {

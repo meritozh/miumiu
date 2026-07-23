@@ -82,7 +82,8 @@ impl Agent {
     }
 
     pub async fn prompt_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::UserParts(user_parts)).await
+        self.prompt_message(ChatMessage::UserParts(user_parts))
+            .await
     }
 
     async fn prompt_message(&self, user_message: ChatMessage) -> anyhow::Result<()> {
@@ -112,7 +113,11 @@ impl Agent {
                 prompt.push_str("Earlier conversation summary:\n");
                 prompt.push_str(s);
             }
-            if prompt.is_empty() { None } else { Some(prompt) }
+            if prompt.is_empty() {
+                None
+            } else {
+                Some(prompt)
+            }
         };
 
         let params = AgentRunParams {
@@ -179,11 +184,7 @@ impl Agent {
                         // doesn't block the response.
                         let summary_store = self.conversation_summary.clone();
                         let router = self.router.clone();
-                        let existing_summary = self
-                            .conversation_summary
-                            .read()
-                            .await
-                            .clone();
+                        let existing_summary = self.conversation_summary.read().await.clone();
                         tokio::spawn(async move {
                             let new_summary = summarize_dropped_messages(
                                 &router,
@@ -195,15 +196,13 @@ impl Agent {
                             let mut summary = summary_store.write().await;
                             match new_summary {
                                 Ok(text) if !text.is_empty() => {
-                                    let timestamp =
-                                        chrono::Utc::now().format("%Y-%m-%d %H:%M");
+                                    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M");
                                     let entry = format!(
                                         "[{timestamp}] Summary of condensed messages:\n{text}"
                                     );
                                     match summary.as_ref() {
                                         Some(existing) if !existing.is_empty() => {
-                                            *summary =
-                                                Some(format!("{existing}\n\n{entry}"));
+                                            *summary = Some(format!("{existing}\n\n{entry}"));
                                         }
                                         _ => {
                                             *summary = Some(entry);
@@ -273,6 +272,37 @@ impl Agent {
         *self.conversation_summary.write().await = None;
     }
 
+    pub async fn remove_last_user_turn(&self) -> bool {
+        let mut history = self.history.write().await;
+        let Some(index) = history.iter().rposition(is_user_message) else {
+            return false;
+        };
+        history.truncate(index);
+        true
+    }
+
+    pub async fn compact_history(&self, keep_recent: usize) -> usize {
+        let keep_recent = keep_recent.max(1);
+        let dropped = {
+            let mut history = self.history.write().await;
+            if history.len() <= keep_recent {
+                return 0;
+            }
+            let drop_count = history.len() - keep_recent;
+            history.drain(0..drop_count).collect::<Vec<_>>()
+        };
+
+        let local_summary = local_compact_summary(&dropped);
+        let mut summary = self.conversation_summary.write().await;
+        *summary = match summary.take() {
+            Some(existing) if !existing.is_empty() => {
+                Some(format!("{existing}\n\n{local_summary}"))
+            }
+            _ => Some(local_summary),
+        };
+        dropped.len()
+    }
+
     /// Conversation history as `ChatMessage`s for persistence/display. Prepends
     /// the configured system prompt; converts rig-native history.
     pub async fn messages(&self) -> Vec<ChatMessage> {
@@ -297,6 +327,44 @@ fn trim_history(history: &mut Vec<RigMessage>, max: usize) {
     while history.first().is_some_and(is_orphan_tool_result) {
         history.remove(0);
     }
+}
+
+fn is_user_message(message: &RigMessage) -> bool {
+    matches!(message, RigMessage::User { .. })
+}
+
+fn local_compact_summary(messages: &[RigMessage]) -> String {
+    let mut lines = vec![format!(
+        "Local compact summary of {} earlier message(s):",
+        messages.len()
+    )];
+    for message in messages.iter().take(12) {
+        let role = match message {
+            RigMessage::User { .. } => "User",
+            RigMessage::Assistant { .. } => "Assistant",
+            RigMessage::System { .. } => "System",
+        };
+        lines.push(format!(
+            "- {role}: {}",
+            truncate_compact_text(&message_text_estimate(message), 200)
+        ));
+    }
+    if messages.len() > 12 {
+        lines.push(format!(
+            "- ... {} additional compacted message(s)",
+            messages.len() - 12
+        ));
+    }
+    lines.join("\n")
+}
+
+fn truncate_compact_text(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let mut out = value.chars().take(max_chars).collect::<String>();
+    out.push_str("...");
+    out
 }
 
 /// Rough token estimate: ~4 characters per token for English text. This is a
@@ -396,15 +464,13 @@ async fn summarize_dropped_messages(
              questions. Keep it concise (under 300 words) and well-organized. \
              Output only the updated summary, no preamble."
         ),
-        _ => {
-            "You are a conversation summarizer. Given the following dialogue \
+        _ => "You are a conversation summarizer. Given the following dialogue \
              excerpt (messages that were condensed from the context window), \
              produce a concise summary that captures the key information, \
              decisions, user preferences, and action items. Focus on what would \
              be useful to remember for continuing the conversation later. \
              Keep it under 300 words. Output only the summary, no preamble."
-                .to_string()
-        }
+            .to_string(),
     };
 
     let request = ChatRequest {
@@ -636,7 +702,10 @@ mod tests {
     async fn reset_history_clears() {
         let router = Arc::new(MockRouter::new(
             vec![],
-            vec![ChatMessage::User("a".into()), ChatMessage::Assistant("b".into())],
+            vec![
+                ChatMessage::User("a".into()),
+                ChatMessage::Assistant("b".into()),
+            ],
         ));
         let agent = Agent::new(
             router,
@@ -700,6 +769,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn remove_last_user_turn_truncates_history_tail() {
+        let router = Arc::new(MockRouter::new(
+            vec![],
+            vec![
+                ChatMessage::User("u".into()),
+                ChatMessage::Assistant("a".into()),
+            ],
+        ));
+        let agent = Agent::new(
+            router,
+            empty_registry(),
+            AgentConfig {
+                system_prompt: "sys".into(),
+                ..Default::default()
+            },
+        );
+
+        agent.prompt("t1").await.unwrap();
+        assert!(agent.remove_last_user_turn().await);
+
+        let messages = agent.messages().await;
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0], ChatMessage::System(system) if system == "sys"));
+    }
+
+    #[tokio::test]
+    async fn compact_history_keeps_recent_messages() {
+        let router = Arc::new(MockRouter::new(
+            vec![],
+            vec![
+                ChatMessage::User("u".into()),
+                ChatMessage::Assistant("a".into()),
+            ],
+        ));
+        let agent = Agent::new(
+            router,
+            empty_registry(),
+            AgentConfig {
+                system_prompt: "sys".into(),
+                ..Default::default()
+            },
+        );
+
+        agent.prompt("t1").await.unwrap();
+        agent.prompt("t2").await.unwrap();
+        agent.prompt("t3").await.unwrap();
+
+        let removed = agent.compact_history(2).await;
+        assert_eq!(removed, 4);
+
+        let messages = agent.messages().await;
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(&messages[0], ChatMessage::System(system) if system == "sys"));
+        assert_eq!(agent.compact_history(10).await, 0);
+    }
+
     #[test]
     fn trim_history_drops_oldest_and_avoids_orphan_tool_result() {
         let mut history: Vec<RigMessage> = (0..MAX_CONTEXT_MESSAGES + 5)
@@ -732,8 +858,8 @@ mod tests {
     fn trim_history_by_tokens_drops_oldest() {
         let mut history = vec![
             RigMessage::user("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), // ~52 chars
-            RigMessage::user("bbbb"),                                                    // 4 chars
-            RigMessage::user("cccc"),                                                    // 4 chars
+            RigMessage::user("bbbb"),                                                 // 4 chars
+            RigMessage::user("cccc"),                                                 // 4 chars
         ];
         // Total: ~60 chars = ~15 tokens. Limit to 5 tokens → drop oldest.
         trim_history_by_tokens(&mut history, 5);

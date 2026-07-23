@@ -81,7 +81,10 @@ impl TaskBroker {
     /// Newest-first snapshot of current tasks (running entries on top, then
     /// recently finished entries).
     pub fn snapshot(&self) -> Vec<TaskInfo> {
-        self.inner.lock().expect("task broker mutex poisoned").clone()
+        self.inner
+            .lock()
+            .expect("task broker mutex poisoned")
+            .clone()
     }
 
     /// Begin a new task. The returned handle is the producer's lifeline — call
@@ -188,7 +191,8 @@ impl TaskHandle {
 
     pub fn finish_ok(mut self) {
         self.consumed = true;
-        self.broker.record_finish(&self.id, TaskStatus::Completed, None);
+        self.broker
+            .record_finish(&self.id, TaskStatus::Completed, None);
     }
 
     pub fn finish_err(mut self, error: impl Into<String>) {

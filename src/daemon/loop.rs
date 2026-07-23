@@ -68,16 +68,19 @@ pub async fn run_daemon_loop(
 
     // Auth token: prefer explicit config, fall back to MIUMIU_DAEMON_TOKEN
     // env var so secrets don't have to live in the config file.
-    let auth_token = daemon_config
-        .auth_token
-        .clone()
-        .or_else(|| match std::env::var("MIUMIU_DAEMON_TOKEN") {
-            Ok(val) if !val.is_empty() => {
-                tracing::info!("auth token loaded from MIUMIU_DAEMON_TOKEN environment variable");
-                Some(val)
-            }
-            _ => None,
-        });
+    let auth_token =
+        daemon_config
+            .auth_token
+            .clone()
+            .or_else(|| match std::env::var("MIUMIU_DAEMON_TOKEN") {
+                Ok(val) if !val.is_empty() => {
+                    tracing::info!(
+                        "auth token loaded from MIUMIU_DAEMON_TOKEN environment variable"
+                    );
+                    Some(val)
+                }
+                _ => None,
+            });
 
     let (tx, rx) = watch::channel(false);
     let server = crate::daemon::server::ChatServer::start(
@@ -99,9 +102,9 @@ pub async fn run_daemon_loop(
     let mut workflow_interval =
         tokio::time::interval(std::time::Duration::from_secs(workflow_interval_secs));
     workflow_interval.tick().await; // skip first immediate tick
-    let mut session_cleanup_interval = tokio::time::interval(
-        std::time::Duration::from_secs(daemon_config.session_cleanup_interval_secs),
-    );
+    let mut session_cleanup_interval = tokio::time::interval(std::time::Duration::from_secs(
+        daemon_config.session_cleanup_interval_secs,
+    ));
     session_cleanup_interval.tick().await; // skip first immediate tick
     let session_idle_timeout =
         std::time::Duration::from_secs(daemon_config.session_idle_timeout_secs);

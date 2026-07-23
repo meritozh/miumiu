@@ -373,8 +373,7 @@ pub fn build_tool_set(
         .list_tools()
         .into_iter()
         .filter(|tool| {
-            tool.allowed_agent_types.is_empty()
-                || tool.allowed_agent_types.contains(&agent_kind)
+            tool.allowed_agent_types.is_empty() || tool.allowed_agent_types.contains(&agent_kind)
         })
         .map(|tool| {
             let mut rig_tool = MiumiuTool::new(registry.clone(), &tool, agent_kind);
@@ -395,8 +394,7 @@ pub fn list_tool_definitions(registry: Arc<ToolRegistry>, agent_kind: AgentKind)
         .list_tools()
         .into_iter()
         .filter(|tool| {
-            tool.allowed_agent_types.is_empty()
-                || tool.allowed_agent_types.contains(&agent_kind)
+            tool.allowed_agent_types.is_empty() || tool.allowed_agent_types.contains(&agent_kind)
         })
         .map(|tool| MiumiuTool::new(registry.clone(), &tool, agent_kind).to_agent_tool())
         .collect()
@@ -495,9 +493,15 @@ mod tests {
         let out = tools[0].call(r#"{"age": 30}"#.to_string()).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["error"], true, "expected error, got: {out}");
-        assert_eq!(parsed["category"], "invalid_args", "expected invalid_args, got: {out}");
+        assert_eq!(
+            parsed["category"], "invalid_args",
+            "expected invalid_args, got: {out}"
+        );
         assert!(
-            parsed["message"].as_str().unwrap().contains("schema validation"),
+            parsed["message"]
+                .as_str()
+                .unwrap()
+                .contains("schema validation"),
             "expected schema validation error, got: {out}"
         );
     }
@@ -575,7 +579,10 @@ mod tests {
 
     #[test]
     fn categorize_tool_error_permission() {
-        assert_eq!(categorize_tool_error("permission denied: write"), "permission");
+        assert_eq!(
+            categorize_tool_error("permission denied: write"),
+            "permission"
+        );
         assert_eq!(categorize_tool_error("Unauthorized access"), "permission");
     }
 

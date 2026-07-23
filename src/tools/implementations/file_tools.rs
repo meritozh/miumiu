@@ -105,10 +105,7 @@ impl ToolHandler for EditHandler {
         if resolved.exists() {
             let meta = std::fs::symlink_metadata(&resolved)?;
             if !meta.is_file() {
-                anyhow::bail!(
-                    "refusing to edit non-regular file: {}",
-                    resolved.display()
-                );
+                anyhow::bail!("refusing to edit non-regular file: {}", resolved.display());
             }
         }
         let content = std::fs::read_to_string(&resolved)?;

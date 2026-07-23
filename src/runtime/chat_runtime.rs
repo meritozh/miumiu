@@ -113,8 +113,10 @@ impl SessionAgent {
         let _guard = self.prompt_lock.lock().await;
 
         // Mark this session as recently active for LRU eviction.
-        self.last_active
-            .store(chrono::Utc::now().timestamp() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.last_active.store(
+            chrono::Utc::now().timestamp() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         // Inject per-turn dynamic context (current time, workspace, etc.) as a
         // text prefix so the model has situational awareness.
@@ -274,6 +276,7 @@ pub struct ChatRuntime {
     pub tool_registry: Arc<ToolRegistry>,
     /// Resolved paths for config, database, etc.
     paths: RuntimePaths,
+    workspace_root: PathBuf,
     builder: Arc<AgentBuilder>,
     default_session: Arc<SessionAgent>,
     sessions: Mutex<HashMap<String, Arc<SessionAgent>>>,
@@ -323,8 +326,9 @@ impl ChatRuntime {
             Some(p) => PathBuf::from(p),
             None => std::env::current_dir()?,
         };
-        let workspace_path_str = workspace_root.to_string_lossy().to_string();
         let sandbox = Sandbox::new(workspace_root, SandboxLimits::default())?;
+        let workspace_root = sandbox.root().to_path_buf();
+        let workspace_path_str = workspace_root.to_string_lossy().to_string();
 
         let mut registry = ToolRegistry::new(house);
         builtins::register_builtin_tools(&mut registry, sandbox);
@@ -409,9 +413,7 @@ impl ChatRuntime {
         let agent = Arc::new(builder.build());
 
         let dynamic_context = Arc::new(
-            crate::runtime::dynamic_context::DynamicContext::with_defaults(
-                workspace_path_str,
-            )
+            crate::runtime::dynamic_context::DynamicContext::with_defaults(workspace_path_str),
         );
 
         let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
@@ -424,9 +426,7 @@ impl ChatRuntime {
             dynamic_context: dynamic_context.clone(),
             metrics: metrics.clone(),
             prompt_lock: Mutex::new(()),
-            last_active: std::sync::atomic::AtomicU64::new(
-                chrono::Utc::now().timestamp() as u64
-            ),
+            last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
         });
 
         let task_broker = Arc::new(TaskBroker::new());
@@ -455,6 +455,7 @@ impl ChatRuntime {
             metrics,
             tool_registry: registry.clone(),
             paths: paths.clone(),
+            workspace_root,
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
             mcp_reconnect_task: tokio::sync::Mutex::new(None),
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
@@ -572,6 +573,10 @@ impl ChatRuntime {
     /// The default session used by single-user transports (TUI, CLI).
     pub fn default_session(&self) -> &Arc<SessionAgent> {
         &self.default_session
+    }
+
+    pub fn workspace_root(&self) -> &std::path::Path {
+        &self.workspace_root
     }
 
     pub async fn run_turn(&self, user_input: &str) -> anyhow::Result<()> {

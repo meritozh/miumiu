@@ -726,10 +726,7 @@ impl MemoryStore {
     }
 
     /// List recent tool calls, most recent first.
-    pub async fn list_recent_tool_calls(
-        &self,
-        limit: usize,
-    ) -> anyhow::Result<Vec<ToolCallEntry>> {
+    pub async fn list_recent_tool_calls(&self, limit: usize) -> anyhow::Result<Vec<ToolCallEntry>> {
         let conn = self.db.connection();
         let mut rows = conn
             .query(

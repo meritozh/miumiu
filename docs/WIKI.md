@@ -302,7 +302,7 @@ interfaces to `AgentTool`s for the LLM; `dispatch()` calls `execute` with a fixe
 
 ### Builtin tools ([builtins.rs](file:///Users/bytedance/Workspace/miumiu/src/tools/builtins.rs))
 
-Seven builtin interfaces with explicit schemas and ticket requirements:
+Eight builtin interfaces with explicit schemas and ticket requirements:
 
 | Tool | Tickets | Agents | Implementation |
 |------|---------|--------|----------------|
@@ -311,6 +311,7 @@ Seven builtin interfaces with explicit schemas and ticket requirements:
 | `edit` | `read,write` | Main+Sub | EditHandler (string replace) |
 | `glob` | `query` | Main+Sub | GlobHandler (budgeted walk) |
 | `grep` | `query` | Main+Sub | GrepHandler (budgeted walk, ≤50 matches) |
+| `shell` | `shell` | **Main only** | ShellHandler (workspace cwd, timeout/output-capped) |
 | `web_search` | `carrier` | **Main only** | stub ([search_tools.rs](file:///Users/bytedance/Workspace/miumiu/src/tools/implementations/search_tools.rs)) |
 | `web_fetch` | `carrier` | **Main only** | stub |
 
@@ -492,17 +493,20 @@ A clap-derive definition. `Cli → Commands` with subcommand enums `ServiceComma
 
 ### Session ([session.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/session.rs))
 
-A minimal `SessionManager` wrapping a single UUID `session_id`; `create_session`
-regenerates it (used by `/new`). Multi-session state lives in `ChatRuntime`.
+A minimal `SessionManager` still supports single-shot CLI calls. Interactive
+multi-session chat state lives in `ChatRuntime`, where each named session has an
+isolated `SessionAgent`; the TUI keeps a small per-session transcript cache so
+`/session <id>` and `/new` can switch without losing the visible scrollback.
 
 ### TUI ([transport/tui/](file:///Users/bytedance/Workspace/miumiu/src/transport/tui))
 
 A ratatui + crossterm terminal UI. Architecture:
 
-- **State** ([state.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/state.rs)): `ChatTuiApp` holds `Arc<ChatRuntime>`, an mpsc `AppEvent` channel, transcript/activity/tasks/sub-agents/providers panes, input/focus state, and the slash registry. `AppEvent` unifies `Agent`, `Task`, `SubAgent`, `TurnFinished`, and `Crossterm` events.
+- **State** ([state.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/state.rs)): `ChatTuiApp` holds `Arc<ChatRuntime>`, an mpsc `AppEvent` channel, transcript/activity/tasks/sub-agents/providers panes, input/focus state, session transcript cache, redo stack, fuzzy file picker state, and the slash registry. `AppEvent` unifies `Agent`, `Task`, `SubAgent`, `TurnFinished`, and `Crossterm` events.
 - **Driver** ([app.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/app.rs)): `run` starts the runtime and event loop. Because crossterm reads block, input is read on a dedicated OS thread that `blocking_send`s into the channel; the async loop `select!`s between a 16ms redraw interval and incoming events. `start_turn` subscribes to the agent, builds the prompt (memory prefix + skill + agent persona), runs the turn, and runs memory writeback after.
-- **Render** ([render.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/render.rs)): a status bar, a conversation pane, a fixed-width right panel (Sub-agents · Background Tasks · Providers · Activity), and a composer input with a slash popup.
-- **Slash commands** ([slash.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/slash.rs) + [commands.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/commands.rs)): `/help`, `/model`, `/exit`(`/quit`), `/clear`, `/new`, `/session`, `/tools`, `/tool`, `/agents`, `/agent`, `/skills`, `/skill`, `/providers`, `/models`. Loaded skills are also first-class slash entries. `/model` hot-swaps the chat route via `llm_registry.set_chat_route` (no restart).
+- **Render** ([render.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/render.rs)): a status bar, a conversation pane, a fixed-width right panel (Sub-agents · Background Tasks · Providers · Activity), and a composer input with slash/file completion popups.
+- **Inline references**: a first-token `@agent` routes the next turn to a known agent; typing `@path` opens a fuzzy workspace file picker that skips bulky build/vendor directories, and completed path-like refs such as `@Cargo.toml` or `@src/main.rs:42` are read through the workspace `read` tool and injected into the prompt as bounded file context. `!cmd` runs a workspace shell command through the `shell` tool when House grants the `shell` domain.
+- **Slash commands** ([slash.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/slash.rs) + [commands.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/commands.rs)): `/help`, `/status`, `/abort`, `/panel`(`/details`), `/model`, `/providers`, `/models`, `/memory`, `/logs`, `/tasks`, `/reload`, `/export`, `/undo`, `/redo`, `/compact`, `/clear`, `/new`, `/session <id>`, `/sessions`, `/tools`, `/tool`, `/agents`, `/agent`, `/skills`, `/skill`, `/workflows`, `/workflow`, `/exit`(`/quit`, `/q`). Loaded skills are also first-class slash entries. `/model` hot-swaps the chat route via `llm_registry.set_chat_route` (no restart).
 
 The TUI is a pure view/controller over `ChatRuntime`; all permission/sandbox/hook
 enforcement stays inside `ToolRegistry::execute`.

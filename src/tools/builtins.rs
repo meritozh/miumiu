@@ -13,6 +13,7 @@ use std::sync::Arc;
 /// The delegate tool is registered separately in `chat_runtime.rs` because it
 /// needs runtime state (router, sub-agent registry) that isn't available yet.
 pub fn register_builtin_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
-    super::implementations::file_tools::register_file_tools(registry, sandbox);
+    super::implementations::file_tools::register_file_tools(registry, sandbox.clone());
     super::implementations::search_tools::register_search_tools(registry);
+    super::implementations::shell_tools::register_shell_tools(registry, sandbox);
 }

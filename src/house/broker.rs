@@ -34,10 +34,7 @@ impl House {
             .into_iter()
             .map(|p| (p.agent_type.clone(), p))
             .collect();
-        *self
-            .policies
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = policy_map;
+        *self.policies.write().unwrap_or_else(|e| e.into_inner()) = policy_map;
     }
 
     pub async fn request_ticket(&self, request: &TicketRequest) -> TicketResult {
@@ -48,10 +45,7 @@ impl House {
             let policy = match policies.get(&request.agent_type) {
                 Some(p) => p,
                 None => {
-                    let reason = format!(
-                        "no policy found for agent type '{}'",
-                        request.agent_type
-                    );
+                    let reason = format!("no policy found for agent type '{}'", request.agent_type);
                     tracing::warn!(
                         agent_type = %request.agent_type,
                         domain = %request.domain,
@@ -60,10 +54,7 @@ impl House {
                     return TicketResult::Denied { reason };
                 }
             };
-            (
-                policy.max_tickets_per_turn,
-                policy.allowed_domains.clone(),
-            )
+            (policy.max_tickets_per_turn, policy.allowed_domains.clone())
         };
 
         let allowed: HashSet<&String> = allowed_domains.iter().collect();
@@ -182,10 +173,14 @@ mod tests {
         let r1 = house.request_ticket(&make_request("main", "shell")).await;
         assert!(matches!(r1, TicketResult::Granted { .. }));
 
-        let r2 = house.request_ticket(&make_request("subagent", "shell")).await;
+        let r2 = house
+            .request_ticket(&make_request("subagent", "shell"))
+            .await;
         assert!(matches!(r2, TicketResult::Denied { .. }));
 
-        let r3 = house.request_ticket(&make_request("subagent", "read")).await;
+        let r3 = house
+            .request_ticket(&make_request("subagent", "read"))
+            .await;
         assert!(matches!(r3, TicketResult::Granted { .. }));
     }
 

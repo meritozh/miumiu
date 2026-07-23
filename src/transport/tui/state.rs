@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,15 +10,13 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
+use super::slash::SlashRegistry;
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::agent::types::AgentEvent;
 use crate::llm::registry::KeySource;
 use crate::llm::types::ProviderId;
 use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
-use crate::transport::session::SessionManager;
-
-use super::slash::SlashRegistry;
 
 pub(super) const RIGHT_PANEL_WIDTH: u16 = 42;
 pub(super) const TICK_RATE: Duration = Duration::from_millis(16);
@@ -31,6 +30,7 @@ pub(super) const MAX_SUB_AGENTS_ENTRIES: usize = 32;
 /// The popup is a virtual list: if there are more matches, the user can
 /// scroll through them with Up/Down (or the mouse wheel).
 pub(super) const SLASH_MAX_VISIBLE: usize = 10;
+pub(super) const FILE_MAX_VISIBLE: usize = 10;
 
 pub(super) type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -117,10 +117,12 @@ pub(super) struct ChatTuiApp {
     /// is expanded. Collapsed by default for a clean chat view.
     pub(super) panel_visible: bool,
     pub(super) focus: FocusPane,
-    pub(super) session: SessionManager,
     /// The currently active chat session (isolated agent + history). `/new`
     /// creates a fresh one and switches to it.
     pub(super) active_session: Arc<SessionAgent>,
+    pub(super) session_transcripts: HashMap<String, Vec<TranscriptEntry>>,
+    pub(super) known_sessions: Vec<String>,
+    pub(super) redo_inputs: Vec<String>,
     pub(super) active_skill: Option<String>,
     pub(super) active_agent: Option<String>,
     pub(super) pending: bool,
@@ -135,4 +137,9 @@ pub(super) struct ChatTuiApp {
     /// `SLASH_MAX_VISIBLE` items is rendered, and this offset tracks which
     /// item the window starts at.
     pub(super) slash_scroll: usize,
+    pub(super) file_candidates: Vec<String>,
+    pub(super) file_candidates_loaded: bool,
+    pub(super) file_matches: Vec<String>,
+    pub(super) file_selected: usize,
+    pub(super) file_scroll: usize,
 }

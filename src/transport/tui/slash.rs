@@ -4,6 +4,18 @@ use super::state::SkillEntry;
 pub(super) enum SlashCommand {
     Help,
     Model,
+    Abort,
+    Panel,
+    Status,
+    Memory,
+    Logs,
+    Reload,
+    Tasks,
+    Sessions,
+    Export,
+    Undo,
+    Redo,
+    Compact,
     Exit,
     Clear,
     New,
@@ -83,8 +95,82 @@ impl SlashRegistry {
             SlashCommand::Model,
             true,
         );
+        self.register_command(
+            "abort",
+            "Abort the current turn",
+            SlashCommand::Abort,
+            false,
+        );
+        self.register_command(
+            "panel",
+            "Toggle the right-side details panel",
+            SlashCommand::Panel,
+            false,
+        );
+        self.register_command(
+            "details",
+            "Toggle the right-side details panel",
+            SlashCommand::Panel,
+            false,
+        );
+        self.register_command("status", "Show runtime status", SlashCommand::Status, false);
+        self.register_command(
+            "memory",
+            "Search remembered facts",
+            SlashCommand::Memory,
+            true,
+        );
+        self.register_command(
+            "logs",
+            "Show recent turns or tool calls",
+            SlashCommand::Logs,
+            true,
+        );
+        self.register_command(
+            "reload",
+            "Hot-reload config, standing orders, and MCP servers",
+            SlashCommand::Reload,
+            false,
+        );
+        self.register_command(
+            "tasks",
+            "Show background task snapshot",
+            SlashCommand::Tasks,
+            false,
+        );
+        self.register_command(
+            "sessions",
+            "Show current session accounting",
+            SlashCommand::Sessions,
+            false,
+        );
+        self.register_command(
+            "export",
+            "Export the current transcript as Markdown",
+            SlashCommand::Export,
+            true,
+        );
+        self.register_command(
+            "undo",
+            "Undo the last visible user turn",
+            SlashCommand::Undo,
+            false,
+        );
+        self.register_command(
+            "redo",
+            "Redo the last undone user turn",
+            SlashCommand::Redo,
+            false,
+        );
+        self.register_command(
+            "compact",
+            "Compact older conversation context",
+            SlashCommand::Compact,
+            false,
+        );
         self.register_command("exit", "Leave the TUI", SlashCommand::Exit, false);
         self.register_command("quit", "Leave the TUI", SlashCommand::Exit, false);
+        self.register_command("q", "Leave the TUI", SlashCommand::Exit, false);
         self.register_command(
             "clear",
             "Clear transcript and reset agent history",
@@ -94,9 +180,9 @@ impl SlashRegistry {
         self.register_command("new", "Start a fresh session", SlashCommand::New, false);
         self.register_command(
             "session",
-            "Show the current session id",
+            "Show, switch, or create a session",
             SlashCommand::Session,
-            false,
+            true,
         );
         self.register_command("tools", "List available tools", SlashCommand::Tools, false);
         self.register_command("tool", "Inspect a tool schema", SlashCommand::Tool, true);
@@ -152,6 +238,10 @@ impl SlashRegistry {
         self.entries.iter().find(|entry| entry.name == name)
     }
 
+    pub(super) fn entries(&self) -> &[SlashEntry] {
+        &self.entries
+    }
+
     pub(super) fn suggestions(&self, query: &str) -> Vec<SlashEntry> {
         let normalized = query.trim();
         let mut results: Vec<SlashEntry> = self
@@ -170,15 +260,17 @@ impl SlashRegistry {
             .collect();
 
         results.sort_by(|left, right| {
+            let left_exact = left.name == normalized;
+            let right_exact = right.name == normalized;
             let left_prefix = left.name.starts_with(normalized);
             let right_prefix = right.name.starts_with(normalized);
-            right_prefix
-                .cmp(&left_prefix)
+            right_exact
+                .cmp(&left_exact)
+                .then_with(|| right_prefix.cmp(&left_prefix))
                 .then_with(|| left.name.cmp(&right.name))
         });
         results
     }
-
 }
 
 #[cfg(test)]
@@ -205,5 +297,26 @@ mod tests {
             entry.kind,
             SlashEntryKind::Command(SlashCommand::Exit)
         ));
+    }
+
+    #[test]
+    fn registry_suggestions_prioritize_exact_match() {
+        let registry = SlashRegistry::new().register_defaults(&[]);
+        let results = registry.suggestions("q");
+        assert_eq!(results.first().map(|entry| entry.name.as_str()), Some("q"));
+    }
+
+    #[test]
+    fn registry_includes_interactive_control_commands() {
+        let registry = SlashRegistry::new().register_defaults(&[]);
+        for command in [
+            "abort", "compact", "details", "logs", "memory", "q", "redo", "reload", "status",
+            "undo",
+        ] {
+            assert!(
+                registry.find_exact(command).is_some(),
+                "{command} slash should exist"
+            );
+        }
     }
 }

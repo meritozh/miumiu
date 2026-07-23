@@ -27,8 +27,7 @@ pub async fn run_chat<M: CompletionModel>(
     let output_tokens = response.usage.output_tokens;
     let mut msg = aggregate_to_assistant_message(&response.choice);
     // Override stop_reason with Length detection if the model hit its limit.
-    if msg.stop_reason == StopReason::Stop
-        && is_likely_truncated(output_tokens, model_output_limit)
+    if msg.stop_reason == StopReason::Stop && is_likely_truncated(output_tokens, model_output_limit)
     {
         msg.stop_reason = StopReason::Length;
     }
@@ -46,9 +45,7 @@ pub fn is_likely_truncated(output_tokens: u64, model_output_limit: u32) -> bool 
 /// Read rig's aggregated assistant `choice` and project it onto our
 /// `AssistantMessage`. Tool calls land in `tool_calls`; any text blocks are
 /// concatenated into `content`.
-pub fn aggregate_to_assistant_message(
-    choice: &OneOrMany<RigAssistantContent>,
-) -> AssistantMessage {
+pub fn aggregate_to_assistant_message(choice: &OneOrMany<RigAssistantContent>) -> AssistantMessage {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
     for item in choice.iter() {

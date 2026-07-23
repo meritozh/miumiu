@@ -1,0 +1,160 @@
+use crate::tools::registry::ToolRegistry;
+use crate::tools::sandbox::Sandbox;
+use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const MAX_TIMEOUT_SECS: u64 = 120;
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+struct ShellHandler {
+    sandbox: Arc<Sandbox>,
+}
+
+#[async_trait::async_trait]
+impl ToolHandler for ShellHandler {
+    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        let command = input["command"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing command"))?
+            .trim();
+        if command.is_empty() {
+            anyhow::bail!("command is empty");
+        }
+        let timeout_secs = input["timeoutSecs"]
+            .as_u64()
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(1, MAX_TIMEOUT_SECS);
+
+        let started = Instant::now();
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-lc")
+                .arg(command)
+                .current_dir(self.sandbox.root())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            cmd.output()
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("command timed out after {timeout_secs}s"))??;
+
+        let (stdout, stdout_truncated) = capped_output(&output.stdout);
+        let (stderr, stderr_truncated) = capped_output(&output.stderr);
+        Ok(serde_json::json!({
+            "command": command,
+            "exit_code": output.status.code(),
+            "success": output.status.success(),
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+            "duration_ms": started.elapsed().as_millis(),
+        }))
+    }
+}
+
+fn capped_output(bytes: &[u8]) -> (String, bool) {
+    let truncated = bytes.len() > MAX_OUTPUT_BYTES;
+    let keep = if truncated {
+        &bytes[..MAX_OUTPUT_BYTES]
+    } else {
+        bytes
+    };
+    let mut text = String::from_utf8_lossy(keep).to_string();
+    if truncated {
+        text.push_str("\n... [truncated]");
+    }
+    (text, truncated)
+}
+
+pub fn register_shell_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
+    registry.register(Tool {
+        name: "shell".into(),
+        description: "Run a shell command in the workspace".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS },
+            },
+            "required": ["command"],
+        }),
+        required_tickets: vec!["shell".into()],
+        allowed_agent_types: vec![AgentKind::Main],
+        handler: Arc::new(ShellHandler { sandbox }),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::house::broker::House;
+    use crate::house::types::HousePolicy;
+    use crate::tools::types::ToolInvocationContext;
+
+    fn shell_registry(root: &std::path::Path, domains: &[&str]) -> ToolRegistry {
+        let house = Arc::new(House::new(vec![HousePolicy {
+            agent_type: "main".into(),
+            allowed_domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            max_tickets_per_turn: None,
+        }]));
+        let sandbox = Sandbox::new(
+            root.to_path_buf(),
+            crate::tools::sandbox::SandboxLimits::default(),
+        )
+        .unwrap();
+        let mut registry = ToolRegistry::new(house);
+        register_shell_tools(&mut registry, sandbox);
+        registry
+    }
+
+    #[tokio::test]
+    async fn shell_tool_runs_in_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = shell_registry(tmp.path(), &["shell"]);
+        let result = registry
+            .execute(
+                "shell",
+                &serde_json::json!({ "command": "pwd; printf ok" }),
+                &ToolInvocationContext {
+                    agent_type: AgentKind::Main,
+                    turn_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.output["success"].as_bool(), Some(true));
+        assert!(result.output["stdout"]
+            .as_str()
+            .unwrap()
+            .contains(tmp.path().to_str().unwrap()));
+        assert!(result.output["stdout"].as_str().unwrap().contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn shell_tool_requires_shell_ticket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = shell_registry(tmp.path(), &["read"]);
+        let result = registry
+            .execute(
+                "shell",
+                &serde_json::json!({ "command": "printf nope" }),
+                &ToolInvocationContext {
+                    agent_type: AgentKind::Main,
+                    turn_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("permission denied"));
+    }
+}

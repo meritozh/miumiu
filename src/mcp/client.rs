@@ -118,8 +118,8 @@ impl McpClientManager {
             cmd.env(k, v);
         }
 
-        let transport = TokioChildProcess::new(cmd)
-            .context(format!("failed to spawn MCP server '{name}'"))?;
+        let transport =
+            TokioChildProcess::new(cmd).context(format!("failed to spawn MCP server '{name}'"))?;
 
         let service = ()
             .serve(transport)

@@ -10,7 +10,6 @@
 
 use anyhow::{bail, Result};
 use base64::Engine;
-use rig_core::OneOrMany;
 use rig_core::completion::{
     AssistantContent as RigAssistantContent, CompletionRequest as RigCompletionRequest,
     Message as RigMessage, ToolDefinition as RigToolDefinition,
@@ -19,6 +18,7 @@ use rig_core::message::{
     DocumentSourceKind, Image as RigImage, ImageMediaType, Text as RigText,
     ToolResult as RigToolResult, ToolResultContent, UserContent,
 };
+use rig_core::OneOrMany;
 
 use crate::agent::types::AgentTool;
 use crate::llm::types::{ChatContentPart, ChatMessage, ChatRequest, ImageSource};
@@ -250,10 +250,12 @@ fn tool_result_content_text(content: &OneOrMany<ToolResultContent>) -> String {
 fn content_part_to_tool_result_content(part: &ChatContentPart) -> Result<ToolResultContent> {
     Ok(match part {
         ChatContentPart::Text { text } => ToolResultContent::Text(RigText { text: text.clone() }),
-        ChatContentPart::Image { source, .. } => ToolResultContent::Image(image_source_to_rig(source)?),
-        ChatContentPart::ToolResult { content, .. } => {
-            ToolResultContent::Text(RigText { text: content.clone() })
+        ChatContentPart::Image { source, .. } => {
+            ToolResultContent::Image(image_source_to_rig(source)?)
         }
+        ChatContentPart::ToolResult { content, .. } => ToolResultContent::Text(RigText {
+            text: content.clone(),
+        }),
     })
 }
 
@@ -384,7 +386,10 @@ mod tests {
         ]);
         let rig = chat_request_to_rig(&req, "m").unwrap();
         assert_eq!(rig.chat_history.len(), 2);
-        assert!(matches!(rig.chat_history.first(), RigMessage::System { .. }));
+        assert!(matches!(
+            rig.chat_history.first(),
+            RigMessage::System { .. }
+        ));
     }
 
     #[test]
@@ -393,7 +398,10 @@ mod tests {
         req.system_prompt = Some("be terse".into());
         let rig = chat_request_to_rig(&req, "m").unwrap();
         assert_eq!(rig.chat_history.len(), 2);
-        assert!(matches!(rig.chat_history.first(), RigMessage::System { .. }));
+        assert!(matches!(
+            rig.chat_history.first(),
+            RigMessage::System { .. }
+        ));
     }
 
     #[test]
@@ -440,8 +448,12 @@ mod tests {
     #[test]
     fn assistant_parts_text_blocks_are_concatenated() {
         let req = req_with_messages(vec![ChatMessage::AssistantParts(vec![
-            ChatContentPart::Text { text: "first ".into() },
-            ChatContentPart::Text { text: "second".into() },
+            ChatContentPart::Text {
+                text: "first ".into(),
+            },
+            ChatContentPart::Text {
+                text: "second".into(),
+            },
         ])]);
         let rig = chat_request_to_rig(&req, "m").unwrap();
         match rig.chat_history.first() {
@@ -456,7 +468,9 @@ mod tests {
     #[test]
     fn user_parts_with_image_base64_converts() {
         let req = req_with_messages(vec![ChatMessage::UserParts(vec![
-            ChatContentPart::Text { text: "describe this".into() },
+            ChatContentPart::Text {
+                text: "describe this".into(),
+            },
             ChatContentPart::Image {
                 source: ImageSource::Base64 {
                     mime_type: "image/png".into(),

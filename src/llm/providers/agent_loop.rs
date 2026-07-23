@@ -22,7 +22,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt;
-use rig_core::agent::{AgentBuilder, HookAction, MultiTurnStreamItem, PromptHook, ToolCallHookAction};
+use rig_core::agent::{
+    AgentBuilder, HookAction, MultiTurnStreamItem, PromptHook, ToolCallHookAction,
+};
 use rig_core::completion::{CompletionModel, GetTokenUsage, Message as RigMessage};
 use rig_core::streaming::{StreamedAssistantContent, StreamingPrompt};
 use serde::de::DeserializeOwned;
@@ -62,7 +64,9 @@ impl AbortHook {
         Self {
             aborted,
             events,
-            recent_calls: Arc::new(std::sync::Mutex::new(Vec::with_capacity(RECENT_CALLS_WINDOW))),
+            recent_calls: Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+                RECENT_CALLS_WINDOW,
+            ))),
         }
     }
 
@@ -73,16 +77,10 @@ impl AbortHook {
     /// Returns true if this (tool, args) pair has been called MAX_IDENTICAL_CALLS
     /// times in the recent window. Used to detect stuck tool loops.
     fn is_repetitive_call(&self, tool: &str, args: &str) -> bool {
-        let mut calls = self
-            .recent_calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut calls = self.recent_calls.lock().unwrap_or_else(|e| e.into_inner());
 
         // Count how many times this exact (tool, args) appears in recent calls.
-        let count = calls
-            .iter()
-            .filter(|(t, a)| t == tool && a == args)
-            .count();
+        let count = calls.iter().filter(|(t, a)| t == tool && a == args).count();
 
         if count >= MAX_IDENTICAL_CALLS {
             return true;
@@ -308,11 +306,15 @@ fn determine_stop_reason(
     model_output_limit: u32,
 ) -> StopReason {
     // Check if last assistant message has tool calls.
-    if let Some(last) = history.iter().rev().find(|m| matches!(m, RigMessage::Assistant { .. })) {
+    if let Some(last) = history
+        .iter()
+        .rev()
+        .find(|m| matches!(m, RigMessage::Assistant { .. }))
+    {
         if let RigMessage::Assistant { content, .. } = last {
-            let has_tool_calls = content.iter().any(|c| {
-                matches!(c, rig_core::completion::AssistantContent::ToolCall(_))
-            });
+            let has_tool_calls = content
+                .iter()
+                .any(|c| matches!(c, rig_core::completion::AssistantContent::ToolCall(_)));
             if has_tool_calls {
                 return StopReason::ToolCalls;
             }
@@ -353,7 +355,10 @@ mod tests {
             description: "echoes input".into(),
             input_schema: json!({"type": "object"}),
             required_tickets: vec![],
-            allowed_agent_types: vec![crate::tools::types::AgentKind::Main, crate::tools::types::AgentKind::Subagent],
+            allowed_agent_types: vec![
+                crate::tools::types::AgentKind::Main,
+                crate::tools::types::AgentKind::Subagent,
+            ],
             handler: Arc::new(EchoHandler),
         });
         Arc::new(registry)
@@ -417,7 +422,10 @@ mod tests {
             }
         }
         assert!(saw_tool_start, "expected ToolStart(echo) from MiumiuTool");
-        assert!(saw_tool_end, "expected successful ToolEnd(echo) from MiumiuTool");
+        assert!(
+            saw_tool_end,
+            "expected successful ToolEnd(echo) from MiumiuTool"
+        );
         assert!(text.contains("done"), "expected final text, got {text:?}");
     }
 
@@ -429,12 +437,9 @@ mod tests {
         ]]);
         let (tx, _rx) = broadcast::channel::<AgentEvent>(16);
         let prior = vec![RigMessage::user("earlier turn")];
-        let out = run_agent_with_model(
-            model,
-            params(prior, RigMessage::user("new"), false, tx),
-        )
-        .await
-        .unwrap();
+        let out = run_agent_with_model(model, params(prior, RigMessage::user("new"), false, tx))
+            .await
+            .unwrap();
         assert!(
             out.history.len() >= 2,
             "history should accumulate, got {}",
@@ -466,12 +471,10 @@ mod tests {
             MockStreamEvent::final_response(usage),
         ]]);
         let (tx, _rx) = broadcast::channel::<AgentEvent>(16);
-        let out = run_agent_with_model(
-            model,
-            params(Vec::new(), RigMessage::user("hi"), false, tx),
-        )
-        .await
-        .unwrap();
+        let out =
+            run_agent_with_model(model, params(Vec::new(), RigMessage::user("hi"), false, tx))
+                .await
+                .unwrap();
         assert_eq!(out.usage.input_tokens, 10);
         assert_eq!(out.usage.output_tokens, 5);
         assert_eq!(out.usage.total_tokens, 15);

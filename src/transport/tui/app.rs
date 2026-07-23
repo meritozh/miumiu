@@ -14,7 +14,6 @@ use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::ChatRuntime;
 use crate::runtime::memory_writeback;
 use crate::runtime::task_broker::{TaskEvent, TaskStatus};
-use crate::transport::session::SessionManager;
 
 use super::commands::build_prompt;
 use super::slash::SlashRegistry;
@@ -30,19 +29,14 @@ use super::support::{
 
 pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
     let runtime = Arc::new(ChatRuntime::start(&paths).await?);
-    let session = SessionManager::new();
-    let mut app = ChatTuiApp::new(runtime.clone(), paths, session);
+    let mut app = ChatTuiApp::new(runtime.clone(), paths);
     let result = app.run().await;
     runtime.shutdown(std::time::Duration::from_secs(10)).await?;
     result
 }
 
 impl ChatTuiApp {
-    pub(super) fn new(
-        runtime: Arc<ChatRuntime>,
-        paths: RuntimePaths,
-        session: SessionManager,
-    ) -> Self {
+    pub(super) fn new(runtime: Arc<ChatRuntime>, paths: RuntimePaths) -> Self {
         let (events_tx, events_rx) = mpsc::channel(256);
         let skills = load_skill_entries(runtime.skills.as_ref());
         let agents = load_agents(Path::new(&paths.agents_dir));
@@ -81,8 +75,10 @@ impl ChatTuiApp {
             follow_latest: true,
             panel_visible: false,
             focus: FocusPane::Input,
-            session,
             active_session: runtime.default_session().clone(),
+            session_transcripts: std::collections::HashMap::new(),
+            known_sessions: vec!["default".to_string()],
+            redo_inputs: Vec::new(),
             active_skill: None,
             active_agent: None,
             pending: false,
@@ -93,9 +89,14 @@ impl ChatTuiApp {
             slash_matches: Vec::new(),
             slash_selected: 0,
             slash_scroll: 0,
+            file_candidates: Vec::new(),
+            file_candidates_loaded: false,
+            file_matches: Vec::new(),
+            file_selected: 0,
+            file_scroll: 0,
         };
         app.push_system_message(
-            "Welcome to miumiu chat. Right panel shows sub-agents, background tasks, and runtime activity. Type `/help` for commands or `@agent` to route a turn.",
+            "Welcome to miumiu chat. Right panel shows sub-agents, background tasks, and runtime activity. Type `/help` for commands, `@agent` to route, `@path` to attach a file, or `!cmd` to run shell.",
         );
         app.refresh_slash_matches();
         app.spawn_runtime_subscribers();
@@ -194,7 +195,10 @@ impl ChatTuiApp {
                 CrosstermEvent::Mouse(mouse) => self.handle_mouse_event(mouse).await?,
                 CrosstermEvent::Resize(_, _) => {}
                 CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => {}
-                CrosstermEvent::Paste(text) => self.insert_text(&text),
+                CrosstermEvent::Paste(text) => {
+                    self.insert_text(&text);
+                    self.refresh_file_matches().await;
+                }
             },
         }
         Ok(())
@@ -223,6 +227,8 @@ impl ChatTuiApp {
             KeyCode::Tab => {
                 if self.focus == FocusPane::Input && self.slash_popup_visible() {
                     let _ = self.apply_selected_slash_completion();
+                } else if self.focus == FocusPane::Input && self.file_popup_visible() {
+                    let _ = self.apply_selected_file_completion();
                 } else {
                     self.focus = match self.focus {
                         FocusPane::Conversation => FocusPane::Input,
@@ -241,11 +247,14 @@ impl ChatTuiApp {
                     self.input.clear();
                     self.cursor = 0;
                     self.refresh_slash_matches();
+                    self.clear_file_matches();
                 }
             }
             KeyCode::Up => {
                 if self.focus == FocusPane::Input && self.slash_popup_visible() {
                     self.select_previous_slash();
+                } else if self.focus == FocusPane::Input && self.file_popup_visible() {
+                    self.select_previous_file();
                 } else {
                     self.scroll_up();
                 }
@@ -253,6 +262,8 @@ impl ChatTuiApp {
             KeyCode::Down => {
                 if self.focus == FocusPane::Input && self.slash_popup_visible() {
                     self.select_next_slash();
+                } else if self.focus == FocusPane::Input && self.file_popup_visible() {
+                    self.select_next_file();
                 } else {
                     self.scroll_down();
                 }
@@ -274,6 +285,8 @@ impl ChatTuiApp {
             KeyCode::Enter => {
                 if self.should_complete_slash_on_enter() {
                     let _ = self.apply_selected_slash_completion();
+                } else if self.file_popup_visible() && self.should_complete_file_on_enter() {
+                    let _ = self.apply_selected_file_completion();
                 } else {
                     self.submit_input().await?;
                 }
@@ -313,6 +326,7 @@ impl ChatTuiApp {
             _ => {}
         }
 
+        self.refresh_file_matches().await;
         Ok(())
     }
 
@@ -334,6 +348,12 @@ impl ChatTuiApp {
                 if self.slash_popup_visible() && rect_contains(self.layout.slash_popup, position) {
                     self.focus = FocusPane::Input;
                     self.handle_slash_popup_click(mouse.row).await?;
+                    return Ok(());
+                }
+
+                if self.file_popup_visible() && rect_contains(self.layout.slash_popup, position) {
+                    self.focus = FocusPane::Input;
+                    self.handle_file_popup_click(mouse.row).await?;
                     return Ok(());
                 }
 
@@ -369,6 +389,17 @@ impl ChatTuiApp {
         // by adding the current scroll offset.
         let index = self.slash_scroll + usize::from(local_row);
         let _ = self.complete_slash_at_index(index);
+        Ok(())
+    }
+
+    async fn handle_file_popup_click(&mut self, row: u16) -> Result<()> {
+        if row <= self.layout.slash_popup.y {
+            return Ok(());
+        }
+
+        let local_row = row.saturating_sub(self.layout.slash_popup.y + 1);
+        let index = self.file_scroll + usize::from(local_row);
+        let _ = self.complete_file_at_index(index);
         Ok(())
     }
 
@@ -452,7 +483,7 @@ impl ChatTuiApp {
 
     /// Toggle the right-hand panel. When collapsing, move focus back to the
     /// input pane so the user isn't left navigating an invisible panel.
-    fn toggle_panel(&mut self) {
+    pub(super) fn toggle_panel(&mut self) {
         self.panel_visible = !self.panel_visible;
         if !self.panel_visible && self.focus == FocusPane::RightPanel {
             self.focus = FocusPane::Input;
@@ -480,17 +511,31 @@ impl ChatTuiApp {
         self.input.clear();
         self.cursor = 0;
         self.refresh_slash_matches();
+        self.clear_file_matches();
 
         if input.starts_with('/') {
             self.handle_command(&input).await?;
             return Ok(());
         }
 
+        if input.starts_with('!') {
+            self.start_shell_command(input).await?;
+            return Ok(());
+        }
+
         self.start_turn(input).await
     }
 
-    async fn start_turn(&mut self, original_input: String) -> Result<()> {
-        let (turn_agent, cleaned_input) = extract_agent_mention(&original_input);
+    pub(super) async fn start_turn(&mut self, original_input: String) -> Result<()> {
+        self.start_turn_inner(original_input, true).await
+    }
+
+    pub(super) async fn replay_turn(&mut self, original_input: String) -> Result<()> {
+        self.start_turn_inner(original_input, false).await
+    }
+
+    async fn start_turn_inner(&mut self, original_input: String, clear_redo: bool) -> Result<()> {
+        let (turn_agent, cleaned_input) = extract_agent_mention(&original_input, &self.agents);
         let cleaned_input = cleaned_input.trim().to_string();
         if cleaned_input.is_empty() {
             self.push_system_message("Message is empty after removing @agent mention.");
@@ -498,6 +543,9 @@ impl ChatTuiApp {
         }
 
         let routed_agent = turn_agent.or_else(|| self.active_agent.clone());
+        if clear_redo {
+            self.redo_inputs.clear();
+        }
         self.pending = true;
         self.push_user_message(&original_input);
         self.push_assistant_placeholder();
@@ -513,35 +561,42 @@ impl ChatTuiApp {
         let events_tx = self.events_tx.clone();
 
         let rt = runtime.clone();
-        runtime.spawn_tracked(async move {
-            let mut subscriber = active_session.agent.subscribe();
-            let subscriber_tx = events_tx.clone();
-            let subscriber_task = tokio::spawn(async move {
-                while let Ok(event) = subscriber.recv().await {
-                    let terminal =
-                        matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
-                    if subscriber_tx.send(AppEvent::Agent(event)).await.is_err() {
-                        break;
+        runtime
+            .spawn_tracked(async move {
+                let mut subscriber = active_session.agent.subscribe();
+                let subscriber_tx = events_tx.clone();
+                let subscriber_task = tokio::spawn(async move {
+                    while let Ok(event) = subscriber.recv().await {
+                        let terminal =
+                            matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+                        if subscriber_tx.send(AppEvent::Agent(event)).await.is_err() {
+                            break;
+                        }
+                        if terminal {
+                            break;
+                        }
                     }
-                    if terminal {
-                        break;
-                    }
+                });
+
+                let prompt = build_prompt(&rt, &cleaned_input, active_skill, routed_agent).await;
+                let turn_result = async {
+                    active_session.run_turn(&prompt).await?;
+                    let _ = memory_writeback::run_writeback(
+                        &rt.store,
+                        &cleaned_input,
+                        &session_id,
+                        Some(&rt.embedding_service),
+                        Some(&rt.router),
+                    )
+                    .await;
+                    Ok(())
                 }
-            });
+                .await;
 
-            let prompt = build_prompt(&rt, &cleaned_input, active_skill, routed_agent).await;
-            let turn_result = async {
-                active_session.run_turn(&prompt).await?;
-                let _ =
-                    memory_writeback::run_writeback(&rt.store, &cleaned_input, &session_id, Some(&rt.embedding_service), Some(&rt.router))
-                        .await;
-                Ok(())
-            }
+                let _ = subscriber_task.await;
+                let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
+            })
             .await;
-
-            let _ = subscriber_task.await;
-            let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
-        }).await;
 
         Ok(())
     }
@@ -677,7 +732,7 @@ impl ChatTuiApp {
         }
     }
 
-    fn finish_streaming_assistant(&mut self) {
+    pub(super) fn finish_streaming_assistant(&mut self) {
         if let Some(entry) = self.transcript.last_mut() {
             if entry.role == EntryRole::Assistant {
                 entry.streaming = false;
@@ -719,7 +774,10 @@ fn evict_tasks(entries: &mut Vec<crate::runtime::task_broker::TaskInfo>) {
 fn evict_sub_agents(entries: &mut Vec<crate::agent::subagent::SubAgentInfo>) {
     while entries.len() > MAX_SUB_AGENTS_ENTRIES {
         let position = entries.iter().rposition(|entry| {
-            matches!(entry.status, SubAgentStatus::Done | SubAgentStatus::Failed | SubAgentStatus::Aborted)
+            matches!(
+                entry.status,
+                SubAgentStatus::Done | SubAgentStatus::Failed | SubAgentStatus::Aborted
+            )
         });
         match position {
             Some(idx) => {

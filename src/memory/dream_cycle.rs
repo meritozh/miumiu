@@ -9,8 +9,8 @@
 
 use crate::memory::dream::{run_dream_batch, DreamBatchResult};
 use crate::memory::evolution::{
-    compute_evolution_signals, decide_dream_action, decide_tier_action, DreamInput, EvolutionSignalInput,
-    TierInput,
+    compute_evolution_signals, decide_dream_action, decide_tier_action, DreamInput,
+    EvolutionSignalInput, TierInput,
 };
 use crate::memory::store::MemoryStore;
 use crate::memory::types::{
@@ -43,9 +43,7 @@ pub async fn run_dream_cycle(
     // Start a dream run record.
     let dream_run_id = uuid::Uuid::new_v4().to_string();
     let started_at_ts = chrono::Utc::now().timestamp_millis();
-    store
-        .create_dream_run(&dream_run_id, started_at_ts)
-        .await?;
+    store.create_dream_run(&dream_run_id, started_at_ts).await?;
 
     // Select candidate memories: Short and Middle tier, active status.
     // Fetch both tiers separately since list_records takes one tier at a time.
@@ -186,7 +184,8 @@ pub async fn run_dream_cycle(
                         detail_json: serde_json::json!({
                             "reason": decision.reason,
                             "new_tier": format!("{}", new_tier),
-                        }).to_string(),
+                        })
+                        .to_string(),
                         created_at_ts: now_ts,
                     })
                     .await?;

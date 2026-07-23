@@ -372,7 +372,10 @@ mod tests {
 
         let conn = db.connection();
         let mut rows = conn
-            .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_sessions'", ())
+            .query(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_sessions'",
+                (),
+            )
             .await
             .unwrap();
         assert!(rows.next().await.unwrap().is_some());

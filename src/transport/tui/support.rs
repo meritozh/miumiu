@@ -55,9 +55,7 @@ pub(super) fn truncate(text: &str, width: usize) -> String {
 /// CJK and other wide characters occupy two. Used for cursor positioning in
 /// the input line so the cursor lands under the right visual column.
 pub(super) fn display_width(text: &str) -> usize {
-    text.chars()
-        .map(|c| if c.is_ascii() { 1 } else { 2 })
-        .sum()
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
 /// Word-aware text wrapping: break at spaces when possible so words aren't
@@ -163,7 +161,7 @@ pub(super) fn load_agents(agents_dir: &Path) -> Vec<String> {
     agents
 }
 
-pub(super) fn extract_agent_mention(input: &str) -> (Option<String>, String) {
+pub(super) fn extract_agent_mention(input: &str, agents: &[String]) -> (Option<String>, String) {
     let trimmed = input.trim();
     let Some(first_token) = trimmed.split_whitespace().next() else {
         return (None, String::new());
@@ -174,6 +172,10 @@ pub(super) fn extract_agent_mention(input: &str) -> (Option<String>, String) {
     }
 
     let agent = first_token.trim_start_matches('@').to_string();
+    if !agents.iter().any(|candidate| candidate == &agent) {
+        return (None, trimmed.to_string());
+    }
+
     let remainder = trimmed[first_token.len()..].trim_start().to_string();
     (Some(agent), remainder)
 }
@@ -184,16 +186,26 @@ mod tests {
 
     #[test]
     fn extract_agent_mention_splits_routed_input() {
-        let (agent, content) = extract_agent_mention("@planner summarize this thread");
+        let agents = vec!["main".to_string(), "planner".to_string()];
+        let (agent, content) = extract_agent_mention("@planner summarize this thread", &agents);
         assert_eq!(agent.as_deref(), Some("planner"));
         assert_eq!(content, "summarize this thread");
     }
 
     #[test]
     fn extract_agent_mention_keeps_regular_input() {
-        let (agent, content) = extract_agent_mention("hello world");
+        let agents = vec!["main".to_string()];
+        let (agent, content) = extract_agent_mention("hello world", &agents);
         assert!(agent.is_none());
         assert_eq!(content, "hello world");
+    }
+
+    #[test]
+    fn extract_agent_mention_keeps_file_reference_input() {
+        let agents = vec!["main".to_string()];
+        let (agent, content) = extract_agent_mention("@Cargo.toml explain this", &agents);
+        assert!(agent.is_none());
+        assert_eq!(content, "@Cargo.toml explain this");
     }
 
     #[test]

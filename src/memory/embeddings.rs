@@ -36,7 +36,9 @@ trait DynEmbeddingModel: Send + Sync {
     fn embed_text<'a>(
         &'a self,
         text: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Embedding, EmbeddingError>> + Send + 'a>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Embedding, EmbeddingError>> + Send + 'a>,
+    >;
     fn ndims(&self) -> usize;
     fn model_id(&self) -> &str;
 }
@@ -50,7 +52,9 @@ impl DynEmbeddingModel for OpenAiCompatEmbedding {
     fn embed_text<'a>(
         &'a self,
         text: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Embedding, EmbeddingError>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Embedding, EmbeddingError>> + Send + 'a>,
+    > {
         Box::pin(async move { self.inner.embed_text(text).await })
     }
 
@@ -180,7 +184,11 @@ impl EmbeddingService {
         }
 
         // Sort by score descending, take top_k.
-        matches.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        matches.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         matches.truncate(top_k);
 
         Ok(matches)
@@ -267,9 +275,7 @@ async fn build_model(config: &EmbeddingsConfig) -> anyhow::Result<BoxedEmbedding
                 model_id: config.model.clone(),
             }))
         }
-        other => Err(anyhow::anyhow!(
-            "unsupported embeddings provider: {other}"
-        )),
+        other => Err(anyhow::anyhow!("unsupported embeddings provider: {other}")),
     }
 }
 

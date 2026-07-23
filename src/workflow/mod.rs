@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-
 pub mod event_sources;
 pub mod rhai_runtime;
 
@@ -302,10 +301,7 @@ impl WorkflowRunner {
     ) -> anyhow::Result<WorkflowRunSummary> {
         // RAII guard: inserts the workflow ID into the lock set on creation
         // and removes it on drop — even if the future is cancelled or panics.
-        let _lock_guard = WorkflowLockGuard::acquire(
-            self.locks.clone(),
-            definition.id.clone(),
-        )?;
+        let _lock_guard = WorkflowLockGuard::acquire(self.locks.clone(), definition.id.clone())?;
 
         self.run_workflow_locked(definition).await
     }
@@ -852,14 +848,9 @@ struct WorkflowLockGuard {
 }
 
 impl WorkflowLockGuard {
-    fn acquire(
-        locks: Arc<std::sync::Mutex<HashSet<String>>>,
-        id: String,
-    ) -> anyhow::Result<Self> {
+    fn acquire(locks: Arc<std::sync::Mutex<HashSet<String>>>, id: String) -> anyhow::Result<Self> {
         {
-            let mut set = locks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut set = locks.lock().unwrap_or_else(|e| e.into_inner());
             if !set.insert(id.clone()) {
                 anyhow::bail!("workflow {id} is already running");
             }
@@ -870,10 +861,7 @@ impl WorkflowLockGuard {
 
 impl Drop for WorkflowLockGuard {
     fn drop(&mut self) {
-        let mut set = self
-            .locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut set = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         set.remove(&self.id);
     }
 }

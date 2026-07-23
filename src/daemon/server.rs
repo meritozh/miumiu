@@ -1,5 +1,5 @@
 use crate::agent::types::AgentEvent;
-use crate::llm::types::{ChatContentPart, content_parts_text};
+use crate::llm::types::{content_parts_text, ChatContentPart};
 use crate::memory::retriever::retrieve_memories;
 use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
 use crate::runtime::memory_context;
@@ -149,11 +149,7 @@ async fn rate_limit_middleware(
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!("failed to read /chat body for session rate-limit check: {e}");
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read request body",
-                )
-                    .into_response();
+                return (StatusCode::BAD_REQUEST, "Failed to read request body").into_response();
             }
         };
 
@@ -266,7 +262,8 @@ fn regex_lite(s: &str) -> String {
             if chars.peek() == Some(&'/') {
                 chars.next(); // consume /
                 while let Some(&nc) = chars.peek() {
-                    if nc == ' ' || nc == '\n' || nc == '\t' || nc == ',' || nc == ')' || nc == ']' {
+                    if nc == ' ' || nc == '\n' || nc == '\t' || nc == ',' || nc == ')' || nc == ']'
+                    {
                         break;
                     }
                     chars.next();
@@ -347,7 +344,10 @@ async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> 
         .collect();
     let session_count = runtime.session_count().await;
     let active_turns = runtime.metrics.active_turns();
-    let turns_processed = runtime.metrics.turns_processed.load(std::sync::atomic::Ordering::Relaxed);
+    let turns_processed = runtime
+        .metrics
+        .turns_processed
+        .load(std::sync::atomic::Ordering::Relaxed);
     Json(json!({
         "status": "ok",
         "uptimeSecs": runtime.metrics.uptime_secs(),
@@ -366,7 +366,10 @@ async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> 
 
 async fn metrics_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
     let snapshot = runtime.metrics.snapshot();
-    Json(serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({ "error": "serialization failed" })))
+    Json(
+        serde_json::to_value(&snapshot)
+            .unwrap_or_else(|_| json!({ "error": "serialization failed" })),
+    )
 }
 
 async fn reload_handler(State(runtime): State<Arc<ChatRuntime>>) -> axum::response::Response {
@@ -549,7 +552,12 @@ async fn chat_handler(
     // as CLI and TUI. Build the prefix from the user's text content, then
     // prepend it as a leading text part.
     let user_text = content_parts_text(&user_parts);
-    let memory_prefix = memory_context::build_memory_prefix(&runtime.store, &user_text, Some(&runtime.embedding_service)).await;
+    let memory_prefix = memory_context::build_memory_prefix(
+        &runtime.store,
+        &user_text,
+        Some(&runtime.embedding_service),
+    )
+    .await;
     let has_memory_context = !memory_prefix.is_empty();
     if has_memory_context {
         user_parts.insert(0, ChatContentPart::text(memory_prefix));
@@ -813,10 +821,7 @@ impl ChatServer {
             //   2. rate_limit_middleware   (per-IP + per-session rate limiting)
             //   3. auth_middleware         (bearer-token auth)
             //   4. route handlers          (innermost)
-            .layer(middleware::from_fn_with_state(
-                auth_token,
-                auth_middleware,
-            ))
+            .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
             .layer(middleware::from_fn_with_state(
                 rate_limiter,
                 rate_limit_middleware,

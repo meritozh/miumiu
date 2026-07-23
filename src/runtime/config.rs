@@ -439,7 +439,8 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         })?;
         if canonical == std::path::Path::new("/") {
             return Err(ConfigError::Validation(
-                "workspaceRoot cannot be '/' — refusing to grant access to entire filesystem".into(),
+                "workspaceRoot cannot be '/' — refusing to grant access to entire filesystem"
+                    .into(),
             ));
         }
     }
