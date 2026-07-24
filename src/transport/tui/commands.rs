@@ -10,7 +10,7 @@ use crate::runtime::memory_writeback;
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
 use crate::tools::types::{AgentKind, ToolInvocationContext};
 
-use super::slash::{SlashCommand, SlashEntryKind};
+use super::slash::{SlashCommand, SlashEntry, SlashEntryKind};
 use super::state::{
     AppEvent, ChatTuiApp, EntryRole, FocusPane, ProviderSummary, SessionPickerEntry,
     TranscriptEntry,
@@ -1136,17 +1136,18 @@ impl ChatTuiApp {
     }
 
     fn handle_model_command(&mut self, tail: &str) {
-        use crate::llm::types::TaskType;
-
         match tail {
             "" => {
-                // Print the current chat route.
-                match self.runtime.llm_registry.route_for(TaskType::Chat) {
-                    Some(route) => self.push_system_message(&format!(
-                        "Chat route: {}/{}",
-                        route.provider, route.model
-                    )),
-                    None => self.push_system_message("No chat route configured."),
+                self.input = "/model ".to_string();
+                self.cursor = self.input.chars().count();
+                self.focus = FocusPane::Input;
+                self.refresh_slash_matches();
+                if self.slash_matches.is_empty() {
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.push_system_message(
+                        "No switchable configured models. Add models under llm.providers.<provider>.models.",
+                    );
                 }
             }
             requested => {
@@ -1187,6 +1188,15 @@ impl ChatTuiApp {
     }
 
     pub(super) fn refresh_slash_matches(&mut self) {
+        if let Some(query) = self.current_model_query().map(str::to_string) {
+            self.slash_matches = self.configured_model_matches(&query);
+            self.slash_scroll = 0;
+            self.slash_selected = self
+                .slash_selected
+                .min(self.slash_matches.len().saturating_sub(1));
+            return;
+        }
+
         let Some(query) = self.current_slash_query() else {
             self.slash_matches.clear();
             self.slash_selected = 0;
@@ -1202,6 +1212,85 @@ impl ChatTuiApp {
         } else {
             self.slash_selected = self.slash_selected.min(self.slash_matches.len() - 1);
         }
+    }
+
+    fn configured_model_matches(&self, query: &str) -> Vec<SlashEntry> {
+        use crate::llm::registry::ModelSource;
+
+        let current = self.active_chat_model();
+        let normalized = query.trim().to_lowercase();
+        let mut models = self
+            .runtime
+            .llm_registry
+            .list_models(None)
+            .into_iter()
+            .filter(|model| model.source != ModelSource::Catalog)
+            .filter(|model| {
+                self.runtime
+                    .llm_registry
+                    .provider(model.info.provider)
+                    .is_some_and(|provider| provider.enabled && provider.api_key.is_some())
+            })
+            .map(|model| {
+                (
+                    format!("{}/{}", model.info.provider.as_route_name(), model.info.id),
+                    model.info.name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        if let Some(route) = current.as_ref() {
+            let known = models.iter().any(|(candidate, _)| candidate == route);
+            if !known {
+                let Some((provider, model)) = route.split_once('/') else {
+                    return Vec::new();
+                };
+                let Some(provider_id) = crate::llm::types::ProviderId::from_route_name(provider)
+                else {
+                    return Vec::new();
+                };
+                if let Some(info) = self.runtime.llm_registry.get_model(provider_id, model) {
+                    models.push((route.clone(), info.info.name.clone()));
+                }
+            }
+        }
+
+        models.sort_by(|left, right| {
+            let left_current = current.as_deref() == Some(left.0.as_str());
+            let right_current = current.as_deref() == Some(right.0.as_str());
+            right_current.cmp(&left_current).then(left.0.cmp(&right.0))
+        });
+        models.dedup_by(|left, right| left.0 == right.0);
+
+        models
+            .into_iter()
+            .filter(|(route, name)| {
+                normalized.is_empty()
+                    || route.to_lowercase().contains(&normalized)
+                    || name.to_lowercase().contains(&normalized)
+            })
+            .map(|(route, name)| SlashEntry {
+                name: format!("model {route}"),
+                description: name,
+                kind: SlashEntryKind::Command(SlashCommand::Model),
+                accepts_argument: false,
+                source: if current.as_deref() == Some(route.as_str()) {
+                    "Current"
+                } else {
+                    "Model"
+                },
+            })
+            .collect()
+    }
+
+    pub(super) fn current_model_query(&self) -> Option<&str> {
+        self.input.strip_prefix("/model ").map(str::trim_start)
+    }
+
+    pub(super) fn model_popup_visible(&self) -> bool {
+        self.focus == FocusPane::Input
+            && self.current_model_query().is_some()
+            && !self.slash_matches.is_empty()
     }
 
     pub(super) fn current_slash_query(&self) -> Option<&str> {
@@ -2178,6 +2267,80 @@ mod tests {
         let prefix = build_file_reference_prefix(&runtime, "summarize @note.txt").await;
         assert!(prefix.contains(r#"<file path="note.txt">"#));
         assert!(prefix.contains("hello from file"));
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_command_opens_picker_and_switches_configured_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let model = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "limit": { "context": 4096, "output": 512 },
+                "capabilities": {
+                    "tools": true,
+                    "reasoning": false,
+                    "attachment": false,
+                    "modalities": { "input": ["text"], "output": ["text"] }
+                }
+            })
+        };
+        std::fs::write(
+            &paths.config,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1",
+                            "models": {
+                                "vendor/model-one": model("Model One"),
+                                "vendor/model-two": model("Model Two")
+                            }
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "vendor/model-one" },
+                        "memory_judge": { "provider": "openrouter", "model": "vendor/model-one" },
+                        "memory_extract": { "provider": "openrouter", "model": "vendor/model-one" },
+                        "general": { "provider": "openrouter", "model": "vendor/model-one" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runtime = std::sync::Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let mut app = ChatTuiApp::new(runtime.clone(), paths);
+        app.handle_command("/model").await.unwrap();
+
+        assert_eq!(app.input, "/model ");
+        assert!(app.model_popup_visible());
+        assert_eq!(app.slash_matches.len(), 2);
+        assert_eq!(app.slash_matches[0].source, "Current");
+
+        app.input = "/model two".to_string();
+        app.cursor = app.input.chars().count();
+        app.refresh_slash_matches();
+        assert_eq!(app.slash_matches.len(), 1);
+        assert!(app.slash_matches[0].name.ends_with("vendor/model-two"));
+
+        assert!(app.apply_selected_slash_completion());
+        let selected = app.input.clone();
+        assert_eq!(selected, "/model openrouter/vendor/model-two");
+
+        app.handle_command(&selected).await.unwrap();
+        assert_eq!(
+            app.active_chat_model().as_deref(),
+            Some("openrouter/vendor/model-two")
+        );
+
         runtime
             .shutdown(std::time::Duration::from_secs(1))
             .await

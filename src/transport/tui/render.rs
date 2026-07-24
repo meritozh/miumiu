@@ -327,6 +327,8 @@ impl ChatTuiApp {
             "Conversations | Type to filter | Up/Down select | Enter open | Esc close"
         } else if self.pending {
             "Assistant is responding... Esc aborts"
+        } else if self.model_popup_visible() {
+            "Models | Type to filter | Up/Down select | Enter switch | Esc close"
         } else if self.file_popup_visible() {
             "Files | Up/Down select | Tab complete | Enter choose"
         } else if self.input.trim_start().starts_with('/') {
@@ -750,6 +752,7 @@ impl ChatTuiApp {
         };
         self.layout.slash_popup = popup_area;
 
+        let model_picker = self.current_model_query().is_some();
         let mut lines = Vec::with_capacity(visible_count);
         for offset in 0..visible_count {
             let idx = self.slash_scroll + offset;
@@ -765,10 +768,19 @@ impl ChatTuiApp {
             } else {
                 Style::default()
             };
-            let label = format!(
-                "/{:<12} {}  {}",
-                entry.name, entry.source, entry.description
-            );
+            let label = if model_picker {
+                format!(
+                    "{}  {:7}  {}",
+                    entry.name.strip_prefix("model ").unwrap_or(&entry.name),
+                    entry.source,
+                    entry.description
+                )
+            } else {
+                format!(
+                    "/{:<12} {}  {}",
+                    entry.name, entry.source, entry.description
+                )
+            };
             lines.push(Line::from(Span::styled(
                 fit_width(&label, popup_width.saturating_sub(2) as usize),
                 style,
@@ -776,15 +788,16 @@ impl ChatTuiApp {
         }
 
         // Title shows scroll position when there are more items than fit.
+        let popup_name = if model_picker { "Models" } else { "Commands" };
         let title = if total > visible_count {
             format!(
-                "Commands  {}-{}/{}",
+                "{popup_name}  {}-{}/{}",
                 self.slash_scroll + 1,
                 (self.slash_scroll + visible_count).min(total),
                 total
             )
         } else {
-            "Commands".to_string()
+            popup_name.to_string()
         };
 
         let widget = Paragraph::new(Text::from(lines))

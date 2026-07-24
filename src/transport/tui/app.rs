@@ -415,7 +415,11 @@ impl ChatTuiApp {
 
         match key.code {
             KeyCode::Enter => {
-                if self.should_complete_slash_on_enter() {
+                if self.model_popup_visible() {
+                    if self.apply_selected_slash_completion() {
+                        self.submit_input().await?;
+                    }
+                } else if self.should_complete_slash_on_enter() {
                     let _ = self.apply_selected_slash_completion();
                 } else if self.file_popup_visible() && self.should_complete_file_on_enter() {
                     let _ = self.apply_selected_file_completion();

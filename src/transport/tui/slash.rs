@@ -90,12 +90,7 @@ impl SlashRegistry {
 
     pub(super) fn register_defaults(mut self, skills: &[SkillEntry]) -> Self {
         self.register_command("help", "Show slash command help", SlashCommand::Help, false);
-        self.register_command(
-            "model",
-            "Inspect or switch the chat model",
-            SlashCommand::Model,
-            true,
-        );
+        self.register_command("model", "Choose the chat model", SlashCommand::Model, true);
         self.register_command(
             "abort",
             "Abort the current turn",
