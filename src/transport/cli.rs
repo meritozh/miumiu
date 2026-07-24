@@ -14,6 +14,8 @@ pub enum Commands {
         #[arg(long)]
         plain: bool,
     },
+    /// Run the first-run setup wizard (configure provider, API key, model).
+    Setup,
     Config,
     Service {
         #[command(subcommand)]

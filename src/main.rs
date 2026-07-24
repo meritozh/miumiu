@@ -39,7 +39,10 @@ async fn run(cli: Cli) -> Result<()> {
     // owns stdout. If tracing also wrote to stdout, every log line would
     // corrupt the rendered frame (raw log lines bleeding into the chat view).
     // So for the TUI we redirect all tracing output to a log file instead.
-    if matches!(cli.command, Commands::Chat { plain: false }) {
+    if matches!(
+        cli.command,
+        Commands::Chat { plain: false } | Commands::Setup
+    ) {
         let paths = resolve_paths();
         paths.bootstrap_directories()?;
         let log_path = std::path::Path::new(&paths.root).join("miumiu.log");
@@ -50,7 +53,11 @@ async fn run(cli: Cli) -> Result<()> {
             .with_ansi(false)
             .with_writer(std::sync::Arc::new(file))
             .init();
-        return miumiu::transport::tui::run(paths).await;
+        return match cli.command {
+            Commands::Chat { .. } => miumiu::transport::tui::run(paths).await,
+            Commands::Setup => miumiu::transport::tui::run_setup(&paths).await,
+            _ => unreachable!(),
+        };
     }
 
     tracing_subscriber::fmt()
@@ -60,6 +67,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::Chat { plain } => run_chat(plain).await,
+        Commands::Setup => Ok(()), // handled above in the TUI early-return block
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
         Commands::Evolution { subcommand } => run_evolution(subcommand).await,
