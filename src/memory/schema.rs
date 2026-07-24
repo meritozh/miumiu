@@ -92,7 +92,9 @@ CREATE INDEX IF NOT EXISTS idx_memory_records_kind_tier_status ON memory_records
 CREATE INDEX IF NOT EXISTS idx_memory_records_last_used ON memory_records(last_used_at_ts);
 CREATE INDEX IF NOT EXISTS idx_memory_usage_memory_created ON memory_usage(memory_id, created_at_ts);
 CREATE INDEX IF NOT EXISTS idx_memory_evolution_actions_created ON memory_evolution_actions(created_at_ts DESC);
+"#;
 
+const EMBEDDINGS_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS memory_embeddings (
   memory_id TEXT PRIMARY KEY,
   vector_blob BLOB NOT NULL,
@@ -256,20 +258,37 @@ pub async fn init_schema(db: &Database) -> anyhow::Result<()> {
         create_turso_migration_backup(db.path())?;
     }
 
-    conn.execute_batch(TABLES_DDL).await?;
-    match conn.execute_batch(FTS_DDL).await {
-        Ok(()) => {}
-        Err(error) => {
-            tracing::warn!("memory Tantivy FTS unavailable in current Turso build: {error}");
+    if !had_existing_schema {
+        execute_ddl(conn, TABLES_DDL).await?;
+    }
+    if current_version < 2 {
+        match execute_ddl(conn, FTS_DDL).await {
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!("memory Tantivy FTS unavailable in current Turso build: {error}");
+            }
         }
     }
-    conn.execute_batch(RUNTIME_DDL).await?;
+    execute_ddl(conn, RUNTIME_DDL).await?;
+    execute_ddl(conn, EMBEDDINGS_DDL).await?;
 
     if current_version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .await?;
     }
 
+    Ok(())
+}
+
+async fn execute_ddl(conn: &turso::Connection, ddl: &str) -> anyhow::Result<()> {
+    for statement in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(error) = conn.execute(statement, ()).await {
+            // Legacy FTS schemas can make Turso ignore IF NOT EXISTS.
+            if !error.to_string().contains("already exists") {
+                return Err(error.into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -379,5 +398,79 @@ mod tests {
             .await
             .unwrap();
         assert!(rows.next().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn init_schema_migrates_persisted_version_one_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let path = path.to_str().unwrap();
+
+        let legacy = Database::open(path).await.unwrap();
+        legacy.connection().execute_batch(TABLES_DDL).await.unwrap();
+        legacy
+            .connection()
+            .execute_batch("PRAGMA user_version = 1")
+            .await
+            .unwrap();
+        legacy.close().await.unwrap();
+
+        let db = Database::open(path).await.unwrap();
+        init_schema(&db).await.unwrap();
+
+        let mut rows = db
+            .connection()
+            .query(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('chat_sessions', 'memory_embeddings')
+                 ORDER BY name",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut tables = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            tables.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(tables, ["chat_sessions", "memory_embeddings"]);
+    }
+
+    #[tokio::test]
+    async fn init_schema_repairs_missing_tables_at_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let path = path.to_str().unwrap();
+
+        let incomplete = Database::open(path).await.unwrap();
+        incomplete
+            .connection()
+            .execute_batch(TABLES_DDL)
+            .await
+            .unwrap();
+        incomplete
+            .connection()
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+            .await
+            .unwrap();
+        incomplete.close().await.unwrap();
+
+        let db = Database::open(path).await.unwrap();
+        init_schema(&db).await.unwrap();
+
+        let mut rows = db
+            .connection()
+            .query(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('chat_turns', 'memory_embeddings')
+                 ORDER BY name",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut tables = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            tables.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(tables, ["chat_turns", "memory_embeddings"]);
     }
 }

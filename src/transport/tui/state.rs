@@ -19,18 +19,20 @@ use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 
 pub(super) const RIGHT_PANEL_WIDTH: u16 = 42;
-pub(super) const TICK_RATE: Duration = Duration::from_millis(16);
 pub(super) const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
 pub(super) const MAX_TRANSCRIPT_ENTRIES: usize = 256;
 pub(super) const MAX_ACTIVITY_ENTRIES: usize = 64;
 pub(super) const MAX_TASKS_ENTRIES: usize = 32;
 pub(super) const MAX_SUB_AGENTS_ENTRIES: usize = 32;
+pub(super) const MAX_INPUT_HISTORY_ENTRIES: usize = 100;
+pub(super) const MAX_COMPOSER_INPUT_ROWS: usize = 6;
 
 /// Maximum number of slash completion items shown in the popup at once.
 /// The popup is a virtual list: if there are more matches, the user can
 /// scroll through them with Up/Down (or the mouse wheel).
 pub(super) const SLASH_MAX_VISIBLE: usize = 10;
 pub(super) const FILE_MAX_VISIBLE: usize = 10;
+pub(super) const SESSION_MAX_VISIBLE: usize = 6;
 
 pub(super) type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -53,6 +55,7 @@ pub(super) enum FocusPane {
 pub(super) enum EntryRole {
     User,
     Assistant,
+    Tool,
     System,
 }
 
@@ -61,6 +64,8 @@ pub(super) struct TranscriptEntry {
     pub(super) role: EntryRole,
     pub(super) title: String,
     pub(super) body: String,
+    pub(super) reasoning: String,
+    pub(super) tool_call_id: Option<String>,
     pub(super) streaming: bool,
 }
 
@@ -72,12 +77,24 @@ pub(super) struct ProviderSummary {
     pub(super) model_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct SessionPickerEntry {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) preview: String,
+    pub(super) status: String,
+    pub(super) turn_count: usize,
+    pub(super) updated_at_ts: u64,
+    pub(super) live: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct LayoutState {
     pub(super) conversation: Rect,
     pub(super) right_panel: Rect,
     pub(super) input: Rect,
     pub(super) slash_popup: Rect,
+    pub(super) session_popup: Rect,
 }
 
 pub(super) enum AppEvent {
@@ -102,6 +119,9 @@ pub(super) struct ChatTuiApp {
     pub(super) providers: Vec<ProviderSummary>,
     pub(super) input: String,
     pub(super) cursor: usize,
+    pub(super) input_history: Vec<String>,
+    pub(super) history_index: Option<usize>,
+    pub(super) history_draft: String,
     /// First visible logical line in the conversation view. Clamped to
     /// `[0, conversation_max_scroll]` during draw.
     pub(super) conversation_scroll: usize,
@@ -122,9 +142,16 @@ pub(super) struct ChatTuiApp {
     pub(super) active_session: Arc<SessionAgent>,
     pub(super) session_transcripts: HashMap<String, Vec<TranscriptEntry>>,
     pub(super) known_sessions: Vec<String>,
+    pub(super) session_picker_open: bool,
+    pub(super) session_picker_query: String,
+    pub(super) session_picker_entries: Vec<SessionPickerEntry>,
+    pub(super) session_picker_matches: Vec<SessionPickerEntry>,
+    pub(super) session_picker_selected: usize,
+    pub(super) session_picker_scroll: usize,
     pub(super) redo_inputs: Vec<String>,
     pub(super) active_skill: Option<String>,
     pub(super) active_agent: Option<String>,
+    pub(super) thinking_visible: bool,
     pub(super) pending: bool,
     pub(super) should_quit: bool,
     pub(super) skills: Vec<SkillEntry>,

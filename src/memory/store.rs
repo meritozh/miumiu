@@ -20,6 +20,19 @@ pub struct ChatTurnEntry {
     pub completed_at_ts: Option<u64>,
 }
 
+/// Conversation metadata used by interactive session pickers.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub preview: String,
+    pub source: String,
+    pub status: String,
+    pub turn_count: usize,
+    pub created_at_ts: u64,
+    pub updated_at_ts: u64,
+}
+
 /// A single tool call record for audit log display.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolCallEntry {
@@ -535,6 +548,31 @@ impl MemoryStore {
         Ok(())
     }
 
+    pub async fn set_chat_session_title_if_empty(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> anyhow::Result<()> {
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() {
+            return Ok(());
+        }
+        self.ensure_chat_session(session_id, "chat").await?;
+        self.db
+            .connection()
+            .execute(
+                r#"UPDATE chat_sessions
+                   SET title = CASE
+                       WHEN title IS NULL OR trim(title) = '' THEN ?
+                       ELSE title
+                   END
+                   WHERE session_id = ?"#,
+                (title, session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn start_chat_turn(&self, session_id: &str, turn_id: &str) -> anyhow::Result<()> {
         self.ensure_chat_session(session_id, "chat").await?;
         let now = chrono::Utc::now().timestamp_millis();
@@ -725,6 +763,113 @@ impl MemoryStore {
         Ok(entries)
     }
 
+    /// List persisted conversations, most recently active first.
+    pub async fn list_chat_sessions(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ChatSessionSummary>> {
+        let mut rows = self
+            .db
+            .connection()
+            .query(
+                r#"SELECT
+                       s.session_id,
+                       s.title,
+                       s.source,
+                       s.created_at_ts,
+                       s.updated_at_ts,
+                       COUNT(t.turn_id),
+                       COALESCE((
+                           SELECT content_text
+                           FROM chat_messages first_message
+                           WHERE first_message.session_id = s.session_id
+                             AND first_message.role = 'user'
+                           ORDER BY first_message.message_index ASC
+                           LIMIT 1
+                       ), ''),
+                       COALESCE((
+                           SELECT content_text
+                           FROM chat_messages last_message
+                           WHERE last_message.session_id = s.session_id
+                             AND last_message.role = 'assistant'
+                             AND last_message.content_text NOT LIKE '[tool call:%'
+                           ORDER BY last_message.message_index DESC
+                           LIMIT 1
+                       ), ''),
+                       COALESCE((
+                           SELECT status
+                           FROM chat_turns last_turn
+                           WHERE last_turn.session_id = s.session_id
+                           ORDER BY last_turn.started_at_ts DESC
+                           LIMIT 1
+                       ), 'idle')
+                   FROM chat_sessions s
+                   LEFT JOIN chat_turns t ON t.session_id = s.session_id
+                   GROUP BY s.session_id, s.title, s.source, s.created_at_ts, s.updated_at_ts
+                   ORDER BY s.updated_at_ts DESC
+                   LIMIT ?"#,
+                (limit as i64,),
+            )
+            .await?;
+
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let session_id: String = row.get(0)?;
+            let stored_title: Option<String> = row.get(1)?;
+            let first_user: String = row.get(6)?;
+            let last_assistant: String = row.get(7)?;
+            let fallback_title = strip_dynamic_context(&first_user);
+            let title = stored_title
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if fallback_title.is_empty() {
+                        session_id.clone()
+                    } else {
+                        fallback_title.to_string()
+                    }
+                });
+            let preview = if last_assistant.trim().is_empty() {
+                fallback_title.to_string()
+            } else {
+                last_assistant
+            };
+            let turn_count: i64 = row.get(5)?;
+            let created_at_ts: i64 = row.get(3)?;
+            let updated_at_ts: i64 = row.get(4)?;
+            entries.push(ChatSessionSummary {
+                session_id,
+                title,
+                preview,
+                source: row.get(2)?,
+                status: row.get(8)?,
+                turn_count: turn_count.max(0) as usize,
+                created_at_ts: created_at_ts.max(0) as u64,
+                updated_at_ts: updated_at_ts.max(0) as u64,
+            });
+        }
+        Ok(entries)
+    }
+
+    pub async fn load_chat_messages(&self, session_id: &str) -> anyhow::Result<Vec<ChatMessage>> {
+        let mut rows = self
+            .db
+            .connection()
+            .query(
+                r#"SELECT content_json
+                   FROM chat_messages
+                   WHERE session_id = ?
+                   ORDER BY message_index ASC"#,
+                [session_id],
+            )
+            .await?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let content_json: String = row.get(0)?;
+            messages.push(serde_json::from_str(&content_json)?);
+        }
+        Ok(messages)
+    }
+
     /// List recent tool calls, most recent first.
     pub async fn list_recent_tool_calls(&self, limit: usize) -> anyhow::Result<Vec<ToolCallEntry>> {
         let conn = self.db.connection();
@@ -854,6 +999,16 @@ impl MemoryStore {
                 .await?;
         }
         Ok(())
+    }
+}
+
+fn strip_dynamic_context(text: &str) -> &str {
+    if text.starts_with("Context:\n") {
+        text.split_once("\n\n")
+            .map(|(_, content)| content.trim())
+            .unwrap_or(text.trim())
+    } else {
+        text.trim()
     }
 }
 
@@ -1206,11 +1361,19 @@ mod tests {
                 "turn-1",
                 &[
                     crate::llm::types::ChatMessage::UserParts(vec![
+                        crate::llm::types::ChatContentPart::text("Context:\n- Workspace: /tmp\n"),
                         crate::llm::types::ChatContentPart::text("hi"),
                     ]),
                     crate::llm::types::ChatMessage::Assistant("hello".to_string()),
+                    crate::llm::types::ChatMessage::Assistant(
+                        r#"[tool call: shell({"command":"pwd"})]"#.to_string(),
+                    ),
                 ],
             )
+            .await
+            .unwrap();
+        store
+            .set_chat_session_title_if_empty("sess-1", "  First   conversation  ")
             .await
             .unwrap();
         store
@@ -1228,7 +1391,7 @@ mod tests {
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
         let count: i64 = row.get(0).unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
 
         let mut rows = store
             .connection()
@@ -1241,5 +1404,20 @@ mod tests {
         let row = rows.next().await.unwrap().unwrap();
         let status: String = row.get(0).unwrap();
         assert_eq!(status, "completed");
+
+        let sessions = store.list_chat_sessions(10).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "sess-1");
+        assert_eq!(sessions[0].title, "First conversation");
+        assert_eq!(sessions[0].preview, "hello");
+        assert_eq!(sessions[0].turn_count, 1);
+        assert_eq!(sessions[0].status, "completed");
+
+        let messages = store.load_chat_messages("sess-1").await.unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[0].text_for_storage(),
+            "Context:\n- Workspace: /tmp\n\nhi"
+        );
     }
 }

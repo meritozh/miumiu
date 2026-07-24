@@ -21,6 +21,14 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
+const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "\
+You are miumiu, a local personal assistant. You have access to the tools supplied \
+with each request. Use them when they materially improve accuracy. For current or \
+time-sensitive facts, use web_search and web_fetch instead of claiming you lack \
+current information. If a request needs missing context such as a location, ask \
+one concise clarifying question. Do not claim a tool is unavailable unless a tool \
+call returned an error.";
+
 /// Format standing orders from config into a human-readable block suitable for
 /// inclusion in the agent system prompt. Each entry can be a plain string or
 /// an object with a `text` (or `content`) field.
@@ -54,6 +62,14 @@ fn format_standing_orders(orders: &[serde_json::Value]) -> String {
     )
 }
 
+fn agent_system_prompt(standing_orders: &str) -> String {
+    if standing_orders.trim().is_empty() {
+        DEFAULT_AGENT_SYSTEM_PROMPT.to_string()
+    } else {
+        format!("{DEFAULT_AGENT_SYSTEM_PROMPT}\n\n{standing_orders}")
+    }
+}
+
 /// Builds fresh `Agent` instances pre-wired with the registered tool handlers.
 /// Cloned cheaply via `Arc`; each call to `build()` produces a new isolated
 /// agent so per-session state never bleeds across sessions.
@@ -65,7 +81,7 @@ pub struct AgentBuilder {
 
 impl AgentBuilder {
     pub fn build(&self) -> Agent {
-        let prompt = self.system_prompt.read().unwrap().clone();
+        let prompt = agent_system_prompt(&self.system_prompt.read().unwrap());
         Agent::new(
             self.router.clone(),
             self.registry.clone(),
@@ -102,6 +118,13 @@ impl SessionAgent {
     /// The unique identifier for this session.
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub async fn restore_messages(
+        &self,
+        messages: &[crate::llm::types::ChatMessage],
+    ) -> anyhow::Result<()> {
+        self.agent.restore_history(messages).await
     }
 
     pub async fn run_turn(&self, input: &str) -> anyhow::Result<()> {
@@ -850,6 +873,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_agent_exposes_all_builtin_tools_to_the_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+        let tools = runtime
+            .default_session()
+            .agent
+            .tool_definitions()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<std::collections::HashSet<_>>();
+
+        for name in [
+            "read",
+            "write",
+            "edit",
+            "glob",
+            "grep",
+            "shell",
+            "web_search",
+            "web_fetch",
+            "delegate",
+        ] {
+            assert!(tools.contains(name), "missing model tool: {name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn distinct_sessions_have_distinct_agents() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
@@ -894,6 +944,21 @@ mod tests {
     #[test]
     fn format_standing_orders_empty_returns_empty() {
         assert!(format_standing_orders(&[]).is_empty());
+    }
+
+    #[test]
+    fn default_agent_prompt_guides_current_information_and_clarification() {
+        let prompt = agent_system_prompt("");
+        assert!(prompt.contains("web_search"));
+        assert!(prompt.contains("missing context such as a location"));
+        assert!(prompt.contains("Do not claim a tool is unavailable"));
+    }
+
+    #[test]
+    fn agent_prompt_preserves_standing_orders() {
+        let prompt = agent_system_prompt("Standing orders:\n- Be concise");
+        assert!(prompt.starts_with(DEFAULT_AGENT_SYSTEM_PROMPT));
+        assert!(prompt.ends_with("Standing orders:\n- Be concise"));
     }
 
     #[test]

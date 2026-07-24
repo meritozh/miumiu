@@ -16,6 +16,7 @@ pub(super) enum SlashCommand {
     Undo,
     Redo,
     Compact,
+    Thinking,
     Exit,
     Clear,
     New,
@@ -103,13 +104,13 @@ impl SlashRegistry {
         );
         self.register_command(
             "panel",
-            "Toggle the right-side details panel",
+            "Toggle runtime details",
             SlashCommand::Panel,
             false,
         );
         self.register_command(
             "details",
-            "Toggle the right-side details panel",
+            "Toggle runtime details",
             SlashCommand::Panel,
             false,
         );
@@ -140,7 +141,19 @@ impl SlashRegistry {
         );
         self.register_command(
             "sessions",
-            "Show current session accounting",
+            "Browse and resume conversations",
+            SlashCommand::Sessions,
+            false,
+        );
+        self.register_command(
+            "resume",
+            "Browse and resume conversations",
+            SlashCommand::Sessions,
+            false,
+        );
+        self.register_command(
+            "continue",
+            "Browse and resume conversations",
             SlashCommand::Sessions,
             false,
         );
@@ -166,6 +179,12 @@ impl SlashRegistry {
             "compact",
             "Compact older conversation context",
             SlashCommand::Compact,
+            false,
+        );
+        self.register_command(
+            "thinking",
+            "Toggle reasoning blocks in the transcript",
+            SlashCommand::Thinking,
             false,
         );
         self.register_command("exit", "Leave the TUI", SlashCommand::Exit, false);
@@ -311,7 +330,7 @@ mod tests {
         let registry = SlashRegistry::new().register_defaults(&[]);
         for command in [
             "abort", "compact", "details", "logs", "memory", "q", "redo", "reload", "status",
-            "undo",
+            "thinking", "undo",
         ] {
             assert!(
                 registry.find_exact(command).is_some(),

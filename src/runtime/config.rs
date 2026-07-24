@@ -29,8 +29,8 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
     /// House policies controlling which tool ticket domains each agent type can
-    /// request. Empty falls back to the built-in default (main agent: read,
-    /// write, query, carrier).
+    /// request. Empty falls back to the built-in local-agent policy (main:
+    /// read, write, query, carrier, shell; subagent: read, write, query).
     #[serde(default)]
     pub house: Vec<crate::house::types::HousePolicy>,
     #[serde(default)]
@@ -173,16 +173,24 @@ fn default_session_cleanup_interval_secs() -> u64 {
 }
 
 pub fn default_house_policies() -> Vec<crate::house::types::HousePolicy> {
-    vec![crate::house::types::HousePolicy {
-        agent_type: "main".to_string(),
-        allowed_domains: vec![
-            "read".into(),
-            "write".into(),
-            "query".into(),
-            "carrier".into(),
-        ],
-        max_tickets_per_turn: None,
-    }]
+    vec![
+        crate::house::types::HousePolicy {
+            agent_type: "main".to_string(),
+            allowed_domains: vec![
+                "read".into(),
+                "write".into(),
+                "query".into(),
+                "carrier".into(),
+                "shell".into(),
+            ],
+            max_tickets_per_turn: None,
+        },
+        crate::house::types::HousePolicy {
+            agent_type: "subagent".to_string(),
+            allowed_domains: vec!["read".into(), "write".into(), "query".into()],
+            max_tickets_per_turn: None,
+        },
+    ]
 }
 
 #[derive(Debug)]
@@ -508,6 +516,27 @@ mod tests {
             serde_json::from_value(stub["llm"].clone()).unwrap();
         assert_eq!(config.routing.len(), 4);
         assert!(config.providers.contains_key("openrouter"));
+    }
+
+    #[test]
+    fn default_house_makes_builtin_agent_tools_usable() {
+        let policies = default_house_policies();
+        let main = policies
+            .iter()
+            .find(|policy| policy.agent_type == "main")
+            .unwrap();
+        assert!(main.allowed_domains.iter().any(|domain| domain == "shell"));
+
+        let subagent = policies
+            .iter()
+            .find(|policy| policy.agent_type == "subagent")
+            .unwrap();
+        for domain in ["read", "write", "query"] {
+            assert!(subagent
+                .allowed_domains
+                .iter()
+                .any(|allowed| allowed == domain));
+        }
     }
 
     #[test]

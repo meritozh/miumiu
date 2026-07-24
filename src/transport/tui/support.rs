@@ -78,8 +78,21 @@ pub(super) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
 
         for word in paragraph.split(' ') {
             let word_width = display_width(word);
-            if current_width == 0 {
-                // First word on the line — place it even if it overflows.
+            if word_width > max_width {
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                    current_width = 0;
+                }
+                for character in word.chars() {
+                    let character_width = display_width(&character.to_string());
+                    if current_width > 0 && current_width + character_width > max_width {
+                        lines.push(std::mem::take(&mut current));
+                        current_width = 0;
+                    }
+                    current.push(character);
+                    current_width += character_width;
+                }
+            } else if current_width == 0 {
                 current.push_str(word);
                 current_width = word_width;
             } else if current_width + 1 + word_width <= max_width {
@@ -231,7 +244,7 @@ mod tests {
     #[test]
     fn wrap_text_handles_long_words() {
         let lines = wrap_text("supercalifragilistic", 5);
-        assert_eq!(lines, vec!["supercalifragilistic"]);
+        assert_eq!(lines, vec!["super", "calif", "ragil", "istic"]);
     }
 
     #[test]

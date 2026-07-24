@@ -3,6 +3,7 @@
 use anyhow::Result;
 use rig_core::client::CompletionClient;
 use rig_core::providers::zai;
+use std::time::Duration;
 
 use crate::llm::providers::agent_loop::{run_agent_with_model, AgentRunOutput, AgentRunParams};
 use crate::llm::providers::convert::chat_request_to_rig;
@@ -11,7 +12,13 @@ use crate::llm::registry::RoutedModel;
 use crate::llm::types::{AssistantMessage, ChatRequest};
 
 fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<zai::Client> {
-    let mut builder = zai::Client::builder().api_key(api_key);
+    let http_client = rig_core::http_client::ReqwestClient::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
+    let mut builder = zai::Client::builder()
+        .api_key(api_key)
+        .http_client(http_client);
     if let Some(base) = routed.provider.base_url.as_deref() {
         builder = builder.base_url(base);
     }

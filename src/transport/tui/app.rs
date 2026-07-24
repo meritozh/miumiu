@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use crossterm::event::{
-    self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind,
 };
 use tokio::sync::mpsc;
 
@@ -19,8 +19,8 @@ use super::commands::build_prompt;
 use super::slash::SlashRegistry;
 use super::state::{
     AppEvent, ChatTuiApp, EntryRole, FocusPane, TuiTerminal, EVENT_POLL_TIMEOUT,
-    MAX_ACTIVITY_ENTRIES, MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES, MAX_TRANSCRIPT_ENTRIES,
-    TICK_RATE,
+    MAX_ACTIVITY_ENTRIES, MAX_INPUT_HISTORY_ENTRIES, MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES,
+    MAX_TRANSCRIPT_ENTRIES,
 };
 use super::support::{
     extract_agent_mention, load_agents, load_skill_entries, rect_contains, restore_terminal,
@@ -30,6 +30,7 @@ use super::support::{
 pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
     let runtime = Arc::new(ChatRuntime::start(&paths).await?);
     let mut app = ChatTuiApp::new(runtime.clone(), paths);
+    app.restore_initial_session().await;
     let result = app.run().await;
     runtime.shutdown(std::time::Duration::from_secs(10)).await?;
     result
@@ -69,6 +70,9 @@ impl ChatTuiApp {
             providers,
             input: String::new(),
             cursor: 0,
+            input_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
             conversation_scroll: 0,
             conversation_max_scroll: 0,
             right_panel_scroll: 0,
@@ -78,9 +82,16 @@ impl ChatTuiApp {
             active_session: runtime.default_session().clone(),
             session_transcripts: std::collections::HashMap::new(),
             known_sessions: vec!["default".to_string()],
+            session_picker_open: false,
+            session_picker_query: String::new(),
+            session_picker_entries: Vec::new(),
+            session_picker_matches: Vec::new(),
+            session_picker_selected: 0,
+            session_picker_scroll: 0,
             redo_inputs: Vec::new(),
             active_skill: None,
             active_agent: None,
+            thinking_visible: false,
             pending: false,
             should_quit: false,
             skills,
@@ -96,7 +107,7 @@ impl ChatTuiApp {
             file_scroll: 0,
         };
         app.push_system_message(
-            "Welcome to miumiu chat. Right panel shows sub-agents, background tasks, and runtime activity. Type `/help` for commands, `@agent` to route, `@path` to attach a file, or `!cmd` to run shell.",
+            "Welcome to miumiu chat. Press Ctrl+P for commands or Ctrl+B for runtime details. Use `@agent` to route, `@path` to attach a file, and `!cmd` to run shell.",
         );
         app.refresh_slash_matches();
         app.spawn_runtime_subscribers();
@@ -160,17 +171,15 @@ impl ChatTuiApp {
             }
         });
 
-        let mut redraw = tokio::time::interval(TICK_RATE);
-        redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        terminal.draw(|frame| self.draw(frame))?;
 
         while !self.should_quit {
-            tokio::select! {
-                _ = redraw.tick() => {
-                    terminal.draw(|frame| self.draw(frame))?;
-                }
-                Some(event) = self.events_rx.recv() => {
-                    self.handle_app_event(event).await?;
-                }
+            let Some(event) = self.events_rx.recv().await else {
+                break;
+            };
+            self.handle_app_event(event).await?;
+            if !self.should_quit {
+                terminal.draw(|frame| self.draw(frame))?;
             }
         }
 
@@ -196,8 +205,14 @@ impl ChatTuiApp {
                 CrosstermEvent::Resize(_, _) => {}
                 CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => {}
                 CrosstermEvent::Paste(text) => {
-                    self.insert_text(&text);
-                    self.refresh_file_matches().await;
+                    if self.session_picker_open {
+                        self.session_picker_query
+                            .push_str(&text.replace(['\r', '\n'], " "));
+                        self.refresh_session_picker_matches();
+                    } else {
+                        self.insert_text(&text);
+                        self.refresh_file_matches().await;
+                    }
                 }
             },
         }
@@ -205,6 +220,10 @@ impl ChatTuiApp {
     }
 
     async fn handle_key_event(&mut self, key: KeyEvent) -> Result<()> {
+        if key.kind == KeyEventKind::Release {
+            return Ok(());
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             // Abort any in-flight turn before quitting so the agent stops
             // making LLM calls and tool executions during shutdown.
@@ -216,15 +235,37 @@ impl ChatTuiApp {
             return Ok(());
         }
 
-        // Ctrl+P toggles the right-hand panel (sub-agents, tasks, providers,
-        // activity). Collapsed by default to give the conversation full width.
+        if self.session_picker_open {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+                self.close_session_picker();
+            } else {
+                self.handle_session_picker_key(key).await?;
+                return Ok(());
+            }
+        }
+
+        // Match the common terminal-agent convention: Ctrl+P opens the
+        // command list, while Ctrl+B toggles the details sidebar.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+            self.focus = FocusPane::Input;
+            if !self.input.trim_start().starts_with('/') {
+                self.input = "/".to_string();
+                self.cursor = 1;
+            }
+            self.refresh_slash_matches();
+            self.clear_file_matches();
+            return Ok(());
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
             self.toggle_panel();
             return Ok(());
         }
 
         match key.code {
             KeyCode::Tab => {
+                let leaving_narrow_details =
+                    self.focus == FocusPane::RightPanel && self.layout.conversation.width == 0;
                 if self.focus == FocusPane::Input && self.slash_popup_visible() {
                     let _ = self.apply_selected_slash_completion();
                 } else if self.focus == FocusPane::Input && self.file_popup_visible() {
@@ -239,13 +280,18 @@ impl ChatTuiApp {
                     // user can actually see what they're navigating.
                     if self.focus == FocusPane::RightPanel {
                         self.panel_visible = true;
+                    } else if leaving_narrow_details {
+                        self.panel_visible = false;
                     }
                 }
             }
             KeyCode::Esc => {
-                if !self.pending {
+                if self.pending {
+                    self.handle_abort_command();
+                } else {
                     self.input.clear();
                     self.cursor = 0;
+                    self.reset_history_navigation();
                     self.refresh_slash_matches();
                     self.clear_file_matches();
                 }
@@ -255,6 +301,11 @@ impl ChatTuiApp {
                     self.select_previous_slash();
                 } else if self.focus == FocusPane::Input && self.file_popup_visible() {
                     self.select_previous_file();
+                } else if self.focus == FocusPane::Input {
+                    if !self.move_cursor_vertical(-1) {
+                        self.history_previous();
+                    }
+                    self.refresh_file_matches().await;
                 } else {
                     self.scroll_up();
                 }
@@ -264,6 +315,11 @@ impl ChatTuiApp {
                     self.select_next_slash();
                 } else if self.focus == FocusPane::Input && self.file_popup_visible() {
                     self.select_next_file();
+                } else if self.focus == FocusPane::Input {
+                    if !self.move_cursor_vertical(1) {
+                        self.history_next();
+                    }
+                    self.refresh_file_matches().await;
                 } else {
                     self.scroll_down();
                 }
@@ -280,7 +336,83 @@ impl ChatTuiApp {
         Ok(())
     }
 
+    async fn handle_session_picker_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => self.close_session_picker(),
+            KeyCode::Up => self.select_previous_session(),
+            KeyCode::Down => self.select_next_session(),
+            KeyCode::PageUp => {
+                for _ in 0..5 {
+                    self.select_previous_session();
+                }
+            }
+            KeyCode::PageDown => {
+                for _ in 0..5 {
+                    self.select_next_session();
+                }
+            }
+            KeyCode::Enter => self.activate_selected_session().await,
+            KeyCode::Backspace => {
+                self.session_picker_query.pop();
+                self.refresh_session_picker_matches();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.session_picker_query.clear();
+                self.refresh_session_picker_matches();
+            }
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.session_picker_query.push(character);
+                self.refresh_session_picker_matches();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn handle_input_key(&mut self, key: KeyEvent) -> Result<()> {
+        if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) {
+            self.detach_history_navigation();
+            self.insert_text("\n");
+            self.refresh_file_matches().await;
+            return Ok(());
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => self.cursor = self.current_line_start(),
+                KeyCode::Char('e') => self.cursor = self.current_line_end(),
+                KeyCode::Char('w') => {
+                    self.detach_history_navigation();
+                    self.delete_previous_word();
+                }
+                KeyCode::Char('u') => {
+                    self.detach_history_navigation();
+                    self.delete_to_line_start();
+                }
+                KeyCode::Char('k') => {
+                    self.detach_history_navigation();
+                    self.delete_to_line_end();
+                }
+                KeyCode::Char('d') => {
+                    self.detach_history_navigation();
+                    self.delete_at_cursor();
+                }
+                _ => return Ok(()),
+            }
+            self.refresh_slash_matches();
+            self.refresh_file_matches().await;
+            return Ok(());
+        }
+
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('b') | KeyCode::Left => self.cursor = self.previous_word_start(),
+                KeyCode::Char('f') | KeyCode::Right => self.cursor = self.next_word_end(),
+                _ => return Ok(()),
+            }
+            return Ok(());
+        }
+
         match key.code {
             KeyCode::Enter => {
                 if self.should_complete_slash_on_enter() {
@@ -292,6 +424,7 @@ impl ChatTuiApp {
                 }
             }
             KeyCode::Backspace if self.cursor > 0 => {
+                self.detach_history_navigation();
                 // cursor is a character index; remove one full character
                 // (which may span multiple UTF-8 bytes) before it.
                 self.cursor -= 1;
@@ -301,6 +434,7 @@ impl ChatTuiApp {
                 self.refresh_slash_matches();
             }
             KeyCode::Delete if self.cursor < self.input.chars().count() => {
+                self.detach_history_navigation();
                 // Remove one full character at the cursor position.
                 let byte_start = self.char_to_byte(self.cursor);
                 let byte_end = self.char_to_byte(self.cursor + 1);
@@ -316,6 +450,7 @@ impl ChatTuiApp {
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.chars().count(),
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.detach_history_navigation();
                 // Insert at the byte offset corresponding to the character
                 // cursor so multi-byte CJK characters are never split.
                 let byte_pos = self.char_to_byte(self.cursor);
@@ -341,10 +476,176 @@ impl ChatTuiApp {
             .unwrap_or(self.input.len())
     }
 
+    fn current_line_start(&self) -> usize {
+        self.input
+            .chars()
+            .take(self.cursor)
+            .collect::<Vec<_>>()
+            .iter()
+            .rposition(|character| *character == '\n')
+            .map_or(0, |index| index + 1)
+    }
+
+    fn current_line_end(&self) -> usize {
+        let characters = self.input.chars().collect::<Vec<_>>();
+        characters[self.cursor.min(characters.len())..]
+            .iter()
+            .position(|character| *character == '\n')
+            .map_or(characters.len(), |offset| self.cursor + offset)
+    }
+
+    fn previous_word_start(&self) -> usize {
+        let characters = self.input.chars().collect::<Vec<_>>();
+        let mut cursor = self.cursor.min(characters.len());
+        while cursor > 0 && characters[cursor - 1].is_whitespace() {
+            cursor -= 1;
+        }
+        while cursor > 0 && !characters[cursor - 1].is_whitespace() {
+            cursor -= 1;
+        }
+        cursor
+    }
+
+    fn next_word_end(&self) -> usize {
+        let characters = self.input.chars().collect::<Vec<_>>();
+        let mut cursor = self.cursor.min(characters.len());
+        while cursor < characters.len() && !characters[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        while cursor < characters.len() && characters[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        cursor
+    }
+
+    fn delete_char_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let byte_start = self.char_to_byte(start);
+        let byte_end = self.char_to_byte(end);
+        self.input.drain(byte_start..byte_end);
+        self.cursor = start;
+    }
+
+    fn delete_previous_word(&mut self) {
+        self.delete_char_range(self.previous_word_start(), self.cursor);
+    }
+
+    fn delete_to_line_start(&mut self) {
+        self.delete_char_range(self.current_line_start(), self.cursor);
+    }
+
+    fn delete_to_line_end(&mut self) {
+        let end = self.current_line_end();
+        self.delete_char_range(self.cursor, end);
+    }
+
+    fn delete_at_cursor(&mut self) {
+        let end = (self.cursor + 1).min(self.input.chars().count());
+        self.delete_char_range(self.cursor, end);
+    }
+
+    fn move_cursor_vertical(&mut self, direction: i8) -> bool {
+        let characters = self.input.chars().collect::<Vec<_>>();
+        let cursor = self.cursor.min(characters.len());
+        let line_start = characters[..cursor]
+            .iter()
+            .rposition(|character| *character == '\n')
+            .map_or(0, |index| index + 1);
+        let column = cursor - line_start;
+
+        match direction {
+            -1 if line_start > 0 => {
+                let previous_end = line_start - 1;
+                let previous_start = characters[..previous_end]
+                    .iter()
+                    .rposition(|character| *character == '\n')
+                    .map_or(0, |index| index + 1);
+                self.cursor =
+                    previous_start + column.min(previous_end.saturating_sub(previous_start));
+                true
+            }
+            1 => {
+                let Some(line_end_offset) = characters[cursor..]
+                    .iter()
+                    .position(|character| *character == '\n')
+                else {
+                    return false;
+                };
+                let next_start = cursor + line_end_offset + 1;
+                let next_end = characters[next_start..]
+                    .iter()
+                    .position(|character| *character == '\n')
+                    .map_or(characters.len(), |offset| next_start + offset);
+                self.cursor = next_start + column.min(next_end.saturating_sub(next_start));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn record_input_history(&mut self, input: &str) {
+        if self.input_history.last().is_some_and(|last| last == input) {
+            return;
+        }
+        self.input_history.push(input.to_string());
+        trim_vec(&mut self.input_history, MAX_INPUT_HISTORY_ENTRIES);
+    }
+
+    fn history_previous(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let index = match self.history_index {
+            Some(index) => index.saturating_sub(1),
+            None => {
+                self.history_draft = self.input.clone();
+                self.input_history.len() - 1
+            }
+        };
+        self.history_index = Some(index);
+        self.input = self.input_history[index].clone();
+        self.cursor = self.input.chars().count();
+        self.refresh_slash_matches();
+    }
+
+    fn history_next(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.input_history.len() {
+            self.history_index = Some(index + 1);
+            self.input = self.input_history[index + 1].clone();
+        } else {
+            self.history_index = None;
+            self.input = std::mem::take(&mut self.history_draft);
+        }
+        self.cursor = self.input.chars().count();
+        self.refresh_slash_matches();
+    }
+
+    fn detach_history_navigation(&mut self) {
+        if self.history_index.is_some() {
+            self.history_index = None;
+            self.history_draft.clear();
+        }
+    }
+
+    fn reset_history_navigation(&mut self) {
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
     async fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Result<()> {
         let position = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.session_picker_open && rect_contains(self.layout.session_popup, position) {
+                    self.handle_session_picker_click(mouse.row).await;
+                    return Ok(());
+                }
+
                 if self.slash_popup_visible() && rect_contains(self.layout.slash_popup, position) {
                     self.focus = FocusPane::Input;
                     self.handle_slash_popup_click(mouse.row).await?;
@@ -377,6 +678,18 @@ impl ChatTuiApp {
         }
 
         Ok(())
+    }
+
+    async fn handle_session_picker_click(&mut self, row: u16) {
+        if row <= self.layout.session_popup.y {
+            return;
+        }
+        let local_row = row.saturating_sub(self.layout.session_popup.y + 1);
+        let index = self.session_picker_scroll + usize::from(local_row / 2);
+        if index < self.session_picker_matches.len() {
+            self.session_picker_selected = index;
+            self.activate_selected_session().await;
+        }
     }
 
     async fn handle_slash_popup_click(&mut self, row: u16) -> Result<()> {
@@ -491,8 +804,10 @@ impl ChatTuiApp {
     }
 
     fn insert_text(&mut self, text: &str) {
+        self.detach_history_navigation();
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let byte_pos = self.char_to_byte(self.cursor);
-        self.input.insert_str(byte_pos, text);
+        self.input.insert_str(byte_pos, &text);
         self.cursor += text.chars().count();
         self.refresh_slash_matches();
     }
@@ -508,8 +823,10 @@ impl ChatTuiApp {
             return Ok(());
         }
 
+        self.record_input_history(&input);
         self.input.clear();
         self.cursor = 0;
+        self.reset_history_navigation();
         self.refresh_slash_matches();
         self.clear_file_matches();
 
@@ -578,6 +895,10 @@ impl ChatTuiApp {
                     }
                 });
 
+                let _ = rt
+                    .store
+                    .set_chat_session_title_if_empty(&session_id, &cleaned_input)
+                    .await;
                 let prompt = build_prompt(&rt, &cleaned_input, active_skill, routed_agent).await;
                 let turn_result = async {
                     active_session.run_turn(&prompt).await?;
@@ -593,6 +914,9 @@ impl ChatTuiApp {
                 }
                 .await;
 
+                if turn_result.is_err() {
+                    subscriber_task.abort();
+                }
                 let _ = subscriber_task.await;
                 let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
             })
@@ -607,23 +931,49 @@ impl ChatTuiApp {
                 self.append_assistant_delta(&delta);
                 self.scroll_to_latest();
             }
-            AgentEvent::Reasoning { .. } => {
-                // Reasoning text is surfaced as a transient activity ping for
-                // now; a dedicated thinking pane can come later.
-                self.push_activity("reasoning…".to_string());
+            AgentEvent::Reasoning { delta } => {
+                self.append_reasoning_delta(&delta);
+                if self.thinking_visible {
+                    self.scroll_to_latest();
+                }
             }
-            AgentEvent::ToolStart { tool_name, .. } => {
+            AgentEvent::ToolStart {
+                tool_name,
+                tool_call_id,
+                ..
+            } => {
+                self.start_tool_entry(&tool_name, &tool_call_id);
                 self.push_activity(format!("tool start: {tool_name}"));
+                self.scroll_to_latest();
             }
             AgentEvent::ToolEnd {
-                tool_name, result, ..
+                tool_name,
+                tool_call_id,
+                result,
+                success,
+                error,
             } => {
+                self.finish_tool_entry(
+                    &tool_name,
+                    &tool_call_id,
+                    &result,
+                    success,
+                    error.as_deref(),
+                );
                 self.push_activity(format!(
                     "tool end: {tool_name} -> {}",
                     super::support::truncate(&result.replace('\n', " "), 60)
                 ));
+                self.scroll_to_latest();
             }
             AgentEvent::TurnStart { .. } => {
+                if !self
+                    .transcript
+                    .last()
+                    .is_some_and(|entry| entry.role == EntryRole::Assistant && entry.streaming)
+                {
+                    self.push_assistant_placeholder();
+                }
                 self.push_activity("model turn start".to_string());
             }
             AgentEvent::Done { stop_reason, .. } => {
@@ -718,7 +1068,68 @@ impl ChatTuiApp {
             role,
             title: title.to_string(),
             body: body.to_string(),
+            reasoning: String::new(),
+            tool_call_id: None,
             streaming,
+        });
+        trim_vec(&mut self.transcript, MAX_TRANSCRIPT_ENTRIES);
+    }
+
+    fn start_tool_entry(&mut self, tool_name: &str, tool_call_id: &str) {
+        if self.transcript.last().is_some_and(|entry| {
+            entry.role == EntryRole::Assistant
+                && entry.streaming
+                && entry.body.is_empty()
+                && entry.reasoning.is_empty()
+        }) {
+            self.transcript.pop();
+        } else if let Some(entry) = self
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.role == EntryRole::Assistant && entry.streaming)
+        {
+            entry.streaming = false;
+        }
+
+        self.transcript.push(super::state::TranscriptEntry {
+            role: EntryRole::Tool,
+            title: format!("Tool {tool_name}"),
+            body: "running...".to_string(),
+            reasoning: String::new(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            streaming: true,
+        });
+        trim_vec(&mut self.transcript, MAX_TRANSCRIPT_ENTRIES);
+    }
+
+    fn finish_tool_entry(
+        &mut self,
+        tool_name: &str,
+        tool_call_id: &str,
+        result: &str,
+        success: bool,
+        error: Option<&str>,
+    ) {
+        let summary = tool_result_summary(tool_name, result, success, error);
+        if let Some(entry) = self
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.tool_call_id.as_deref() == Some(tool_call_id))
+        {
+            entry.body = summary;
+            entry.streaming = false;
+            return;
+        }
+
+        self.transcript.push(super::state::TranscriptEntry {
+            role: EntryRole::Tool,
+            title: format!("Tool {tool_name}"),
+            body: summary,
+            reasoning: String::new(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            streaming: false,
         });
         trim_vec(&mut self.transcript, MAX_TRANSCRIPT_ENTRIES);
     }
@@ -732,8 +1143,28 @@ impl ChatTuiApp {
         }
     }
 
+    fn append_reasoning_delta(&mut self, delta: &str) {
+        let Some(entry) = self
+            .transcript
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.role == EntryRole::Assistant && entry.streaming)
+        else {
+            return;
+        };
+        entry.reasoning.push_str(delta);
+        if entry.reasoning.chars().count() > 16_000 {
+            entry.reasoning = truncate_tail(&entry.reasoning, 16_000);
+        }
+    }
+
     pub(super) fn finish_streaming_assistant(&mut self) {
-        if let Some(entry) = self.transcript.last_mut() {
+        for entry in self
+            .transcript
+            .iter_mut()
+            .rev()
+            .take_while(|entry| entry.role != EntryRole::User)
+        {
             if entry.role == EntryRole::Assistant {
                 entry.streaming = false;
             }
@@ -794,4 +1225,148 @@ fn truncate_tail(s: &str, max: usize) -> String {
     }
     let skip = s.chars().count() - max;
     s.chars().skip(skip).collect()
+}
+
+pub(super) fn tool_result_summary(
+    tool_name: &str,
+    result: &str,
+    success: bool,
+    error: Option<&str>,
+) -> String {
+    if !success {
+        let detail = error
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("tool failed");
+        return format!("failed: {}", super::support::truncate(detail, 160));
+    }
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(result) {
+        let detail = match tool_name {
+            "shell" => shell_tool_summary(&value),
+            "web_fetch" => web_fetch_summary(&value),
+            "web_search" => web_search_summary(&value),
+            "read" => value["file_size_bytes"]
+                .as_u64()
+                .map(|bytes| format!("{bytes} bytes")),
+            "glob" => value["files"]
+                .as_array()
+                .map(|files| format!("{} files", files.len())),
+            "grep" => value["matches"]
+                .as_array()
+                .map(|matches| format!("{} matches", matches.len())),
+            _ => None,
+        };
+        if let Some(detail) = detail {
+            return format!("completed: {}", super::support::truncate(&detail, 160));
+        }
+        if value == serde_json::json!({"ok": true}) {
+            return "completed".to_string();
+        }
+    }
+
+    let compact = result.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        "completed".to_string()
+    } else {
+        format!("completed: {}", super::support::truncate(&compact, 160))
+    }
+}
+
+fn shell_tool_summary(value: &serde_json::Value) -> Option<String> {
+    let exit = value["exit_code"]
+        .as_i64()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "signal".to_string());
+    let output = value["stdout"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            value["stderr"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+        });
+    Some(match output {
+        Some(output) => format!("exit {exit} | {}", one_line(output)),
+        None => format!("exit {exit}"),
+    })
+}
+
+fn web_fetch_summary(value: &serde_json::Value) -> Option<String> {
+    let status = value["status"].as_u64()?;
+    let url = value["url"].as_str()?;
+    let content_type = value["content_type"]
+        .as_str()
+        .and_then(|value| value.split(';').next())
+        .unwrap_or("text");
+    Some(format!("{status} {url} | {content_type}"))
+}
+
+fn web_search_summary(value: &serde_json::Value) -> Option<String> {
+    let results = value["results"].as_array()?;
+    let titles = results
+        .iter()
+        .filter_map(|result| result["title"].as_str())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let query = value["query"].as_str().unwrap_or_default();
+    let mut summary = format!("{} results for \"{query}\"", results.len());
+    if !titles.is_empty() {
+        summary.push_str(" | ");
+        summary.push_str(&titles);
+    }
+    Some(summary)
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_result_summary;
+
+    #[test]
+    fn tool_result_summary_is_compact_and_status_first() {
+        assert_eq!(tool_result_summary("unknown", "", true, None), "completed");
+        assert_eq!(
+            tool_result_summary("unknown", "line one\nline two", true, None),
+            "completed: line one line two"
+        );
+        assert_eq!(
+            tool_result_summary("shell", "", false, Some("permission denied")),
+            "failed: permission denied"
+        );
+    }
+
+    #[test]
+    fn tool_result_summary_extracts_structured_web_and_shell_details() {
+        assert_eq!(
+            tool_result_summary(
+                "shell",
+                r#"{"exit_code":0,"stdout":"tool-ok\n","stderr":""}"#,
+                true,
+                None,
+            ),
+            "completed: exit 0 | tool-ok"
+        );
+        assert_eq!(
+            tool_result_summary(
+                "web_fetch",
+                r#"{"status":200,"url":"https://example.com/","content_type":"text/html; charset=UTF-8","content":"large"}"#,
+                true,
+                None,
+            ),
+            "completed: 200 https://example.com/ | text/html"
+        );
+        assert_eq!(
+            tool_result_summary(
+                "web_search",
+                r#"{"query":"Rust","results":[{"title":"Rust Language"},{"title":"Rust Book"}]}"#,
+                true,
+                None,
+            ),
+            "completed: 2 results for \"Rust\" | Rust Language | Rust Book"
+        );
+    }
 }

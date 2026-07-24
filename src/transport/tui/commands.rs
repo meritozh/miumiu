@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::llm::types::ChatMessage;
 use crate::memory::retriever::retrieve_memories;
 use crate::runtime::chat_runtime::ChatRuntime;
 use crate::runtime::memory_context;
@@ -10,7 +11,10 @@ use crate::runtime::task_broker::{TaskKind, TaskStatus};
 use crate::tools::types::{AgentKind, ToolInvocationContext};
 
 use super::slash::{SlashCommand, SlashEntryKind};
-use super::state::{AppEvent, ChatTuiApp, EntryRole, FocusPane, ProviderSummary, TranscriptEntry};
+use super::state::{
+    AppEvent, ChatTuiApp, EntryRole, FocusPane, ProviderSummary, SessionPickerEntry,
+    TranscriptEntry,
+};
 
 const MAX_FILE_REFERENCES: usize = 6;
 const MAX_FILE_CONTEXT_BYTES: usize = 128 * 1024;
@@ -61,6 +65,15 @@ impl ChatTuiApp {
             SlashEntryKind::Command(SlashCommand::Undo) => self.handle_undo_command().await,
             SlashEntryKind::Command(SlashCommand::Redo) => self.handle_redo_command().await?,
             SlashEntryKind::Command(SlashCommand::Compact) => self.handle_compact_command().await,
+            SlashEntryKind::Command(SlashCommand::Thinking) => {
+                self.thinking_visible = !self.thinking_visible;
+                let state = if self.thinking_visible {
+                    "shown"
+                } else {
+                    "hidden"
+                };
+                self.push_system_message(&format!("Reasoning blocks are now {state}."));
+            }
             SlashEntryKind::Command(SlashCommand::Providers) => self.handle_providers_command(),
             SlashEntryKind::Command(SlashCommand::Models) => {
                 self.handle_models_command(tail.trim())
@@ -229,12 +242,12 @@ impl ChatTuiApp {
         };
 
         format!(
-            "Commands:\n{}\n\nInline: @agent routes, @path attaches file context, !cmd runs shell when House grants shell.\n\n{skill_hint}",
+            "Commands:\n{}\n\nKeyboard: Ctrl+P commands, Ctrl+B details, Esc abort, Ctrl+C quit.\nEditing: Shift+Enter newline, Up/Down history, Ctrl+A/E move, Ctrl+W/U/K delete.\nInline: @agent routes, @path attaches file context, !cmd runs shell when House grants shell.\n\n{skill_hint}",
             commands.join("\n")
         )
     }
 
-    fn handle_abort_command(&mut self) {
+    pub(super) fn handle_abort_command(&mut self) {
         if !self.pending && self.runtime.metrics.active_turns() == 0 {
             self.push_system_message("No turn is currently running.");
             return;
@@ -458,34 +471,85 @@ impl ChatTuiApp {
     }
 
     async fn handle_sessions_command(&mut self) {
-        let named_sessions = self.runtime.session_count().await;
+        if self.pending {
+            self.push_system_message("Wait for the current turn before switching conversations.");
+            return;
+        }
+        self.save_current_session_transcript();
         let current = self.active_session.session_id().to_string();
-        let mut known_sessions = self.known_sessions.clone();
-        if !known_sessions.iter().any(|id| id == &current) {
-            known_sessions.push(current.clone());
+        let persisted = match self.runtime.store.list_chat_sessions(100).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.push_system_message(&format!("Could not load conversations: {error}"));
+                return;
+            }
+        };
+        let mut entries = Vec::with_capacity(persisted.len() + self.known_sessions.len());
+        for summary in persisted {
+            let live = summary.session_id == "default"
+                || self
+                    .runtime
+                    .get_session(&summary.session_id)
+                    .await
+                    .is_some();
+            entries.push(SessionPickerEntry {
+                id: summary.session_id,
+                title: one_line(&summary.title),
+                preview: one_line(&summary.preview),
+                status: summary.status,
+                turn_count: summary.turn_count,
+                updated_at_ts: summary.updated_at_ts,
+                live,
+            });
         }
-
-        let mut lines = vec![
-            format!("Current session: {current}"),
-            format!(
-                "Named sessions: {named_sessions}; total live sessions: {}",
-                named_sessions + 1
-            ),
-            "Known TUI sessions:".to_string(),
-        ];
-
-        for id in known_sessions {
-            let marker = if id == current { "*" } else { " " };
-            let live = id == "default" || self.runtime.get_session(&id).await.is_some();
-            let state = if live {
-                ""
+        for id in self.known_sessions.clone() {
+            if entries.iter().any(|entry| entry.id == id) {
+                continue;
+            }
+            let transcript = if id == current {
+                &self.transcript
             } else {
-                " (will recreate on switch)"
+                self.session_transcripts
+                    .get(&id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
             };
-            lines.push(format!("{marker} {id}{state}"));
+            let title = transcript
+                .iter()
+                .find(|entry| entry.role == EntryRole::User)
+                .map(|entry| one_line(&entry.body))
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| id.clone());
+            let preview = transcript
+                .iter()
+                .rev()
+                .find(|entry| entry.role == EntryRole::Assistant)
+                .map(|entry| one_line(&entry.body))
+                .unwrap_or_default();
+            entries.push(SessionPickerEntry {
+                id: id.clone(),
+                title,
+                preview,
+                status: "idle".to_string(),
+                turn_count: transcript
+                    .iter()
+                    .filter(|entry| entry.role == EntryRole::User)
+                    .count(),
+                updated_at_ts: 0,
+                live: id == "default" || self.runtime.get_session(&id).await.is_some(),
+            });
         }
-
-        self.push_system_message(&lines.join("\n"));
+        entries.sort_by(|left, right| {
+            (right.id == current)
+                .cmp(&(left.id == current))
+                .then_with(|| right.updated_at_ts.cmp(&left.updated_at_ts))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        self.session_picker_entries = entries;
+        self.session_picker_query.clear();
+        self.session_picker_open = true;
+        self.focus = FocusPane::Input;
+        self.refresh_session_picker_matches();
     }
 
     async fn handle_session_command(&mut self, tail: &str) {
@@ -542,7 +606,28 @@ impl ChatTuiApp {
         self.ensure_known_session(id);
         self.redo_inputs.clear();
         self.activity.clear();
-        self.restore_session_transcript(id);
+        if let Some(transcript) = self.session_transcripts.get(id).cloned() {
+            self.transcript = transcript;
+        } else if fresh {
+            self.transcript.clear();
+        } else {
+            match self.runtime.store.load_chat_messages(id).await {
+                Ok(messages) => {
+                    if let Err(error) = self.active_session.restore_messages(&messages).await {
+                        self.push_system_message(&format!(
+                            "Could not restore model history for {id}: {error}"
+                        ));
+                    }
+                    self.transcript = transcript_from_messages(&messages);
+                }
+                Err(error) => {
+                    self.transcript.clear();
+                    self.push_system_message(&format!(
+                        "Could not restore conversation {id}: {error}"
+                    ));
+                }
+            }
+        }
 
         let action = if fresh {
             "Started a new session"
@@ -557,17 +642,83 @@ impl ChatTuiApp {
         self.session_transcripts.insert(id, self.transcript.clone());
     }
 
-    fn restore_session_transcript(&mut self, id: &str) {
-        self.transcript = self
-            .session_transcripts
-            .get(id)
-            .cloned()
-            .unwrap_or_else(Vec::new);
-    }
-
     fn ensure_known_session(&mut self, id: &str) {
         if !self.known_sessions.iter().any(|known| known == id) {
             self.known_sessions.push(id.to_string());
+        }
+    }
+
+    pub(super) async fn restore_initial_session(&mut self) {
+        let id = self.active_session.session_id().to_string();
+        let Ok(messages) = self.runtime.store.load_chat_messages(&id).await else {
+            return;
+        };
+        if messages.is_empty() {
+            return;
+        }
+        if let Err(error) = self.active_session.restore_messages(&messages).await {
+            tracing::warn!("failed to restore session history for {id}: {error}");
+        }
+        self.transcript = transcript_from_messages(&messages);
+        self.ensure_known_session(&id);
+    }
+
+    pub(super) fn close_session_picker(&mut self) {
+        self.session_picker_open = false;
+        self.session_picker_query.clear();
+        self.session_picker_matches.clear();
+        self.session_picker_selected = 0;
+        self.session_picker_scroll = 0;
+    }
+
+    pub(super) fn refresh_session_picker_matches(&mut self) {
+        let query = self.session_picker_query.trim().to_lowercase();
+        self.session_picker_matches = self
+            .session_picker_entries
+            .iter()
+            .filter(|entry| {
+                query.is_empty()
+                    || format!("{} {} {}", entry.id, entry.title, entry.preview)
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect();
+        self.session_picker_selected = self
+            .session_picker_selected
+            .min(self.session_picker_matches.len().saturating_sub(1));
+        self.session_picker_scroll = 0;
+    }
+
+    pub(super) fn select_next_session(&mut self) {
+        if self.session_picker_matches.is_empty() {
+            return;
+        }
+        self.session_picker_selected =
+            (self.session_picker_selected + 1) % self.session_picker_matches.len();
+    }
+
+    pub(super) fn select_previous_session(&mut self) {
+        if self.session_picker_matches.is_empty() {
+            return;
+        }
+        self.session_picker_selected = match self.session_picker_selected {
+            0 => self.session_picker_matches.len() - 1,
+            index => index - 1,
+        };
+    }
+
+    pub(super) async fn activate_selected_session(&mut self) {
+        let Some(entry) = self
+            .session_picker_matches
+            .get(self.session_picker_selected)
+            .cloned()
+        else {
+            return;
+        };
+        self.close_session_picker();
+        if entry.id != self.active_session.session_id() {
+            self.switch_to_session(&entry.id, false).await;
         }
     }
 
@@ -868,6 +1019,10 @@ impl ChatTuiApp {
                     }
                 });
 
+                let _ = rt
+                    .store
+                    .set_chat_session_title_if_empty(&session_id, &prompt)
+                    .await;
                 let prompt_text = build_prompt(&rt, &prompt, active_skill, routed_agent).await;
                 let turn_result = async {
                     active_session.run_turn(&prompt_text).await?;
@@ -883,6 +1038,9 @@ impl ChatTuiApp {
                 }
                 .await;
 
+                if turn_result.is_err() {
+                    subscriber_task.abort();
+                }
                 let _ = subscriber_task.await;
                 let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
             })
@@ -1100,7 +1258,7 @@ impl ChatTuiApp {
         if selected.accepts_argument {
             self.input.push(' ');
         }
-        self.cursor = self.input.len();
+        self.cursor = self.input.chars().count();
         self.refresh_slash_matches();
         true
     }
@@ -1532,6 +1690,106 @@ fn parse_log_args(tail: &str) -> (&str, usize) {
     (kind, limit)
 }
 
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_dynamic_context(text: &str) -> &str {
+    if text.starts_with("Context:\n") {
+        text.split_once("\n\n")
+            .map(|(_, content)| content.trim())
+            .unwrap_or(text.trim())
+    } else {
+        text.trim()
+    }
+}
+
+fn transcript_from_messages(messages: &[ChatMessage]) -> Vec<TranscriptEntry> {
+    let mut transcript = Vec::new();
+    let mut pending_tools = std::collections::VecDeque::new();
+
+    for message in messages {
+        let (role, title, body, tool_call_id) = match message {
+            ChatMessage::System(_) => continue,
+            ChatMessage::User(_) | ChatMessage::UserParts(_) => (
+                EntryRole::User,
+                "You".to_string(),
+                strip_dynamic_context(&message.text_for_storage()).to_string(),
+                None,
+            ),
+            ChatMessage::Assistant(_) | ChatMessage::AssistantParts(_) => {
+                let (body, tools) = persisted_assistant_parts(&message.text_for_storage());
+                pending_tools.extend(tools);
+                (EntryRole::Assistant, "Assistant".to_string(), body, None)
+            }
+            ChatMessage::Tool {
+                tool_call_id,
+                content,
+            } => restored_tool_entry(&mut pending_tools, tool_call_id, content),
+            ChatMessage::ToolParts { tool_call_id, .. } => restored_tool_entry(
+                &mut pending_tools,
+                tool_call_id,
+                &message.text_for_storage(),
+            ),
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+        transcript.push(TranscriptEntry {
+            role,
+            title,
+            body,
+            reasoning: String::new(),
+            tool_call_id,
+            streaming: false,
+        });
+    }
+    transcript
+}
+
+fn persisted_assistant_parts(text: &str) -> (String, Vec<String>) {
+    let mut visible = Vec::new();
+    let mut tools = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(call) = trimmed
+            .strip_prefix("[tool call: ")
+            .and_then(|call| call.strip_suffix(']'))
+        {
+            if let Some((name, _)) = call.split_once('(') {
+                if !name.trim().is_empty() {
+                    tools.push(name.trim().to_string());
+                }
+            }
+        } else {
+            visible.push(line);
+        }
+    }
+    (visible.join("\n").trim().to_string(), tools)
+}
+
+fn restored_tool_entry(
+    pending_tools: &mut std::collections::VecDeque<String>,
+    tool_call_id: &str,
+    content: &str,
+) -> (EntryRole, String, String, Option<String>) {
+    let tool_name = pending_tools
+        .pop_front()
+        .unwrap_or_else(|| "result".to_string());
+    let parsed = serde_json::from_str::<serde_json::Value>(content).ok();
+    let failed = parsed
+        .as_ref()
+        .and_then(|value| value["error"].as_bool())
+        .unwrap_or(false);
+    let error = parsed.as_ref().and_then(|value| value["message"].as_str());
+    (
+        EntryRole::Tool,
+        format!("Tool {tool_name}"),
+        super::app::tool_result_summary(&tool_name, content, !failed, error),
+        Some(tool_call_id.to_string()),
+    )
+}
+
 fn format_ts(ts: u64) -> String {
     let secs = ts as i64 / 1000;
     match chrono::DateTime::from_timestamp(secs, 0) {
@@ -1623,6 +1881,8 @@ fn compact_transcript_entries(transcript: &mut Vec<TranscriptEntry>, keep_recent
                 "Compacted {removed} older transcript entr{}.",
                 if removed == 1 { "y" } else { "ies" }
             ),
+            reasoning: String::new(),
+            tool_call_id: None,
             streaming: false,
         },
     );
@@ -1633,6 +1893,7 @@ fn transcript_role_label(role: EntryRole) -> &'static str {
     match role {
         EntryRole::User => "User",
         EntryRole::Assistant => "Assistant",
+        EntryRole::Tool => "Tool",
         EntryRole::System => "System",
     }
 }
@@ -1733,12 +1994,16 @@ mod tests {
                     role: EntryRole::User,
                     title: "You".to_string(),
                     body: "hello".to_string(),
+                    reasoning: String::new(),
+                    tool_call_id: None,
                     streaming: false,
                 },
                 TranscriptEntry {
                     role: EntryRole::Assistant,
                     title: "Assistant".to_string(),
                     body: "hi back".to_string(),
+                    reasoning: String::new(),
+                    tool_call_id: None,
                     streaming: false,
                 },
             ],
@@ -1749,6 +2014,32 @@ mod tests {
         assert!(markdown.contains("hello"));
         assert!(markdown.contains("## Assistant"));
         assert!(markdown.contains("hi back"));
+    }
+
+    #[test]
+    fn persisted_messages_restore_as_visible_transcript() {
+        let transcript = transcript_from_messages(&[
+            ChatMessage::System("hidden prompt".to_string()),
+            ChatMessage::User("Context:\n- Workspace: /tmp\n\nShow the current path".to_string()),
+            ChatMessage::Assistant(
+                r#"
+[tool call: shell({"command":"pwd"})]"#
+                    .to_string(),
+            ),
+            ChatMessage::Tool {
+                tool_call_id: "call-1".to_string(),
+                content: r#"{"exit_code":0,"stdout":"/tmp\n","stderr":""}"#.to_string(),
+            },
+            ChatMessage::Assistant("/tmp".to_string()),
+        ]);
+
+        assert_eq!(transcript.len(), 3);
+        assert_eq!(transcript[0].body, "Show the current path");
+        assert_eq!(transcript[1].role, EntryRole::Tool);
+        assert_eq!(transcript[1].title, "Tool shell");
+        assert_eq!(transcript[1].body, "completed: exit 0 | /tmp");
+        assert_eq!(transcript[1].tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(transcript[2].body, "/tmp");
     }
 
     #[test]
@@ -1898,6 +2189,8 @@ mod tests {
             role,
             title: transcript_role_label(role).to_string(),
             body: body.to_string(),
+            reasoning: String::new(),
+            tool_call_id: None,
             streaming: false,
         }
     }

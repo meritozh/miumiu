@@ -272,6 +272,42 @@ impl Agent {
         *self.conversation_summary.write().await = None;
     }
 
+    /// Restore text conversation history from persisted messages. Dynamic
+    /// per-turn context and tool protocol messages are intentionally omitted:
+    /// current context is injected again on the next turn, while persisted
+    /// tool calls no longer contain the provider-native call structure needed
+    /// to replay a valid tool-result pair.
+    pub async fn restore_history(&self, messages: &[ChatMessage]) -> anyhow::Result<()> {
+        let mut restored = Vec::new();
+        for message in messages {
+            let normalized = match message {
+                ChatMessage::User(_) | ChatMessage::UserParts(_) => {
+                    let stored = message.text_for_storage();
+                    let text = strip_dynamic_context(&stored);
+                    (!text.is_empty()).then(|| ChatMessage::User(text.to_string()))
+                }
+                ChatMessage::Assistant(text) => {
+                    let text = text.trim().to_string();
+                    (!text.is_empty()).then_some(ChatMessage::Assistant(text))
+                }
+                ChatMessage::AssistantParts(_) => {
+                    let text = message.text_for_storage().trim().to_string();
+                    (!text.is_empty()).then_some(ChatMessage::Assistant(text))
+                }
+                ChatMessage::System(_)
+                | ChatMessage::Tool { .. }
+                | ChatMessage::ToolParts { .. } => None,
+            };
+            if let Some(message) = normalized {
+                restored.push(chat_message_to_rig(&message)?);
+            }
+        }
+        trim_history(&mut restored, MAX_CONTEXT_MESSAGES);
+        *self.history.write().await = restored;
+        *self.conversation_summary.write().await = None;
+        Ok(())
+    }
+
     pub async fn remove_last_user_turn(&self) -> bool {
         let mut history = self.history.write().await;
         let Some(index) = history.iter().rposition(is_user_message) else {
@@ -313,6 +349,16 @@ impl Agent {
         }
         out.extend(rig_messages_to_chat(&history));
         out
+    }
+}
+
+fn strip_dynamic_context(text: &str) -> &str {
+    if text.starts_with("Context:\n") {
+        text.split_once("\n\n")
+            .map(|(_, content)| content.trim())
+            .unwrap_or(text.trim())
+    } else {
+        text.trim()
     }
 }
 
