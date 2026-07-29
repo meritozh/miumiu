@@ -8,11 +8,13 @@ use crate::llm::types::{content_parts_text, ChatContentPart, TaskType};
 use crate::mcp::client::McpClientManager;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::store::MemoryStore;
+use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunPhase};
 use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
 use crate::tools::builtins;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::sandbox::{Sandbox, SandboxLimits};
+use crate::tools::types::AgentKind;
 use crate::workflow::WorkflowRunner;
 use mmdb::{
     AuditContext, ClientRegistry, Database, DreamProfile, MaintenanceTrigger, MemoryProfile,
@@ -109,7 +111,7 @@ pub struct SessionAgent {
     pub agent: Arc<Agent>,
     store: Arc<MemoryStore>,
     router: Arc<LlmRouter>,
-    house: Arc<House>,
+    run_engine: Arc<RunEngine>,
     dynamic_context: Arc<crate::runtime::dynamic_context::DynamicContext>,
     metrics: Arc<crate::runtime::metrics::Metrics>,
     prompt_lock: Mutex<()>,
@@ -135,15 +137,9 @@ impl SessionAgent {
             .await
     }
 
-    pub async fn run_turn_parts(&self, mut parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
+    pub async fn run_turn_parts(&self, parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
         let _guard = self.prompt_lock.lock().await;
         let user_text = content_parts_text(&parts);
-
-        let memory_prefix =
-            crate::runtime::memory_context::build_memory_prefix(&self.store, &user_text).await;
-        if !memory_prefix.is_empty() {
-            parts.insert(0, ChatContentPart::text(memory_prefix));
-        }
 
         // Mark this session as recently active for LRU eviction.
         self.last_active.store(
@@ -151,31 +147,63 @@ impl SessionAgent {
             std::sync::atomic::Ordering::Relaxed,
         );
 
-        // Inject per-turn dynamic context (current time, workspace, etc.) as a
-        // text prefix so the model has situational awareness.
-        let ctx_prefix = self.dynamic_context.render();
-        if !ctx_prefix.is_empty() {
-            parts.insert(0, ChatContentPart::text(ctx_prefix));
-        }
-
-        let turn_id = uuid::Uuid::new_v4().to_string();
+        let context = RunContext::chat(&self.session_id, AgentKind::Main);
+        let turn_id = context.run_id.clone();
         self.metrics.turn_started();
         let _turn_guard = TurnGuard::new(&self.metrics, &turn_id, &self.session_id);
         tracing::info!(turn_id = %turn_id, session_id = %self.session_id, "starting turn");
 
-        self.store
-            .start_chat_turn(&self.session_id, &turn_id)
-            .await?;
+        let mut run = self.run_engine.begin(context).await?;
+        let execution = self
+            .execute_turn(&mut run, parts, &user_text, &turn_id)
+            .await;
+
+        match execution {
+            Ok(()) => run.complete().await,
+            Err(error) => {
+                let message = error.to_string();
+                if let Err(finalize_error) = run.fail(&message).await {
+                    return Err(anyhow::anyhow!(
+                        "{message}; additionally failed to finalize run: {finalize_error}"
+                    ));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn execute_turn(
+        &self,
+        run: &mut RunGuard,
+        mut parts: Vec<ChatContentPart>,
+        user_text: &str,
+        run_id: &str,
+    ) -> anyhow::Result<()> {
+        run.begin_step(RunPhase::Prepare)?;
+
+        let memory_prefix =
+            crate::runtime::memory_context::build_memory_prefix(&self.store, user_text).await;
+        if !memory_prefix.is_empty() {
+            parts.insert(0, ChatContentPart::text(memory_prefix));
+        }
+
+        let context_prefix = self.dynamic_context.render();
+        if !context_prefix.is_empty() {
+            parts.insert(0, ChatContentPart::text(context_prefix));
+        }
+
         let episode_id = self
             .store
-            .write_episode(&user_text, &self.session_id, &turn_id)
+            .write_episode(user_text, &self.session_id, run_id)
             .await?;
+        run.complete_step()?;
 
+        let model_context = run.begin_step(RunPhase::AgentLoop)?;
         let mut recorder_rx = self.agent.subscribe();
         let store = self.store.clone();
         let session_id = self.session_id.clone();
-        let recorder_turn_id = turn_id.clone();
-        let recorder = tokio::spawn(async move {
+        let recorder_run_id = run_id.to_string();
+        let mut recorder = tokio::spawn(async move {
             loop {
                 match recorder_rx.recv().await {
                     Ok(AgentEvent::ToolStart {
@@ -186,7 +214,7 @@ impl SessionAgent {
                         store
                             .record_tool_call_start(
                                 &session_id,
-                                &recorder_turn_id,
+                                &recorder_run_id,
                                 &tool_call_id,
                                 &tool_name,
                                 &arguments,
@@ -215,65 +243,64 @@ impl SessionAgent {
             anyhow::Ok(())
         });
 
-        let prompt_result = self.agent.prompt_parts(parts).await;
+        let prompt_result = self
+            .agent
+            .prompt_parts_with_context(parts, model_context)
+            .await;
 
-        let recorder_result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), recorder).await;
-        if let Ok(join_result) = recorder_result {
-            join_result??;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut recorder).await {
+            Ok(join_result) => join_result??,
+            Err(_) => {
+                recorder.abort();
+                let _ = recorder.await;
+                tracing::warn!(run_id, "tool event recorder timed out and was stopped");
+            }
         }
-
-        let messages = self.agent.messages().await;
-        self.store
-            .persist_session_messages(&self.session_id, &turn_id, &messages)
-            .await?;
 
         match &prompt_result {
-            Ok(()) => {
-                self.metrics.inc_turns();
-                self.store
-                    .finish_chat_turn(&turn_id, "completed", None)
-                    .await?;
-                if let Err(error) = crate::runtime::memory_writeback::run_writeback(
-                    &self.store,
-                    &user_text,
-                    &self.session_id,
-                    Some(&episode_id),
-                    Some(&self.router),
-                )
-                .await
-                {
-                    tracing::warn!("memory writeback failed: {error}");
-                }
-                if let Err(error) = self
-                    .store
-                    .db()
-                    .maintain(
-                        MaintenanceTrigger::TurnEnd,
-                        AuditContext {
-                            actor: Some("miumiu".to_string()),
-                            session_id: Some(self.session_id.clone()),
-                            request_id: Some(turn_id.clone()),
-                            metadata: Default::default(),
-                        },
-                    )
-                    .await
-                {
-                    tracing::warn!("memory maintenance failed: {error}");
-                }
-            }
-            Err(error) => {
-                self.store
-                    .finish_chat_turn(&turn_id, "failed", Some(&error.to_string()))
-                    .await?;
-            }
+            Ok(()) => run.complete_step()?,
+            Err(error) => run.fail_step(&error.to_string())?,
         }
 
-        // Release House ticket counters for this turn so they don't accumulate
-        // unbounded in memory (see house::broker::turn_ticket_counts).
-        self.house.end_turn("main", &turn_id).await;
+        run.begin_step(RunPhase::Commit)?;
+        let messages = self.agent.messages().await;
+        self.store
+            .persist_session_messages(&self.session_id, run_id, &messages)
+            .await?;
+        run.complete_step()?;
 
-        prompt_result
+        prompt_result?;
+        self.metrics.inc_turns();
+
+        run.begin_step(RunPhase::PostProcess)?;
+        if let Err(error) = crate::runtime::memory_writeback::run_writeback(
+            &self.store,
+            user_text,
+            &self.session_id,
+            Some(&episode_id),
+            Some(&self.router),
+        )
+        .await
+        {
+            tracing::warn!("memory writeback failed: {error}");
+        }
+        if let Err(error) = self
+            .store
+            .db()
+            .maintain(
+                MaintenanceTrigger::TurnEnd,
+                AuditContext {
+                    actor: Some("miumiu".to_string()),
+                    session_id: Some(self.session_id.clone()),
+                    request_id: Some(run_id.to_string()),
+                    metadata: Default::default(),
+                },
+            )
+            .await
+        {
+            tracing::warn!("memory maintenance failed: {error}");
+        }
+        run.complete_step()
     }
 }
 
@@ -314,6 +341,7 @@ pub struct ChatRuntime {
     /// Default agent used by single-session transports (TUI, --plain CLI).
     pub agent: Arc<Agent>,
     pub store: Arc<MemoryStore>,
+    pub run_engine: Arc<RunEngine>,
     pub router: Arc<LlmRouter>,
     pub mcp_manager: Arc<McpClientManager>,
     pub skills: Arc<Vec<SkillPackage>>,
@@ -419,6 +447,16 @@ impl ChatRuntime {
             config.house.clone()
         };
         let house = Arc::new(House::new(policies));
+        let run_engine = Arc::new(RunEngine::new(store.clone(), house.clone()));
+        let recovery = run_engine.recover_incomplete().await?;
+        if recovery.runs > 0 || recovery.steps > 0 || recovery.chat_turns > 0 {
+            tracing::warn!(
+                runs = recovery.runs,
+                steps = recovery.steps,
+                chat_turns = recovery.chat_turns,
+                "recovered incomplete executions"
+            );
+        }
 
         let workspace_root = match config.workspace_root.as_deref() {
             Some(p) => PathBuf::from(p),
@@ -521,7 +559,7 @@ impl ChatRuntime {
             agent: agent.clone(),
             store: store.clone(),
             router: router.clone(),
-            house: registry.house().clone(),
+            run_engine: run_engine.clone(),
             dynamic_context: dynamic_context.clone(),
             metrics: metrics.clone(),
             prompt_lock: Mutex::new(()),
@@ -533,6 +571,7 @@ impl ChatRuntime {
         let runtime = Self {
             agent,
             store,
+            run_engine,
             router,
             mcp_manager,
             skills,
@@ -689,7 +728,7 @@ impl ChatRuntime {
             agent: Arc::new(self.builder.build()),
             store: self.store.clone(),
             router: self.router.clone(),
-            house: self.tool_registry.house().clone(),
+            run_engine: self.run_engine.clone(),
             dynamic_context: self.dynamic_context.clone(),
             metrics: self.metrics.clone(),
             prompt_lock: Mutex::new(()),
@@ -892,6 +931,28 @@ impl ChatRuntime {
 mod tests {
     use super::*;
     use crate::agent::types::AgentEvent;
+    use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
+    use crate::llm::router::LlmRouterTrait;
+    use crate::llm::types::{AssistantMessage, ChatRequest};
+    use crate::runtime::run::{RunStatus, StepStatus};
+    use async_trait::async_trait;
+    use std::sync::Mutex as StdMutex;
+
+    struct ContextFailingRouter {
+        observed: Arc<StdMutex<Option<RunContext>>>,
+    }
+
+    #[async_trait]
+    impl LlmRouterTrait for ContextFailingRouter {
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<AssistantMessage> {
+            anyhow::bail!("chat is not used by this test")
+        }
+
+        async fn run_agent(&self, params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
+            *self.observed.lock().unwrap() = params.run_context;
+            anyhow::bail!("scripted provider failure")
+        }
+    }
 
     fn paths_for_test(tmp: &tempfile::TempDir) -> RuntimePaths {
         RuntimePaths::resolve(tmp.path().to_str().unwrap())
@@ -1002,6 +1063,64 @@ mod tests {
         assert_eq!(count_a, 0);
         // Compile-time evidence that subscribe returns the expected event type.
         let _ = std::any::type_name_of_val::<tokio::sync::broadcast::Receiver<AgentEvent>>;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_session_turn_persists_run_steps_and_canonical_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+        let observed = Arc::new(StdMutex::new(None));
+        let agent = Arc::new(Agent::new(
+            Arc::new(ContextFailingRouter {
+                observed: observed.clone(),
+            }),
+            runtime.tool_registry.clone(),
+            AgentConfig::default(),
+        ));
+        let session = SessionAgent {
+            session_id: "durable-session".to_string(),
+            agent,
+            store: runtime.store.clone(),
+            router: runtime.router.clone(),
+            run_engine: runtime.run_engine.clone(),
+            dynamic_context: runtime.dynamic_context.clone(),
+            metrics: runtime.metrics.clone(),
+            prompt_lock: Mutex::new(()),
+            last_active: std::sync::atomic::AtomicU64::new(0),
+        };
+
+        let error = session.run_turn("exercise the runtime").await.unwrap_err();
+
+        assert!(error.to_string().contains("scripted provider failure"));
+        let context = observed.lock().unwrap().clone().unwrap();
+        assert_eq!(context.thread_id, "durable-session");
+        assert_eq!(context.step_id, 2);
+
+        let run = runtime
+            .run_engine
+            .get_run(&context.run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.current_step_id, None);
+        assert_eq!(
+            runtime
+                .run_engine
+                .list_steps(&context.run_id)
+                .unwrap()
+                .into_iter()
+                .map(|step| step.status)
+                .collect::<Vec<_>>(),
+            vec![
+                StepStatus::Completed,
+                StepStatus::Failed,
+                StepStatus::Completed
+            ]
+        );
+        assert_eq!(
+            runtime.store.list_recent_turns(1).await.unwrap()[0].status,
+            "failed"
+        );
     }
 
     #[test]

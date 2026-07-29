@@ -14,7 +14,7 @@ use crate::agent::subagent::{SubAgentRegistry, SubAgentStatus};
 use crate::agent::types::AgentConfig;
 use crate::llm::router::LlmRouter;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -34,7 +34,11 @@ pub struct DelegateToolHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for DelegateToolHandler {
-    async fn execute(&self, input: &Value) -> anyhow::Result<Value> {
+    async fn execute(
+        &self,
+        input: &Value,
+        context: &ToolInvocationContext,
+    ) -> anyhow::Result<Value> {
         if self.depth >= MAX_DELEGATE_DEPTH {
             return Ok(json!({
                 "status": "error",
@@ -60,7 +64,9 @@ impl ToolHandler for DelegateToolHandler {
             .unwrap_or("delegate")
             .to_string();
 
-        let handle = self.sub_agents.register(None, &label);
+        let handle = self
+            .sub_agents
+            .register(context.run_id().map(str::to_string), &label);
         handle.mark_running();
         let agent_id = handle.id().to_string();
 

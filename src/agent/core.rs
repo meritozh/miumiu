@@ -27,6 +27,7 @@ use crate::llm::providers::convert::{
 };
 use crate::llm::router::LlmRouterTrait;
 use crate::llm::types::{ChatContentPart, ChatMessage};
+use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::rig_bridge::list_tool_definitions;
 use crate::tools::types::AgentKind;
@@ -77,16 +78,38 @@ impl Agent {
     /// internally; we forward its streamed events onto the broadcast channel
     /// and store the resulting history.
     pub async fn prompt(&self, user_input: &str) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::User(user_input.to_string()))
+        self.prompt_message(ChatMessage::User(user_input.to_string()), None)
             .await
     }
 
     pub async fn prompt_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::UserParts(user_parts))
+        self.prompt_message(ChatMessage::UserParts(user_parts), None)
             .await
     }
 
-    async fn prompt_message(&self, user_message: ChatMessage) -> anyhow::Result<()> {
+    pub async fn prompt_with_context(
+        &self,
+        user_input: &str,
+        run_context: RunContext,
+    ) -> anyhow::Result<()> {
+        self.prompt_message(ChatMessage::User(user_input.to_string()), Some(run_context))
+            .await
+    }
+
+    pub async fn prompt_parts_with_context(
+        &self,
+        user_parts: Vec<ChatContentPart>,
+        run_context: RunContext,
+    ) -> anyhow::Result<()> {
+        self.prompt_message(ChatMessage::UserParts(user_parts), Some(run_context))
+            .await
+    }
+
+    async fn prompt_message(
+        &self,
+        user_message: ChatMessage,
+        run_context: Option<RunContext>,
+    ) -> anyhow::Result<()> {
         self.aborted.store(false, Ordering::SeqCst);
 
         let prompt = match chat_message_to_rig(&user_message) {
@@ -130,6 +153,7 @@ impl Agent {
             events: self.event_sender.clone(),
             model_output_limit: 0, // Set by LlmRouter::run_agent after resolving the route
             agent_kind: self.config.agent_kind,
+            run_context,
         };
 
         match self.router.run_agent(params).await {

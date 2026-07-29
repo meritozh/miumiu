@@ -1,5 +1,5 @@
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
 use futures::StreamExt;
 use reqwest::{header, StatusCode, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -102,7 +102,11 @@ struct WebSearchHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for WebSearchHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let query = input["query"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing query"))?
@@ -129,7 +133,11 @@ struct WebFetchHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for WebFetchHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let raw_url = input["url"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing url"))?

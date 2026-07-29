@@ -571,6 +571,20 @@ impl MemoryStore {
         Ok(turns)
     }
 
+    pub(crate) async fn interrupt_running_chat_turns(&self, error: &str) -> anyhow::Result<usize> {
+        let running = self
+            .scan_state::<ChatTurnEntry>(NS_CHAT_TURNS)?
+            .into_iter()
+            .filter(|turn| turn.status == "running")
+            .map(|turn| turn.turn_id)
+            .collect::<Vec<_>>();
+        for turn_id in &running {
+            self.finish_chat_turn(turn_id, "interrupted", Some(error))
+                .await?;
+        }
+        Ok(running.len())
+    }
+
     pub async fn list_chat_sessions(
         &self,
         limit: usize,
@@ -701,9 +715,17 @@ impl MemoryStore {
         &self,
         namespace: &str,
     ) -> anyhow::Result<Vec<T>> {
+        self.scan_state_prefix(namespace, [])
+    }
+
+    pub(crate) fn scan_state_prefix<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        prefix: impl AsRef<[u8]>,
+    ) -> anyhow::Result<Vec<T>> {
         self.db
             .state()
-            .scan_prefix(namespace, [], usize::MAX)?
+            .scan_prefix(namespace, prefix, usize::MAX)?
             .into_iter()
             .map(|entry| serde_json::from_value(entry.value))
             .collect::<Result<Vec<_>, _>>()

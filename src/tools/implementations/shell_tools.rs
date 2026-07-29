@@ -1,6 +1,6 @@
 use crate::tools::registry::ToolRegistry;
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,11 @@ struct ShellHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for ShellHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let command = input["command"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing command"))?
@@ -121,10 +125,7 @@ mod tests {
             .execute(
                 "shell",
                 &serde_json::json!({ "command": "pwd; printf ok" }),
-                &ToolInvocationContext {
-                    agent_type: AgentKind::Main,
-                    turn_id: None,
-                },
+                &ToolInvocationContext::new(AgentKind::Main),
             )
             .await
             .unwrap();
@@ -146,10 +147,7 @@ mod tests {
             .execute(
                 "shell",
                 &serde_json::json!({ "command": "printf nope" }),
-                &ToolInvocationContext {
-                    agent_type: AgentKind::Main,
-                    turn_id: None,
-                },
+                &ToolInvocationContext::new(AgentKind::Main),
             )
             .await
             .unwrap();

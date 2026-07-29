@@ -202,7 +202,11 @@ const SKILL_SCRIPT_TIMEOUT_SECS: u64 = 120;
 
 #[async_trait::async_trait]
 impl ToolHandler for SkillScriptHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &crate::tools::types::ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let args = input
             .get("args")
             .and_then(|value| value.as_array())

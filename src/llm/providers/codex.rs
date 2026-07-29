@@ -204,6 +204,7 @@ impl AppServer {
 struct ToolExecution {
     registry: Arc<ToolRegistry>,
     agent_kind: AgentKind,
+    run_context: Option<crate::runtime::run::RunContext>,
     events: broadcast::Sender<AgentEvent>,
     max_calls: usize,
 }
@@ -251,6 +252,7 @@ pub async fn run_agent(
         events,
         model_output_limit: _,
         agent_kind,
+        run_context,
     } = params;
 
     let prior_history = history.clone();
@@ -264,6 +266,7 @@ pub async fn run_agent(
     let execution = ToolExecution {
         registry,
         agent_kind,
+        run_context,
         events: events.clone(),
         max_calls: max_turns.max(1),
     };
@@ -532,10 +535,17 @@ async fn handle_tool_call(
         .and_then(Value::as_str)
         .unwrap_or("codex-tool-call")
         .to_string();
-    let turn_id = params
-        .get("turnId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let fallback_run = params.get("turnId").and_then(Value::as_str).map(|run_id| {
+        let thread_id = params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .unwrap_or("codex");
+        crate::runtime::run::RunContext::external(thread_id, run_id, execution.agent_kind)
+    });
+    let mut invocation_context = ToolInvocationContext::new(execution.agent_kind);
+    if let Some(run_context) = execution.run_context.clone().or(fallback_run) {
+        invocation_context = invocation_context.with_run(run_context);
+    }
     let _ = execution.events.send(AgentEvent::ToolStart {
         tool_name: tool.to_string(),
         tool_call_id: call_id.clone(),
@@ -543,14 +553,7 @@ async fn handle_tool_call(
     });
     let result = execution
         .registry
-        .execute(
-            tool,
-            &arguments,
-            &ToolInvocationContext {
-                agent_type: execution.agent_kind,
-                turn_id,
-            },
-        )
+        .execute(tool, &arguments, &invocation_context)
         .await?;
     let result_text = if result.success {
         serde_json::to_string(&result.output).unwrap_or_else(|_| "null".to_string())
@@ -720,7 +723,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolHandler for EchoHandler {
-        async fn execute(&self, input: &Value) -> Result<Value> {
+        async fn execute(&self, input: &Value, _context: &ToolInvocationContext) -> Result<Value> {
             Ok(json!({"echoed": input}))
         }
     }
@@ -739,6 +742,7 @@ mod tests {
         ToolExecution {
             registry: Arc::new(registry),
             agent_kind: AgentKind::Main,
+            run_context: None,
             events,
             max_calls: 2,
         }

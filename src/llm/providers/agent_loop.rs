@@ -33,6 +33,7 @@ use tokio::sync::broadcast;
 
 use crate::agent::types::{AgentEvent, TokenUsage};
 use crate::llm::types::StopReason;
+use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::rig_bridge::build_tool_set;
 
@@ -178,6 +179,8 @@ pub struct AgentRunParams {
     /// Agent kind for tool permission filtering. `Main` agents can delegate;
     /// `Subagent` agents are blocked from the delegate tool.
     pub agent_kind: crate::tools::types::AgentKind,
+    /// Durable execution identity supplied by the runtime.
+    pub run_context: Option<RunContext>,
 }
 
 /// What the agent loop produced for one turn.
@@ -210,6 +213,7 @@ where
         events,
         model_output_limit,
         agent_kind,
+        run_context,
     } = params;
 
     // rig's FinalResponse.history() is turn-only; keep the prior history so we
@@ -217,8 +221,7 @@ where
     let prior_history = history.clone();
 
     // Build tool set directly from registry (no ToolDispatch shim).
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    let tools = build_tool_set(registry, agent_kind, Some(turn_id), Some(events.clone()));
+    let tools = build_tool_set(registry, agent_kind, run_context, Some(events.clone()));
 
     let mut builder = AgentBuilder::new(model);
     if let Some(system) = system_prompt.as_deref() {
@@ -340,7 +343,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolHandler for EchoHandler {
-        async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        async fn execute(
+            &self,
+            input: &serde_json::Value,
+            _context: &crate::tools::types::ToolInvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
             Ok(json!({ "echoed": input }))
         }
     }
@@ -378,6 +385,7 @@ mod tests {
             events,
             model_output_limit: 4096,
             agent_kind: crate::tools::types::AgentKind::Main,
+            run_context: None,
         }
     }
 

@@ -417,6 +417,7 @@ fn clone_agent_params(p: &AgentRunParams) -> AgentRunParams {
         events: p.events.clone(),
         model_output_limit: p.model_output_limit,
         agent_kind: p.agent_kind,
+        run_context: p.run_context.clone(),
     }
 }
 

@@ -104,7 +104,7 @@ impl ToolRegistry {
                     agent_type: agent_kind.to_string(),
                     domain: domain.clone(),
                     scope: None,
-                    turn_id: context.turn_id.clone(),
+                    turn_id: context.run_id().map(str::to_string),
                 };
                 let result = self.house.request_ticket(&request).await;
                 if let crate::house::types::TicketResult::Denied { reason } = result {
@@ -128,7 +128,7 @@ impl ToolRegistry {
         // agent turn. The AssertUnwindSafe wrapper is acceptable here: we
         // treat the tool handler as a black box and don't rely on any
         // invariants being preserved across a panic.
-        let handler_future = AssertUnwindSafe(tool.handler.execute(input));
+        let handler_future = AssertUnwindSafe(tool.handler.execute(input, context));
         match handler_future.catch_unwind().await {
             Ok(Ok(output)) => Ok(ToolResult {
                 success: true,

@@ -425,14 +425,7 @@ impl WorkflowRunner {
                 self.ensure_tool_permissions(definition, tool)?;
                 let result = self
                     .registry
-                    .execute(
-                        tool,
-                        input,
-                        &ToolInvocationContext {
-                            agent_type: AgentKind::Main,
-                            turn_id: None,
-                        },
-                    )
+                    .execute(tool, input, &ToolInvocationContext::new(AgentKind::Main))
                     .await?;
                 if result.success {
                     Ok(result.output)

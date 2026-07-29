@@ -561,14 +561,7 @@ async fn run_tool_call(
     args: &Value,
 ) -> anyhow::Result<Dynamic> {
     let result = registry
-        .execute(
-            tool,
-            args,
-            &ToolInvocationContext {
-                agent_type: AgentKind::Main,
-                turn_id: None,
-            },
-        )
+        .execute(tool, args, &ToolInvocationContext::new(AgentKind::Main))
         .await?;
 
     if result.success {

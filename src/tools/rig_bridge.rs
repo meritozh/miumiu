@@ -18,6 +18,7 @@ use rig_core::wasm_compat::WasmBoxedFuture;
 use tokio::sync::broadcast;
 
 use crate::agent::types::{AgentEvent, AgentTool};
+use crate::runtime::run::RunContext;
 
 /// Maximum characters in a serialized tool result before it is truncated.
 /// Prevents oversized tool output (e.g. grep over a large codebase) from
@@ -69,7 +70,7 @@ pub struct MiumiuTool {
     description: String,
     parameters: serde_json::Value,
     agent_kind: AgentKind,
-    turn_id: Option<String>,
+    run_context: Option<RunContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
 }
 
@@ -81,7 +82,7 @@ impl MiumiuTool {
             description: tool.description.clone(),
             parameters: tool.input_schema.clone(),
             agent_kind,
-            turn_id: None,
+            run_context: None,
             events: None,
         }
     }
@@ -92,10 +93,10 @@ impl MiumiuTool {
         self
     }
 
-    /// Associate this tool instance with a specific agent turn for House
-    /// `max_tickets_per_turn` enforcement.
-    pub fn with_turn_id(mut self, turn_id: String) -> Self {
-        self.turn_id = Some(turn_id);
+    /// Associate this tool instance with a durable run for House accounting
+    /// and extension-level lineage.
+    pub fn with_run_context(mut self, run_context: RunContext) -> Self {
+        self.run_context = Some(run_context);
         self
     }
 
@@ -126,7 +127,8 @@ impl ToolDyn for MiumiuTool {
         Box::pin(async move {
             let id = uuid::Uuid::new_v4().to_string();
             let name = self.name.clone();
-            let turn_id = self.turn_id.clone();
+            let run_context = self.run_context.clone();
+            let run_id = run_context.as_ref().map(|run| run.run_id.clone());
 
             let parsed = serde_json::from_str::<serde_json::Value>(&args);
             let start_args = parsed
@@ -137,7 +139,7 @@ impl ToolDyn for MiumiuTool {
             tracing::debug!(
                 tool_name = %name,
                 tool_call_id = %id,
-                turn_id = ?turn_id,
+                run_id = ?run_id,
                 "tool call started"
             );
 
@@ -182,10 +184,10 @@ impl ToolDyn for MiumiuTool {
                 return Ok(result);
             }
 
-            let ctx = ToolInvocationContext {
-                agent_type: self.agent_kind,
-                turn_id: self.turn_id.clone(),
-            };
+            let mut ctx = ToolInvocationContext::new(self.agent_kind);
+            if let Some(run_context) = run_context {
+                ctx = ctx.with_run(run_context);
+            }
 
             let mut last_error: Option<String> = None;
             for attempt in 0..=MAX_RETRIES {
@@ -232,7 +234,7 @@ impl ToolDyn for MiumiuTool {
                         tracing::debug!(
                             tool_name = %name,
                             tool_call_id = %id,
-                            turn_id = ?turn_id,
+                            run_id = ?run_id,
                             "tool call succeeded"
                         );
                         if let Some(ref events) = self.events {
@@ -266,7 +268,7 @@ impl ToolDyn for MiumiuTool {
                         tracing::warn!(
                             tool_name = %name,
                             tool_call_id = %id,
-                            turn_id = ?turn_id,
+                            run_id = ?run_id,
                             attempt = attempt,
                             permanent = is_permanent,
                             "tool call error: {message}"
@@ -366,7 +368,7 @@ fn format_tool_error(tool_name: &str, message: &str, retries: u32) -> String {
 pub fn build_tool_set(
     registry: Arc<ToolRegistry>,
     agent_kind: AgentKind,
-    turn_id: Option<String>,
+    run_context: Option<RunContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
 ) -> Vec<Box<dyn ToolDyn>> {
     registry
@@ -377,8 +379,8 @@ pub fn build_tool_set(
         })
         .map(|tool| {
             let mut rig_tool = MiumiuTool::new(registry.clone(), &tool, agent_kind);
-            if let Some(ref tid) = turn_id {
-                rig_tool = rig_tool.with_turn_id(tid.clone());
+            if let Some(ref context) = run_context {
+                rig_tool = rig_tool.with_run_context(context.clone());
             }
             if let Some(ref tx) = events {
                 rig_tool = rig_tool.with_events(tx.clone());
@@ -406,12 +408,17 @@ mod tests {
     use crate::house::broker::House;
     use crate::tools::registry::ToolRegistry;
     use crate::tools::types::ToolHandler;
+    use std::sync::Mutex as StdMutex;
 
     struct EchoHandler;
 
     #[async_trait::async_trait]
     impl ToolHandler for EchoHandler {
-        async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        async fn execute(
+            &self,
+            input: &serde_json::Value,
+            _context: &ToolInvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
             Ok(serde_json::json!({ "echoed": input }))
         }
     }
@@ -458,6 +465,52 @@ mod tests {
         }
         assert!(saw_start);
         assert!(saw_end);
+    }
+
+    #[tokio::test]
+    async fn durable_run_context_reaches_tool_handler() {
+        struct CapturingHandler {
+            observed: Arc<StdMutex<Option<ToolInvocationContext>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHandler for CapturingHandler {
+            async fn execute(
+                &self,
+                input: &serde_json::Value,
+                context: &ToolInvocationContext,
+            ) -> anyhow::Result<serde_json::Value> {
+                *self.observed.lock().unwrap() = Some(context.clone());
+                Ok(input.clone())
+            }
+        }
+
+        let observed = Arc::new(StdMutex::new(None));
+        let house = Arc::new(House::new(vec![]));
+        let mut registry = ToolRegistry::new(house);
+        registry.register(Tool {
+            name: "capture".into(),
+            description: "captures context".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            required_tickets: vec![],
+            allowed_agent_types: vec![AgentKind::Main],
+            handler: Arc::new(CapturingHandler {
+                observed: observed.clone(),
+            }),
+        });
+        let context = RunContext::chat("thread-1", AgentKind::Main).with_step(2);
+        let tools = build_tool_set(
+            Arc::new(registry),
+            AgentKind::Main,
+            Some(context.clone()),
+            None,
+        );
+
+        tools[0].call("{}".to_string()).await.unwrap();
+
+        let invocation = observed.lock().unwrap().clone().unwrap();
+        assert_eq!(invocation.run.as_ref(), Some(&context));
+        assert_eq!(invocation.run_id(), Some(context.run_id.as_str()));
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::mcp::client::McpClientManager;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
 
 struct McpToolHandler {
     qualified_name: String,
@@ -14,7 +14,11 @@ struct McpToolHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for McpToolHandler {
-    async fn execute(&self, input: &Value) -> anyhow::Result<Value> {
+    async fn execute(
+        &self,
+        input: &Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<Value> {
         self.manager
             .call_tool(&self.qualified_name, input.clone())
             .await

@@ -728,10 +728,7 @@ impl ChatTuiApp {
         };
         let content =
             export_transcript_markdown(self.active_session.session_id(), &self.transcript);
-        let context = ToolInvocationContext {
-            agent_type: AgentKind::Main,
-            turn_id: None,
-        };
+        let context = ToolInvocationContext::new(AgentKind::Main);
 
         match self
             .runtime
@@ -857,10 +854,7 @@ impl ChatTuiApp {
                 let task = rt.task_broker.submit(TaskKind::Shell, command.clone());
                 task.progress("running");
 
-                let context = ToolInvocationContext {
-                    agent_type: AgentKind::Main,
-                    turn_id: None,
-                };
+                let context = ToolInvocationContext::new(AgentKind::Main);
                 let result = rt
                     .tool_registry
                     .execute(
@@ -1644,10 +1638,7 @@ async fn build_file_reference_prefix(runtime: &ChatRuntime, user_input: &str) ->
         return String::new();
     }
 
-    let context = ToolInvocationContext {
-        agent_type: AgentKind::Main,
-        turn_id: None,
-    };
+    let context = ToolInvocationContext::new(AgentKind::Main);
     let mut blocks = Vec::new();
     for path in references {
         let input = serde_json::json!({ "path": path });

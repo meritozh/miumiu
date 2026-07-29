@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use crate::runtime::run::RunContext;
+
 /// Which kind of agent is allowed to invoke a tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,13 +38,35 @@ impl std::fmt::Display for AgentKind {
 pub struct ToolInvocationContext {
     pub agent_type: AgentKind,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<String>,
+    pub run: Option<RunContext>,
+}
+
+impl ToolInvocationContext {
+    pub fn new(agent_type: AgentKind) -> Self {
+        Self {
+            agent_type,
+            run: None,
+        }
+    }
+
+    pub fn with_run(mut self, run: RunContext) -> Self {
+        self.run = Some(run);
+        self
+    }
+
+    pub fn run_id(&self) -> Option<&str> {
+        self.run.as_ref().map(|run| run.run_id.as_str())
+    }
 }
 
 /// Async handler trait — the actual logic a tool executes.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value>;
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value>;
 }
 
 /// A single tool: schema + permissions + handler, all in one struct.

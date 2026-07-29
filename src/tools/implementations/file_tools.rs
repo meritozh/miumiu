@@ -1,6 +1,6 @@
 use crate::tools::registry::ToolRegistry;
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +10,11 @@ struct ReadHandler {
 }
 #[async_trait::async_trait]
 impl ToolHandler for ReadHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing path"))?;
@@ -48,7 +52,11 @@ struct WriteHandler {
 }
 #[async_trait::async_trait]
 impl ToolHandler for WriteHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing path"))?;
@@ -90,7 +98,11 @@ struct EditHandler {
 }
 #[async_trait::async_trait]
 impl ToolHandler for EditHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing path"))?;
@@ -131,7 +143,11 @@ struct GlobHandler {
 }
 #[async_trait::async_trait]
 impl ToolHandler for GlobHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let pattern = input["pattern"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
@@ -158,7 +174,11 @@ struct GrepHandler {
 }
 #[async_trait::async_trait]
 impl ToolHandler for GrepHandler {
-    async fn execute(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _context: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
         let pattern = input["pattern"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
@@ -446,6 +466,10 @@ mod tests {
         Sandbox::new(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap()
     }
 
+    fn context() -> ToolInvocationContext {
+        ToolInvocationContext::new(AgentKind::Main)
+    }
+
     #[tokio::test]
     async fn read_rejects_path_traversal() {
         let tmp = tempfile::tempdir().unwrap();
@@ -453,7 +477,7 @@ mod tests {
             sandbox: fresh_sandbox(&tmp),
         };
         let err = h
-            .execute(&serde_json::json!({"path": "../etc/passwd"}))
+            .execute(&serde_json::json!({"path": "../etc/passwd"}), &context())
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -474,7 +498,10 @@ mod tests {
         let h = WriteHandler { sandbox };
         let big = "x".repeat(32);
         let err = h
-            .execute(&serde_json::json!({"path": "out.txt", "content": big}))
+            .execute(
+                &serde_json::json!({"path": "out.txt", "content": big}),
+                &context(),
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("max_write_bytes"));
@@ -486,9 +513,12 @@ mod tests {
         let h = WriteHandler {
             sandbox: fresh_sandbox(&tmp),
         };
-        h.execute(&serde_json::json!({"path": "out.txt", "content": "hello"}))
-            .await
-            .unwrap();
+        h.execute(
+            &serde_json::json!({"path": "out.txt", "content": "hello"}),
+            &context(),
+        )
+        .await
+        .unwrap();
         let p = tmp.path().join("out.txt");
         assert_eq!(std::fs::read_to_string(p).unwrap(), "hello");
         let entries: Vec<_> = std::fs::read_dir(tmp.path())
@@ -511,7 +541,10 @@ mod tests {
             sandbox: fresh_sandbox(&tmp),
         };
         let out = h
-            .execute(&serde_json::json!({"pattern": "PATTERN", "path": "."}))
+            .execute(
+                &serde_json::json!({"pattern": "PATTERN", "path": "."}),
+                &context(),
+            )
             .await
             .unwrap();
         let matches = out["matches"].as_array().unwrap();
