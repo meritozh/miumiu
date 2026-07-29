@@ -8,7 +8,7 @@ use crate::llm::types::{content_parts_text, ChatContentPart, TaskType};
 use crate::mcp::client::McpClientManager;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::store::MemoryStore;
-use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunPhase};
+use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunKind, RunPhase};
 use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
 use crate::tools::builtins;
@@ -112,6 +112,7 @@ pub struct SessionAgent {
     store: Arc<MemoryStore>,
     router: Arc<LlmRouter>,
     run_engine: Arc<RunEngine>,
+    postprocess_tasks: Arc<tokio::sync::Mutex<JoinSet<()>>>,
     dynamic_context: Arc<crate::runtime::dynamic_context::DynamicContext>,
     metrics: Arc<crate::runtime::metrics::Metrics>,
     prompt_lock: Mutex<()>,
@@ -272,35 +273,89 @@ impl SessionAgent {
         prompt_result?;
         self.metrics.inc_turns();
 
-        run.begin_step(RunPhase::PostProcess)?;
-        if let Err(error) = crate::runtime::memory_writeback::run_writeback(
-            &self.store,
-            user_text,
-            &self.session_id,
-            Some(&episode_id),
-            Some(&self.router),
-        )
-        .await
-        {
-            tracing::warn!("memory writeback failed: {error}");
-        }
-        if let Err(error) = self
-            .store
-            .db()
-            .maintain(
-                MaintenanceTrigger::TurnEnd,
-                AuditContext {
-                    actor: Some("miumiu".to_string()),
-                    session_id: Some(self.session_id.clone()),
-                    request_id: Some(run_id.to_string()),
-                    metadata: Default::default(),
-                },
-            )
+        self.schedule_postprocess(run.context(), user_text, &episode_id)
             .await
-        {
-            tracing::warn!("memory maintenance failed: {error}");
+    }
+
+    async fn schedule_postprocess(
+        &self,
+        parent: &RunContext,
+        user_text: &str,
+        episode_id: &str,
+    ) -> anyhow::Result<()> {
+        let context = parent.child(RunKind::Memory, AgentKind::Main);
+        let child_run_id = context.run_id.clone();
+        let parent_run_id = parent.run_id.clone();
+        let mut run = self.run_engine.begin(context).await?;
+        run.begin_step(RunPhase::PostProcess)?;
+
+        let store = self.store.clone();
+        let router = self.router.clone();
+        let session_id = self.session_id.clone();
+        let user_text = user_text.to_string();
+        let episode_id = episode_id.to_string();
+        let mut tasks = self.postprocess_tasks.lock().await;
+        reap_finished_tasks(&mut tasks, "postprocess");
+        tasks.spawn(async move {
+            let result = async {
+                let writeback_result = crate::runtime::memory_writeback::run_writeback(
+                    &store,
+                    &user_text,
+                    &session_id,
+                    Some(&episode_id),
+                    Some(&router),
+                )
+                .await;
+                let maintenance_result = store
+                    .db()
+                    .maintain(
+                        MaintenanceTrigger::TurnEnd,
+                        AuditContext {
+                            actor: Some("miumiu".to_string()),
+                            session_id: Some(session_id),
+                            request_id: Some(parent_run_id.clone()),
+                            metadata: Default::default(),
+                        },
+                    )
+                    .await;
+                match (writeback_result, maintenance_result) {
+                    (Ok(_), Ok(_)) => {}
+                    (Err(error), Ok(_)) => anyhow::bail!("memory writeback failed: {error}"),
+                    (Ok(_), Err(error)) => anyhow::bail!("memory maintenance failed: {error}"),
+                    (Err(writeback_error), Err(maintenance_error)) => anyhow::bail!(
+                        "memory writeback failed: {writeback_error}; \
+                         memory maintenance failed: {maintenance_error}"
+                    ),
+                }
+                run.complete_step()?;
+                run.complete().await
+            }
+            .await;
+
+            if let Err(error) = result {
+                let message = error.to_string();
+                tracing::warn!(
+                    run_id = %child_run_id,
+                    parent_run_id = %parent_run_id,
+                    "post-turn memory processing failed: {message}"
+                );
+                if let Err(finalize_error) = run.fail(&message).await {
+                    tracing::warn!(
+                        run_id = %child_run_id,
+                        "failed to finalize memory run: {finalize_error}"
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+fn reap_finished_tasks(tasks: &mut JoinSet<()>, label: &str) {
+    while let Some(result) = tasks.try_join_next() {
+        if let Err(error) = result {
+            tracing::warn!("{label} task panicked: {error}");
         }
-        run.complete_step()
     }
 }
 
@@ -335,6 +390,45 @@ impl Drop for TurnGuard<'_> {
             "turn finished"
         );
     }
+}
+
+async fn drain_tasks(
+    tasks: &tokio::sync::Mutex<JoinSet<()>>,
+    timeout: std::time::Duration,
+    label: &str,
+) {
+    let mut task_guard = tasks.lock().await;
+    if task_guard.is_empty() {
+        return;
+    }
+
+    tracing::info!("waiting for {} {label} task(s) to drain", task_guard.len());
+    let mut tasks = std::mem::take(&mut *task_guard);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut completed = 0usize;
+    while !tasks.is_empty() {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(result)) => {
+                if let Err(error) = result {
+                    tracing::warn!("{label} task panicked: {error}");
+                }
+                completed += 1;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                tracing::warn!(
+                    "{label} tasks did not complete within {:?} ({} done, {} remaining); aborting",
+                    timeout,
+                    completed,
+                    tasks.len()
+                );
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                break;
+            }
+        }
+    }
+    tracing::info!("drained {completed} {label} task(s)");
 }
 
 pub struct ChatRuntime {
@@ -373,6 +467,9 @@ pub struct ChatRuntime {
     /// Tracks spawned turn tasks (daemon SSE, TUI) so we can await their
     /// completion during graceful shutdown after sending abort signals.
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
+    /// Tracks durable post-turn memory work separately so active turns can
+    /// schedule it while shutdown drains the turn task set.
+    postprocess_tasks: Arc<tokio::sync::Mutex<JoinSet<()>>>,
     /// Background MCP reconnection task handle. Aborted during shutdown so
     /// the task doesn't try to reconnect servers after we've disconnected them.
     mcp_reconnect_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -553,6 +650,7 @@ impl ChatRuntime {
         );
 
         let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
+        let postprocess_tasks = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
 
         let default_session = Arc::new(SessionAgent {
             session_id: "default".to_string(),
@@ -560,6 +658,7 @@ impl ChatRuntime {
             store: store.clone(),
             router: router.clone(),
             run_engine: run_engine.clone(),
+            postprocess_tasks: postprocess_tasks.clone(),
             dynamic_context: dynamic_context.clone(),
             metrics: metrics.clone(),
             prompt_lock: Mutex::new(()),
@@ -589,6 +688,7 @@ impl ChatRuntime {
             paths: paths.clone(),
             workspace_root,
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
+            postprocess_tasks,
             mcp_reconnect_task: tokio::sync::Mutex::new(None),
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
         };
@@ -729,6 +829,7 @@ impl ChatRuntime {
             store: self.store.clone(),
             router: self.router.clone(),
             run_engine: self.run_engine.clone(),
+            postprocess_tasks: self.postprocess_tasks.clone(),
             dynamic_context: self.dynamic_context.clone(),
             metrics: self.metrics.clone(),
             prompt_lock: Mutex::new(()),
@@ -819,6 +920,7 @@ impl ChatRuntime {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut tasks = self.turn_tasks.lock().await;
+        reap_finished_tasks(&mut tasks, "turn");
         tasks.spawn(future);
     }
 
@@ -858,41 +960,9 @@ impl ChatRuntime {
             // 2. Wait for tracked turn tasks to drain (with a generous
             //    sub-timeout so we don't block forever on stuck turns).
             let drain_timeout =
-                std::time::Duration::min(timeout.mul_f64(0.5), std::time::Duration::from_secs(15));
-            {
-                let mut task_guard = self.turn_tasks.lock().await;
-                if !task_guard.is_empty() {
-                    tracing::info!("waiting for {} tracked task(s) to drain", task_guard.len());
-                    // Extract the JoinSet so we can mutate it during drain.
-                    let mut tasks = std::mem::take(&mut *task_guard);
-                    let deadline = tokio::time::Instant::now() + drain_timeout;
-                    let mut completed = 0usize;
-                    while !tasks.is_empty() {
-                        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
-                            Ok(Some(result)) => {
-                                if let Err(e) = result {
-                                    tracing::warn!("tracked task panicked: {e}");
-                                }
-                                completed += 1;
-                            }
-                            Ok(None) => break, // JoinSet empty
-                            Err(_) => {
-                                tracing::warn!(
-                                    "tracked tasks did not complete within {:?} ({} done, {} remaining); aborting",
-                                    drain_timeout,
-                                    completed,
-                                    tasks.len()
-                                );
-                                tasks.abort_all();
-                                // Drain aborted tasks so they don't leak.
-                                while tasks.join_next().await.is_some() {}
-                                break;
-                            }
-                        }
-                    }
-                    tracing::info!("drained {completed} tracked task(s)");
-                }
-            }
+                std::time::Duration::min(timeout.mul_f64(0.4), std::time::Duration::from_secs(10));
+            drain_tasks(&self.turn_tasks, drain_timeout, "turn").await;
+            drain_tasks(&self.postprocess_tasks, drain_timeout, "postprocess").await;
 
             // 3. Stop the MCP reconnection background task so it doesn't try
             //    to reconnect servers we're about to disconnect.
@@ -942,6 +1012,8 @@ mod tests {
         observed: Arc<StdMutex<Option<RunContext>>>,
     }
 
+    struct SuccessfulRouter;
+
     #[async_trait]
     impl LlmRouterTrait for ContextFailingRouter {
         async fn chat(&self, _request: ChatRequest) -> anyhow::Result<AssistantMessage> {
@@ -954,11 +1026,30 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl LlmRouterTrait for SuccessfulRouter {
+        async fn chat(&self, _request: ChatRequest) -> anyhow::Result<AssistantMessage> {
+            anyhow::bail!("chat is not used by this test")
+        }
+
+        async fn run_agent(&self, params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
+            Ok(AgentRunOutput {
+                history: params.history,
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: Default::default(),
+            })
+        }
+    }
+
     fn paths_for_test(tmp: &tempfile::TempDir) -> RuntimePaths {
         RuntimePaths::resolve(tmp.path().to_str().unwrap())
     }
 
     async fn build_runtime(tmp: &tempfile::TempDir) -> ChatRuntime {
+        build_runtime_with_base_url(tmp, "http://127.0.0.1:1").await
+    }
+
+    async fn build_runtime_with_base_url(tmp: &tempfile::TempDir, base_url: &str) -> ChatRuntime {
         let paths = paths_for_test(tmp);
         paths.bootstrap_directories().unwrap();
         // Write a stub config so start() succeeds.
@@ -969,13 +1060,13 @@ mod tests {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "llm": {
                         "providers": {
-                            "openrouter": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" }
+                            "openrouter": { "apiKey": "stub", "baseUrl": base_url }
                         },
                         "routing": {
-                            "chat": { "provider": "openrouter", "model": "stub-model" },
-                            "memory_judge": { "provider": "openrouter", "model": "stub-model" },
-                            "memory_extract": { "provider": "openrouter", "model": "stub-model" },
-                            "general": { "provider": "openrouter", "model": "stub-model" }
+                            "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                            "memory_judge": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                            "memory_extract": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                            "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
                         }
                     }
                 }))
@@ -1083,6 +1174,7 @@ mod tests {
             store: runtime.store.clone(),
             router: runtime.router.clone(),
             run_engine: runtime.run_engine.clone(),
+            postprocess_tasks: runtime.postprocess_tasks.clone(),
             dynamic_context: runtime.dynamic_context.clone(),
             metrics: runtime.metrics.clone(),
             prompt_lock: Mutex::new(()),
@@ -1120,6 +1212,78 @@ mod tests {
         assert_eq!(
             runtime.store.list_recent_turns(1).await.unwrap()[0].status,
             "failed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successful_turn_does_not_wait_for_memory_writeback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _address)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+        let runtime = build_runtime_with_base_url(&tmp, &base_url).await;
+        let session = SessionAgent {
+            session_id: "fast-session".to_string(),
+            agent: Arc::new(Agent::new(
+                Arc::new(SuccessfulRouter),
+                runtime.tool_registry.clone(),
+                AgentConfig::default(),
+            )),
+            store: runtime.store.clone(),
+            router: runtime.router.clone(),
+            run_engine: runtime.run_engine.clone(),
+            postprocess_tasks: runtime.postprocess_tasks.clone(),
+            dynamic_context: runtime.dynamic_context.clone(),
+            metrics: runtime.metrics.clone(),
+            prompt_lock: Mutex::new(()),
+            last_active: std::sync::atomic::AtomicU64::new(0),
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            session.run_turn("remember this in the background"),
+        )
+        .await;
+        let writeback_started = matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), accepted_rx).await,
+            Ok(Ok(()))
+        );
+
+        assert!(
+            result.is_ok(),
+            "user-visible turn waited for memory writeback"
+        );
+        result.unwrap().unwrap();
+        assert!(writeback_started, "memory writeback request never started");
+
+        let runs = runtime.run_engine.list_runs(10).unwrap();
+        let parent = runs.iter().find(|run| run.kind == RunKind::Chat).unwrap();
+        let child = runs.iter().find(|run| run.kind == RunKind::Memory).unwrap();
+        assert_eq!(parent.status, RunStatus::Completed);
+        assert_eq!(child.parent_run_id.as_deref(), Some(parent.run_id.as_str()));
+        assert_eq!(child.status, RunStatus::Running);
+        let child_run_id = child.run_id.clone();
+
+        runtime
+            .shutdown(std::time::Duration::from_millis(100))
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(
+            runtime
+                .run_engine
+                .get_run(&child_run_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            RunStatus::Cancelled
         );
     }
 
