@@ -1,5 +1,5 @@
 use crate::llm::config::load_llm_config;
-use crate::llm::types::REQUIRED_TASK_TYPES;
+use crate::llm::types::{ProviderId, REQUIRED_TASK_TYPES};
 use crate::mcp::client::McpStdioConfig;
 use crate::memory::paths::RuntimePaths;
 use serde::{Deserialize, Serialize};
@@ -453,6 +453,12 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         }
     }
 
+    let codex_status = llm
+        .routing
+        .values()
+        .any(|route| ProviderId::from_route_name(&route.provider) == Some(ProviderId::Codex))
+        .then(crate::llm::codex::status);
+
     for task_type in REQUIRED_TASK_TYPES {
         let route = llm.routing.get(&task_type).ok_or_else(|| {
             ConfigError::Validation(format!(
@@ -464,6 +470,19 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         validate_route(route, task_type, &paths.config)?;
 
         let provider = &route.provider;
+        if ProviderId::from_route_name(provider) == Some(ProviderId::Codex) {
+            let status = codex_status
+                .as_ref()
+                .expect("Codex status must be loaded for a Codex route");
+            if !status.chatgpt_logged_in {
+                return Err(ConfigError::Validation(format!(
+                    "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; \
+                     run `codex login` or `miumiu setup`",
+                    status.detail
+                )));
+            }
+            continue;
+        }
         let api_key = llm
             .providers
             .get(provider)

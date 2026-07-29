@@ -1,5 +1,6 @@
 use crate::memory::paths::RuntimePaths;
 use crate::runtime::config::load_config;
+use mmdb::{AuditContext, MaintenanceTrigger};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
@@ -147,16 +148,19 @@ pub async fn run_daemon_loop(
                 }
             }
             _ = dream_interval.tick() => {
-                let now_ts = chrono::Utc::now().timestamp_millis();
-                match crate::daemon::dream_cycle::run_dream_cycle(
-                    &store, &paths, now_ts,
+                match store.db().maintain(
+                    MaintenanceTrigger::ContextCompaction,
+                    AuditContext {
+                        actor: Some("miumiu-daemon".to_string()),
+                        ..Default::default()
+                    },
                 ).await {
-                    Ok(result) => {
-                        tracing::info!(
-                            "dream cycle completed: selected={} merged={} in {}ms",
-                            result.selected, result.merged, result.duration_ms,
-                        );
-                    }
+                    Ok(Some(run)) => tracing::info!(
+                        "dream cycle completed: selected={} created={}",
+                        run.source_ids.len(),
+                        run.created_ids.len(),
+                    ),
+                    Ok(None) => tracing::debug!("dream cycle skipped: no pending memories"),
                     Err(e) => {
                         tracing::warn!("dream cycle failed: {e}");
                     }

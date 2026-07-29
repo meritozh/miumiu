@@ -12,6 +12,7 @@
 
 pub mod agent_loop;
 pub mod anthropic;
+pub mod codex;
 pub mod convert;
 pub mod deepseek;
 pub mod helpers;
@@ -37,6 +38,7 @@ pub async fn dispatch_chat(
     req: ChatRequest,
 ) -> Result<AssistantMessage> {
     match kind {
+        ProviderId::Codex => codex::chat(routed, api_key, req).await,
         ProviderId::Anthropic => anthropic::chat(routed, api_key, req).await,
         ProviderId::OpenAi => openai::chat(routed, api_key, req).await,
         ProviderId::OpenRouter => openrouter::chat(routed, api_key, req).await,
@@ -54,6 +56,7 @@ pub async fn dispatch_run_agent(
     params: AgentRunParams,
 ) -> Result<AgentRunOutput> {
     match kind {
+        ProviderId::Codex => codex::run_agent(routed, api_key, params).await,
         ProviderId::Anthropic => anthropic::run_agent(routed, api_key, params).await,
         ProviderId::OpenAi => openai::run_agent(routed, api_key, params).await,
         ProviderId::OpenRouter => openrouter::run_agent(routed, api_key, params).await,

@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 // ---------------------------------------------------------------------------
-// Enums stored as TEXT in SQLite
+// Stable serialized values retained in mmdb metadata.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

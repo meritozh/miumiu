@@ -1,8 +1,7 @@
 use crate::agent::types::AgentEvent;
-use crate::llm::types::{content_parts_text, ChatContentPart};
+use crate::llm::types::ChatContentPart;
 use crate::memory::retriever::retrieve_memories;
 use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
-use crate::runtime::memory_context;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -491,7 +490,7 @@ async fn workflow_runs_handler(
                     if let Some(err) = r.error.take() {
                         r.error = Some(sanitize_error_str(&err));
                     }
-                    serde_json::to_value(&r).unwrap_or_else(|_| Value::Null)
+                    serde_json::to_value(&r).unwrap_or(Value::Null)
                 })
                 .collect();
             Json(json!({ "workflowId": id, "runs": sanitized_runs })).into_response()
@@ -541,48 +540,13 @@ async fn chat_handler(
     );
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
-    let mut user_parts = match request_parts(body) {
+    let user_parts = match request_parts(body) {
         Ok(parts) => parts,
         Err(error) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
         }
     };
 
-    // Inject memory context so the daemon path has the same recall capability
-    // as CLI and TUI. Build the prefix from the user's text content, then
-    // prepend it as a leading text part.
-    let user_text = content_parts_text(&user_parts);
-    let memory_prefix = memory_context::build_memory_prefix(
-        &runtime.store,
-        &user_text,
-        Some(&runtime.embedding_service),
-    )
-    .await;
-    let has_memory_context = !memory_prefix.is_empty();
-    if has_memory_context {
-        user_parts.insert(0, ChatContentPart::text(memory_prefix));
-    }
-
-    // Audit: record that memory context was built for this turn.
-    runtime
-        .store
-        .record_audit(
-            &session_id,
-            Some(&request_id),
-            "memory_context_built",
-            None,
-            Some(serde_json::json!({
-                "has_context": has_memory_context,
-                "query_preview": &user_text.chars().take(100).collect::<String>(),
-            })),
-        )
-        .await;
-
-    let store = runtime.store.clone();
-    let writeback_session = session_id.clone();
-    let writeback_text = user_text.clone();
-    let embedding_service = runtime.embedding_service.clone();
-    let router = runtime.router.clone();
     let req_id = request_id.clone();
     let sess_id = session_id.clone();
 
@@ -631,16 +595,6 @@ async fn chat_handler(
                 .await;
             return;
         }
-
-        // Memory writeback: extract notable facts from the user's turn.
-        let _ = crate::runtime::memory_writeback::run_writeback(
-            &store,
-            &writeback_text,
-            &writeback_session,
-            Some(&embedding_service),
-            Some(&router),
-        )
-        .await;
 
         // Absolute deadline for the entire turn.
         let turn_deadline =

@@ -148,7 +148,7 @@ impl SubAgentRegistry {
             std::mem::take(&mut *guard)
         };
 
-        for (_id, flag) in &handles {
+        for flag in handles.values() {
             flag.store(true, Ordering::SeqCst);
         }
 

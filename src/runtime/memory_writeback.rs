@@ -1,5 +1,4 @@
 use crate::llm::router::LlmRouter;
-use crate::memory::embeddings::EmbeddingService;
 use crate::memory::extractor;
 use crate::memory::judge;
 use crate::memory::store::MemoryStore;
@@ -15,7 +14,7 @@ pub async fn run_writeback(
     store: &MemoryStore,
     user_text: &str,
     session_id: &str,
-    embedding_service: Option<&EmbeddingService>,
+    origin_event_id: Option<&str>,
     router: Option<&Arc<LlmRouter>>,
 ) -> anyhow::Result<()> {
     // Extract memory candidates.
@@ -36,7 +35,7 @@ pub async fn run_writeback(
         let scores = score(content.to_string()).await;
 
         let record = crate::memory::types::MemoryRecord {
-            memory_id: uuid::Uuid::new_v4().to_string(),
+            memory_id: ulid::Ulid::new().to_string(),
             kind: candidate.kind,
             content: content.to_string(),
             summary: candidate.summary.clone(),
@@ -53,7 +52,7 @@ pub async fn run_writeback(
             first_seen_at_ts: chrono::Utc::now().timestamp_millis(),
             last_seen_at_ts: chrono::Utc::now().timestamp_millis(),
             last_used_at_ts: None,
-            origin_event_id: None,
+            origin_event_id: origin_event_id.map(str::to_string),
         };
 
         // Check if this is a create or update by looking for an existing record.
@@ -63,7 +62,7 @@ pub async fn run_writeback(
         if let Err(e) = store.upsert_record(&record).await {
             tracing::warn!("memory writeback failed for {}: {e}", record.memory_id);
         } else {
-            // Record the memory creation/update in the audit table.
+            // Record the memory creation/update in mmdb audit state.
             let action = if is_update {
                 "memory_updated"
             } else {
@@ -82,11 +81,6 @@ pub async fn run_writeback(
                     "writeback",
                 )
                 .await;
-        }
-        if let Some(es) = embedding_service {
-            if let Err(e) = es.upsert_embedding(&record).await {
-                tracing::warn!("embedding upsert failed for {}: {e}", record.memory_id);
-            }
         }
     }
     Ok(())

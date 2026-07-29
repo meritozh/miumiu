@@ -14,6 +14,11 @@ use std::sync::Arc;
 pub mod event_sources;
 pub mod rhai_runtime;
 
+const NS_WORKFLOWS: &str = "runtime.workflows";
+const NS_WORKFLOW_RUNS: &str = "runtime.workflow_runs";
+const NS_WORKFLOW_STEPS: &str = "runtime.workflow_steps";
+const NS_DATASOURCE_CURSORS: &str = "runtime.datasource_cursors";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowDefinition {
@@ -146,7 +151,7 @@ impl WorkflowStep {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunSummary {
     pub run_id: String,
@@ -501,26 +506,9 @@ impl WorkflowRunner {
                 ..
             } => {
                 ensure_permission(definition, "write")?;
-                let event_id = uuid::Uuid::new_v4().to_string();
-                let now = chrono::Utc::now();
-                self.store
-                    .connection()
-                    .execute(
-                        r#"INSERT INTO memory_events (
-                            event_id, session_id, task_id, agent_id, event_type,
-                            source_type, content, raw_payload_json, created_at_ts,
-                            created_at_iso, event_date, importance_hint, confidence_hint
-                        ) VALUES (?, ?, NULL, 'workflow', 'workflow_write', ?, ?, NULL, ?, ?, ?, NULL, NULL)"#,
-                        (
-                            event_id.as_str(),
-                            format!("workflow:{}", definition.id),
-                            memory_kind.as_str(),
-                            content.as_str(),
-                            now.timestamp_millis(),
-                            now.to_rfc3339(),
-                            now.date_naive().to_string(),
-                        ),
-                    )
+                let event_id = self
+                    .store
+                    .write_memory(content, format!("workflow:{memory_kind}"))
                     .await?;
                 Ok(json!({ "eventId": event_id }))
             }
@@ -615,31 +603,7 @@ async fn persist_workflow_definition(
     store: &MemoryStore,
     definition: &WorkflowDefinition,
 ) -> anyhow::Result<()> {
-    store
-        .connection()
-        .execute(
-            r#"INSERT INTO workflows (
-                workflow_id, enabled, definition_json, source_path, updated_at_ts
-            ) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(workflow_id) DO UPDATE SET
-                enabled = excluded.enabled,
-                definition_json = excluded.definition_json,
-                source_path = excluded.source_path,
-                updated_at_ts = excluded.updated_at_ts"#,
-            (
-                definition.id.as_str(),
-                if definition.enabled { 1_i64 } else { 0_i64 },
-                serde_json::to_string(definition)?,
-                definition
-                    .source_path
-                    .clone()
-                    .map(turso::Value::from)
-                    .unwrap_or(turso::Value::Null),
-                chrono::Utc::now().timestamp_millis(),
-            ),
-        )
-        .await?;
-    Ok(())
+    store.put_state(NS_WORKFLOWS, definition.id.as_bytes(), definition)
 }
 
 async fn insert_workflow_run(
@@ -648,16 +612,19 @@ async fn insert_workflow_run(
     workflow_id: &str,
     started_at_ts: i64,
 ) -> anyhow::Result<()> {
-    store
-        .connection()
-        .execute(
-            r#"INSERT INTO workflow_runs (
-                run_id, workflow_id, status, started_at_ts, completed_at_ts, output_json, error
-            ) VALUES (?, ?, 'running', ?, NULL, NULL, NULL)"#,
-            (run_id, workflow_id, started_at_ts),
-        )
-        .await?;
-    Ok(())
+    store.put_state(
+        NS_WORKFLOW_RUNS,
+        run_id.as_bytes(),
+        &WorkflowRunSummary {
+            run_id: run_id.to_string(),
+            workflow_id: workflow_id.to_string(),
+            status: "running".to_string(),
+            started_at_ts,
+            completed_at_ts: None,
+            output: None,
+            error: None,
+        },
+    )
 }
 
 async fn complete_workflow_run(
@@ -667,26 +634,16 @@ async fn complete_workflow_run(
     output: Option<&Value>,
     error: Option<&str>,
 ) -> anyhow::Result<()> {
-    store
-        .connection()
-        .execute(
-            r#"UPDATE workflow_runs
-               SET status = ?, completed_at_ts = ?, output_json = ?, error = ?
-               WHERE run_id = ?"#,
-            (
-                status,
-                chrono::Utc::now().timestamp_millis(),
-                output
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .map(turso::Value::from)
-                    .unwrap_or(turso::Value::Null),
-                error.map(turso::Value::from).unwrap_or(turso::Value::Null),
-                run_id,
-            ),
-        )
-        .await?;
-    Ok(())
+    let Some(mut run): Option<WorkflowRunSummary> =
+        store.get_state(NS_WORKFLOW_RUNS, run_id.as_bytes())?
+    else {
+        return Ok(());
+    };
+    run.status = status.to_string();
+    run.completed_at_ts = Some(chrono::Utc::now().timestamp_millis());
+    run.output = output.cloned();
+    run.error = error.map(str::to_string);
+    store.put_state(NS_WORKFLOW_RUNS, run_id.as_bytes(), &run)
 }
 
 struct WorkflowStepRunRecord<'a> {
@@ -702,38 +659,24 @@ struct WorkflowStepRunRecord<'a> {
 
 async fn persist_workflow_step(record: WorkflowStepRunRecord<'_>) -> anyhow::Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    record
-        .store
-        .connection()
-        .execute(
-            r#"INSERT INTO workflow_step_runs (
-                step_run_id, run_id, workflow_id, step_id, step_index, step_kind,
-                status, started_at_ts, completed_at_ts, output_json, error
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-            (
-                format!("{}:{}", record.run_id, record.idx),
-                record.run_id,
-                record.definition.id.as_str(),
-                record.step.id(record.idx),
-                record.idx as i64,
-                record.step.kind(),
-                record.status,
-                now,
-                now,
-                record
-                    .output
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .map(turso::Value::from)
-                    .unwrap_or(turso::Value::Null),
-                record
-                    .error
-                    .map(turso::Value::from)
-                    .unwrap_or(turso::Value::Null),
-            ),
-        )
-        .await?;
-    Ok(())
+    let key = format!("{}:{}", record.run_id, record.idx);
+    record.store.put_state(
+        NS_WORKFLOW_STEPS,
+        key.as_bytes(),
+        &json!({
+            "stepRunId": key,
+            "runId": record.run_id,
+            "workflowId": record.definition.id,
+            "stepId": record.step.id(record.idx),
+            "stepIndex": record.idx,
+            "stepKind": record.step.kind(),
+            "status": record.status,
+            "startedAtTs": now,
+            "completedAtTs": now,
+            "output": record.output,
+            "error": record.error,
+        }),
+    )
 }
 
 async fn persist_datasource_cursors(
@@ -743,23 +686,12 @@ async fn persist_datasource_cursors(
 ) -> anyhow::Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     for datasource in &definition.datasources {
-        store
-            .connection()
-            .execute(
-                r#"INSERT INTO datasource_cursors (
-                    workflow_id, datasource_id, cursor_json, updated_at_ts
-                ) VALUES (?, ?, ?, ?)
-                ON CONFLICT(workflow_id, datasource_id) DO UPDATE SET
-                    cursor_json = excluded.cursor_json,
-                    updated_at_ts = excluded.updated_at_ts"#,
-                (
-                    definition.id.as_str(),
-                    datasource.id.as_str(),
-                    json!({ "lastRunId": run_id, "lastRunAtTs": now }).to_string(),
-                    now,
-                ),
-            )
-            .await?;
+        let key = format!("{}\0{}", definition.id, datasource.id);
+        store.put_state(
+            NS_DATASOURCE_CURSORS,
+            key.as_bytes(),
+            &json!({ "lastRunId": run_id, "lastRunAtTs": now }),
+        )?;
     }
     Ok(())
 }
@@ -768,17 +700,12 @@ async fn last_workflow_run_started(
     store: &MemoryStore,
     workflow_id: &str,
 ) -> anyhow::Result<Option<i64>> {
-    let mut rows = store
-        .connection()
-        .query(
-            "SELECT MAX(started_at_ts) FROM workflow_runs WHERE workflow_id = ?",
-            [workflow_id],
-        )
-        .await?;
-    match rows.next().await? {
-        Some(row) => Ok(row.get(0)?),
-        None => Ok(None),
-    }
+    Ok(store
+        .scan_state::<WorkflowRunSummary>(NS_WORKFLOW_RUNS)?
+        .into_iter()
+        .filter(|run| run.workflow_id == workflow_id)
+        .map(|run| run.started_at_ts)
+        .max())
 }
 
 async fn list_workflow_runs(
@@ -786,34 +713,13 @@ async fn list_workflow_runs(
     workflow_id: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<WorkflowRunSummary>> {
-    let mut rows = store
-        .connection()
-        .query(
-            r#"SELECT run_id, workflow_id, status, started_at_ts, completed_at_ts,
-                      output_json, error
-               FROM workflow_runs
-               WHERE workflow_id = ?
-               ORDER BY started_at_ts DESC
-               LIMIT ?"#,
-            (workflow_id, limit as i64),
-        )
-        .await?;
-    let mut runs = Vec::new();
-    while let Some(row) = rows.next().await? {
-        let output_json: Option<String> = row.get(5)?;
-        runs.push(WorkflowRunSummary {
-            run_id: row.get(0)?,
-            workflow_id: row.get(1)?,
-            status: row.get(2)?,
-            started_at_ts: row.get(3)?,
-            completed_at_ts: row.get(4)?,
-            output: output_json
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?,
-            error: row.get(6)?,
-        });
-    }
+    let mut runs = store
+        .scan_state::<WorkflowRunSummary>(NS_WORKFLOW_RUNS)?
+        .into_iter()
+        .filter(|run| run.workflow_id == workflow_id)
+        .collect::<Vec<_>>();
+    runs.sort_by_key(|run| std::cmp::Reverse(run.started_at_ts));
+    runs.truncate(limit);
     Ok(runs)
 }
 

@@ -4,9 +4,8 @@ use crate::agent::types::{AgentConfig, AgentEvent};
 use crate::house::broker::House;
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
-use crate::llm::types::ChatContentPart;
+use crate::llm::types::{content_parts_text, ChatContentPart, TaskType};
 use crate::mcp::client::McpClientManager;
-use crate::memory::db::Database;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::store::MemoryStore;
 use crate::runtime::task_broker::TaskBroker;
@@ -15,6 +14,9 @@ use crate::tools::builtins;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::sandbox::{Sandbox, SandboxLimits};
 use crate::workflow::WorkflowRunner;
+use mmdb::{
+    AuditContext, ClientRegistry, Database, DreamProfile, MaintenanceTrigger, MemoryProfile,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,6 +108,7 @@ pub struct SessionAgent {
     session_id: String,
     pub agent: Arc<Agent>,
     store: Arc<MemoryStore>,
+    router: Arc<LlmRouter>,
     house: Arc<House>,
     dynamic_context: Arc<crate::runtime::dynamic_context::DynamicContext>,
     metrics: Arc<crate::runtime::metrics::Metrics>,
@@ -134,6 +137,13 @@ impl SessionAgent {
 
     pub async fn run_turn_parts(&self, mut parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
         let _guard = self.prompt_lock.lock().await;
+        let user_text = content_parts_text(&parts);
+
+        let memory_prefix =
+            crate::runtime::memory_context::build_memory_prefix(&self.store, &user_text).await;
+        if !memory_prefix.is_empty() {
+            parts.insert(0, ChatContentPart::text(memory_prefix));
+        }
 
         // Mark this session as recently active for LRU eviction.
         self.last_active.store(
@@ -155,6 +165,10 @@ impl SessionAgent {
 
         self.store
             .start_chat_turn(&self.session_id, &turn_id)
+            .await?;
+        let episode_id = self
+            .store
+            .write_episode(&user_text, &self.session_id, &turn_id)
             .await?;
 
         let mut recorder_rx = self.agent.subscribe();
@@ -220,6 +234,33 @@ impl SessionAgent {
                 self.store
                     .finish_chat_turn(&turn_id, "completed", None)
                     .await?;
+                if let Err(error) = crate::runtime::memory_writeback::run_writeback(
+                    &self.store,
+                    &user_text,
+                    &self.session_id,
+                    Some(&episode_id),
+                    Some(&self.router),
+                )
+                .await
+                {
+                    tracing::warn!("memory writeback failed: {error}");
+                }
+                if let Err(error) = self
+                    .store
+                    .db()
+                    .maintain(
+                        MaintenanceTrigger::TurnEnd,
+                        AuditContext {
+                            actor: Some("miumiu".to_string()),
+                            session_id: Some(self.session_id.clone()),
+                            request_id: Some(turn_id.clone()),
+                            metadata: Default::default(),
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!("memory maintenance failed: {error}");
+                }
             }
             Err(error) => {
                 self.store
@@ -288,9 +329,6 @@ pub struct ChatRuntime {
     /// pick providers; the TUI right panel reads it to render the Providers
     /// section.
     pub llm_registry: Arc<LlmRegistry>,
-    /// Embedding service for vector similarity search over memories. Disabled
-    /// (no-op) when no embedding model is configured.
-    pub embedding_service: Arc<crate::memory::embeddings::EmbeddingService>,
     /// Per-turn situational context (current time, workspace, etc.).
     pub dynamic_context: Arc<crate::runtime::dynamic_context::DynamicContext>,
     /// Runtime metrics counters.
@@ -324,19 +362,56 @@ impl ChatRuntime {
             }
         };
 
+        let catalog = crate::llm::catalog::load_catalog(paths)?;
+        let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
+        let router = Arc::new(LlmRouter::new(llm_registry.clone()));
+
+        let embedding_service = Arc::new(
+            crate::memory::embeddings::EmbeddingService::new(config.embeddings.clone()).await?,
+        );
+        let clients = ClientRegistry::new();
+        let mut memory_profile = MemoryProfile::default();
+        if let Some(profile) = embedding_service.profile() {
+            clients.register_embedding(
+                crate::memory::embeddings::CLIENT_ID,
+                embedding_service.clone(),
+            )?;
+            memory_profile.embedding_profiles.push(profile);
+        }
+        clients.register_agent(
+            crate::memory::agent_client::CLIENT_ID,
+            Arc::new(crate::memory::agent_client::MemoryAgentClient::new(
+                router.clone(),
+            )),
+        )?;
+        if let Some(route) = llm_registry.route_for(TaskType::General) {
+            memory_profile.dreamer = Some(DreamProfile {
+                id: "miumiu-dream".to_string(),
+                revision: "v1".to_string(),
+                client_id: crate::memory::agent_client::CLIENT_ID.to_string(),
+                agent_id: "miumiu-memory-dreamer".to_string(),
+                model_id: route.model,
+                prompt_version: "v1".to_string(),
+                response_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["nodes", "edges", "supersede", "explanation"]
+                }),
+                turn_end_threshold: 32,
+                max_nodes: 128,
+                max_input_bytes: 256 * 1024,
+            });
+        }
         let db_path = config
             .database
             .path
             .clone()
-            .unwrap_or_else(|| paths.memory_db.clone());
-        let db = Database::open(&db_path).await?;
-        crate::memory::schema::init_schema(&db).await?;
+            .unwrap_or_else(|| paths.store_dir.clone());
+        let db = Database::builder(&db_path)
+            .clients(clients)
+            .profile(memory_profile)
+            .build()?;
         let db = Arc::new(db);
         let store = Arc::new(MemoryStore::new(db.clone()));
-
-        let catalog = crate::llm::catalog::load_catalog(paths)?;
-        let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
-        let router = Arc::new(LlmRouter::new(llm_registry.clone()));
 
         let policies = if config.house.is_empty() {
             crate::runtime::config::default_house_policies()
@@ -445,6 +520,7 @@ impl ChatRuntime {
             session_id: "default".to_string(),
             agent: agent.clone(),
             store: store.clone(),
+            router: router.clone(),
             house: registry.house().clone(),
             dynamic_context: dynamic_context.clone(),
             metrics: metrics.clone(),
@@ -453,11 +529,6 @@ impl ChatRuntime {
         });
 
         let task_broker = Arc::new(TaskBroker::new());
-
-        let embedding_service = Arc::new(
-            crate::memory::embeddings::EmbeddingService::new(config.embeddings.clone(), db.clone())
-                .await?,
-        );
 
         let runtime = Self {
             agent,
@@ -473,7 +544,6 @@ impl ChatRuntime {
             default_session,
             sessions: Mutex::new(HashMap::new()),
             max_sessions: config.daemon.max_sessions,
-            embedding_service,
             dynamic_context,
             metrics,
             tool_registry: registry.clone(),
@@ -618,6 +688,7 @@ impl ChatRuntime {
             session_id: id.to_string(),
             agent: Arc::new(self.builder.build()),
             store: self.store.clone(),
+            router: self.router.clone(),
             house: self.tool_registry.house().clone(),
             dynamic_context: self.dynamic_context.clone(),
             metrics: self.metrics.clone(),
@@ -797,14 +868,6 @@ impl ChatRuntime {
             // 4. Disconnect all MCP servers so stdio pipes are closed cleanly.
             if let Err(e) = self.mcp_manager.disconnect_all().await {
                 tracing::warn!("MCP disconnect error: {e}");
-            }
-
-            // 5. WAL checkpoint: flush all pending writes from the WAL into the
-            //    main database file so we don't lose data on next open.
-            let conn = self.store.db().connection();
-            match conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
-                Ok(_) => tracing::debug!("WAL checkpoint completed"),
-                Err(e) => tracing::warn!("WAL checkpoint failed: {e}"),
             }
 
             tracing::info!("shutdown complete");

@@ -306,18 +306,16 @@ fn determine_stop_reason(
     model_output_limit: u32,
 ) -> StopReason {
     // Check if last assistant message has tool calls.
-    if let Some(last) = history
+    if let Some(RigMessage::Assistant { content, .. }) = history
         .iter()
         .rev()
         .find(|m| matches!(m, RigMessage::Assistant { .. }))
     {
-        if let RigMessage::Assistant { content, .. } = last {
-            let has_tool_calls = content
-                .iter()
-                .any(|c| matches!(c, rig_core::completion::AssistantContent::ToolCall(_)));
-            if has_tool_calls {
-                return StopReason::ToolCalls;
-            }
+        let has_tool_calls = content
+            .iter()
+            .any(|c| matches!(c, rig_core::completion::AssistantContent::ToolCall(_)));
+        if has_tool_calls {
+            return StopReason::ToolCalls;
         }
     }
 

@@ -19,6 +19,7 @@ pub enum KeySource {
     None,
     Env(String),
     Config,
+    Subscription,
 }
 
 impl KeySource {
@@ -27,6 +28,7 @@ impl KeySource {
             Self::None => "---",
             Self::Env(_) => "env",
             Self::Config => "cfg",
+            Self::Subscription => "sub",
         }
     }
 }
@@ -46,6 +48,12 @@ pub struct ProviderEntry {
     pub key_source: KeySource,
     pub enabled: bool,
     pub model_count: usize,
+}
+
+impl ProviderEntry {
+    pub fn is_authenticated(&self) -> bool {
+        self.api_key.is_some() || self.key_source == KeySource::Subscription
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -199,7 +207,7 @@ impl Registry {
 
     /// Swap the chat task's route at runtime (the `/model` command). Validates
     /// that the target model exists (or the provider is OpenRouter, which is
-    /// permissive) and that the provider has an API key, before committing.
+    /// permissive) and that the provider is authenticated, before committing.
     pub fn set_chat_route(&self, provider: &str, model: &str) -> Result<()> {
         let pid = ProviderId::from_route_name(provider)
             .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider}'"))?;
@@ -210,11 +218,14 @@ impl Registry {
         if !entry.enabled {
             bail!("provider {pid} is disabled by config");
         }
-        if entry.api_key.is_none() {
+        if !entry.is_authenticated() {
+            if pid.uses_subscription() {
+                bail!("provider {pid} is not logged in — run `codex login`");
+            }
             bail!(
                 "provider {pid} has no API key — set providers.{}.apiKey or export {}",
                 pid.as_route_name(),
-                pid.env_var_name()
+                pid.api_key_env_var().unwrap_or("the provider API key")
             );
         }
         if self.get_model(pid, model).is_none() && pid != ProviderId::OpenRouter {
@@ -448,12 +459,21 @@ fn resolve_key(
     id: ProviderId,
     pcfg: Option<&LlmProviderConfig>,
 ) -> (Option<SecretString>, KeySource) {
+    if id.uses_subscription() {
+        return if crate::llm::codex::status().chatgpt_logged_in {
+            (None, KeySource::Subscription)
+        } else {
+            (None, KeySource::None)
+        };
+    }
     if let Some(key) = pcfg.and_then(|c| c.api_key.as_ref()) {
         if !key.is_empty() {
             return (Some(key.clone()), KeySource::Config);
         }
     }
-    let env_name = id.env_var_name();
+    let Some(env_name) = id.api_key_env_var() else {
+        return (None, KeySource::None);
+    };
     if let Ok(value) = std::env::var(env_name) {
         if !value.is_empty() {
             return (
@@ -642,6 +662,19 @@ mod tests {
         let registry = Registry::build(catalog_sample(), &cfg).unwrap();
         let err = registry.resolve_route(TaskType::Chat).unwrap_err();
         assert!(err.to_string().contains("disabled"));
+    }
+
+    #[test]
+    fn subscription_source_counts_as_authenticated() {
+        let entry = ProviderEntry {
+            id: ProviderId::Codex,
+            api_key: None,
+            base_url: None,
+            key_source: KeySource::Subscription,
+            enabled: true,
+            model_count: 1,
+        };
+        assert!(entry.is_authenticated());
     }
 
     #[test]

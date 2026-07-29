@@ -3,11 +3,11 @@
 > MiuMiu — *a fully local, self-contained personal AI agent service.*
 
 MiuMiu is a single Rust binary that runs a personal AI agent on your machine. It
-talks to remote LLM providers (Anthropic, OpenAI, OpenRouter, DeepSeek, z.ai) but
+talks to remote LLM providers (Codex, Anthropic, OpenAI, OpenRouter, DeepSeek, z.ai) but
 keeps **all state local**: conversation history, a long-term memory database, the
 model catalog, skills, and workflows all live under `~/.miumiu`. It ships a rich
 terminal UI (TUI), a background daemon with an HTTP API, an evolving memory system
-inspired by sleep-consolidation ("dream cycle"), an MCP client, a permission
+backed by mmdb's consolidation pipeline ("dream cycle"), an MCP client, a permission
 broker ("House"), a hook engine, a skill/workflow runner, and a pluggable tool
 sandbox.
 
@@ -53,10 +53,10 @@ startup and is the only thing transports (TUI, CLI, daemon HTTP server) hold.
 │ (rig) │  │ Router  │  │Registry │  │ Store  │  │ /Workflow  │
 └───┬───┘  └────┬────┘  └────┬────┘  └───┬────┘  └────────────┘
     │           │            │           │
-    │      ┌────▼────┐  ┌────▼────┐  ┌───▼────┐
-    │      │Providers│  │ House   │  │ Turso  │
-    │      │(rig)    │  │ + Hooks │  │ (SQLite)│
-    │      └─────────┘  └─────────┘  └────────┘
+    │      ┌────▼────┐  ┌────▼────┐  ┌────▼────┐
+    │      │Providers│  │ House   │  │  mmdb   │
+    │      │(rig)    │  │ + Hooks │  │fjall+IR │
+    │      └─────────┘  └─────────┘  └─────────┘
     │
     └─ ToolDispatch ─→ RegistryDispatch ─→ ToolRegistry::execute
                                             (House gate + hooks + handler)
@@ -72,7 +72,8 @@ startup and is the only thing transports (TUI, CLI, daemon HTTP server) hold.
 5. Tool calls flow through `ToolDispatch` → `RegistryDispatch` → `ToolRegistry::execute`,
    which enforces **House** permissions and fires lifecycle **hooks** before running the handler.
 6. Streamed `AgentEvent`s (text deltas, reasoning, tool start/end) are broadcast to subscribers.
-7. After the turn, history is persisted to the memory DB and a memory **writeback** extracts new facts.
+7. The raw user episode, transcript, tool events, and extracted facts are persisted
+   to mmdb; native maintenance may consolidate accumulated memories.
 
 ---
 
@@ -85,12 +86,12 @@ library (`src/lib.rs`). The library re-exports the following top-level modules
 | Module | Path | Responsibility |
 |--------|------|----------------|
 | `agent` | [src/agent/](file:///Users/bytedance/Workspace/miumiu/src/agent) | The agent abstraction over rig's tool loop; event types; tool dispatch seam; sub-agent registry. |
-| `daemon` | [src/daemon/](file:///Users/bytedance/Workspace/miumiu/src/daemon) | Background service lifecycle (PID file, setsid), axum HTTP server, the main loop, dream-cycle orchestration. |
+| `daemon` | [src/daemon/](file:///Users/bytedance/Workspace/miumiu/src/daemon) | Background service lifecycle (PID file, setsid), axum HTTP server, the main loop, and periodic mmdb maintenance. |
 | `hooks` | [src/hooks/](file:///Users/bytedance/Workspace/miumiu/src/hooks) | Before/after lifecycle hook engine used by the tool registry and House broker. |
 | `house` | [src/house/](file:///Users/bytedance/Workspace/miumiu/src/house) | Permission broker — domain-based capability tickets gating tool execution. |
 | `llm` | [src/llm/](file:///Users/bytedance/Workspace/miumiu/src/llm) | Model catalog, runtime registry, per-task router, provider wire-protocol wrappers (built on rig). |
 | `mcp` | [src/mcp/](file:///Users/bytedance/Workspace/miumiu/src/mcp) | Model Context Protocol client manager and bridge that exposes MCP tools to the registry. |
-| `memory` | [src/memory/](file:///Users/bytedance/Workspace/miumiu/src/memory) | Local SQLite (Turso) store, schema, retrieval/FTS, LLM extraction & judging, evolution & dream logic. |
+| `memory` | [src/memory/](file:///Users/bytedance/Workspace/miumiu/src/memory) | mmdb adapter for semantic memory and durable runtime state, plus extraction, judging, and retrieval. |
 | `runtime` | [src/runtime/](file:///Users/bytedance/Workspace/miumiu/src/runtime) | `ChatRuntime` wiring, config loading, memory context/writeback, the background task broker. |
 | `skills` | [src/skills/](file:///Users/bytedance/Workspace/miumiu/src/skills) | Loads `SKILL.md` packages and registers their scripts as tools. |
 | `tools` | [src/tools/](file:///Users/bytedance/Workspace/miumiu/src/tools) | Tool registry (interfaces vs implementations), sandbox, builtin file/search tools, dispatch adapter. |
@@ -112,7 +113,7 @@ then dispatches on the top-level command:
 | `chat [--plain]` | `run_chat` | Launches the TUI, or a plain stdin/stdout REPL with `--plain`. |
 | `service {status,start,stop}` | `run_service` | Manages the background daemon. `start --foreground` runs the daemon loop in-process. |
 | `config` | `run_config` | Prints resolved paths and the current config file. |
-| `evolution history` | `run_evolution` | Prints recent memory evolution actions. |
+| `evolution {history,dream}` | `run_evolution` | Prints memory actions or runs mmdb maintenance manually. |
 | `workflow {list,run}` | `run_workflow` | Lists or runs a workflow once. |
 | `mcp status` | `run_mcp` | Shows MCP server connection statuses. |
 | `skills list` | `run_skills` | Lists loaded skill packages. |
@@ -124,8 +125,9 @@ then dispatches on the top-level command:
 is the central wiring function. In order it:
 
 1. Loads config ([load_config](file:///Users/bytedance/Workspace/miumiu/src/runtime/config.rs#L154-L281)); writes a stub `config.json` on first run and bails so the user can add API keys.
-2. Opens the Turso database and runs `init_schema`.
-3. Loads the model catalog, builds the `LlmRegistry`, and wraps it in an `LlmRouter`.
+2. Loads the model catalog, builds the `LlmRegistry`, and wraps it in an `LlmRouter`.
+3. Adapts the configured embedding model and LLM router to mmdb clients, then opens
+   `~/.miumiu/state/mmdb` with the matching memory profile.
 4. Builds the `HookEngine`, the `House` broker (from config policies or defaults), and a `Sandbox` rooted at `workspace_root`.
 5. Creates a `ToolRegistry`, registers builtin tool interfaces+implementations, connects MCP servers and bridges their tools, then loads and registers skills.
 6. Loads workflows into a `WorkflowRunner`.
@@ -219,7 +221,7 @@ catalog.json ──load_catalog──▶ Vec<ModelInfo>
                                                                                ▼
                                                             dispatch_run_agent / dispatch_chat
                                                                                │
-                                       anthropic · openai · openrouter · deepseek · zai · zai_anthropic
+                                  codex · anthropic · openai · openrouter · deepseek · zai · zai_anthropic
 ```
 
 #### Catalog ([catalog/mod.rs](file:///Users/bytedance/Workspace/miumiu/src/llm/catalog/mod.rs))
@@ -237,7 +239,7 @@ layers user config over the catalog:
 
 1. Seeds models from the catalog (`ModelSource::Catalog`).
 2. Applies per-provider overrides (deep-merge → `UserOverride`, or full new entry → `UserAdded`) and whitelist/blacklist filters.
-3. Computes `ProviderEntry`s — resolving the API key (config beats env, see [resolve_key](file:///Users/bytedance/Workspace/miumiu/src/llm/registry.rs#L408-L424)) and enabled/disabled state.
+3. Computes `ProviderEntry`s — resolving API-key or Codex subscription authentication and enabled/disabled state.
 4. Validates that every routed task points at a known model (OpenRouter is permissive — it's a meta-provider with too many SKUs).
 
 `resolve_route(task)` returns a `RoutedModel` (provider entry + model + route).
@@ -257,7 +259,7 @@ and call `dispatch_chat` / `dispatch_run_agent`
 #### Task types & key types ([types.rs](file:///Users/bytedance/Workspace/miumiu/src/llm/types.rs))
 
 - `TaskType`: `Chat`, `MemoryJudge`, `MemoryExtract`, `General` — all four are required in config routing.
-- `ProviderId`: `Anthropic`, `OpenAi`, `OpenRouter`, `DeepSeek`, `ZAi`, `ZAiAnthropic` (the latter two share one `ZAI_API_KEY`).
+- `ProviderId`: `Codex`, `Anthropic`, `OpenAi`, `OpenRouter`, `DeepSeek`, `ZAi`, `ZAiAnthropic` (the latter two share one `ZAI_API_KEY`).
 - `ModelInfo` / `Capabilities` / `Modalities` / `ModelLimit` / `Cost` — catalog metadata.
 - `ChatMessage` / `ChatContentPart` / `ImageSource` — multimodal message model (text, image, tool result).
 - `AssistantMessage`, `ToolCall`, `StopReason` — response model.
@@ -266,6 +268,23 @@ and call `dispatch_chat` / `dispatch_run_agent`
 
 `SecretString` wraps API keys, printing `[redacted]` in `Debug`/`Display` so a stray
 log can't leak them. `expose()` returns the underlying value.
+
+#### Codex subscription provider
+
+`codex` routes use the installed official Codex CLI and the user's own ChatGPT
+login. Run `miumiu setup`, choose **codex**, and follow `codex login`; MiuMiu
+never reads or stores Codex OAuth tokens. Visible models are loaded from Codex's
+non-secret local model cache, and turns run through `codex app-server`.
+
+MiuMiu exposes its permission-gated `ToolRegistry` as Codex dynamic tools.
+App-server is launched with an ephemeral thread, read-only sandbox, disabled web
+search, no environment, and no approvals. Any attempted built-in shell, file,
+MCP, web, or sub-agent action aborts the turn.
+
+This mode is for the signed-in user's local client use. Codex usage limits and
+the terms governing that ChatGPT account still apply: do not share or resell
+account access, extract credentials, or bypass limits. The app-server protocol
+is experimental and may require adapter updates after Codex upgrades.
 
 ---
 
@@ -347,18 +366,23 @@ Observed lifecycle events: `tool:before` / `tool:after`, `house:request` /
 
 ## 7. Memory Subsystem
 
-A local-first, SQLite-backed long-term memory that scores, tiers, and "evolves"
-user facts. Database engine is **Turso** (libSQL) at `~/.miumiu/state/memory.db`.
+A local-first long-term memory and application-state system backed entirely by
+**mmdb** at `~/.miumiu/state/mmdb`.
 
-### Storage ([db.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/db.rs), [schema.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/schema.rs))
+### Storage ([store.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/store.rs))
 
-`Database::open` opens a local Turso file with WAL mode, foreign keys, a busy
-timeout, and experimental triggers + index method. `init_schema` (version-tracked
-via `PRAGMA user_version`, with backup-on-migration) creates:
+`MemoryStore` owns one shared `mmdb::Database`:
 
-- **Memory tables**: `memory_records` (central, with scores and timestamps), `memory_events` (raw ingest), `memory_usage`, `memory_links`, `memory_evolution_actions`, `memory_dream_runs`, `memory_audit`.
-- **FTS index** `idx_memory_records_fts` over `(content, summary)` via Turso's full-text index (graceful LIKE fallback if unavailable).
-- **Runtime tables**: `chat_sessions`, `chat_turns`, `chat_messages`, `chat_tool_calls`, `mcp_servers`, `mcp_tools`, `skills`, `workflows`, `workflow_runs`, `workflow_step_runs`, `datasource_cursors`.
+- User memories are mmdb `Fact` nodes, preserving MiuMiu's scoring and tier fields
+  in typed metadata.
+- Every user turn is ingested first as an immutable `Episode`; extracted facts
+  carry a `derived_from` evidence edge to that episode.
+- Recall uses mmdb's hybrid BM25/vector pipeline and filters inactive facts.
+- Chat sessions, turns, messages, tool calls, MCP metadata, skills, workflows,
+  cursors, evolution actions, and audits live in mmdb's tenant-scoped
+  `StateStore`.
+- State writes use durable fjall batches; semantic indexing and graph state are
+  managed by mmdb itself.
 
 ### Domain model ([types.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/types.rs))
 
@@ -369,19 +393,18 @@ via `PRAGMA user_version`, with backup-on-migration) creates:
 
 ### Data access ([store.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/store.rs))
 
-`MemoryStore` is the DAO. Key methods: `upsert_record`, `get_record`, `list_records`,
-`update_status`; `fts_search` (tokenizes, prefix-OR `MATCH`, falls back to `like_search`);
-evolution/dream persistence (`record_evolution_action`, `create_dream_run`,
-`complete_dream_run`); and runtime/chat persistence used by the daemon
+`MemoryStore` is MiuMiu's typed adapter. Key methods include `upsert_record`,
+`get_record`, `list_records`, `fts_search`, and `write_episode`; it also provides
+runtime/chat persistence used by every transport
 (`start_chat_turn`, `persist_session_messages`, `record_tool_call_*`,
 `upsert_mcp_*`, `upsert_skill_packages`).
 
 ### Retrieval ([retriever.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/retriever.rs))
 
-`retrieve_memories` runs FTS then re-ranks with `score_and_rank`:
+`retrieve_memories` starts with mmdb recall, then re-ranks with `score_and_rank`:
 `base = importance·0.45 + confidence·0.25 + min(mentions,10)·0.04 − contradiction·0.35`,
 plus lexical overlap and same-day date boosts. Falls back to ranking all active
-records when FTS returns nothing.
+records when recall returns nothing.
 
 ### Extraction & Judging (LLM-assisted)
 
@@ -390,19 +413,21 @@ records when FTS returns nothing.
 
 ### Evolution & Dream
 
-- [evolution.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/evolution.rs) — **pure** decision logic. `decide_foreground_action` (online), `decide_dream_action` (offline), `decide_tier_action` (promote Short→Middle→Long, mark conflicted, prune stale) based on accumulated `EvolutionSignals`.
-- [dream.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/dream.rs) — **pure** consolidation, analogous to sleep. `run_dream_batch` groups exact duplicates by normalized content (synonym rules + stop-words) and merges near-duplicates (token overlap ≥ 0.75, ≥ 2 shared tokens, same preference direction). The `DreamStore` trait abstracts persistence for testability.
-- [knowledge.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/knowledge.rs) — a thin filesystem layer to promote memories into markdown files under the knowledge dir.
+- mmdb owns consolidation, provenance, supersession, and audit through
+  `Database::maintain`.
+- Turn completion invokes the `TurnEnd` trigger. The daemon invokes
+  `ContextCompaction` periodically, and `miumiu evolution dream` invokes
+  `Manual`.
+- [evolution.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/evolution.rs)
+  retains MiuMiu's compatibility scoring and action history.
+- [knowledge.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/knowledge.rs)
+  remains a filesystem projection for promoted markdown knowledge.
 
 ### Memory in the chat loop ([runtime/](file:///Users/bytedance/Workspace/miumiu/src/runtime))
 
 - [memory_context.rs](file:///Users/bytedance/Workspace/miumiu/src/runtime/memory_context.rs): `build_memory_prefix` retrieves up to 5 relevant memories and formats them as a "Relevant things you know about the user" preamble prepended to each prompt.
-- [memory_writeback.rs](file:///Users/bytedance/Workspace/miumiu/src/runtime/memory_writeback.rs): `run_writeback` extracts candidates from the user's text after each turn and upserts them as Short-tier active records.
-
-> **Note on current wiring:** `evolution.rs` decision functions and
-> `knowledge_writer` promotion are implemented and tested but not yet invoked by
-> the live dream cycle — only the merge path of `dream.rs` runs today (the
-> promoted/demoted/pruned counters are hardcoded to 0).
+- [memory_writeback.rs](file:///Users/bytedance/Workspace/miumiu/src/runtime/memory_writeback.rs): `run_writeback` extracts candidates from the user's text after each successful turn, stores them as active facts, and links them to the raw episode.
+- `SessionAgent::run_turn_parts` owns this lifecycle for TUI, plain CLI, and daemon transports, so all entry points behave consistently.
 
 ---
 
@@ -437,12 +462,10 @@ body limit (for base64 image uploads) and graceful shutdown:
 | `POST /workflows/{id}/run` | `workflow_run_handler` | Run a workflow once. |
 | `GET /workflows/{id}/runs` | `workflow_runs_handler` | List recent runs. |
 
-### Dream cycle orchestration ([dream_cycle.rs](file:///Users/bytedance/Workspace/miumiu/src/daemon/dream_cycle.rs))
+### Memory maintenance
 
-`run_dream_cycle` selects stale candidates (`candidate_selector::select_candidates`,
-older than 5 min since last seen), runs the pure `dream::run_dream_batch` against an
-in-memory `DreamStoreAdapter`, then flushes the buffered upserts/status-updates back
-to the real `MemoryStore`. [knowledge_writer.rs](file:///Users/bytedance/Workspace/miumiu/src/daemon/knowledge_writer.rs)
+The daemon calls mmdb's native maintenance pipeline on its existing cadence.
+[knowledge_writer.rs](file:///Users/bytedance/Workspace/miumiu/src/daemon/knowledge_writer.rs)
 can promote/remove markdown knowledge files. [client.rs](file:///Users/bytedance/Workspace/miumiu/src/daemon/client.rs)
 provides client-side helpers (`parse_sse`, `poll_health`, `post_new_session`, `post_chat_turn`).
 
@@ -507,7 +530,7 @@ previews, turn counts, recency, and live state.
 A ratatui + crossterm terminal UI. Architecture:
 
 - **State** ([state.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/state.rs)): `ChatTuiApp` holds `Arc<ChatRuntime>`, an mpsc `AppEvent` channel, transcript/activity/tasks/sub-agents/providers panes, input/focus state, session transcript cache, redo stack, fuzzy file picker state, and the slash registry. `AppEvent` unifies `Agent`, `Task`, `SubAgent`, `TurnFinished`, and `Crossterm` events.
-- **Driver** ([app.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/app.rs)): `run` starts the runtime and event loop. Because crossterm reads block, input is read on a dedicated OS thread that `blocking_send`s into the channel; the async loop redraws once per input or runtime event instead of continuously while idle. `start_turn` subscribes to the agent, builds the prompt (memory prefix + skill + agent persona), runs the turn, and runs memory writeback after.
+- **Driver** ([app.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/app.rs)): `run` starts the runtime and event loop. Because crossterm reads block, input is read on a dedicated OS thread that `blocking_send`s into the channel; the async loop redraws once per input or runtime event instead of continuously while idle. `start_turn` prepares TUI-only context and delegates the shared persistence, memory, and model lifecycle to `SessionAgent`.
 - **Render** ([render.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/render.rs)): a width-aware status bar, a conversation pane with inline tool progress, responsive runtime details (side-by-side when wide, full-width when narrow), and an adaptive multiline composer with slash/file completion plus a searchable two-line conversation picker.
 - **Keyboard UX**: `Ctrl+P` opens the command palette, `Ctrl+B` toggles details, `Esc` aborts a running turn, and `Ctrl+C` exits cleanly. `Shift+Enter` inserts a newline; Up/Down recall prompt history or move between composer lines; `Ctrl+A`/`Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Alt+B`, and `Alt+F` provide familiar terminal editing.
 - **Inline references**: a first-token `@agent` routes the next turn to a known agent; typing `@path` opens a fuzzy workspace file picker that skips bulky build/vendor directories, and completed path-like refs such as `@Cargo.toml` or `@src/main.rs:42` are read through the workspace `read` tool and injected into the prompt as bounded file context. `!cmd` runs a workspace shell command through the `shell` tool when House grants the `shell` domain.
@@ -527,7 +550,7 @@ transport ──▶ runtime ──▶ agent ──▶ llm ──▶ (rig-core)
     │            │          │        │
     │            │          └─▶ tools ─▶ house ─▶ hooks
     │            │                   └─▶ sandbox
-    │            ├─▶ memory ─▶ (turso)
+    │            ├─▶ memory ─▶ (mmdb ─▶ fjall)
     │            ├─▶ mcp ─▶ (rmcp)        ──▶ tools (bridge)
     │            ├─▶ skills              ──▶ tools
     │            └─▶ workflow ─▶ memory + tools + agent
@@ -540,7 +563,7 @@ Key external crates ([Cargo.toml](file:///Users/bytedance/Workspace/miumiu/Cargo
 |-------|------|
 | `tokio` | async runtime (full features). |
 | `rig-core` | LLM wire protocol: SSE decoding, tool-call accumulation, multi-turn loop. |
-| `turso` (`=0.6.0-pre.29`) | local libSQL/SQLite database with FTS. |
+| `mmdb` | embedded semantic memory, graph/evidence, hybrid recall, and durable state. |
 | `rmcp` | Model Context Protocol client (child-process transport). |
 | `axum` / `tower-http` | daemon HTTP server, CORS, body limits. |
 | `reqwest` | HTTP client (catalog refresh, `web_fetch`, workflow `httpFetch`). |
@@ -556,7 +579,6 @@ Key external crates ([Cargo.toml](file:///Users/bytedance/Workspace/miumiu/Cargo
 
 - `ToolDispatch` trait — agent ↔ tool system (House/hooks hidden below).
 - `LlmRouterTrait` — agent ↔ LLM providers (mockable in tests).
-- `DreamStore` trait — dream logic ↔ persistence (pure, testable).
 - `RoutedModel` — registry ↔ providers (resolved provider + model + key).
 
 ---
@@ -572,7 +594,8 @@ Shape ([AppConfig](file:///Users/bytedance/Workspace/miumiu/src/runtime/config.r
 {
   "llm": {
     "providers": {
-      "openrouter": { "apiKey": "sk-..." }      // or set OPENROUTER_API_KEY env
+      "codex": {},                               // uses `codex login`
+      "openrouter": { "apiKey": "sk-..." }       // or set OPENROUTER_API_KEY env
     },
     "routing": {                                 // all four are REQUIRED
       "chat":           { "provider": "openrouter", "model": "..." },
@@ -581,7 +604,7 @@ Shape ([AppConfig](file:///Users/bytedance/Workspace/miumiu/src/runtime/config.r
       "general":        { "provider": "openrouter", "model": "..." }
     }
   },
-  "database":   { "path": null },                // null → ~/.miumiu/state/memory.db
+  "database":   { "path": null },                // null → ~/.miumiu/state/mmdb
   "workspaceRoot": null,                          // null → process cwd (file-tool jail)
   "house":      [ /* HousePolicy[] */ ],          // empty → main: read,write,query,carrier,shell; subagent: read,write,query
   "mcp":        { "servers": { "name": { "command": "...", "args": [], "env": {} } } },
@@ -603,7 +626,7 @@ rooted at `~/.miumiu`:
 ~/.miumiu/
 ├── config.json
 ├── catalog/catalog.json
-├── state/memory.db
+├── state/mmdb/
 ├── data/memory/{knowledge,agents,conversations}/ + profile.md, index.md
 ├── run/{miumiu.pid, daemon.log}
 ├── skills/
@@ -662,9 +685,10 @@ cargo run -- workflow run <id>
 cargo run -- evolution history
 ```
 
-**Prerequisites:** at least one LLM provider API key configured (in `config.json`
-or the matching env var) for all four routing task types. The daemon talks to
-`models.dev` for `catalog refresh` and requires network access for LLM calls.
+**Prerequisites:** either a ChatGPT-authenticated Codex CLI or at least one LLM
+provider API key configured (in `config.json` or the matching env var) for all
+four routing task types. The daemon talks to `models.dev` for `catalog refresh`
+and requires network access for LLM calls.
 
 ---
 

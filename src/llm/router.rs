@@ -199,6 +199,15 @@ fn resolve_fallback_route<'a>(
 }
 
 fn extract_api_key(routed: &RoutedModel<'_>, task: TaskType) -> anyhow::Result<String> {
+    if routed.provider.id.uses_subscription() {
+        if routed.provider.is_authenticated() {
+            return Ok(String::new());
+        }
+        return Err(anyhow::anyhow!(
+            "provider {} is not logged in with ChatGPT for task {task:?} — run `codex login`",
+            routed.provider.id,
+        ));
+    }
     Ok(routed
         .provider
         .api_key
@@ -209,7 +218,11 @@ fn extract_api_key(routed: &RoutedModel<'_>, task: TaskType) -> anyhow::Result<S
                  in config or export {}",
                 routed.provider.id,
                 routed.provider.id.as_route_name(),
-                routed.provider.id.env_var_name(),
+                routed
+                    .provider
+                    .id
+                    .api_key_env_var()
+                    .unwrap_or("the provider API key"),
             )
         })?
         .expose()

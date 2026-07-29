@@ -988,6 +988,7 @@ fn key_source_badge(source: &KeySource) -> (&'static str, Color) {
         KeySource::None => ("---", Color::DarkGray),
         KeySource::Env(_) => ("env", Color::Cyan),
         KeySource::Config => ("cfg", Color::Green),
+        KeySource::Subscription => ("sub", Color::Green),
     }
 }
 

@@ -85,7 +85,7 @@ impl RhaiWorkflowEngine {
         // start time set by execute_script() right before eval().
         thread_local! {
             static SCRIPT_START: std::cell::Cell<Option<std::time::Instant>> =
-                std::cell::Cell::new(None);
+                const { std::cell::Cell::new(None) };
         }
         let max_secs = Self::MAX_EXECUTION_SECS;
         engine.on_progress(move |_ops| {
@@ -121,7 +121,8 @@ impl RhaiWorkflowEngine {
                 move |prompt: String| -> Result<Dynamic, Box<EvalAltResult>> {
                     // Track recursion depth via thread-local counter.
                     thread_local! {
-                        static AGENT_DEPTH: std::cell::Cell<u32> = std::cell::Cell::new(0);
+                        static AGENT_DEPTH: std::cell::Cell<u32> =
+                            const { std::cell::Cell::new(0) };
                     }
                     let current_depth = AGENT_DEPTH.with(|c| c.get());
                     if current_depth >= max_depth {
@@ -428,7 +429,7 @@ impl RhaiWorkflowEngine {
             // Set the thread-local script start time for the on_progress time limit.
             thread_local! {
                 static SCRIPT_START: std::cell::Cell<Option<std::time::Instant>> =
-                    std::cell::Cell::new(None);
+                    const { std::cell::Cell::new(None) };
             }
             SCRIPT_START.with(|cell| cell.set(Some(std::time::Instant::now())));
 
@@ -606,26 +607,8 @@ async fn run_memory_put(
     content: &str,
     kind: &str,
 ) -> anyhow::Result<Dynamic> {
-    let event_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now();
-    store
-        .connection()
-        .execute(
-            r#"INSERT INTO memory_events (
-                event_id, session_id, task_id, agent_id, event_type,
-                source_type, content, raw_payload_json, created_at_ts,
-                created_at_iso, event_date, importance_hint, confidence_hint
-            ) VALUES (?, ?, NULL, 'workflow', 'workflow_write', ?, ?, NULL, ?, ?, ?, NULL, NULL)"#,
-            (
-                event_id.as_str(),
-                format!("workflow:rhai"),
-                kind,
-                content,
-                now.timestamp_millis(),
-                now.to_rfc3339(),
-                now.date_naive().to_string(),
-            ),
-        )
+    let event_id = store
+        .write_memory(content, format!("workflow:rhai:{kind}"))
         .await?;
     Ok(json_to_dynamic(&json!({ "eventId": event_id })))
 }
@@ -703,7 +686,7 @@ mod tests {
         let original = json!({
             "name": "test",
             "count": 42,
-            "ratio": 3.14,
+            "ratio": 3.125,
             "active": true,
             "tags": ["a", "b"],
             "nested": { "key": "value" },

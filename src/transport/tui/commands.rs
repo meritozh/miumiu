@@ -5,8 +5,6 @@ use anyhow::Result;
 use crate::llm::types::ChatMessage;
 use crate::memory::retriever::retrieve_memories;
 use crate::runtime::chat_runtime::ChatRuntime;
-use crate::runtime::memory_context;
-use crate::runtime::memory_writeback;
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
 use crate::tools::types::{AgentKind, ToolInvocationContext};
 
@@ -1024,19 +1022,7 @@ impl ChatTuiApp {
                     .set_chat_session_title_if_empty(&session_id, &prompt)
                     .await;
                 let prompt_text = build_prompt(&rt, &prompt, active_skill, routed_agent).await;
-                let turn_result = async {
-                    active_session.run_turn(&prompt_text).await?;
-                    let _ = memory_writeback::run_writeback(
-                        &rt.store,
-                        &prompt,
-                        &session_id,
-                        Some(&rt.embedding_service),
-                        Some(&rt.router),
-                    )
-                    .await;
-                    Ok(())
-                }
-                .await;
+                let turn_result = active_session.run_turn(&prompt_text).await;
 
                 if turn_result.is_err() {
                     subscriber_task.abort();
@@ -1060,6 +1046,9 @@ impl ChatTuiApp {
                     crate::llm::registry::KeySource::None => "no key".to_string(),
                     crate::llm::registry::KeySource::Env(name) => format!("env {name}"),
                     crate::llm::registry::KeySource::Config => "config".to_string(),
+                    crate::llm::registry::KeySource::Subscription => {
+                        "ChatGPT subscription".to_string()
+                    }
                 };
                 let state = if p.enabled { "enabled" } else { "disabled" };
                 format!(
@@ -1726,7 +1715,7 @@ fn extract_file_references(input: &str) -> Vec<String> {
 fn normalize_file_reference(raw: &str) -> String {
     let trimmed = raw
         .trim_matches(|c| matches!(c, '`' | '"' | '\''))
-        .trim_end_matches(|c| matches!(c, ',' | '.' | ';' | ':' | ')' | ']' | '}'));
+        .trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
     strip_line_suffix(trimmed).to_string()
 }
 
@@ -2014,16 +2003,6 @@ pub(super) async fn build_prompt(
     active_agent: Option<String>,
 ) -> String {
     let mut parts = Vec::new();
-
-    let memory_prefix = memory_context::build_memory_prefix(
-        &runtime.store,
-        user_input,
-        Some(&runtime.embedding_service),
-    )
-    .await;
-    if !memory_prefix.is_empty() {
-        parts.push(memory_prefix);
-    }
 
     let file_prefix = build_file_reference_prefix(runtime, user_input).await;
     if !file_prefix.is_empty() {

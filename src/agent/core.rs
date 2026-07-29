@@ -418,7 +418,7 @@ fn truncate_compact_text(value: &str, max_chars: usize) -> String {
 /// management when a real tokenizer isn't available.
 fn estimate_tokens(text: &str) -> usize {
     // ceil division by 4
-    (text.len() + 3) / 4
+    text.len().div_ceil(4)
 }
 
 /// Extract a best-effort text representation from a rig message for token

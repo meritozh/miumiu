@@ -6,16 +6,14 @@ use std::time::Duration;
 use anyhow::Result;
 use miumiu::agent::types::AgentEvent;
 use miumiu::daemon::{r#loop, service};
-use miumiu::memory::db::Database;
 use miumiu::memory::paths::RuntimePaths;
 use miumiu::memory::store::MemoryStore;
 use miumiu::runtime::chat_runtime::ChatRuntime;
-use miumiu::runtime::{memory_context, memory_writeback};
 use miumiu::transport::cli::{
     parse_args_help, CatalogCommands, Cli, Commands, EvolutionCommands, LogCommands, McpCommands,
     ServiceCommands, SkillsCommands, WorkflowCommands,
 };
-use miumiu::transport::session::SessionManager;
+use mmdb::Database;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::main]
@@ -88,8 +86,7 @@ async fn run_chat(plain: bool) -> Result<()> {
     }
 
     let runtime = ChatRuntime::start(&paths).await?;
-    let session = SessionManager::new();
-    let session_id = session.session_id().to_string();
+    let session_id = runtime.default_session().session_id().to_string();
 
     println!("miumiu chat — session {session_id}");
     println!("Type your message and press Enter. Ctrl+C to exit.\n");
@@ -113,26 +110,9 @@ async fn run_chat(plain: bool) -> Result<()> {
             break;
         }
 
-        let prefix = memory_context::build_memory_prefix(
-            &runtime.store,
-            input,
-            Some(&runtime.embedding_service),
-        )
-        .await;
-        let enriched = enrich_input(&prefix, input);
-
         let mut subscriber = runtime.agent.subscribe();
-        runtime.run_turn(&enriched).await?;
+        runtime.run_turn(input).await?;
         print_agent_output(&mut subscriber).await?;
-
-        let _ = memory_writeback::run_writeback(
-            &runtime.store,
-            input,
-            &session_id,
-            Some(&runtime.embedding_service),
-            Some(&runtime.router),
-        )
-        .await;
     }
 
     runtime.shutdown(Duration::from_secs(10)).await?;
@@ -255,7 +235,7 @@ async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
     match subcommand {
         EvolutionCommands::History => {
             let paths = resolve_paths();
-            let db = Database::open(&paths.memory_db).await?;
+            let db = Database::open(&paths.store_dir)?;
             let store = MemoryStore::new(Arc::new(db));
             let actions = store.get_recent_evolution_actions(20).await?;
 
@@ -273,18 +253,39 @@ async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
         }
         EvolutionCommands::Dream { batch_size } => {
             let paths = resolve_paths();
-            let db = Database::open(&paths.memory_db).await?;
-            let store = MemoryStore::new(Arc::new(db));
-            let result = miumiu::memory::dream_cycle::run_dream_cycle(&store, batch_size).await?;
-            println!(
-                "Dream cycle complete: {} processed, {} merged, {} promoted, {} downgraded, {} pruned, {} tier changes",
-                result.processed,
-                result.merged,
-                result.promoted,
-                result.downgraded,
-                result.pruned,
-                result.tier_changes
-            );
+            paths.bootstrap_directories()?;
+            let runtime = ChatRuntime::start(&paths).await?;
+            let mut profile = runtime.store.db().memory_profile()?;
+            if let (Some(dreamer), Some(batch_size)) = (profile.dreamer.as_mut(), batch_size) {
+                dreamer.max_nodes = batch_size;
+            }
+            runtime.store.db().set_memory_profile(
+                profile,
+                mmdb::AuditContext {
+                    actor: Some("miumiu-cli".to_string()),
+                    ..Default::default()
+                },
+            )?;
+            let result = runtime
+                .store
+                .db()
+                .maintain(
+                    mmdb::MaintenanceTrigger::Manual,
+                    mmdb::AuditContext {
+                        actor: Some("miumiu-cli".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            match result {
+                Some(run) => println!(
+                    "Dream cycle complete: {} sources, {} memories created",
+                    run.source_ids.len(),
+                    run.created_ids.len()
+                ),
+                None => println!("Dream cycle complete: no pending memories"),
+            }
+            runtime.shutdown(Duration::from_secs(10)).await?;
         }
     }
 
@@ -538,7 +539,7 @@ async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
 
 async fn run_log(subcommand: LogCommands) -> Result<()> {
     let paths = resolve_paths();
-    let db = Database::open(&paths.memory_db).await?;
+    let db = Database::open(&paths.store_dir)?;
     let store = MemoryStore::new(Arc::new(db));
 
     match subcommand {
@@ -549,8 +550,8 @@ async fn run_log(subcommand: LogCommands) -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<40} {:<12} {:<10} {}",
-                "TURN ID", "STATUS", "SESSION", "STARTED"
+                "{:<40} {:<12} {:<10} STARTED",
+                "TURN ID", "STATUS", "SESSION"
             );
             println!("{}", "-".repeat(90));
             for turn in &turns {
@@ -575,7 +576,7 @@ async fn run_log(subcommand: LogCommands) -> Result<()> {
                 println!("No tool calls recorded yet.");
                 return Ok(());
             }
-            println!("{:<30} {:<10} {}", "TOOL", "STATUS", "WHEN");
+            println!("{:<30} {:<10} WHEN", "TOOL", "STATUS");
             println!("{}", "-".repeat(70));
             for call in &calls {
                 let when = format_ts(call.started_at_ts);
@@ -627,13 +628,6 @@ fn resolve_paths() -> RuntimePaths {
 
 fn is_exit_command(input: &str) -> bool {
     matches!(input, "/quit" | "/exit")
-}
-
-fn enrich_input(prefix: &str, input: &str) -> String {
-    match prefix.is_empty() {
-        true => input.to_string(),
-        false => format!("{prefix}\n\n{input}"),
-    }
 }
 
 async fn print_agent_output(

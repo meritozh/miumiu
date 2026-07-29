@@ -45,14 +45,21 @@ async fn extract_via_llm(router: &LlmRouter, text: &str) -> anyhow::Result<Vec<M
     };
     let response = router.chat(request).await?;
     let response_text = response.content.unwrap_or_default();
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&response_text)?;
+    parse_candidates(&response_text, text)
+}
+
+fn parse_candidates(
+    response_text: &str,
+    original_text: &str,
+) -> anyhow::Result<Vec<MemoryCandidate>> {
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(response_text)?;
     Ok(parsed
         .into_iter()
         .map(|item| MemoryCandidate {
             content: item
                 .get("content")
                 .and_then(|v| v.as_str())
-                .unwrap_or(text)
+                .unwrap_or(original_text)
                 .to_string(),
             summary: item
                 .get("summary")
@@ -82,8 +89,8 @@ pub fn create_llm_extractor(
                 return fallback_extract(&text);
             };
             match extract_via_llm(&router, &text).await {
-                Ok(candidates) if !candidates.is_empty() => candidates,
-                _ => fallback_extract(&text),
+                Ok(candidates) => candidates,
+                Err(_) => fallback_extract(&text),
             }
         })
     }
@@ -128,5 +135,11 @@ mod tests {
         let candidates = extract_candidates("test");
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].content, "test");
+    }
+
+    #[test]
+    fn valid_empty_llm_result_stays_empty() {
+        let candidates = parse_candidates("[]", "transient request").unwrap();
+        assert!(candidates.is_empty());
     }
 }

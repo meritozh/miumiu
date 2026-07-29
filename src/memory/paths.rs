@@ -5,7 +5,7 @@ pub struct RuntimePaths {
     pub root: String,
     pub config: String,
     pub state_dir: String,
-    pub memory_db: String,
+    pub store_dir: String,
     pub data_dir: String,
     pub memory_dir: String,
     pub knowledge_dir: String,
@@ -36,7 +36,7 @@ impl RuntimePaths {
             root: root.to_string(),
             config: root_path.join("config.json").to_string_lossy().to_string(),
             state_dir: state_dir.to_string_lossy().to_string(),
-            memory_db: state_dir.join("memory.db").to_string_lossy().to_string(),
+            store_dir: state_dir.join("mmdb").to_string_lossy().to_string(),
             data_dir: data_dir.to_string_lossy().to_string(),
             memory_dir: memory_dir.to_string_lossy().to_string(),
             knowledge_dir: memory_dir.join("knowledge").to_string_lossy().to_string(),
@@ -96,7 +96,7 @@ mod tests {
         assert_eq!(paths.root, "/tmp/miumiu");
         assert_eq!(paths.config, "/tmp/miumiu/config.json");
         assert_eq!(paths.state_dir, "/tmp/miumiu/state");
-        assert_eq!(paths.memory_db, "/tmp/miumiu/state/memory.db");
+        assert_eq!(paths.store_dir, "/tmp/miumiu/state/mmdb");
         assert_eq!(paths.data_dir, "/tmp/miumiu/data");
         assert_eq!(paths.memory_dir, "/tmp/miumiu/data/memory");
         assert_eq!(paths.knowledge_dir, "/tmp/miumiu/data/memory/knowledge");

@@ -69,6 +69,8 @@ pub struct LlmConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProviderId {
+    #[serde(rename = "codex")]
+    Codex,
     #[serde(rename = "anthropic")]
     Anthropic,
     #[serde(rename = "openai")]
@@ -84,7 +86,8 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 6] = [
+    pub const ALL: [ProviderId; 7] = [
+        ProviderId::Codex,
         ProviderId::Anthropic,
         ProviderId::OpenAi,
         ProviderId::OpenRouter,
@@ -96,6 +99,7 @@ impl ProviderId {
     /// Canonical string used in `RouteConfig::provider` and on the wire.
     pub fn as_route_name(self) -> &'static str {
         match self {
+            Self::Codex => "codex",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::OpenRouter => "openrouter",
@@ -107,6 +111,7 @@ impl ProviderId {
 
     pub fn from_route_name(name: &str) -> Option<Self> {
         Some(match name {
+            "codex" => Self::Codex,
             "anthropic" => Self::Anthropic,
             "openai" => Self::OpenAi,
             "openrouter" => Self::OpenRouter,
@@ -119,15 +124,20 @@ impl ProviderId {
 
     /// Environment variable scanned for an API key when no config override is
     /// present.
-    pub fn env_var_name(self) -> &'static str {
-        match self {
+    pub fn api_key_env_var(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Codex => return None,
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             // Both z.ai transports share one credential.
             Self::ZAi | Self::ZAiAnthropic => "ZAI_API_KEY",
-        }
+        })
+    }
+
+    pub fn uses_subscription(self) -> bool {
+        self == Self::Codex
     }
 }
 

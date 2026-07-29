@@ -12,7 +12,6 @@ use crate::agent::subagent::{SubAgentEvent, SubAgentStatus};
 use crate::agent::types::AgentEvent;
 use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::ChatRuntime;
-use crate::runtime::memory_writeback;
 use crate::runtime::task_broker::{TaskEvent, TaskStatus};
 
 use super::commands::build_prompt;
@@ -904,19 +903,7 @@ impl ChatTuiApp {
                     .set_chat_session_title_if_empty(&session_id, &cleaned_input)
                     .await;
                 let prompt = build_prompt(&rt, &cleaned_input, active_skill, routed_agent).await;
-                let turn_result = async {
-                    active_session.run_turn(&prompt).await?;
-                    let _ = memory_writeback::run_writeback(
-                        &rt.store,
-                        &cleaned_input,
-                        &session_id,
-                        Some(&rt.embedding_service),
-                        Some(&rt.router),
-                    )
-                    .await;
-                    Ok(())
-                }
-                .await;
+                let turn_result = active_session.run_turn(&prompt).await;
 
                 if turn_result.is_err() {
                     subscriber_task.abort();

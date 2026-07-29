@@ -24,8 +24,8 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "limit"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
-# Database
-turso = "=0.6.0-pre.29"
+# Embedded state and agent memory
+mmdb = { path = "../mmdb/crates/mmdb" }
 
 # LLM clients — rig owns the wire protocol (SSE decoding, tool-call accumulation,
 # multimodal content). We layer miumiu-specific types and routing on top.
@@ -51,6 +51,8 @@ thiserror = "2"
 
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }
+ulid = { version = "1", features = ["serde"] }
+blake3 = "1"
 
 # Logging
 tracing = "0.1"
