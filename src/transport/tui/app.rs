@@ -9,22 +9,27 @@ use crossterm::event::{
 use tokio::sync::mpsc;
 
 use crate::agent::subagent::{SubAgentEvent, SubAgentStatus};
-use crate::agent::types::AgentEvent;
+use crate::llm::types::ChatContentPart;
 use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::conversation::{
+    ConversationEvent, ConversationItemContent, ConversationProjection, ConversationStatus,
+    ConversationTurnRecord, NoticeLevel,
+};
 use crate::runtime::task_broker::{TaskEvent, TaskStatus};
 
 use super::commands::build_prompt;
 use super::slash::SlashRegistry;
 use super::state::{
-    AppEvent, ChatTuiApp, EntryRole, FocusPane, TuiTerminal, EVENT_POLL_TIMEOUT,
-    MAX_ACTIVITY_ENTRIES, MAX_INPUT_HISTORY_ENTRIES, MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES,
-    MAX_TRANSCRIPT_ENTRIES,
+    AppEvent, ChatTuiApp, DetailOverlay, FocusPane, TuiTerminal, EVENT_POLL_TIMEOUT,
+    MAX_ACTIVITY_ENTRIES, MAX_CONVERSATION_TURNS, MAX_INPUT_HISTORY_ENTRIES,
+    MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES,
 };
 use super::support::{
     extract_agent_mention, load_agents, load_skill_entries, rect_contains, restore_terminal,
     setup_terminal, trim_vec,
 };
+use super::timeline::{build_timeline, notice_turn, TimelineBlockKind};
 
 pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
     let runtime = Arc::new(ChatRuntime::start(&paths).await?);
@@ -62,7 +67,7 @@ impl ChatTuiApp {
             layout: Default::default(),
             events_tx,
             events_rx,
-            transcript: Vec::new(),
+            conversation: Vec::new(),
             activity: Vec::new(),
             tasks,
             sub_agents,
@@ -79,7 +84,7 @@ impl ChatTuiApp {
             panel_visible: false,
             focus: FocusPane::Input,
             active_session: runtime.default_session().clone(),
-            session_transcripts: std::collections::HashMap::new(),
+            session_conversations: std::collections::HashMap::new(),
             known_sessions: vec!["default".to_string()],
             session_picker_open: false,
             session_picker_query: String::new(),
@@ -91,6 +96,13 @@ impl ChatTuiApp {
             active_skill: None,
             active_agent: None,
             thinking_visible: false,
+            selected_block: None,
+            expansion_overrides: std::collections::HashMap::new(),
+            all_operational_expanded: false,
+            selection_needs_reveal: false,
+            conversation_hits: Vec::new(),
+            conversation_block_layouts: Vec::new(),
+            detail_overlay: None,
             pending: false,
             should_quit: false,
             skills,
@@ -189,7 +201,8 @@ impl ChatTuiApp {
 
     async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
         match event {
-            AppEvent::Agent(agent_event) => self.handle_agent_event(agent_event),
+            AppEvent::Conversation(event) => self.handle_conversation_event(event),
+            AppEvent::ConversationSnapshot(turn) => self.replace_conversation_turn(turn),
             AppEvent::Task(task_event) => self.apply_task_event(task_event),
             AppEvent::SubAgent(subagent_event) => self.apply_subagent_event(subagent_event),
             AppEvent::TurnFinished(result) => {
@@ -234,6 +247,11 @@ impl ChatTuiApp {
             return Ok(());
         }
 
+        if self.detail_overlay.is_some() {
+            self.handle_detail_key(key);
+            return Ok(());
+        }
+
         if self.session_picker_open {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
                 self.close_session_picker();
@@ -258,6 +276,19 @@ impl ChatTuiApp {
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
             self.toggle_panel();
+            return Ok(());
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+            self.all_operational_expanded = !self.all_operational_expanded;
+            self.expansion_overrides.clear();
+            self.selection_needs_reveal = true;
+            return Ok(());
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
+            self.thinking_visible = !self.thinking_visible;
+            self.selection_needs_reveal = true;
             return Ok(());
         }
 
@@ -305,6 +336,8 @@ impl ChatTuiApp {
                         self.history_previous();
                     }
                     self.refresh_file_matches().await;
+                } else if self.focus == FocusPane::Conversation {
+                    self.select_conversation_block(-1);
                 } else {
                     self.scroll_up();
                 }
@@ -319,12 +352,24 @@ impl ChatTuiApp {
                         self.history_next();
                     }
                     self.refresh_file_matches().await;
+                } else if self.focus == FocusPane::Conversation {
+                    self.select_conversation_block(1);
                 } else {
                     self.scroll_down();
                 }
             }
             KeyCode::PageUp => self.page_up(),
             KeyCode::PageDown => self.page_down(),
+            KeyCode::Enter | KeyCode::Char(' ') if self.focus == FocusPane::Conversation => {
+                self.toggle_selected_block();
+            }
+            KeyCode::Char('d') if self.focus == FocusPane::Conversation => {
+                self.open_selected_detail().await;
+            }
+            KeyCode::End if self.focus == FocusPane::Conversation => {
+                self.follow_latest = true;
+                self.select_last_conversation_block();
+            }
             _ => {
                 if self.focus == FocusPane::Input {
                     self.handle_input_key(key).await?;
@@ -668,6 +713,17 @@ impl ChatTuiApp {
 
                 if rect_contains(self.layout.conversation, position) {
                     self.focus = FocusPane::Conversation;
+                    if let Some(hit) = self
+                        .conversation_hits
+                        .iter()
+                        .find(|hit| hit.row == mouse.row)
+                        .cloned()
+                    {
+                        self.selected_block = Some(hit.key);
+                        self.follow_latest = false;
+                        self.selection_needs_reveal = true;
+                        self.toggle_selected_block();
+                    }
                     return Ok(());
                 }
 
@@ -867,12 +923,15 @@ impl ChatTuiApp {
             self.redo_inputs.clear();
         }
         self.pending = true;
-        self.push_user_message(&original_input);
-        self.push_assistant_placeholder();
+        self.follow_latest = true;
 
         let runtime = self.runtime.clone();
         let active_session = self.active_session.clone();
         let session_id = active_session.session_id().to_string();
+        let prepared = active_session.prepare_turn(&original_input);
+        let run_id = prepared.run_id().to_string();
+        let initial_turn = prepared.initial_turn().clone();
+        let mut conversation_rx = active_session.subscribe_conversation();
         let active_skill = self
             .active_skill
             .as_deref()
@@ -880,20 +939,66 @@ impl ChatTuiApp {
             .map(|skill| (skill.name.clone(), skill.content.clone()));
         let events_tx = self.events_tx.clone();
 
+        self.handle_conversation_event(ConversationEvent::TurnStarted {
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            turn: initial_turn,
+        });
+
         let rt = runtime.clone();
         runtime
             .spawn_tracked(async move {
-                let mut subscriber = active_session.agent.subscribe();
                 let subscriber_tx = events_tx.clone();
+                let resync_store = rt.store.clone();
+                let subscriber_session_id = session_id.clone();
+                let subscriber_run_id = run_id.clone();
                 let subscriber_task = tokio::spawn(async move {
-                    while let Ok(event) = subscriber.recv().await {
-                        let terminal =
-                            matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
-                        if subscriber_tx.send(AppEvent::Agent(event)).await.is_err() {
-                            break;
-                        }
-                        if terminal {
-                            break;
+                    loop {
+                        match conversation_rx.recv().await {
+                            Ok(event) => {
+                                if event.run_id() != subscriber_run_id {
+                                    continue;
+                                }
+                                let terminal =
+                                    matches!(event, ConversationEvent::TurnCompleted { .. });
+                                if subscriber_tx
+                                    .send(AppEvent::Conversation(event))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                if terminal {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                match resync_store
+                                    .get_conversation_turn(
+                                        &subscriber_session_id,
+                                        &subscriber_run_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(turn)) => {
+                                        if subscriber_tx
+                                            .send(AppEvent::ConversationSnapshot(turn))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            run_id = %subscriber_run_id,
+                                            "failed to resync conversation after broadcast lag: {error}"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 });
@@ -903,7 +1008,9 @@ impl ChatTuiApp {
                     .set_chat_session_title_if_empty(&session_id, &cleaned_input)
                     .await;
                 let prompt = build_prompt(&rt, &cleaned_input, active_skill, routed_agent).await;
-                let turn_result = active_session.run_turn(&prompt).await;
+                let turn_result = active_session
+                    .run_prepared_turn(prepared, vec![ChatContentPart::text(prompt)])
+                    .await;
 
                 if turn_result.is_err() {
                     subscriber_task.abort();
@@ -916,72 +1023,66 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    fn handle_agent_event(&mut self, event: AgentEvent) {
-        match event {
-            AgentEvent::TextDelta { delta } => {
-                self.append_assistant_delta(&delta);
-                self.scroll_to_latest();
-            }
-            AgentEvent::Reasoning { delta } => {
-                self.append_reasoning_delta(&delta);
-                if self.thinking_visible {
-                    self.scroll_to_latest();
+    pub(super) fn handle_conversation_event(&mut self, event: ConversationEvent) {
+        if event.session_id() != self.active_session.session_id() {
+            let turns = self
+                .session_conversations
+                .entry(event.session_id().to_string())
+                .or_default();
+            apply_conversation_event(turns, &event);
+            return;
+        }
+
+        let terminal = matches!(&event, ConversationEvent::TurnCompleted { .. });
+        match &event {
+            ConversationEvent::ItemStarted { item, .. } => {
+                if let ConversationItemContent::ToolCall { tool_name, .. } = &item.content {
+                    self.push_activity(format!("tool start: {tool_name}"));
                 }
             }
-            AgentEvent::ToolStart {
-                tool_name,
-                tool_call_id,
-                ..
-            } => {
-                self.start_tool_entry(&tool_name, &tool_call_id);
-                self.push_activity(format!("tool start: {tool_name}"));
-                self.scroll_to_latest();
-            }
-            AgentEvent::ToolEnd {
-                tool_name,
-                tool_call_id,
-                result,
-                success,
-                error,
-            } => {
-                self.finish_tool_entry(
-                    &tool_name,
-                    &tool_call_id,
-                    &result,
-                    success,
-                    error.as_deref(),
-                );
-                self.push_activity(format!(
-                    "tool end: {tool_name} -> {}",
-                    super::support::truncate(&result.replace('\n', " "), 60)
-                ));
-                self.scroll_to_latest();
-            }
-            AgentEvent::TurnStart { .. } => {
-                if !self
-                    .transcript
-                    .last()
-                    .is_some_and(|entry| entry.role == EntryRole::Assistant && entry.streaming)
+            ConversationEvent::ItemCompleted { item, .. } => {
+                if let ConversationItemContent::ToolCall {
+                    tool_name, summary, ..
+                } = &item.content
                 {
-                    self.push_assistant_placeholder();
+                    self.push_activity(format!(
+                        "tool end: {tool_name} -> {}",
+                        super::support::truncate(summary, 60)
+                    ));
                 }
-                self.push_activity("model turn start".to_string());
             }
-            AgentEvent::Done { stop_reason, .. } => {
-                self.finish_streaming_assistant();
-                // The response is complete — let the user type again without
-                // waiting for the full TurnFinished (which also runs memory
-                // writeback). This avoids "A turn is already running" rejections
-                // when the response is already visible.
-                self.pending = false;
-                self.push_activity(format!("done: {stop_reason}"));
+            ConversationEvent::TurnCompleted { status, error, .. } => {
+                self.push_activity(match error {
+                    Some(error) => format!("{}: {error}", status_label(*status)),
+                    None => status_label(*status).to_string(),
+                });
             }
-            AgentEvent::Error { message } => {
-                self.finish_streaming_assistant();
-                self.pending = false;
-                self.push_system_message(&format!("Agent error: {message}"));
-                self.push_activity(format!("error: {message}"));
-            }
+            ConversationEvent::TurnStarted { .. } | ConversationEvent::ItemDelta { .. } => {}
+        }
+
+        apply_conversation_event(&mut self.conversation, &event);
+        trim_vec(&mut self.conversation, MAX_CONVERSATION_TURNS);
+        if terminal {
+            self.pending = false;
+        }
+        if self.follow_latest {
+            self.select_last_conversation_block();
+        }
+    }
+
+    fn replace_conversation_turn(&mut self, turn: ConversationTurnRecord) {
+        if turn.session_id != self.active_session.session_id() {
+            let turns = self
+                .session_conversations
+                .entry(turn.session_id.clone())
+                .or_default();
+            replace_turn(turns, turn);
+            return;
+        }
+        replace_turn(&mut self.conversation, turn);
+        trim_vec(&mut self.conversation, MAX_CONVERSATION_TURNS);
+        if self.follow_latest {
+            self.select_last_conversation_block();
         }
     }
 
@@ -1041,124 +1142,190 @@ impl ChatTuiApp {
         }
     }
 
-    pub(super) fn push_user_message(&mut self, body: &str) {
-        self.push_entry(EntryRole::User, "You", body, false);
-    }
-
-    pub(super) fn push_assistant_placeholder(&mut self) {
-        self.push_entry(EntryRole::Assistant, "Assistant", "", true);
-    }
-
     pub(super) fn push_system_message(&mut self, body: &str) {
-        self.push_entry(EntryRole::System, "System", body, false);
-        self.scroll_to_latest();
-    }
-
-    fn push_entry(&mut self, role: EntryRole, title: &str, body: &str, streaming: bool) {
-        self.transcript.push(super::state::TranscriptEntry {
-            role,
-            title: title.to_string(),
-            body: body.to_string(),
-            reasoning: String::new(),
-            tool_call_id: None,
-            streaming,
-        });
-        trim_vec(&mut self.transcript, MAX_TRANSCRIPT_ENTRIES);
-    }
-
-    fn start_tool_entry(&mut self, tool_name: &str, tool_call_id: &str) {
-        if self.transcript.last().is_some_and(|entry| {
-            entry.role == EntryRole::Assistant
-                && entry.streaming
-                && entry.body.is_empty()
-                && entry.reasoning.is_empty()
-        }) {
-            self.transcript.pop();
-        } else if let Some(entry) = self
-            .transcript
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.role == EntryRole::Assistant && entry.streaming)
-        {
-            entry.streaming = false;
-        }
-
-        self.transcript.push(super::state::TranscriptEntry {
-            role: EntryRole::Tool,
-            title: format!("Tool {tool_name}"),
-            body: "running...".to_string(),
-            reasoning: String::new(),
-            tool_call_id: Some(tool_call_id.to_string()),
-            streaming: true,
-        });
-        trim_vec(&mut self.transcript, MAX_TRANSCRIPT_ENTRIES);
-    }
-
-    fn finish_tool_entry(
-        &mut self,
-        tool_name: &str,
-        tool_call_id: &str,
-        result: &str,
-        success: bool,
-        error: Option<&str>,
-    ) {
-        let summary = tool_result_summary(tool_name, result, success, error);
-        if let Some(entry) = self
-            .transcript
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.tool_call_id.as_deref() == Some(tool_call_id))
-        {
-            entry.body = summary;
-            entry.streaming = false;
-            return;
-        }
-
-        self.transcript.push(super::state::TranscriptEntry {
-            role: EntryRole::Tool,
-            title: format!("Tool {tool_name}"),
-            body: summary,
-            reasoning: String::new(),
-            tool_call_id: Some(tool_call_id.to_string()),
-            streaming: false,
-        });
-        trim_vec(&mut self.transcript, MAX_TRANSCRIPT_ENTRIES);
-    }
-
-    fn append_assistant_delta(&mut self, delta: &str) {
-        match self.transcript.last_mut() {
-            Some(entry) if entry.role == EntryRole::Assistant && entry.streaming => {
-                entry.body.push_str(delta);
-            }
-            _ => self.push_entry(EntryRole::Assistant, "Assistant", delta, true),
-        }
-    }
-
-    fn append_reasoning_delta(&mut self, delta: &str) {
-        let Some(entry) = self
-            .transcript
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.role == EntryRole::Assistant && entry.streaming)
-        else {
-            return;
-        };
-        entry.reasoning.push_str(delta);
-        if entry.reasoning.chars().count() > 16_000 {
-            entry.reasoning = truncate_tail(&entry.reasoning, 16_000);
-        }
+        let session_id = self.active_session.session_id().to_string();
+        self.conversation
+            .push(notice_turn(&session_id, body, NoticeLevel::Info));
+        trim_vec(&mut self.conversation, MAX_CONVERSATION_TURNS);
+        self.follow_latest = true;
+        self.select_last_conversation_block();
     }
 
     pub(super) fn finish_streaming_assistant(&mut self) {
-        for entry in self
-            .transcript
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        if let Some(turn) = self
+            .conversation
             .iter_mut()
             .rev()
-            .take_while(|entry| entry.role != EntryRole::User)
+            .find(|turn| turn.status == ConversationStatus::Running)
         {
-            if entry.role == EntryRole::Assistant {
-                entry.streaming = false;
+            turn.status = ConversationStatus::Interrupted;
+            turn.completed_at_ts = Some(now);
+            turn.error = Some("abort requested".to_string());
+            for item in &mut turn.items {
+                if item.status == ConversationStatus::Running {
+                    item.status = ConversationStatus::Interrupted;
+                    item.completed_at_ts = Some(now);
+                }
             }
+        }
+    }
+
+    fn select_conversation_block(&mut self, direction: i8) {
+        let blocks = build_timeline(&self.conversation);
+        if blocks.is_empty() {
+            self.selected_block = None;
+            return;
+        }
+        let current = self
+            .selected_block
+            .as_ref()
+            .and_then(|selected| blocks.iter().position(|block| block.key == *selected))
+            .unwrap_or(blocks.len() - 1);
+        let next = if direction < 0 {
+            current.saturating_sub(1)
+        } else {
+            (current + 1).min(blocks.len() - 1)
+        };
+        self.selected_block = Some(blocks[next].key.clone());
+        self.follow_latest = false;
+        self.selection_needs_reveal = true;
+    }
+
+    fn select_last_conversation_block(&mut self) {
+        self.selected_block = build_timeline(&self.conversation)
+            .last()
+            .map(|block| block.key.clone());
+        self.selection_needs_reveal = true;
+    }
+
+    fn toggle_selected_block(&mut self) {
+        let Some(selected) = self.selected_block.clone() else {
+            return;
+        };
+        let Some(block) = build_timeline(&self.conversation)
+            .into_iter()
+            .find(|block| block.key == selected)
+        else {
+            return;
+        };
+        if !block.is_collapsible() {
+            return;
+        }
+        let expanded = block.expanded(
+            &self.expansion_overrides,
+            self.all_operational_expanded,
+            self.thinking_visible,
+        );
+        self.expansion_overrides.insert(selected, !expanded);
+        self.follow_latest = false;
+        self.selection_needs_reveal = true;
+    }
+
+    async fn open_selected_detail(&mut self) {
+        let Some(selected) = self.selected_block.clone() else {
+            return;
+        };
+        let Some(block) = build_timeline(&self.conversation)
+            .into_iter()
+            .find(|block| block.key == selected)
+        else {
+            return;
+        };
+
+        let title = block.summary();
+        let body = match block.kind {
+            TimelineBlockKind::Message { text, .. }
+            | TimelineBlockKind::Notice { text, .. }
+            | TimelineBlockKind::TurnError { text } => text,
+            TimelineBlockKind::Command {
+                command,
+                output,
+                exit_code,
+            } => format!(
+                "## Command\n\n`{command}`\n\nExit code: `{}`\n\n```text\n{output}\n```",
+                exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            ),
+            TimelineBlockKind::Workflow { name, output } => format!(
+                "## Workflow\n\n`{name}`\n\n```json\n{}\n```",
+                serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
+            ),
+            TimelineBlockKind::Activity { items } => {
+                let mut sections = Vec::new();
+                for item in items {
+                    match item.content {
+                        ConversationItemContent::Reasoning { text } => {
+                            sections.push(format!("## Reasoning\n\n{text}"));
+                        }
+                        ConversationItemContent::ToolCall {
+                            tool_call_id,
+                            tool_name,
+                            summary,
+                            ..
+                        } => {
+                            let detail = match self
+                                .runtime
+                                .store
+                                .get_tool_call(&tool_call_id)
+                                .await
+                            {
+                                Ok(Some(call)) => {
+                                    let arguments = pretty_json_or_text(
+                                        call.arguments_json.as_deref().unwrap_or("null"),
+                                    );
+                                    let result = pretty_json_or_text(
+                                        call.result_json.as_deref().unwrap_or("null"),
+                                    );
+                                    let error = call
+                                        .error
+                                        .map(|error| format!("\n\nError: {error}"))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "## Tool: {tool_name}\n\n{summary}\n\n### Arguments\n\n```json\n{arguments}\n```\n\n### Result\n\n```json\n{result}\n```{error}"
+                                    )
+                                }
+                                Ok(None) => format!(
+                                    "## Tool: {tool_name}\n\n{summary}\n\nNo stored payload was found for `{tool_call_id}`."
+                                ),
+                                Err(error) => format!(
+                                    "## Tool: {tool_name}\n\n{summary}\n\nCould not load `{tool_call_id}`: {error}"
+                                ),
+                            };
+                            sections.push(detail);
+                        }
+                        _ => {}
+                    }
+                }
+                sections.join("\n\n")
+            }
+        };
+
+        self.detail_overlay = Some(DetailOverlay {
+            title,
+            body,
+            scroll: 0,
+            max_scroll: 0,
+        });
+    }
+
+    fn handle_detail_key(&mut self, key: KeyEvent) {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('d')) {
+            self.detail_overlay = None;
+            return;
+        }
+        let Some(detail) = self.detail_overlay.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up => detail.scroll = detail.scroll.saturating_sub(1),
+            KeyCode::Down => detail.scroll = (detail.scroll + 1).min(detail.max_scroll),
+            KeyCode::PageUp => detail.scroll = detail.scroll.saturating_sub(8),
+            KeyCode::PageDown => detail.scroll = (detail.scroll + 8).min(detail.max_scroll),
+            KeyCode::Home => detail.scroll = 0,
+            KeyCode::End => detail.scroll = detail.max_scroll,
+            _ => {}
         }
     }
 
@@ -1166,14 +1333,55 @@ impl ChatTuiApp {
         self.activity.push(item);
         trim_vec(&mut self.activity, MAX_ACTIVITY_ENTRIES);
     }
+}
 
-    fn scroll_to_latest(&mut self) {
-        // Pin the view to the bottom on the next draw. We don't compute the
-        // exact offset here — draw_conversation clamps to max_scroll when
-        // follow_latest is set. This replaces the old `u16::MAX / 2` hack that
-        // made manual scrolling impossible.
-        self.follow_latest = true;
+fn apply_conversation_event(
+    turns: &mut Vec<ConversationTurnRecord>,
+    event: &ConversationEvent,
+) -> bool {
+    if let ConversationEvent::TurnStarted { turn, .. } = event {
+        replace_turn(turns, turn.clone());
+        return true;
     }
+    let Some(index) = turns.iter().position(|turn| turn.run_id == event.run_id()) else {
+        return false;
+    };
+    let mut projection = ConversationProjection::new(turns[index].clone());
+    if !projection.apply(event) {
+        return false;
+    }
+    turns[index] = projection.turn().clone();
+    true
+}
+
+fn replace_turn(turns: &mut Vec<ConversationTurnRecord>, turn: ConversationTurnRecord) {
+    if let Some(existing) = turns
+        .iter_mut()
+        .find(|existing| existing.run_id == turn.run_id)
+    {
+        if turn.items.len() >= existing.items.len() || turn.status != ConversationStatus::Running {
+            *existing = turn;
+        }
+    } else {
+        turns.push(turn);
+        turns.sort_by_key(|turn| turn.started_at_ts);
+    }
+}
+
+fn status_label(status: ConversationStatus) -> &'static str {
+    match status {
+        ConversationStatus::Running => "running",
+        ConversationStatus::Completed => "completed",
+        ConversationStatus::Failed => "failed",
+        ConversationStatus::Interrupted => "interrupted",
+    }
+}
+
+fn pretty_json_or_text(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        .unwrap_or_else(|| text.to_string())
 }
 
 /// Drop oldest finished tasks when the mirror exceeds `MAX_TASKS_ENTRIES`.

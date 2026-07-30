@@ -2,17 +2,19 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::llm::types::ChatMessage;
+use crate::llm::types::{ChatContentPart, ChatMessage};
 use crate::memory::retriever::retrieve_memories;
 use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::conversation::{
+    ConversationDisposition, ConversationEvent, ConversationItemContent, ConversationItemRecord,
+    ConversationStatus, ConversationTurnRecord, ToolCategory,
+};
+use crate::runtime::run::{RunContext, RunKind, RunPhase};
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
 use crate::tools::types::{AgentKind, ToolInvocationContext};
 
 use super::slash::{SlashCommand, SlashEntry, SlashEntryKind};
-use super::state::{
-    AppEvent, ChatTuiApp, EntryRole, FocusPane, ProviderSummary, SessionPickerEntry,
-    TranscriptEntry,
-};
+use super::state::{AppEvent, ChatTuiApp, FocusPane, ProviderSummary, SessionPickerEntry};
 
 const MAX_FILE_REFERENCES: usize = 6;
 const MAX_FILE_CONTEXT_BYTES: usize = 128 * 1024;
@@ -80,10 +82,22 @@ impl ChatTuiApp {
                 self.should_quit = true;
             }
             SlashEntryKind::Command(SlashCommand::Clear) => {
-                self.transcript.clear();
+                let session_id = self.active_session.session_id().to_string();
+                self.conversation.clear();
                 self.activity.clear();
                 self.redo_inputs.clear();
                 self.active_session.agent.reset_history().await;
+                if let Err(error) = self
+                    .runtime
+                    .store
+                    .clear_conversation_turns(&session_id)
+                    .await
+                {
+                    self.push_system_message(&format!(
+                        "Transcript cleared locally, but durable cleanup failed: {error}"
+                    ));
+                    return Ok(());
+                }
                 self.push_system_message("Transcript cleared and agent history reset.");
             }
             SlashEntryKind::Command(SlashCommand::New) => {
@@ -473,7 +487,7 @@ impl ChatTuiApp {
             self.push_system_message("Wait for the current turn before switching conversations.");
             return;
         }
-        self.save_current_session_transcript();
+        self.save_current_session_conversation();
         let current = self.active_session.session_id().to_string();
         let persisted = match self.runtime.store.list_chat_sessions(100).await {
             Ok(entries) => entries,
@@ -504,34 +518,37 @@ impl ChatTuiApp {
             if entries.iter().any(|entry| entry.id == id) {
                 continue;
             }
-            let transcript = if id == current {
-                &self.transcript
+            let conversation = if id == current {
+                &self.conversation
             } else {
-                self.session_transcripts
+                self.session_conversations
                     .get(&id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[])
             };
-            let title = transcript
+            let title = conversation
                 .iter()
-                .find(|entry| entry.role == EntryRole::User)
-                .map(|entry| one_line(&entry.body))
+                .find_map(turn_user_text)
+                .map(one_line)
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| id.clone());
-            let preview = transcript
+            let preview = conversation
                 .iter()
                 .rev()
-                .find(|entry| entry.role == EntryRole::Assistant)
-                .map(|entry| one_line(&entry.body))
+                .find_map(turn_assistant_text)
+                .map(one_line)
                 .unwrap_or_default();
             entries.push(SessionPickerEntry {
                 id: id.clone(),
                 title,
                 preview,
                 status: "idle".to_string(),
-                turn_count: transcript
+                turn_count: conversation
                     .iter()
-                    .filter(|entry| entry.role == EntryRole::User)
+                    .filter(|turn| {
+                        turn.disposition == ConversationDisposition::Visible
+                            && turn_user_text(turn).is_some()
+                    })
                     .count(),
                 updated_at_ts: 0,
                 live: id == "default" || self.runtime.get_session(&id).await.is_some(),
@@ -589,7 +606,7 @@ impl ChatTuiApp {
             return;
         }
 
-        self.save_current_session_transcript();
+        self.save_current_session_conversation();
         let session = if id == "default" {
             self.runtime.default_session().clone()
         } else if fresh {
@@ -604,10 +621,10 @@ impl ChatTuiApp {
         self.ensure_known_session(id);
         self.redo_inputs.clear();
         self.activity.clear();
-        if let Some(transcript) = self.session_transcripts.get(id).cloned() {
-            self.transcript = transcript;
+        if let Some(conversation) = self.session_conversations.get(id).cloned() {
+            self.conversation = conversation;
         } else if fresh {
-            self.transcript.clear();
+            self.conversation.clear();
         } else {
             match self.runtime.store.load_chat_messages(id).await {
                 Ok(messages) => {
@@ -616,10 +633,21 @@ impl ChatTuiApp {
                             "Could not restore model history for {id}: {error}"
                         ));
                     }
-                    self.transcript = transcript_from_messages(&messages);
+                    match self.runtime.store.load_conversation_turns(id).await {
+                        Ok(turns) if !turns.is_empty() => self.conversation = turns,
+                        Ok(_) => {
+                            self.conversation = legacy_turns_from_messages(id, &messages);
+                        }
+                        Err(error) => {
+                            self.conversation = legacy_turns_from_messages(id, &messages);
+                            self.push_system_message(&format!(
+                                "Could not restore typed conversation for {id}: {error}"
+                            ));
+                        }
+                    }
                 }
                 Err(error) => {
-                    self.transcript.clear();
+                    self.conversation.clear();
                     self.push_system_message(&format!(
                         "Could not restore conversation {id}: {error}"
                     ));
@@ -635,9 +663,10 @@ impl ChatTuiApp {
         self.push_system_message(&format!("{action}: {id}"));
     }
 
-    fn save_current_session_transcript(&mut self) {
+    fn save_current_session_conversation(&mut self) {
         let id = self.active_session.session_id().to_string();
-        self.session_transcripts.insert(id, self.transcript.clone());
+        self.session_conversations
+            .insert(id, self.conversation.clone());
     }
 
     fn ensure_known_session(&mut self, id: &str) {
@@ -651,13 +680,22 @@ impl ChatTuiApp {
         let Ok(messages) = self.runtime.store.load_chat_messages(&id).await else {
             return;
         };
-        if messages.is_empty() {
+        if !messages.is_empty() {
+            if let Err(error) = self.active_session.restore_messages(&messages).await {
+                tracing::warn!("failed to restore session history for {id}: {error}");
+            }
+        }
+        self.conversation = match self.runtime.store.load_conversation_turns(&id).await {
+            Ok(turns) if !turns.is_empty() => turns,
+            Ok(_) => legacy_turns_from_messages(&id, &messages),
+            Err(error) => {
+                tracing::warn!("failed to restore typed conversation for {id}: {error}");
+                legacy_turns_from_messages(&id, &messages)
+            }
+        };
+        if self.conversation.is_empty() {
             return;
         }
-        if let Err(error) = self.active_session.restore_messages(&messages).await {
-            tracing::warn!("failed to restore session history for {id}: {error}");
-        }
-        self.transcript = transcript_from_messages(&messages);
         self.ensure_known_session(&id);
     }
 
@@ -727,7 +765,7 @@ impl ChatTuiApp {
             path.to_string()
         };
         let content =
-            export_transcript_markdown(self.active_session.session_id(), &self.transcript);
+            export_conversation_markdown(self.active_session.session_id(), &self.conversation);
         let context = ToolInvocationContext::new(AgentKind::Main);
 
         match self
@@ -757,12 +795,43 @@ impl ChatTuiApp {
             return;
         }
 
-        let Some(input) = self.remove_last_visible_user_turn() else {
+        let Some((input, run_id)) = self.remove_last_visible_user_turn() else {
             self.push_system_message("Nothing to undo.");
             return;
         };
 
+        let session_id = self.active_session.session_id().to_string();
+        if let Err(error) = self
+            .runtime
+            .store
+            .set_conversation_disposition(&session_id, &run_id, ConversationDisposition::Undone)
+            .await
+        {
+            if let Some(turn) = self
+                .conversation
+                .iter_mut()
+                .find(|turn| turn.run_id == run_id)
+            {
+                turn.disposition = ConversationDisposition::Visible;
+            }
+            self.push_system_message(&format!("Undo could not be persisted: {error}"));
+            return;
+        }
+
         let removed_model_history = self.active_session.agent.remove_last_user_turn().await;
+        if removed_model_history {
+            let messages = self.active_session.agent.messages().await;
+            if let Err(error) = self
+                .runtime
+                .store
+                .persist_session_messages(&session_id, &run_id, &messages)
+                .await
+            {
+                self.push_system_message(&format!(
+                    "Turn was marked undone, but model history persistence failed: {error}"
+                ));
+            }
+        }
         self.redo_inputs.push(input);
         if removed_model_history {
             self.push_system_message("Undid the last user turn.");
@@ -797,26 +866,43 @@ impl ChatTuiApp {
         }
 
         let history_removed = self.active_session.agent.compact_history(6).await;
-        let transcript_removed = self.compact_transcript(12);
-        if history_removed == 0 && transcript_removed == 0 {
+        if history_removed == 0 {
             self.push_system_message("Nothing to compact yet.");
             return;
         }
 
+        let session_id = self.active_session.session_id().to_string();
+        let run_id = self
+            .conversation
+            .iter()
+            .rev()
+            .find(|turn| turn.disposition == ConversationDisposition::Visible)
+            .map(|turn| turn.run_id.clone())
+            .unwrap_or_else(|| format!("compact-{}", uuid::Uuid::new_v4()));
+        let messages = self.active_session.agent.messages().await;
+        if let Err(error) = self
+            .runtime
+            .store
+            .persist_session_messages(&session_id, &run_id, &messages)
+            .await
+        {
+            self.push_system_message(&format!(
+                "Model context compacted in memory, but persistence failed: {error}"
+            ));
+            return;
+        }
         self.push_system_message(&format!(
-            "Compacted {} model-history message(s) and {} transcript entr{}.",
-            history_removed,
-            transcript_removed,
-            if transcript_removed == 1 { "y" } else { "ies" }
+            "Compacted {history_removed} model-history message(s). The visible timeline is unchanged."
         ));
     }
 
-    fn remove_last_visible_user_turn(&mut self) -> Option<String> {
-        remove_last_user_turn_from_transcript(&mut self.transcript)
-    }
-
-    fn compact_transcript(&mut self, keep_recent: usize) -> usize {
-        compact_transcript_entries(&mut self.transcript, keep_recent)
+    fn remove_last_visible_user_turn(&mut self) -> Option<(String, String)> {
+        let turn = self.conversation.iter_mut().rev().find(|turn| {
+            turn.disposition == ConversationDisposition::Visible && turn_user_text(turn).is_some()
+        })?;
+        let input = turn_user_text(turn)?.to_string();
+        turn.disposition = ConversationDisposition::Undone;
+        Some((input, turn.run_id.clone()))
     }
 
     pub(super) async fn start_shell_command(&mut self, original_input: String) -> Result<()> {
@@ -842,61 +928,173 @@ impl ChatTuiApp {
             self.redo_inputs.clear();
         }
         self.pending = true;
-        self.push_user_message(&original_input);
-        self.push_assistant_placeholder();
+        self.follow_latest = true;
 
         let runtime = self.runtime.clone();
         let events_tx = self.events_tx.clone();
+        let session_id = self.active_session.session_id().to_string();
         let command = command.to_string();
+        let context = RunContext::root(&session_id, RunKind::Task, AgentKind::Main);
+        let run_id = context.run_id.clone();
+        let mut turn =
+            ConversationTurnRecord::new(&session_id, &run_id, RunKind::Task, &original_input);
+        let command_item = conversation_item(
+            &run_id,
+            1,
+            ConversationStatus::Running,
+            ConversationItemContent::Command {
+                command: command.clone(),
+                output: String::new(),
+                exit_code: None,
+            },
+        );
+        self.handle_conversation_event(ConversationEvent::TurnStarted {
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            turn: turn.clone(),
+        });
+        self.handle_conversation_event(ConversationEvent::ItemStarted {
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            item: command_item.clone(),
+        });
+        turn.items.push(command_item.clone());
+
         let rt = runtime.clone();
         runtime
             .spawn_tracked(async move {
                 let task = rt.task_broker.submit(TaskKind::Shell, command.clone());
                 task.progress("running");
 
-                let context = ToolInvocationContext::new(AgentKind::Main);
-                let result = rt
-                    .tool_registry
-                    .execute(
-                        "shell",
-                        &serde_json::json!({ "command": command }),
-                        &context,
-                    )
-                    .await;
-
-                let message = match result {
-                    Ok(result) if result.success => {
-                        let shell_ok = result.output["success"].as_bool().unwrap_or(false);
-                        if shell_ok {
-                            task.finish_ok();
-                        } else {
-                            task.finish_err(shell_exit_label(&result.output));
-                        }
-                        format_shell_output(&result.output)
-                    }
-                    Ok(result) => {
-                        let error = result.error.unwrap_or_else(|| "shell failed".to_string());
-                        task.finish_err(error.clone());
-                        format!("Shell command failed: {error}")
-                    }
+                let mut run = match rt.run_engine.begin(context).await {
+                    Ok(run) => run,
                     Err(error) => {
+                        emit_direct_failure(
+                            &events_tx,
+                            &rt,
+                            &mut turn,
+                            &run_id,
+                            &session_id,
+                            error.to_string(),
+                        )
+                        .await;
                         task.finish_err(error.to_string());
-                        format!("Shell command failed: {error}")
+                        let _ = events_tx.send(AppEvent::TurnFinished(Err(error))).await;
+                        return;
                     }
                 };
+                let execution = async {
+                    let step = run.begin_step(RunPhase::AgentLoop)?;
+                    rt.store.upsert_conversation_turn(&turn).await?;
+                    let invocation = ToolInvocationContext::new(AgentKind::Main).with_run(step);
+                    let result = rt
+                        .tool_registry
+                        .execute(
+                            "shell",
+                            &serde_json::json!({ "command": command }),
+                            &invocation,
+                        )
+                        .await;
 
-                let _ = events_tx
-                    .send(AppEvent::Agent(
-                        crate::agent::types::AgentEvent::TextDelta { delta: message },
-                    ))
+                    let (message, exit_code, status, failure) = match result {
+                        Ok(result) if result.success => {
+                            let shell_ok = result.output["success"].as_bool().unwrap_or(false);
+                            let exit_code = result.output["exit_code"].as_i64();
+                            if shell_ok {
+                                task.finish_ok();
+                            } else {
+                                task.finish_err(shell_exit_label(&result.output));
+                            }
+                            (
+                                format_shell_output(&result.output),
+                                exit_code,
+                                if shell_ok {
+                                    ConversationStatus::Completed
+                                } else {
+                                    ConversationStatus::Failed
+                                },
+                                (!shell_ok).then(|| shell_exit_label(&result.output)),
+                            )
+                        }
+                        Ok(result) => {
+                            let error = result.error.unwrap_or_else(|| "shell failed".to_string());
+                            task.finish_err(error.clone());
+                            (
+                                format!("Shell command failed: {error}"),
+                                None,
+                                ConversationStatus::Failed,
+                                Some(error),
+                            )
+                        }
+                        Err(error) => {
+                            task.finish_err(error.to_string());
+                            (
+                                format!("Shell command failed: {error}"),
+                                None,
+                                ConversationStatus::Failed,
+                                Some(error.to_string()),
+                            )
+                        }
+                    };
+
+                    let now = now_u64();
+                    let mut completed_item = command_item;
+                    completed_item.revision = completed_item.revision.saturating_add(1);
+                    completed_item.status = status;
+                    completed_item.completed_at_ts = Some(now);
+                    completed_item.content = ConversationItemContent::Command {
+                        command,
+                        output: message,
+                        exit_code,
+                    };
+                    let _ = events_tx
+                        .send(AppEvent::Conversation(ConversationEvent::ItemCompleted {
+                            session_id: session_id.clone(),
+                            run_id: run_id.clone(),
+                            item: completed_item.clone(),
+                        }))
+                        .await;
+                    turn.items[1] = completed_item;
+                    turn.status = status;
+                    turn.completed_at_ts = Some(now);
+                    turn.error = failure.clone();
+                    let _ = events_tx
+                        .send(AppEvent::Conversation(ConversationEvent::TurnCompleted {
+                            session_id: session_id.clone(),
+                            run_id: run_id.clone(),
+                            status,
+                            completed_at_ts: now,
+                            error: failure.clone(),
+                            usage: None,
+                        }))
+                        .await;
+                    rt.store.upsert_conversation_turn(&turn).await?;
+
+                    if status == ConversationStatus::Completed {
+                        run.complete_step()?;
+                        run.complete().await?;
+                    } else {
+                        let error = failure.as_deref().unwrap_or("command failed");
+                        run.fail_step(error)?;
+                        run.fail(error).await?;
+                    }
+                    anyhow::Ok(())
+                }
+                .await;
+
+                if let Err(error) = &execution {
+                    emit_direct_failure(
+                        &events_tx,
+                        &rt,
+                        &mut turn,
+                        &run_id,
+                        &session_id,
+                        error.to_string(),
+                    )
                     .await;
-                let _ = events_tx
-                    .send(AppEvent::Agent(crate::agent::types::AgentEvent::Done {
-                        stop_reason: crate::llm::types::StopReason::Stop,
-                        usage: Default::default(),
-                    }))
-                    .await;
-                let _ = events_tx.send(AppEvent::TurnFinished(Ok(()))).await;
+                    let _ = run.fail(&error.to_string()).await;
+                }
+                let _ = events_tx.send(AppEvent::TurnFinished(execution)).await;
             })
             .await;
 
@@ -926,41 +1124,107 @@ impl ChatTuiApp {
 
         self.pending = true;
         self.redo_inputs.clear();
-        self.push_user_message(&format!("/workflow {name}"));
-        self.push_assistant_placeholder();
+        self.follow_latest = true;
 
         let runtime = self.runtime.clone();
         let events_tx = self.events_tx.clone();
+        let session_id = self.active_session.session_id().to_string();
+        let context = RunContext::root(&session_id, RunKind::Workflow, AgentKind::Main);
+        let run_id = context.run_id.clone();
+        let mut turn = ConversationTurnRecord::new(
+            &session_id,
+            &run_id,
+            RunKind::Workflow,
+            format!("/workflow {name}"),
+        );
+        let workflow_item = conversation_item(
+            &run_id,
+            1,
+            ConversationStatus::Running,
+            ConversationItemContent::Workflow {
+                name: name.clone(),
+                output: serde_json::Value::Null,
+            },
+        );
+        self.handle_conversation_event(ConversationEvent::TurnStarted {
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            turn: turn.clone(),
+        });
+        self.handle_conversation_event(ConversationEvent::ItemStarted {
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            item: workflow_item.clone(),
+        });
+        turn.items.push(workflow_item.clone());
 
         let rt = runtime.clone();
         runtime
             .spawn_tracked(async move {
-                let result = async {
-                    let output = rt.workflow_runner.run_rhai(&name).await?;
-                    let text = if output.is_null() {
-                        format!("Workflow '{name}' completed.")
-                    } else {
-                        format!(
-                            "Workflow '{name}' output:\n{}",
-                            serde_json::to_string_pretty(&output).unwrap_or_default()
+                let mut run = match rt.run_engine.begin(context).await {
+                    Ok(run) => run,
+                    Err(error) => {
+                        emit_direct_failure(
+                            &events_tx,
+                            &rt,
+                            &mut turn,
+                            &run_id,
+                            &session_id,
+                            error.to_string(),
                         )
-                    };
-                    // Send the result as if the agent produced it
-                    let _ = events_tx
-                        .send(AppEvent::Agent(
-                            crate::agent::types::AgentEvent::TextDelta { delta: text },
-                        ))
                         .await;
+                        let _ = events_tx.send(AppEvent::TurnFinished(Err(error))).await;
+                        return;
+                    }
+                };
+                let result = async {
+                    run.begin_step(RunPhase::AgentLoop)?;
+                    rt.store.upsert_conversation_turn(&turn).await?;
+                    let output = rt.workflow_runner.run_rhai(&name).await?;
+                    let now = now_u64();
+                    let mut completed_item = workflow_item;
+                    completed_item.revision = completed_item.revision.saturating_add(1);
+                    completed_item.status = ConversationStatus::Completed;
+                    completed_item.completed_at_ts = Some(now);
+                    completed_item.content = ConversationItemContent::Workflow { name, output };
                     let _ = events_tx
-                        .send(AppEvent::Agent(crate::agent::types::AgentEvent::Done {
-                            stop_reason: crate::llm::types::StopReason::Stop,
-                            usage: Default::default(),
+                        .send(AppEvent::Conversation(ConversationEvent::ItemCompleted {
+                            session_id: session_id.clone(),
+                            run_id: run_id.clone(),
+                            item: completed_item.clone(),
                         }))
                         .await;
-                    Ok(())
+                    turn.items[1] = completed_item;
+                    turn.status = ConversationStatus::Completed;
+                    turn.completed_at_ts = Some(now);
+                    let _ = events_tx
+                        .send(AppEvent::Conversation(ConversationEvent::TurnCompleted {
+                            session_id: session_id.clone(),
+                            run_id: run_id.clone(),
+                            status: ConversationStatus::Completed,
+                            completed_at_ts: now,
+                            error: None,
+                            usage: None,
+                        }))
+                        .await;
+                    rt.store.upsert_conversation_turn(&turn).await?;
+                    run.complete_step()?;
+                    run.complete().await
                 }
                 .await;
 
+                if let Err(error) = &result {
+                    emit_direct_failure(
+                        &events_tx,
+                        &rt,
+                        &mut turn,
+                        &run_id,
+                        &session_id,
+                        error.to_string(),
+                    )
+                    .await;
+                    let _ = run.fail(&error.to_string()).await;
+                }
                 let _ = events_tx.send(AppEvent::TurnFinished(result)).await;
             })
             .await;
@@ -976,12 +1240,16 @@ impl ChatTuiApp {
 
         self.pending = true;
         self.redo_inputs.clear();
-        self.push_user_message(&format!("/{skill_name} {prompt}"));
-        self.push_assistant_placeholder();
+        self.follow_latest = true;
 
         let runtime = self.runtime.clone();
         let active_session = self.active_session.clone();
         let session_id = active_session.session_id().to_string();
+        let display_text = format!("/{skill_name} {prompt}");
+        let prepared = active_session.prepare_turn(display_text);
+        let run_id = prepared.run_id().to_string();
+        let initial_turn = prepared.initial_turn().clone();
+        let mut conversation_rx = active_session.subscribe_conversation();
         let active_skill = self
             .skills
             .iter()
@@ -990,23 +1258,57 @@ impl ChatTuiApp {
         let routed_agent = self.active_agent.clone();
         let events_tx = self.events_tx.clone();
 
+        self.handle_conversation_event(ConversationEvent::TurnStarted {
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            turn: initial_turn,
+        });
+
         let rt = runtime.clone();
         runtime
             .spawn_tracked(async move {
-                let mut subscriber = active_session.agent.subscribe();
                 let subscriber_tx = events_tx.clone();
+                let resync_store = rt.store.clone();
+                let subscriber_session_id = session_id.clone();
+                let subscriber_run_id = run_id.clone();
                 let subscriber_task = tokio::spawn(async move {
-                    while let Ok(event) = subscriber.recv().await {
-                        let terminal = matches!(
-                            event,
-                            crate::agent::types::AgentEvent::Done { .. }
-                                | crate::agent::types::AgentEvent::Error { .. }
-                        );
-                        if subscriber_tx.send(AppEvent::Agent(event)).await.is_err() {
-                            break;
-                        }
-                        if terminal {
-                            break;
+                    loop {
+                        match conversation_rx.recv().await {
+                            Ok(event) => {
+                                if event.run_id() != subscriber_run_id {
+                                    continue;
+                                }
+                                let terminal =
+                                    matches!(event, ConversationEvent::TurnCompleted { .. });
+                                if subscriber_tx
+                                    .send(AppEvent::Conversation(event))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                if terminal {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if let Ok(Some(turn)) = resync_store
+                                    .get_conversation_turn(
+                                        &subscriber_session_id,
+                                        &subscriber_run_id,
+                                    )
+                                    .await
+                                {
+                                    if subscriber_tx
+                                        .send(AppEvent::ConversationSnapshot(turn))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 });
@@ -1016,7 +1318,9 @@ impl ChatTuiApp {
                     .set_chat_session_title_if_empty(&session_id, &prompt)
                     .await;
                 let prompt_text = build_prompt(&rt, &prompt, active_skill, routed_agent).await;
-                let turn_result = active_session.run_turn(&prompt_text).await;
+                let turn_result = active_session
+                    .run_prepared_turn(prepared, vec![ChatContentPart::text(prompt_text)])
+                    .await;
 
                 if turn_result.is_err() {
                     subscriber_task.abort();
@@ -1773,47 +2077,75 @@ fn strip_dynamic_context(text: &str) -> &str {
     }
 }
 
-fn transcript_from_messages(messages: &[ChatMessage]) -> Vec<TranscriptEntry> {
-    let mut transcript = Vec::new();
+fn legacy_turns_from_messages(
+    session_id: &str,
+    messages: &[ChatMessage],
+) -> Vec<ConversationTurnRecord> {
+    let mut turns = Vec::new();
+    let mut current: Option<ConversationTurnRecord> = None;
     let mut pending_tools = std::collections::VecDeque::new();
 
     for message in messages {
-        let (role, title, body, tool_call_id) = match message {
+        match message {
             ChatMessage::System(_) => continue,
-            ChatMessage::User(_) | ChatMessage::UserParts(_) => (
-                EntryRole::User,
-                "You".to_string(),
-                strip_dynamic_context(&message.text_for_storage()).to_string(),
-                None,
-            ),
+            ChatMessage::User(_) | ChatMessage::UserParts(_) => {
+                if let Some(mut turn) = current.take() {
+                    complete_legacy_turn(&mut turn);
+                    turns.push(turn);
+                }
+                let index = turns.len();
+                let run_id = format!("legacy-{index:020}");
+                let mut turn = ConversationTurnRecord::new(
+                    session_id,
+                    &run_id,
+                    RunKind::Chat,
+                    strip_dynamic_context(&message.text_for_storage()),
+                );
+                turn.started_at_ts = index as u64;
+                if let Some(user) = turn.items.first_mut() {
+                    user.started_at_ts = index as u64;
+                    user.completed_at_ts = Some(index as u64);
+                }
+                current = Some(turn);
+                pending_tools.clear();
+            }
             ChatMessage::Assistant(_) | ChatMessage::AssistantParts(_) => {
                 let (body, tools) = persisted_assistant_parts(&message.text_for_storage());
                 pending_tools.extend(tools);
-                (EntryRole::Assistant, "Assistant".to_string(), body, None)
+                if body.trim().is_empty() {
+                    continue;
+                }
+                if let Some(turn) = current.as_mut() {
+                    let sequence = turn.items.len() as u64;
+                    turn.items.push(legacy_item(
+                        &turn.run_id,
+                        sequence,
+                        ConversationStatus::Completed,
+                        ConversationItemContent::AssistantMessage { text: body },
+                    ));
+                }
             }
             ChatMessage::Tool {
                 tool_call_id,
                 content,
-            } => restored_tool_entry(&mut pending_tools, tool_call_id, content),
-            ChatMessage::ToolParts { tool_call_id, .. } => restored_tool_entry(
-                &mut pending_tools,
-                tool_call_id,
-                &message.text_for_storage(),
-            ),
-        };
-        if body.trim().is_empty() {
-            continue;
+            } => {
+                push_legacy_tool(&mut current, &mut pending_tools, tool_call_id, content);
+            }
+            ChatMessage::ToolParts { tool_call_id, .. } => {
+                push_legacy_tool(
+                    &mut current,
+                    &mut pending_tools,
+                    tool_call_id,
+                    &message.text_for_storage(),
+                );
+            }
         }
-        transcript.push(TranscriptEntry {
-            role,
-            title,
-            body,
-            reasoning: String::new(),
-            tool_call_id,
-            streaming: false,
-        });
     }
-    transcript
+    if let Some(mut turn) = current {
+        complete_legacy_turn(&mut turn);
+        turns.push(turn);
+    }
+    turns
 }
 
 fn persisted_assistant_parts(text: &str) -> (String, Vec<String>) {
@@ -1837,11 +2169,15 @@ fn persisted_assistant_parts(text: &str) -> (String, Vec<String>) {
     (visible.join("\n").trim().to_string(), tools)
 }
 
-fn restored_tool_entry(
+fn push_legacy_tool(
+    current: &mut Option<ConversationTurnRecord>,
     pending_tools: &mut std::collections::VecDeque<String>,
     tool_call_id: &str,
     content: &str,
-) -> (EntryRole, String, String, Option<String>) {
+) {
+    let Some(turn) = current.as_mut() else {
+        return;
+    };
     let tool_name = pending_tools
         .pop_front()
         .unwrap_or_else(|| "result".to_string());
@@ -1851,12 +2187,64 @@ fn restored_tool_entry(
         .and_then(|value| value["error"].as_bool())
         .unwrap_or(false);
     let error = parsed.as_ref().and_then(|value| value["message"].as_str());
-    (
-        EntryRole::Tool,
-        format!("Tool {tool_name}"),
-        super::app::tool_result_summary(&tool_name, content, !failed, error),
-        Some(tool_call_id.to_string()),
-    )
+    let status = if failed {
+        ConversationStatus::Failed
+    } else {
+        ConversationStatus::Completed
+    };
+    let sequence = turn.items.len() as u64;
+    turn.items.push(legacy_item(
+        &turn.run_id,
+        sequence,
+        status,
+        ConversationItemContent::ToolCall {
+            tool_call_id: tool_call_id.to_string(),
+            category: legacy_tool_category(&tool_name),
+            summary: super::app::tool_result_summary(&tool_name, content, !failed, error),
+            tool_name,
+        },
+    ));
+}
+
+fn complete_legacy_turn(turn: &mut ConversationTurnRecord) {
+    turn.status = if turn
+        .items
+        .iter()
+        .any(|item| item.status == ConversationStatus::Failed)
+    {
+        ConversationStatus::Failed
+    } else {
+        ConversationStatus::Completed
+    };
+    turn.completed_at_ts = Some(turn.started_at_ts);
+}
+
+fn legacy_item(
+    run_id: &str,
+    sequence: u64,
+    status: ConversationStatus,
+    content: ConversationItemContent,
+) -> ConversationItemRecord {
+    ConversationItemRecord {
+        item_id: format!("{run_id}:{sequence}"),
+        sequence,
+        revision: 1,
+        status,
+        started_at_ts: sequence,
+        completed_at_ts: Some(sequence),
+        content,
+    }
+}
+
+fn legacy_tool_category(tool_name: &str) -> ToolCategory {
+    match tool_name {
+        "read" | "glob" | "grep" | "list" => ToolCategory::Explore,
+        "write" | "edit" | "apply_patch" => ToolCategory::Change,
+        "web_search" | "web_fetch" => ToolCategory::Web,
+        "shell" | "exec" | "command" => ToolCategory::Command,
+        "delegate" | "subagent" => ToolCategory::Delegate,
+        _ => ToolCategory::Other,
+    }
 }
 
 fn format_ts(ts: u64) -> String {
@@ -1901,70 +2289,132 @@ fn default_export_path() -> String {
     )
 }
 
-fn export_transcript_markdown(session_id: &str, transcript: &[TranscriptEntry]) -> String {
+fn export_conversation_markdown(
+    session_id: &str,
+    conversation: &[ConversationTurnRecord],
+) -> String {
     let mut out = format!("# miumiu chat export\n\nSession: `{session_id}`\n\n");
-    for entry in transcript {
-        out.push_str(&format!("## {}\n\n", transcript_role_label(entry.role)));
-        if !entry.title.is_empty() && entry.title != transcript_role_label(entry.role) {
-            out.push_str(&format!("_{}_\n\n", entry.title));
+    for turn in conversation
+        .iter()
+        .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+    {
+        for item in &turn.items {
+            let (label, body) = match &item.content {
+                ConversationItemContent::UserMessage { text } => ("User", text.clone()),
+                ConversationItemContent::AssistantMessage { text } => ("Assistant", text.clone()),
+                ConversationItemContent::Reasoning { text } => ("Reasoning", text.clone()),
+                ConversationItemContent::ToolCall {
+                    tool_name, summary, ..
+                } => (tool_name.as_str(), summary.clone()),
+                ConversationItemContent::Command {
+                    command,
+                    output,
+                    exit_code,
+                } => (
+                    "Command",
+                    format!(
+                        "`{command}`\n\nExit code: `{}`\n\n```text\n{output}\n```",
+                        exit_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    ),
+                ),
+                ConversationItemContent::Workflow { name, output } => (
+                    "Workflow",
+                    format!(
+                        "`{name}`\n\n```json\n{}\n```",
+                        serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string())
+                    ),
+                ),
+                ConversationItemContent::Notice { text, .. } => ("Notice", text.clone()),
+            };
+            out.push_str(&format!("## {label}\n\n"));
+            out.push_str(body.trim_end());
+            out.push_str("\n\n");
         }
-        out.push_str(entry.body.trim_end());
-        out.push_str("\n\n");
     }
     out
 }
 
-fn remove_last_user_turn_from_transcript(transcript: &mut Vec<TranscriptEntry>) -> Option<String> {
-    let index = transcript
+fn turn_user_text(turn: &ConversationTurnRecord) -> Option<&str> {
+    turn.items.iter().find_map(|item| match &item.content {
+        ConversationItemContent::UserMessage { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+fn turn_assistant_text(turn: &ConversationTurnRecord) -> Option<&str> {
+    turn.items
         .iter()
-        .rposition(|entry| entry.role == EntryRole::User)?;
-    let input = transcript[index].body.clone();
-    transcript.truncate(index);
-    Some(input)
+        .rev()
+        .find_map(|item| match &item.content {
+            ConversationItemContent::AssistantMessage { text } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
 }
 
-fn compact_transcript_entries(transcript: &mut Vec<TranscriptEntry>, keep_recent: usize) -> usize {
-    let keep_recent = keep_recent.max(1);
-    if transcript.len() <= keep_recent + 1 {
-        return 0;
+fn conversation_item(
+    run_id: &str,
+    sequence: u64,
+    status: ConversationStatus,
+    content: ConversationItemContent,
+) -> ConversationItemRecord {
+    let now = now_u64();
+    ConversationItemRecord {
+        item_id: format!("{run_id}:{sequence}"),
+        sequence,
+        revision: 1,
+        status,
+        started_at_ts: now,
+        completed_at_ts: (status != ConversationStatus::Running).then_some(now),
+        content,
     }
-
-    let preserve = usize::from(
-        transcript
-            .first()
-            .is_some_and(|entry| entry.role == EntryRole::System),
-    );
-    let keep_start = transcript.len().saturating_sub(keep_recent);
-    if keep_start <= preserve {
-        return 0;
-    }
-
-    let removed = keep_start - preserve;
-    transcript.drain(preserve..keep_start);
-    transcript.insert(
-        preserve,
-        TranscriptEntry {
-            role: EntryRole::System,
-            title: "System".to_string(),
-            body: format!(
-                "Compacted {removed} older transcript entr{}.",
-                if removed == 1 { "y" } else { "ies" }
-            ),
-            reasoning: String::new(),
-            tool_call_id: None,
-            streaming: false,
-        },
-    );
-    removed
 }
 
-fn transcript_role_label(role: EntryRole) -> &'static str {
-    match role {
-        EntryRole::User => "User",
-        EntryRole::Assistant => "Assistant",
-        EntryRole::Tool => "Tool",
-        EntryRole::System => "System",
+async fn emit_direct_failure(
+    events_tx: &tokio::sync::mpsc::Sender<AppEvent>,
+    runtime: &ChatRuntime,
+    turn: &mut ConversationTurnRecord,
+    run_id: &str,
+    session_id: &str,
+    error: String,
+) {
+    let now = now_u64();
+    for item in &mut turn.items {
+        if item.status != ConversationStatus::Running {
+            continue;
+        }
+        item.status = ConversationStatus::Failed;
+        item.revision = item.revision.saturating_add(1);
+        item.completed_at_ts = Some(now);
+        let _ = events_tx
+            .send(AppEvent::Conversation(ConversationEvent::ItemCompleted {
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
+                item: item.clone(),
+            }))
+            .await;
     }
+    turn.status = ConversationStatus::Failed;
+    turn.completed_at_ts = Some(now);
+    turn.error = Some(error.clone());
+    let _ = events_tx
+        .send(AppEvent::Conversation(ConversationEvent::TurnCompleted {
+            session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
+            status: ConversationStatus::Failed,
+            completed_at_ts: now,
+            error: Some(error),
+            usage: None,
+        }))
+        .await;
+    let _ = runtime.store.upsert_conversation_turn(turn).await;
+}
+
+fn now_u64() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
 fn format_shell_output(output: &serde_json::Value) -> String {
@@ -2045,28 +2495,18 @@ mod tests {
     }
 
     #[test]
-    fn export_transcript_writes_markdown_roles() {
-        let markdown = export_transcript_markdown(
-            "session-1",
-            &[
-                TranscriptEntry {
-                    role: EntryRole::User,
-                    title: "You".to_string(),
-                    body: "hello".to_string(),
-                    reasoning: String::new(),
-                    tool_call_id: None,
-                    streaming: false,
-                },
-                TranscriptEntry {
-                    role: EntryRole::Assistant,
-                    title: "Assistant".to_string(),
-                    body: "hi back".to_string(),
-                    reasoning: String::new(),
-                    tool_call_id: None,
-                    streaming: false,
-                },
-            ],
-        );
+    fn export_conversation_writes_markdown_roles() {
+        let mut turn = ConversationTurnRecord::new("session-1", "run-1", RunKind::Chat, "hello");
+        turn.status = ConversationStatus::Completed;
+        turn.items.push(legacy_item(
+            "run-1",
+            1,
+            ConversationStatus::Completed,
+            ConversationItemContent::AssistantMessage {
+                text: "hi back".to_string(),
+            },
+        ));
+        let markdown = export_conversation_markdown("session-1", &[turn]);
 
         assert!(markdown.contains("Session: `session-1`"));
         assert!(markdown.contains("## User"));
@@ -2076,70 +2516,55 @@ mod tests {
     }
 
     #[test]
-    fn persisted_messages_restore_as_visible_transcript() {
-        let transcript = transcript_from_messages(&[
-            ChatMessage::System("hidden prompt".to_string()),
-            ChatMessage::User("Context:\n- Workspace: /tmp\n\nShow the current path".to_string()),
-            ChatMessage::Assistant(
-                r#"
+    fn persisted_messages_restore_as_typed_legacy_turn() {
+        let turns = legacy_turns_from_messages(
+            "session-1",
+            &[
+                ChatMessage::System("hidden prompt".to_string()),
+                ChatMessage::User(
+                    "Context:\n- Workspace: /tmp\n\nShow the current path".to_string(),
+                ),
+                ChatMessage::Assistant(
+                    r#"
 [tool call: shell({"command":"pwd"})]"#
-                    .to_string(),
-            ),
-            ChatMessage::Tool {
-                tool_call_id: "call-1".to_string(),
-                content: r#"{"exit_code":0,"stdout":"/tmp\n","stderr":""}"#.to_string(),
-            },
-            ChatMessage::Assistant("/tmp".to_string()),
-        ]);
+                        .to_string(),
+                ),
+                ChatMessage::Tool {
+                    tool_call_id: "call-1".to_string(),
+                    content: r#"{"exit_code":0,"stdout":"/tmp\n","stderr":""}"#.to_string(),
+                },
+                ChatMessage::Assistant("/tmp".to_string()),
+            ],
+        );
 
-        assert_eq!(transcript.len(), 3);
-        assert_eq!(transcript[0].body, "Show the current path");
-        assert_eq!(transcript[1].role, EntryRole::Tool);
-        assert_eq!(transcript[1].title, "Tool shell");
-        assert_eq!(transcript[1].body, "completed: exit 0 | /tmp");
-        assert_eq!(transcript[1].tool_call_id.as_deref(), Some("call-1"));
-        assert_eq!(transcript[2].body, "/tmp");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turn_user_text(&turns[0]), Some("Show the current path"));
+        assert!(matches!(
+            &turns[0].items[1].content,
+            ConversationItemContent::ToolCall {
+                tool_name,
+                tool_call_id,
+                summary,
+                ..
+            } if tool_name == "shell"
+                && tool_call_id == "call-1"
+                && summary == "completed: exit 0 | /tmp"
+        ));
+        assert_eq!(turn_assistant_text(&turns[0]), Some("/tmp"));
     }
 
     #[test]
-    fn remove_last_user_turn_from_transcript_truncates_tail() {
-        let mut transcript = vec![
-            transcript_entry(EntryRole::System, "welcome"),
-            transcript_entry(EntryRole::User, "first"),
-            transcript_entry(EntryRole::Assistant, "first answer"),
-            transcript_entry(EntryRole::User, "second"),
-            transcript_entry(EntryRole::Assistant, "second answer"),
+    fn legacy_projection_uses_stable_turn_and_item_ids() {
+        let messages = [
+            ChatMessage::User("first".to_string()),
+            ChatMessage::Assistant("answer".to_string()),
+            ChatMessage::User("second".to_string()),
         ];
-
-        let undone = remove_last_user_turn_from_transcript(&mut transcript);
-        assert_eq!(undone.as_deref(), Some("second"));
-        assert_eq!(transcript.len(), 3);
-        assert_eq!(
-            transcript.last().map(|entry| entry.body.as_str()),
-            Some("first answer")
-        );
-    }
-
-    #[test]
-    fn compact_transcript_entries_preserves_welcome_and_recent_tail() {
-        let mut transcript = vec![transcript_entry(EntryRole::System, "welcome")];
-        for index in 0..8 {
-            transcript.push(transcript_entry(EntryRole::User, &format!("u{index}")));
-            transcript.push(transcript_entry(EntryRole::Assistant, &format!("a{index}")));
-        }
-
-        let removed = compact_transcript_entries(&mut transcript, 4);
-        assert_eq!(removed, 12);
-        assert_eq!(
-            transcript.first().map(|entry| entry.body.as_str()),
-            Some("welcome")
-        );
-        assert!(transcript[1].body.contains("Compacted 12"));
-        assert_eq!(transcript.len(), 6);
-        assert_eq!(
-            transcript.last().map(|entry| entry.body.as_str()),
-            Some("a7")
-        );
+        let first = legacy_turns_from_messages("session", &messages);
+        let second = legacy_turns_from_messages("session", &messages);
+        assert_eq!(first, second);
+        assert_eq!(first[0].run_id, "legacy-00000000000000000000");
+        assert_eq!(first[1].run_id, "legacy-00000000000000000001");
     }
 
     #[test]
@@ -2315,16 +2740,5 @@ mod tests {
             .shutdown(std::time::Duration::from_secs(1))
             .await
             .unwrap();
-    }
-
-    fn transcript_entry(role: EntryRole, body: &str) -> TranscriptEntry {
-        TranscriptEntry {
-            role,
-            title: transcript_role_label(role).to_string(),
-            body: body.to_string(),
-            reasoning: String::new(),
-            tool_call_id: None,
-            streaming: false,
-        }
     }
 }

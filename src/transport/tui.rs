@@ -5,10 +5,12 @@ use crate::memory::paths::RuntimePaths;
 mod app;
 mod commands;
 mod launchboard;
+mod markdown;
 mod render;
 mod slash;
 mod state;
 mod support;
+mod timeline;
 
 pub use launchboard::run_setup;
 

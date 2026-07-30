@@ -12,15 +12,15 @@ use tokio::sync::mpsc;
 
 use super::slash::SlashRegistry;
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
-use crate::agent::types::AgentEvent;
 use crate::llm::registry::KeySource;
 use crate::llm::types::ProviderId;
 use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
+use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 
 pub(super) const RIGHT_PANEL_WIDTH: u16 = 42;
 pub(super) const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
-pub(super) const MAX_TRANSCRIPT_ENTRIES: usize = 256;
+pub(super) const MAX_CONVERSATION_TURNS: usize = 256;
 pub(super) const MAX_ACTIVITY_ENTRIES: usize = 64;
 pub(super) const MAX_TASKS_ENTRIES: usize = 32;
 pub(super) const MAX_SUB_AGENTS_ENTRIES: usize = 32;
@@ -51,24 +51,6 @@ pub(super) enum FocusPane {
     RightPanel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EntryRole {
-    User,
-    Assistant,
-    Tool,
-    System,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct TranscriptEntry {
-    pub(super) role: EntryRole,
-    pub(super) title: String,
-    pub(super) body: String,
-    pub(super) reasoning: String,
-    pub(super) tool_call_id: Option<String>,
-    pub(super) streaming: bool,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct ProviderSummary {
     pub(super) id: ProviderId,
@@ -95,10 +77,33 @@ pub(super) struct LayoutState {
     pub(super) input: Rect,
     pub(super) slash_popup: Rect,
     pub(super) session_popup: Rect,
+    pub(super) detail_overlay: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ConversationHit {
+    pub(super) row: u16,
+    pub(super) key: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ConversationBlockLayout {
+    pub(super) key: String,
+    pub(super) start_line: usize,
+    pub(super) line_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DetailOverlay {
+    pub(super) title: String,
+    pub(super) body: String,
+    pub(super) scroll: usize,
+    pub(super) max_scroll: usize,
 }
 
 pub(super) enum AppEvent {
-    Agent(AgentEvent),
+    Conversation(ConversationEvent),
+    ConversationSnapshot(ConversationTurnRecord),
     Task(TaskEvent),
     SubAgent(SubAgentEvent),
     TurnFinished(Result<()>),
@@ -110,7 +115,7 @@ pub(super) struct ChatTuiApp {
     pub(super) layout: LayoutState,
     pub(super) events_tx: mpsc::Sender<AppEvent>,
     pub(super) events_rx: mpsc::Receiver<AppEvent>,
-    pub(super) transcript: Vec<TranscriptEntry>,
+    pub(super) conversation: Vec<ConversationTurnRecord>,
     pub(super) activity: Vec<String>,
     pub(super) tasks: Vec<TaskInfo>,
     pub(super) sub_agents: Vec<SubAgentInfo>,
@@ -140,7 +145,7 @@ pub(super) struct ChatTuiApp {
     /// The currently active chat session (isolated agent + history). `/new`
     /// creates a fresh one and switches to it.
     pub(super) active_session: Arc<SessionAgent>,
-    pub(super) session_transcripts: HashMap<String, Vec<TranscriptEntry>>,
+    pub(super) session_conversations: HashMap<String, Vec<ConversationTurnRecord>>,
     pub(super) known_sessions: Vec<String>,
     pub(super) session_picker_open: bool,
     pub(super) session_picker_query: String,
@@ -152,6 +157,13 @@ pub(super) struct ChatTuiApp {
     pub(super) active_skill: Option<String>,
     pub(super) active_agent: Option<String>,
     pub(super) thinking_visible: bool,
+    pub(super) selected_block: Option<String>,
+    pub(super) expansion_overrides: HashMap<String, bool>,
+    pub(super) all_operational_expanded: bool,
+    pub(super) selection_needs_reveal: bool,
+    pub(super) conversation_hits: Vec<ConversationHit>,
+    pub(super) conversation_block_layouts: Vec<ConversationBlockLayout>,
+    pub(super) detail_overlay: Option<DetailOverlay>,
     pub(super) pending: bool,
     pub(super) should_quit: bool,
     pub(super) skills: Vec<SkillEntry>,

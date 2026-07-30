@@ -5,13 +5,17 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::agent::subagent::{SubAgentInfo, SubAgentStatus};
 use crate::llm::registry::KeySource;
+use crate::runtime::conversation::{ConversationItemContent, ConversationStatus, NoticeLevel};
 use crate::runtime::task_broker::{TaskInfo, TaskKind, TaskStatus};
 
+use super::markdown::markdown_lines;
 use super::state::{
-    ChatTuiApp, FocusPane, ProviderSummary, FILE_MAX_VISIBLE, MAX_COMPOSER_INPUT_ROWS,
-    RIGHT_PANEL_WIDTH, SESSION_MAX_VISIBLE, SLASH_MAX_VISIBLE,
+    ChatTuiApp, ConversationBlockLayout, ConversationHit, FocusPane, ProviderSummary,
+    FILE_MAX_VISIBLE, MAX_COMPOSER_INPUT_ROWS, RIGHT_PANEL_WIDTH, SESSION_MAX_VISIBLE,
+    SLASH_MAX_VISIBLE,
 };
-use super::support::{display_width, truncate, wrap_text};
+use super::support::{display_width, truncate};
+use super::timeline::{build_timeline, MessageRole, TimelineBlock, TimelineBlockKind};
 
 const INPUT_PROMPT: &str = "> ";
 const MIN_SPLIT_DETAILS_WIDTH: u16 = RIGHT_PANEL_WIDTH + 32;
@@ -87,6 +91,11 @@ impl ChatTuiApp {
             self.draw_right_panel(frame, middle[1]);
         }
         self.draw_input(frame, chunks[2]);
+        if self.detail_overlay.is_some() {
+            self.draw_detail_overlay(frame, frame.area());
+        } else {
+            self.layout.detail_overlay = Rect::default();
+        }
     }
 
     /// Single-line status bar with a compact fallback for narrow terminals.
@@ -153,44 +162,99 @@ impl ChatTuiApp {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    /// Conversation rendered as a virtual list: only the entries in the
-    /// visible window are wrapped and turned into `Line` objects. Entirely
-    /// off-screen entries are counted (for scroll bounds) but never built,
-    /// so a transcript of any size stays cheap to render.
     fn draw_conversation(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let content_width = (area.width.saturating_sub(2)) as usize; // left + right border
         let content_height = (area.height.saturating_sub(2)) as usize; // top + bottom border
-        let body_width = content_width.saturating_sub(2); // "  " indent
+        let blocks = build_timeline(&self.conversation);
+        if self
+            .selected_block
+            .as_ref()
+            .is_none_or(|selected| !blocks.iter().any(|block| block.key == *selected))
+        {
+            self.selected_block = blocks.last().map(|block| block.key.clone());
+        }
 
-        // Count total lines to compute the scroll bound. This iterates all
-        // entries but only counts lines (no allocation) — cheap even for
-        // long transcripts.
-        let total_lines: usize = self
-            .transcript
-            .iter()
-            .map(|entry| entry_line_count(entry, body_width, self.thinking_visible))
-            .sum();
+        let mut rendered = Vec::with_capacity(blocks.len());
+        let mut layouts = Vec::with_capacity(blocks.len());
+        let mut line_offset = 0;
+        for block in &blocks {
+            let expanded = block.expanded(
+                &self.expansion_overrides,
+                self.all_operational_expanded,
+                self.thinking_visible,
+            );
+            let selected = self.selected_block.as_deref() == Some(block.key.as_str())
+                && self.focus == FocusPane::Conversation;
+            let lines = render_timeline_block(block, content_width, expanded, selected);
+            layouts.push(ConversationBlockLayout {
+                key: block.key.clone(),
+                start_line: line_offset,
+                line_count: lines.len(),
+            });
+            line_offset += lines.len();
+            rendered.extend(lines);
+        }
+        let total_lines = rendered.len();
 
         let max_scroll = total_lines.saturating_sub(content_height);
         self.conversation_max_scroll = max_scroll;
 
-        // When follow_latest is set (the default, and after new output arrives)
-        // we pin the view to the bottom. Otherwise honour the user's scroll
-        // position, clamped to the valid range.
-        let scroll = if self.follow_latest {
+        let mut scroll = if self.follow_latest {
             max_scroll
         } else {
             self.conversation_scroll.min(max_scroll)
         };
+        if self.selection_needs_reveal && !self.follow_latest {
+            if let Some(selected) = self
+                .selected_block
+                .as_deref()
+                .and_then(|selected| layouts.iter().find(|layout| layout.key == selected))
+            {
+                if selected.start_line < scroll {
+                    scroll = selected.start_line;
+                } else if selected.start_line + selected.line_count > scroll + content_height {
+                    scroll = (selected.start_line + selected.line_count)
+                        .saturating_sub(content_height)
+                        .min(max_scroll);
+                }
+            }
+        }
+        self.selection_needs_reveal = false;
         self.conversation_scroll = scroll;
+        self.conversation_block_layouts = layouts;
+        self.conversation_hits = self
+            .conversation_block_layouts
+            .iter()
+            .filter_map(|layout| {
+                let relative = layout.start_line.checked_sub(scroll)?;
+                if relative >= content_height {
+                    return None;
+                }
+                Some(ConversationHit {
+                    row: area.y.saturating_add(1 + relative as u16),
+                    key: layout.key.clone(),
+                })
+            })
+            .collect();
 
-        // Build only the lines in the visible window.
-        let visible = self.transcript_lines(content_width, scroll, content_height);
+        let visible = rendered
+            .into_iter()
+            .skip(scroll)
+            .take(content_height)
+            .collect::<Vec<_>>();
 
         let title = if self.focus == FocusPane::Conversation {
-            "Conversation *"
+            "Conversation *  Enter toggle  d detail  ^O operations"
         } else {
             "Conversation"
+        };
+        let visible = if visible.is_empty() {
+            vec![Line::from(Span::styled(
+                "No messages yet. Type a message or /help for commands.",
+                Style::default().fg(Color::DarkGray),
+            ))]
+        } else {
+            visible
         };
         let widget = Paragraph::new(Text::from(visible))
             .block(Block::default().borders(Borders::ALL).title(title));
@@ -384,7 +448,7 @@ impl ChatTuiApp {
         let cursor_x = (area.x + cursor_col as u16).min(max_col);
         let cursor_y = area.y + 1 + composer.cursor_row.saturating_sub(start) as u16;
 
-        if self.focus == FocusPane::Input {
+        if self.focus == FocusPane::Input && self.detail_overlay.is_none() {
             frame.set_cursor_position((cursor_x, cursor_y));
         }
 
@@ -400,141 +464,273 @@ impl ChatTuiApp {
         }
     }
 
-    /// Build only the lines in the visible window `[scroll, scroll +
-    /// content_height)`. Entries entirely above the window are counted for
-    /// the offset but never wrapped or allocated; entries entirely below are
-    /// skipped. This is the virtual-list property: work is proportional to
-    /// the visible window, not the transcript length.
-    fn transcript_lines(
-        &self,
-        max_width: usize,
-        scroll: usize,
-        content_height: usize,
-    ) -> Vec<Line<'static>> {
-        let body_width = max_width.saturating_sub(2);
-        let visible_end = scroll + content_height;
+    fn draw_detail_overlay(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let width = area.width.saturating_mul(9) / 10;
+        let height = area.height.saturating_mul(4) / 5;
+        let overlay = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        self.layout.detail_overlay = overlay;
 
-        let mut lines = Vec::new();
-        let mut line_offset = 0;
+        let Some(detail) = self.detail_overlay.as_mut() else {
+            return;
+        };
+        let content_width = overlay.width.saturating_sub(2) as usize;
+        let content_height = overlay.height.saturating_sub(2) as usize;
+        let lines = markdown_lines(&detail.body, content_width, Style::default());
+        detail.max_scroll = lines.len().saturating_sub(content_height);
+        detail.scroll = detail.scroll.min(detail.max_scroll);
+        let visible = lines
+            .into_iter()
+            .skip(detail.scroll)
+            .take(content_height)
+            .collect::<Vec<_>>();
+        let title = fit_width(
+            &format!("Detail  {}  Esc close", detail.title),
+            overlay.width.saturating_sub(4) as usize,
+        );
+        let widget = Paragraph::new(Text::from(visible))
+            .block(Block::default().borders(Borders::ALL).title(title));
+        frame.render_widget(Clear, overlay);
+        frame.render_widget(widget, overlay);
+    }
+}
 
-        for entry in &self.transcript {
-            let count = entry_line_count(entry, body_width, self.thinking_visible);
-
-            // Skip entries entirely above the visible window.
-            if line_offset + count <= scroll {
-                line_offset += count;
-                continue;
-            }
-
-            // Stop once we've passed the visible window.
-            if line_offset >= visible_end {
-                break;
-            }
-
-            // Build this entry's lines and keep only those in the window.
-            for (i, line) in build_entry_lines(entry, body_width, self.thinking_visible)
-                .into_iter()
-                .enumerate()
-            {
-                let global = line_offset + i;
-                if global >= scroll && global < visible_end {
-                    lines.push(line);
+fn render_timeline_block(
+    block: &TimelineBlock,
+    width: usize,
+    expanded: bool,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    let body_width = width.saturating_sub(2).max(1);
+    let mut lines = Vec::new();
+    match &block.kind {
+        TimelineBlockKind::Message { role, text } => {
+            let (label, accent) = match role {
+                MessageRole::User => ("You", Color::Green),
+                MessageRole::Assistant => ("Assistant", Color::Yellow),
+            };
+            lines.push(header_line(
+                label,
+                accent,
+                block.status,
+                false,
+                expanded,
+                selected,
+            ));
+            let body = if text.is_empty() && block.status == ConversationStatus::Running {
+                vec![Line::from(Span::styled(
+                    "working...",
+                    Style::default().fg(Color::DarkGray),
+                ))]
+            } else {
+                markdown_lines(text, body_width, Style::default())
+            };
+            lines.extend(indent_lines(body, "  ", Style::default()));
+        }
+        TimelineBlockKind::Activity { items } => {
+            lines.push(header_line(
+                &block.summary(),
+                status_color(block.status),
+                block.status,
+                true,
+                expanded,
+                selected,
+            ));
+            if expanded {
+                for item in items {
+                    match &item.content {
+                        ConversationItemContent::Reasoning { text } => {
+                            lines.push(Line::from(Span::styled(
+                                format!("  {} Reasoning", status_glyph(item.status)),
+                                Style::default()
+                                    .fg(status_color(item.status))
+                                    .add_modifier(Modifier::ITALIC),
+                            )));
+                            let preview = preview_text(text, 5);
+                            let body = markdown_lines(
+                                &preview,
+                                width.saturating_sub(4).max(1),
+                                Style::default()
+                                    .fg(Color::DarkGray)
+                                    .add_modifier(Modifier::ITALIC),
+                            );
+                            lines.extend(indent_lines(body, "    ", Style::default()));
+                        }
+                        ConversationItemContent::ToolCall { summary, .. } => {
+                            let preview = preview_text(summary, 5);
+                            let body = markdown_lines(
+                                &preview,
+                                width.saturating_sub(4).max(1),
+                                Style::default().fg(status_color(item.status)),
+                            );
+                            lines.extend(indent_lines(
+                                body,
+                                &format!("  {} ", status_glyph(item.status)),
+                                Style::default().fg(status_color(item.status)),
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
-            line_offset += count;
         }
-
-        if lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "No messages yet. Type a message or /help for commands.",
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-
-        lines
-    }
-}
-
-/// Count how many visual lines an entry produces at the given body wrap
-/// width. Used for scroll-bound computation without allocating `Line`s.
-fn entry_line_count(
-    entry: &super::state::TranscriptEntry,
-    body_width: usize,
-    thinking_visible: bool,
-) -> usize {
-    // 1 header line + wrapped body lines + 1 trailing empty line. An empty
-    // body adds an extra "  " placeholder line.
-    let body_lines: usize = entry
-        .body
-        .lines()
-        .map(|line| wrap_text(line, body_width).len())
-        .sum();
-    let reasoning_lines = if thinking_visible && !entry.reasoning.trim().is_empty() {
-        1 + entry
-            .reasoning
-            .lines()
-            .map(|line| wrap_text(line, body_width).len())
-            .sum::<usize>()
-    } else {
-        0
-    };
-    1 + reasoning_lines + body_lines + if entry.body.is_empty() { 1 } else { 0 } + 1
-}
-
-/// Build the `Line`s for a single transcript entry. The header carries the
-/// role colour and a streaming indicator; body lines are word-wrapped to
-/// `body_width` and indented by two spaces.
-fn build_entry_lines(
-    entry: &super::state::TranscriptEntry,
-    body_width: usize,
-    thinking_visible: bool,
-) -> Vec<Line<'static>> {
-    let accent = match entry.role {
-        super::state::EntryRole::User => Color::Green,
-        super::state::EntryRole::Assistant => Color::Yellow,
-        super::state::EntryRole::Tool => Color::Magenta,
-        super::state::EntryRole::System => Color::Blue,
-    };
-
-    let mut lines = Vec::new();
-
-    let mut header = format!("{}:", entry.title);
-    if entry.streaming {
-        header.push('▌');
-    }
-    lines.push(Line::from(vec![Span::styled(
-        header,
-        Style::default().fg(accent).add_modifier(Modifier::BOLD),
-    )]));
-
-    if thinking_visible && !entry.reasoning.trim().is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  thinking",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        )));
-        for reasoning_line in entry.reasoning.lines() {
-            for wrapped in wrap_text(reasoning_line, body_width) {
-                lines.push(Line::from(Span::styled(
-                    format!("  {wrapped}"),
-                    Style::default().fg(Color::DarkGray),
-                )));
+        TimelineBlockKind::Command { output, .. } => {
+            lines.push(header_line(
+                &block.summary(),
+                status_color(block.status),
+                block.status,
+                true,
+                expanded,
+                selected,
+            ));
+            if expanded {
+                let preview = preview_text(output, 25);
+                let body = markdown_lines(
+                    &format!("```text\n{}\n```", neutralize_fence(&preview)),
+                    body_width,
+                    Style::default(),
+                );
+                lines.extend(indent_lines(body, "  ", Style::default()));
             }
         }
-    }
-
-    for body_line in entry.body.lines() {
-        for wrapped in wrap_text(body_line, body_width) {
-            lines.push(Line::from(format!("  {wrapped}")));
+        TimelineBlockKind::Workflow { output, .. } => {
+            lines.push(header_line(
+                &block.summary(),
+                status_color(block.status),
+                block.status,
+                true,
+                expanded,
+                selected,
+            ));
+            if expanded {
+                let output =
+                    serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string());
+                let preview = preview_text(&output, 25);
+                let body = markdown_lines(
+                    &format!("```json\n{}\n```", neutralize_fence(&preview)),
+                    body_width,
+                    Style::default(),
+                );
+                lines.extend(indent_lines(body, "  ", Style::default()));
+            }
+        }
+        TimelineBlockKind::Notice { level, text } => {
+            let color = match level {
+                NoticeLevel::Info => Color::Blue,
+                NoticeLevel::Warning => Color::Yellow,
+                NoticeLevel::Error => Color::Red,
+            };
+            lines.push(header_line(
+                &block.summary(),
+                color,
+                block.status,
+                block.is_collapsible(),
+                expanded,
+                selected,
+            ));
+            if expanded && text.lines().count() > 1 {
+                let body = markdown_lines(text, body_width, Style::default().fg(color));
+                lines.extend(indent_lines(body, "  ", Style::default()));
+            }
+        }
+        TimelineBlockKind::TurnError { text } => {
+            lines.push(header_line(
+                "Turn failed",
+                Color::Red,
+                block.status,
+                false,
+                true,
+                selected,
+            ));
+            let body = markdown_lines(text, body_width, Style::default().fg(Color::Red));
+            lines.extend(indent_lines(body, "  ", Style::default()));
         }
     }
-    if entry.body.is_empty() {
-        lines.push(Line::from("  "));
-    }
-    lines.push(Line::from(""));
-
+    lines.push(Line::default());
     lines
+}
+
+fn header_line(
+    title: &str,
+    accent: Color,
+    status: ConversationStatus,
+    collapsible: bool,
+    expanded: bool,
+    selected: bool,
+) -> Line<'static> {
+    let disclosure = if collapsible {
+        if expanded {
+            "v "
+        } else {
+            "> "
+        }
+    } else {
+        "  "
+    };
+    let mut style = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+    if selected {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    Line::from(vec![
+        Span::styled(disclosure.to_string(), style),
+        Span::styled(format!("{} ", status_glyph(status)), style),
+        Span::styled(title.to_string(), style),
+    ])
+}
+
+fn indent_lines(
+    lines: Vec<Line<'static>>,
+    prefix: &str,
+    prefix_style: Style,
+) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::styled(prefix.to_string(), prefix_style));
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn preview_text(text: &str, edge_lines: usize) -> String {
+    let lines = text.lines().collect::<Vec<_>>();
+    if lines.len() <= edge_lines.saturating_mul(2) {
+        return text.to_string();
+    }
+    let omitted = lines.len().saturating_sub(edge_lines * 2);
+    let mut preview = lines[..edge_lines].to_vec();
+    let marker = format!("... {omitted} lines omitted ...");
+    preview.push(&marker);
+    preview.extend_from_slice(&lines[lines.len() - edge_lines..]);
+    preview.join("\n")
+}
+
+fn neutralize_fence(text: &str) -> String {
+    text.replace("```", "`` `")
+}
+
+fn status_color(status: ConversationStatus) -> Color {
+    match status {
+        ConversationStatus::Running => Color::Cyan,
+        ConversationStatus::Completed => Color::Green,
+        ConversationStatus::Failed => Color::Red,
+        ConversationStatus::Interrupted => Color::Yellow,
+    }
+}
+
+fn status_glyph(status: ConversationStatus) -> &'static str {
+    match status {
+        ConversationStatus::Running => "..",
+        ConversationStatus::Completed => "ok",
+        ConversationStatus::Failed => "!!",
+        ConversationStatus::Interrupted => "--",
+    }
 }
 
 fn composer_layout(input: &str, cursor: usize, width: usize) -> ComposerLayout {
@@ -1044,6 +1240,17 @@ fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use crate::memory::paths::RuntimePaths;
+    use crate::runtime::chat_runtime::ChatRuntime;
+    use crate::runtime::conversation::{
+        ConversationItemRecord, ConversationTurnRecord, ToolCategory,
+    };
+    use crate::runtime::run::RunKind;
 
     #[test]
     fn composer_layout_tracks_multiline_cursor() {
@@ -1070,16 +1277,27 @@ mod tests {
     }
 
     #[test]
-    fn tool_entry_renders_inline_with_status() {
-        let entry = super::super::state::TranscriptEntry {
-            role: super::super::state::EntryRole::Tool,
-            title: "Tool read".to_string(),
-            body: "completed: Cargo.toml".to_string(),
-            reasoning: String::new(),
-            tool_call_id: Some("call-1".to_string()),
-            streaming: false,
+    fn tool_activity_renders_collapsed_and_expanded() {
+        let item = crate::runtime::conversation::ConversationItemRecord {
+            item_id: "tool:call-1".to_string(),
+            sequence: 1,
+            revision: 2,
+            status: ConversationStatus::Completed,
+            started_at_ts: 1,
+            completed_at_ts: Some(2),
+            content: ConversationItemContent::ToolCall {
+                tool_call_id: "call-1".to_string(),
+                tool_name: "read".to_string(),
+                category: crate::runtime::conversation::ToolCategory::Explore,
+                summary: "Read Cargo.toml".to_string(),
+            },
         };
-        let lines = build_entry_lines(&entry, 40, false)
+        let block = TimelineBlock {
+            key: "group:run:tool".to_string(),
+            status: ConversationStatus::Completed,
+            kind: TimelineBlockKind::Activity { items: vec![item] },
+        };
+        let lines = render_timeline_block(&block, 40, true, false)
             .into_iter()
             .map(|line| {
                 line.spans
@@ -1089,7 +1307,227 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        assert_eq!(lines[0], "Tool read:");
-        assert_eq!(lines[1], "  completed: Cargo.toml");
+        assert!(lines[0].contains("Explored 1 file"));
+        assert!(lines[1].contains("Read Cargo.toml"));
+
+        let collapsed = render_timeline_block(&block, 40, false, false);
+        assert_eq!(collapsed.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conversation_buffers_render_markdown_at_supported_sizes() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.conversation = sample_conversation();
+        app.focus = FocusPane::Conversation;
+        app.follow_latest = false;
+
+        for (width, height) in [(60, 20), (80, 24), (120, 40)] {
+            app.conversation_scroll = 0;
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let rendered = buffer_text(terminal.backend().buffer());
+            assert!(rendered.contains('你'));
+            assert!(rendered.contains('好'));
+            assert!(rendered.contains("Explored 1 file"));
+            assert!(!rendered.contains("**bold**"));
+            assert!(app.conversation_scroll <= app.conversation_max_scroll);
+        }
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selection_disclosure_and_mouse_headers_share_layout() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.conversation = sample_conversation();
+        app.focus = FocusPane::Conversation;
+        app.follow_latest = false;
+        let activity = build_timeline(&app.conversation)
+            .into_iter()
+            .find(|block| matches!(block.kind, TimelineBlockKind::Activity { .. }))
+            .unwrap();
+        app.selected_block = Some(activity.key.clone());
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let collapsed_layout = app
+            .conversation_block_layouts
+            .iter()
+            .find(|layout| layout.key == activity.key)
+            .cloned()
+            .unwrap();
+        let hit = app
+            .conversation_hits
+            .iter()
+            .find(|hit| hit.key == activity.key)
+            .cloned()
+            .unwrap();
+        assert!(terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.modifier.contains(Modifier::REVERSED)));
+
+        app.expansion_overrides.insert(activity.key.clone(), true);
+        app.selection_needs_reveal = true;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let expanded_layout = app
+            .conversation_block_layouts
+            .iter()
+            .find(|layout| layout.key == activity.key)
+            .unwrap();
+        assert_eq!(collapsed_layout.start_line, expanded_layout.start_line);
+        assert!(expanded_layout.line_count > collapsed_layout.line_count);
+        assert_eq!(
+            app.conversation_hits
+                .iter()
+                .find(|candidate| candidate.key == activity.key)
+                .map(|candidate| candidate.row),
+            Some(hit.row)
+        );
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn large_command_preview_retains_edges_and_omission_count() {
+        let output = (0..80)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = TimelineBlock {
+            key: "command".to_string(),
+            status: ConversationStatus::Completed,
+            kind: TimelineBlockKind::Command {
+                command: "generate-output".to_string(),
+                output,
+                exit_code: Some(0),
+            },
+        };
+        let text = render_timeline_block(&block, 120, true, true)
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.into_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("line 0"));
+        assert!(text.contains("30 lines omitted"));
+        assert!(text.contains("line 79"));
+    }
+
+    fn sample_conversation() -> Vec<ConversationTurnRecord> {
+        let mut turn =
+            ConversationTurnRecord::new("session", "run", RunKind::Chat, "你好，查看 **bold**");
+        turn.status = ConversationStatus::Completed;
+        turn.items.extend([
+            test_item(
+                "reason",
+                1,
+                ConversationItemContent::Reasoning {
+                    text: "Inspecting the workspace".to_string(),
+                },
+            ),
+            test_item(
+                "tool",
+                2,
+                ConversationItemContent::ToolCall {
+                    tool_call_id: "call-1".to_string(),
+                    tool_name: "read".to_string(),
+                    category: ToolCategory::Explore,
+                    summary: "Read `Cargo.toml`".to_string(),
+                },
+            ),
+            test_item(
+                "assistant",
+                3,
+                ConversationItemContent::AssistantMessage {
+                    text: "**bold** result\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```"
+                        .to_string(),
+                },
+            ),
+        ]);
+        vec![turn]
+    }
+
+    fn test_item(
+        id: &str,
+        sequence: u64,
+        content: ConversationItemContent,
+    ) -> ConversationItemRecord {
+        ConversationItemRecord {
+            item_id: id.to_string(),
+            sequence,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 1,
+            completed_at_ts: Some(2),
+            content,
+        }
+    }
+
+    async fn test_app() -> (tempfile::TempDir, Arc<ChatRuntime>, ChatTuiApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1",
+                            "models": {
+                                "vendor/model": {
+                                    "name": "Model",
+                                    "limit": { "context": 4096, "output": 512 },
+                                    "capabilities": {
+                                        "tools": true,
+                                        "reasoning": true,
+                                        "attachment": false,
+                                        "modalities": { "input": ["text"], "output": ["text"] }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_judge": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_extract": { "provider": "openrouter", "model": "vendor/model" },
+                        "general": { "provider": "openrouter", "model": "vendor/model" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let app = ChatTuiApp::new(runtime.clone(), paths);
+        (tmp, runtime, app)
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let mut text = String::new();
+        for y in buffer.area.y..buffer.area.bottom() {
+            for x in buffer.area.x..buffer.area.right() {
+                text.push_str(buffer.cell((x, y)).unwrap().symbol());
+            }
+            text.push('\n');
+        }
+        text
     }
 }
