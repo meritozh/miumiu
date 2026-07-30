@@ -7,7 +7,7 @@ use crate::memory::retriever::retrieve_memories;
 use crate::runtime::chat_runtime::ChatRuntime;
 use crate::runtime::conversation::{
     ConversationDisposition, ConversationEvent, ConversationItemContent, ConversationItemRecord,
-    ConversationStatus, ConversationTurnRecord, ToolCategory,
+    ConversationStatus, ConversationTurnRecord, NoticeLevel, ToolCategory,
 };
 use crate::runtime::run::{RunContext, RunKind, RunPhase};
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
@@ -15,6 +15,7 @@ use crate::tools::types::{AgentKind, ToolInvocationContext};
 
 use super::slash::{SlashCommand, SlashEntry, SlashEntryKind};
 use super::state::{AppEvent, ChatTuiApp, FocusPane, ProviderSummary, SessionPickerEntry};
+use super::timeline::notice_turn;
 
 const MAX_FILE_REFERENCES: usize = 6;
 const MAX_FILE_CONTEXT_BYTES: usize = 128 * 1024;
@@ -83,22 +84,26 @@ impl ChatTuiApp {
             }
             SlashEntryKind::Command(SlashCommand::Clear) => {
                 let session_id = self.active_session.session_id().to_string();
-                self.conversation.clear();
-                self.activity.clear();
-                self.redo_inputs.clear();
-                self.active_session.agent.reset_history().await;
                 if let Err(error) = self
                     .runtime
                     .store
-                    .clear_conversation_turns(&session_id)
+                    .clear_chat_session_data(&session_id)
                     .await
                 {
-                    self.push_system_message(&format!(
-                        "Transcript cleared locally, but durable cleanup failed: {error}"
-                    ));
+                    self.push_system_message(&format!("Could not clear the conversation: {error}"));
                     return Ok(());
                 }
-                self.push_system_message("Transcript cleared and agent history reset.");
+                self.active_session.agent.reset_history().await;
+                self.conversation.clear();
+                self.activity.clear();
+                self.redo_inputs.clear();
+                self.expansion_overrides.clear();
+                self.selected_block = None;
+                self.push_durable_notice(
+                    "Transcript cleared and agent history reset.",
+                    NoticeLevel::Info,
+                )
+                .await;
             }
             SlashEntryKind::Command(SlashCommand::New) => {
                 let new_id = uuid::Uuid::new_v4().to_string();
@@ -795,18 +800,38 @@ impl ChatTuiApp {
             return;
         }
 
-        let Some((input, run_id)) = self.remove_last_visible_user_turn() else {
+        let Some((input, run_id, run_kind)) = self.remove_last_visible_user_turn() else {
             self.push_system_message("Nothing to undo.");
             return;
         };
 
         let session_id = self.active_session.session_id().to_string();
-        if let Err(error) = self
+        let disposition_result = self
             .runtime
             .store
             .set_conversation_disposition(&session_id, &run_id, ConversationDisposition::Undone)
-            .await
-        {
+            .await;
+        let persisted = match disposition_result {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let legacy_turns = self
+                    .conversation
+                    .iter()
+                    .filter(|turn| turn.run_id.starts_with("legacy-"))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut result = Ok(());
+                for turn in legacy_turns {
+                    if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
+                        result = Err(error);
+                        break;
+                    }
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = persisted {
             if let Some(turn) = self
                 .conversation
                 .iter_mut()
@@ -818,7 +843,8 @@ impl ChatTuiApp {
             return;
         }
 
-        let removed_model_history = self.active_session.agent.remove_last_user_turn().await;
+        let removed_model_history =
+            run_kind == RunKind::Chat && self.active_session.agent.remove_last_user_turn().await;
         if removed_model_history {
             let messages = self.active_session.agent.messages().await;
             if let Err(error) = self
@@ -853,6 +879,8 @@ impl ChatTuiApp {
 
         if input.trim_start().starts_with('!') {
             self.start_shell_command_inner(input, false).await?;
+        } else if let Some(name) = input.trim().strip_prefix("/workflow ") {
+            self.start_workflow_run(name.trim().to_string()).await?;
         } else {
             self.replay_turn(input).await?;
         }
@@ -891,18 +919,35 @@ impl ChatTuiApp {
             ));
             return;
         }
-        self.push_system_message(&format!(
-            "Compacted {history_removed} model-history message(s). The visible timeline is unchanged."
-        ));
+        self.push_durable_notice(
+            &format!(
+                "Compacted {history_removed} model-history message(s). The visible timeline is unchanged."
+            ),
+            NoticeLevel::Info,
+        )
+        .await;
     }
 
-    fn remove_last_visible_user_turn(&mut self) -> Option<(String, String)> {
+    async fn push_durable_notice(&mut self, text: &str, level: NoticeLevel) {
+        let session_id = self.active_session.session_id().to_string();
+        let turn = notice_turn(&session_id, text, level);
+        self.handle_conversation_event(ConversationEvent::TurnStarted {
+            session_id,
+            run_id: turn.run_id.clone(),
+            turn: turn.clone(),
+        });
+        if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
+            self.push_system_message(&format!("Could not persist notice: {error}"));
+        }
+    }
+
+    fn remove_last_visible_user_turn(&mut self) -> Option<(String, String, RunKind)> {
         let turn = self.conversation.iter_mut().rev().find(|turn| {
             turn.disposition == ConversationDisposition::Visible && turn_user_text(turn).is_some()
         })?;
         let input = turn_user_text(turn)?.to_string();
         turn.disposition = ConversationDisposition::Undone;
-        Some((input, turn.run_id.clone()))
+        Some((input, turn.run_id.clone(), turn.run_kind))
     }
 
     pub(super) async fn start_shell_command(&mut self, original_input: String) -> Result<()> {
@@ -959,6 +1004,27 @@ impl ChatTuiApp {
             item: command_item.clone(),
         });
         turn.items.push(command_item.clone());
+        if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
+            let now = now_u64();
+            let mut failed_item = command_item;
+            failed_item.status = ConversationStatus::Failed;
+            failed_item.revision = failed_item.revision.saturating_add(1);
+            failed_item.completed_at_ts = Some(now);
+            self.handle_conversation_event(ConversationEvent::ItemCompleted {
+                session_id: session_id.clone(),
+                run_id: run_id.clone(),
+                item: failed_item,
+            });
+            self.handle_conversation_event(ConversationEvent::TurnCompleted {
+                session_id,
+                run_id,
+                status: ConversationStatus::Failed,
+                completed_at_ts: now,
+                error: Some(format!("Could not persist the command: {error}")),
+                usage: None,
+            });
+            return Ok(());
+        }
 
         let rt = runtime.clone();
         runtime
@@ -1157,6 +1223,27 @@ impl ChatTuiApp {
             item: workflow_item.clone(),
         });
         turn.items.push(workflow_item.clone());
+        if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
+            let now = now_u64();
+            let mut failed_item = workflow_item;
+            failed_item.status = ConversationStatus::Failed;
+            failed_item.revision = failed_item.revision.saturating_add(1);
+            failed_item.completed_at_ts = Some(now);
+            self.handle_conversation_event(ConversationEvent::ItemCompleted {
+                session_id: session_id.clone(),
+                run_id: run_id.clone(),
+                item: failed_item,
+            });
+            self.handle_conversation_event(ConversationEvent::TurnCompleted {
+                session_id,
+                run_id,
+                status: ConversationStatus::Failed,
+                completed_at_ts: now,
+                error: Some(format!("Could not persist the workflow: {error}")),
+                usage: None,
+            });
+            return Ok(());
+        }
 
         let rt = runtime.clone();
         runtime
@@ -1261,8 +1348,24 @@ impl ChatTuiApp {
         self.handle_conversation_event(ConversationEvent::TurnStarted {
             session_id: session_id.clone(),
             run_id: run_id.clone(),
-            turn: initial_turn,
+            turn: initial_turn.clone(),
         });
+        if let Err(error) = self
+            .runtime
+            .store
+            .upsert_conversation_turn(&initial_turn)
+            .await
+        {
+            self.handle_conversation_event(ConversationEvent::TurnCompleted {
+                session_id,
+                run_id,
+                status: ConversationStatus::Failed,
+                completed_at_ts: now_u64(),
+                error: Some(format!("Could not persist the new turn: {error}")),
+                usage: None,
+            });
+            return Ok(());
+        }
 
         let rt = runtime.clone();
         runtime
@@ -2740,5 +2843,235 @@ mod tests {
             .shutdown(std::time::Duration::from_secs(1))
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_commands_are_durable_and_undo_redo_keeps_model_history() {
+        let (_tmp, runtime, mut app) = command_test_app().await;
+        app.conversation.clear();
+        app.active_session
+            .restore_messages(&[
+                ChatMessage::User("model turn".to_string()),
+                ChatMessage::Assistant("model answer".to_string()),
+            ])
+            .await
+            .unwrap();
+        let model_history = message_snapshot(&app.active_session.agent.messages().await);
+
+        app.start_shell_command("!printf typed-shell".to_string())
+            .await
+            .unwrap();
+        finish_pending_turn(&mut app).await;
+        assert!(app.conversation.iter().any(|turn| {
+            turn.items.iter().any(|item| {
+                matches!(
+                    &item.content,
+                    ConversationItemContent::Command {
+                        output,
+                        exit_code: Some(0),
+                        ..
+                    } if output.contains("typed-shell")
+                )
+            })
+        }));
+
+        app.start_workflow_run("typed".to_string()).await.unwrap();
+        finish_pending_turn(&mut app).await;
+        assert!(app.conversation.iter().any(|turn| {
+            turn.run_kind == RunKind::Workflow
+                && turn.items.iter().any(|item| {
+                    matches!(
+                        &item.content,
+                        ConversationItemContent::Workflow { name, output }
+                            if name == "typed" && output["answer"] == 42
+                    )
+                })
+        }));
+
+        app.start_shell_command("!false".to_string()).await.unwrap();
+        finish_pending_turn(&mut app).await;
+        let failed_run_id = app
+            .conversation
+            .iter()
+            .rev()
+            .find(|turn| turn_user_text(turn) == Some("!false"))
+            .map(|turn| turn.run_id.clone())
+            .unwrap();
+        assert_eq!(
+            app.conversation
+                .iter()
+                .find(|turn| turn.run_id == failed_run_id)
+                .unwrap()
+                .status,
+            ConversationStatus::Failed
+        );
+
+        app.handle_undo_command().await;
+        assert_eq!(
+            message_snapshot(&app.active_session.agent.messages().await),
+            model_history
+        );
+        assert_eq!(
+            runtime
+                .store
+                .get_conversation_turn("default", &failed_run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .disposition,
+            ConversationDisposition::Undone
+        );
+
+        app.handle_redo_command().await.unwrap();
+        finish_pending_turn(&mut app).await;
+        assert!(app.conversation.iter().any(|turn| {
+            turn.run_id != failed_run_id
+                && turn.disposition == ConversationDisposition::Visible
+                && turn_user_text(turn) == Some("!false")
+        }));
+
+        app.handle_command("/clear").await.unwrap();
+        assert!(runtime
+            .store
+            .load_chat_messages("default")
+            .await
+            .unwrap()
+            .is_empty());
+        let restored = runtime
+            .store
+            .load_conversation_turns("default")
+            .await
+            .unwrap();
+        assert!(restored.iter().all(|turn| turn_user_text(turn).is_none()));
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_persists_model_history_without_removing_timeline() {
+        let (_tmp, runtime, mut app) = command_test_app().await;
+        let mut turn =
+            ConversationTurnRecord::new("default", "visible-run", RunKind::Chat, "keep me");
+        turn.status = ConversationStatus::Completed;
+        turn.completed_at_ts = Some(turn.started_at_ts);
+        runtime.store.upsert_conversation_turn(&turn).await.unwrap();
+        app.conversation = vec![turn.clone()];
+
+        let mut messages = Vec::new();
+        for index in 0..8 {
+            messages.push(ChatMessage::User(format!("user {index}")));
+            messages.push(ChatMessage::Assistant(format!("assistant {index}")));
+        }
+        app.active_session
+            .restore_messages(&messages)
+            .await
+            .unwrap();
+
+        app.handle_compact_command().await;
+
+        assert_eq!(app.conversation[0], turn);
+        assert!(app.conversation.iter().any(|turn| {
+            turn.items.iter().any(|item| {
+                matches!(
+                    &item.content,
+                    ConversationItemContent::Notice { text, .. }
+                        if text.contains("visible timeline is unchanged")
+                )
+            })
+        }));
+        assert!(runtime
+            .store
+            .load_conversation_turns("default")
+            .await
+            .unwrap()
+            .iter()
+            .any(|stored| stored.run_id == "visible-run"));
+        assert!(
+            runtime
+                .store
+                .load_chat_messages("default")
+                .await
+                .unwrap()
+                .len()
+                <= 7
+        );
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    async fn command_test_app() -> (tempfile::TempDir, std::sync::Arc<ChatRuntime>, ChatTuiApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            std::path::Path::new(&paths.workflows_dir).join("typed.rhai"),
+            "#{ answer: 42 }",
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "workspaceRoot": tmp.path().to_string_lossy(),
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1",
+                            "models": {
+                                "vendor/model": {
+                                    "name": "Model",
+                                    "limit": { "context": 4096, "output": 512 },
+                                    "capabilities": {
+                                        "tools": true,
+                                        "reasoning": true,
+                                        "attachment": false,
+                                        "modalities": { "input": ["text"], "output": ["text"] }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_judge": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_extract": { "provider": "openrouter", "model": "vendor/model" },
+                        "general": { "provider": "openrouter", "model": "vendor/model" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let runtime = std::sync::Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let app = ChatTuiApp::new(runtime.clone(), paths);
+        (tmp, runtime, app)
+    }
+
+    async fn finish_pending_turn(app: &mut ChatTuiApp) {
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(5), app.events_rx.recv())
+                    .await
+                    .expect("turn timed out")
+                    .expect("event channel closed");
+            let finished = matches!(&event, AppEvent::TurnFinished(_));
+            app.handle_app_event(event).await.unwrap();
+            if finished {
+                break;
+            }
+        }
+    }
+
+    fn message_snapshot(messages: &[ChatMessage]) -> Vec<(String, String)> {
+        messages
+            .iter()
+            .map(|message| (message.role().to_string(), message.text_for_storage()))
+            .collect()
     }
 }

@@ -136,6 +136,7 @@ impl TaskBroker {
             if let Some(entry) = guard.iter_mut().find(|entry| entry.id == id) {
                 entry.status = status;
                 entry.finished_at_ts = Some(chrono::Utc::now().timestamp_millis());
+                entry.progress = None;
                 entry.error = error.clone();
             }
             evict_overflow(&mut guard);
@@ -253,7 +254,7 @@ mod tests {
         let task = &snap[0];
         assert_eq!(task.status, TaskStatus::Completed);
         assert!(task.finished_at_ts.is_some());
-        assert_eq!(task.progress.as_deref(), Some("scanning recent turns"));
+        assert!(task.progress.is_none());
         assert!(task.error.is_none());
     }
 

@@ -229,9 +229,8 @@ fn flush_activity_group(
         return;
     }
     let first = &items[0].item_id;
-    let last = &items[items.len() - 1].item_id;
     blocks.push(TimelineBlock {
-        key: format!("group:{}:{first}:{last}", turn.run_id),
+        key: format!("group:{}:{first}", turn.run_id),
         status: ConversationStatus::Completed,
         kind: TimelineBlockKind::Activity {
             items: std::mem::take(items),
@@ -280,8 +279,13 @@ fn item_block(
             text: text.clone(),
         },
     };
+    let key = if matches!(kind, TimelineBlockKind::Activity { .. }) {
+        format!("group:{}:{}", turn.run_id, item.item_id)
+    } else {
+        format!("item:{}:{}", turn.run_id, item.item_id)
+    };
     Some(TimelineBlock {
-        key: format!("item:{}:{}", turn.run_id, item.item_id),
+        key,
         status: item.status,
         kind,
     })
@@ -443,5 +447,25 @@ mod tests {
         ));
         let blocks = build_timeline(&[turn]);
         assert!(blocks[1].default_expanded(false));
+    }
+
+    #[test]
+    fn activity_key_stays_stable_when_work_completes() {
+        let mut turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
+        turn.items.push(item(
+            "tool",
+            1,
+            ConversationStatus::Running,
+            ConversationItemContent::ToolCall {
+                tool_call_id: "call".to_string(),
+                tool_name: "read".to_string(),
+                category: ToolCategory::Explore,
+                summary: "Reading Cargo.toml".to_string(),
+            },
+        ));
+        let active_key = build_timeline(&[turn.clone()])[1].key.clone();
+        turn.items[1].status = ConversationStatus::Completed;
+        let completed_key = build_timeline(&[turn])[1].key.clone();
+        assert_eq!(active_key, completed_key);
     }
 }

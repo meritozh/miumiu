@@ -5,11 +5,11 @@ use crate::memory::types::{
     MemoryAudit, MemoryKind, MemoryRecord, MemoryStatus, MemoryTier,
 };
 use crate::runtime::conversation::{
-    ConversationDisposition, ConversationStatus, ConversationTurnRecord,
+    ConversationDisposition, ConversationItemContent, ConversationStatus, ConversationTurnRecord,
 };
 use crate::skills::SkillPackage;
 use mmdb::core::{Edge, MemoryState, NodeKind};
-use mmdb::{Database, NodeBuilder, RecallRequest};
+use mmdb::{Database, NodeBuilder, RecallRequest, StateMutation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -594,35 +594,88 @@ impl MemoryStore {
         limit: usize,
     ) -> anyhow::Result<Vec<ChatSessionSummary>> {
         // ponytail: full scans fit a personal store; add secondary keys if session counts grow.
-        let mut sessions = self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?;
+        let mut sessions = self
+            .scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?
+            .into_iter()
+            .map(|session| {
+                let session_id = session.session_id.clone();
+                (
+                    session_id,
+                    ChatSessionSummary {
+                        title: session
+                            .title
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                if session.first_user.is_empty() {
+                                    session.session_id.clone()
+                                } else {
+                                    session.first_user.clone()
+                                }
+                            }),
+                        preview: if session.last_assistant.trim().is_empty() {
+                            session.first_user.clone()
+                        } else {
+                            session.last_assistant.clone()
+                        },
+                        session_id: session.session_id,
+                        source: session.source,
+                        status: session.last_status,
+                        turn_count: session.turn_count,
+                        created_at_ts: session.created_at_ts,
+                        updated_at_ts: session.updated_at_ts,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        let mut typed_counts = BTreeMap::<String, usize>::new();
+        let mut turns = self.scan_state::<ConversationTurnRecord>(NS_CONVERSATION_TURNS)?;
+        turns.sort_by_key(|turn| turn.started_at_ts);
+        for turn in turns {
+            let session_id = turn.session_id.clone();
+            let summary =
+                sessions
+                    .entry(session_id.clone())
+                    .or_insert_with(|| ChatSessionSummary {
+                        session_id: session_id.clone(),
+                        title: session_id.clone(),
+                        preview: String::new(),
+                        source: "chat".to_string(),
+                        status: "idle".to_string(),
+                        turn_count: 0,
+                        created_at_ts: turn.started_at_ts,
+                        updated_at_ts: turn.started_at_ts,
+                    });
+            summary.created_at_ts = summary.created_at_ts.min(turn.started_at_ts);
+            summary.updated_at_ts = summary
+                .updated_at_ts
+                .max(turn.completed_at_ts.unwrap_or(turn.started_at_ts));
+            summary.status = conversation_status_label(turn.status).to_string();
+            let typed_count = typed_counts.entry(session_id).or_insert_with(|| {
+                summary.turn_count = 0;
+                summary.preview.clear();
+                0
+            });
+
+            if turn.disposition != ConversationDisposition::Visible {
+                continue;
+            }
+            if let Some(user) = conversation_user_text(&turn) {
+                *typed_count += 1;
+                summary.turn_count = *typed_count;
+                if summary.title == summary.session_id || summary.title.trim().is_empty() {
+                    summary.title = strip_dynamic_context(user).to_string();
+                }
+            }
+            if let Some(preview) = conversation_preview(&turn) {
+                summary.preview = preview.to_string();
+            }
+        }
+
+        let mut sessions = sessions.into_values().collect::<Vec<_>>();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ts));
         sessions.truncate(limit);
-        Ok(sessions
-            .into_iter()
-            .map(|session| ChatSessionSummary {
-                title: session
-                    .title
-                    .filter(|title| !title.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if session.first_user.is_empty() {
-                            session.session_id.clone()
-                        } else {
-                            session.first_user.clone()
-                        }
-                    }),
-                preview: if session.last_assistant.trim().is_empty() {
-                    session.first_user.clone()
-                } else {
-                    session.last_assistant.clone()
-                },
-                session_id: session.session_id,
-                source: session.source,
-                status: session.last_status,
-                turn_count: session.turn_count,
-                created_at_ts: session.created_at_ts,
-                updated_at_ts: session.updated_at_ts,
-            })
-            .collect())
+        Ok(sessions)
     }
 
     pub async fn load_chat_messages(&self, session_id: &str) -> anyhow::Result<Vec<ChatMessage>> {
@@ -697,6 +750,54 @@ impl MemoryStore {
             .state()
             .replace_prefix(NS_CONVERSATION_TURNS, &prefix, Vec::new())?;
         Ok(())
+    }
+
+    pub async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
+        let prefix = scoped_prefix(session_id);
+        self.db
+            .state()
+            .replace_prefix(NS_CHAT_MESSAGES, &prefix, Vec::new())?;
+        self.db
+            .state()
+            .replace_prefix(NS_CONVERSATION_TURNS, &prefix, Vec::new())?;
+
+        let chat_turns = self
+            .scan_state::<ChatTurnEntry>(NS_CHAT_TURNS)?
+            .into_iter()
+            .filter(|turn| turn.session_id == session_id)
+            .map(|turn| StateMutation::Delete {
+                key: turn.turn_id.into_bytes(),
+                expected_revision: None,
+            })
+            .collect();
+        self.db.state().apply(NS_CHAT_TURNS, chat_turns)?;
+
+        let tool_calls = self
+            .scan_state::<ToolCallEntry>(NS_TOOL_CALLS)?
+            .into_iter()
+            .filter(|call| call.session_id == session_id)
+            .map(|call| StateMutation::Delete {
+                key: call.tool_call_id.into_bytes(),
+                expected_revision: None,
+            })
+            .collect();
+        self.db.state().apply(NS_TOOL_CALLS, tool_calls)?;
+
+        self.put_state(
+            NS_CHAT_SESSIONS,
+            session_id.as_bytes(),
+            &ChatSessionRecord {
+                session_id: session_id.to_string(),
+                title: None,
+                source: "chat".to_string(),
+                first_user: String::new(),
+                last_assistant: String::new(),
+                last_status: "idle".to_string(),
+                turn_count: 0,
+                created_at_ts: now_u64(),
+                updated_at_ts: now_u64(),
+            },
+        )
     }
 
     pub(crate) async fn interrupt_running_conversation_turns(
@@ -871,6 +972,45 @@ fn conversation_turn_key(turn: &ConversationTurnRecord) -> Vec<u8> {
     key
 }
 
+fn conversation_user_text(turn: &ConversationTurnRecord) -> Option<&str> {
+    turn.items.iter().find_map(|item| match &item.content {
+        ConversationItemContent::UserMessage { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+fn conversation_preview(turn: &ConversationTurnRecord) -> Option<&str> {
+    turn.items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.content {
+            ConversationItemContent::AssistantMessage { text }
+            | ConversationItemContent::Command { output: text, .. }
+                if !text.trim().is_empty() =>
+            {
+                Some(text.as_str())
+            }
+            ConversationItemContent::ToolCall { summary, .. } if !summary.trim().is_empty() => {
+                Some(summary.as_str())
+            }
+            ConversationItemContent::Workflow { output, .. } => output.as_str(),
+            ConversationItemContent::Notice { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .or_else(|| conversation_user_text(turn))
+}
+
+fn conversation_status_label(status: ConversationStatus) -> &'static str {
+    match status {
+        ConversationStatus::Running => "running",
+        ConversationStatus::Completed => "completed",
+        ConversationStatus::Failed => "failed",
+        ConversationStatus::Interrupted => "interrupted",
+    }
+}
+
 fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -978,6 +1118,9 @@ mod tests {
             store.list_recent_tool_calls(10).await.unwrap()[0].status,
             "completed"
         );
+        let detail = store.get_tool_call("call-1").await.unwrap().unwrap();
+        assert_eq!(detail.arguments_json.as_deref(), Some(r#"{"text":"hi"}"#));
+        assert_eq!(detail.result_json.as_deref(), Some(r#"{"text":"hi"}"#));
     }
 
     #[tokio::test]
@@ -1033,6 +1176,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typed_command_turn_populates_session_summary() {
+        let (_tmp, store) = setup().await;
+        let mut turn = ConversationTurnRecord::new(
+            "command-session",
+            "command-run",
+            crate::runtime::run::RunKind::Task,
+            "!pwd",
+        );
+        turn.status = ConversationStatus::Completed;
+        turn.completed_at_ts = Some(turn.started_at_ts + 1);
+        turn.items
+            .push(crate::runtime::conversation::ConversationItemRecord {
+                item_id: "command-run:1".to_string(),
+                sequence: 1,
+                revision: 2,
+                status: ConversationStatus::Completed,
+                started_at_ts: turn.started_at_ts,
+                completed_at_ts: turn.completed_at_ts,
+                content: ConversationItemContent::Command {
+                    command: "pwd".to_string(),
+                    output: "/tmp".to_string(),
+                    exit_code: Some(0),
+                },
+            });
+        store.upsert_conversation_turn(&turn).await.unwrap();
+
+        let summaries = store.list_chat_sessions(10).await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, "command-session");
+        assert_eq!(summaries[0].title, "!pwd");
+        assert_eq!(summaries[0].preview, "/tmp");
+        assert_eq!(summaries[0].turn_count, 1);
+
+        store
+            .set_conversation_disposition(
+                "command-session",
+                "command-run",
+                ConversationDisposition::Undone,
+            )
+            .await
+            .unwrap();
+        let summary = store.list_chat_sessions(10).await.unwrap().remove(0);
+        assert_eq!(summary.turn_count, 0);
+        assert!(summary.preview.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_chat_session_data_prevents_legacy_resurrection() {
+        let (_tmp, store) = setup().await;
+        store.start_chat_turn("sess-1", "turn-1").await.unwrap();
+        store
+            .persist_session_messages(
+                "sess-1",
+                "turn-1",
+                &[
+                    ChatMessage::User("hello".to_string()),
+                    ChatMessage::Assistant("hi".to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .record_tool_call_start("sess-1", "turn-1", "call-1", "read", &json!({"path":"a"}))
+            .await
+            .unwrap();
+        store
+            .upsert_conversation_turn(&ConversationTurnRecord::new(
+                "sess-1",
+                "turn-1",
+                crate::runtime::run::RunKind::Chat,
+                "hello",
+            ))
+            .await
+            .unwrap();
+
+        store.clear_chat_session_data("sess-1").await.unwrap();
+
+        assert!(store.load_chat_messages("sess-1").await.unwrap().is_empty());
+        assert!(store
+            .load_conversation_turns("sess-1")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store.get_tool_call("call-1").await.unwrap().is_none());
+        assert!(store.list_recent_turns(10).await.unwrap().is_empty());
+        let summary = store.list_chat_sessions(10).await.unwrap().remove(0);
+        assert_eq!(summary.turn_count, 0);
+        assert!(summary.preview.is_empty());
+    }
+
+    #[tokio::test]
     async fn evolution_and_dream_state_round_trip() {
         let (_tmp, store) = setup().await;
         let action = EvolutionAction {
@@ -1069,6 +1303,14 @@ mod tests {
     async fn mmdb_reopens_with_memory_and_chat_state() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("store");
+        let mut expected_turn = ConversationTurnRecord::new(
+            "sess-1",
+            "turn-1",
+            crate::runtime::run::RunKind::Chat,
+            "remember cobalt",
+        );
+        expected_turn.status = ConversationStatus::Completed;
+        expected_turn.completed_at_ts = Some(expected_turn.started_at_ts + 1);
 
         {
             let db = Database::open(&path).unwrap();
@@ -1093,6 +1335,10 @@ mod tests {
                 .finish_chat_turn("turn-1", "completed", None)
                 .await
                 .unwrap();
+            store
+                .upsert_conversation_turn(&expected_turn)
+                .await
+                .unwrap();
         }
 
         let db = Database::open(&path).unwrap();
@@ -1106,5 +1352,9 @@ mod tests {
             [ChatMessage::User(user), ChatMessage::Assistant(assistant)]
                 if user == "remember cobalt" && assistant == "remembered"
         ));
+        assert_eq!(
+            store.load_conversation_turns("sess-1").await.unwrap(),
+            vec![expected_turn]
+        );
     }
 }

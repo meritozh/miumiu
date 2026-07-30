@@ -231,7 +231,9 @@ impl ConversationProjection {
         }
         match event {
             ConversationEvent::TurnStarted { turn, .. } => {
-                if turn.items.len() >= self.turn.items.len() {
+                if turn == &self.turn {
+                    false
+                } else if turn.items.len() >= self.turn.items.len() {
                     self.turn = turn.clone();
                     true
                 } else {
@@ -266,6 +268,12 @@ impl ConversationProjection {
                 error,
                 ..
             } => {
+                if self.turn.status == *status
+                    && self.turn.completed_at_ts == Some(*completed_at_ts)
+                    && self.turn.error == *error
+                {
+                    return false;
+                }
                 self.turn.status = *status;
                 self.turn.completed_at_ts = Some(*completed_at_ts);
                 self.turn.error = error.clone();
@@ -281,7 +289,7 @@ impl ConversationProjection {
             .iter_mut()
             .find(|existing| existing.item_id == item.item_id)
         {
-            if item.revision < existing.revision {
+            if item.revision <= existing.revision {
                 return false;
             }
             *existing = item.clone();
@@ -906,5 +914,134 @@ mod tests {
         assert!(projector.turn().items.iter().any(|item| {
             item.item_id == "tool:orphan" && item.status == ConversationStatus::Failed
         }));
+    }
+
+    #[test]
+    fn multiple_model_cycles_and_interleaved_tools_keep_stable_order() {
+        let mut projector = projector();
+        projector.apply_agent_event(AgentEvent::Reasoning {
+            delta: "first thought".into(),
+        });
+        projector.apply_agent_event(AgentEvent::TextDelta {
+            delta: "first answer".into(),
+        });
+        projector.apply_agent_event(AgentEvent::TurnStart { turn: 2 });
+        projector.apply_agent_event(AgentEvent::ToolStart {
+            tool_name: "read".into(),
+            tool_call_id: "call-1".into(),
+            arguments: serde_json::json!({"path":"one"}),
+        });
+        projector.apply_agent_event(AgentEvent::ToolStart {
+            tool_name: "grep".into(),
+            tool_call_id: "call-2".into(),
+            arguments: serde_json::json!({"pattern":"two"}),
+        });
+        projector.apply_agent_event(AgentEvent::ToolEnd {
+            tool_name: "grep".into(),
+            tool_call_id: "call-2".into(),
+            result: serde_json::json!({"matches":[]}).to_string(),
+            success: true,
+            error: None,
+        });
+        projector.apply_agent_event(AgentEvent::ToolEnd {
+            tool_name: "read".into(),
+            tool_call_id: "call-1".into(),
+            result: serde_json::json!({"file_size_bytes":1}).to_string(),
+            success: true,
+            error: None,
+        });
+        projector.apply_agent_event(AgentEvent::TurnStart { turn: 3 });
+        projector.apply_agent_event(AgentEvent::TextDelta {
+            delta: "final answer".into(),
+        });
+        projector.apply_agent_event(AgentEvent::Done {
+            stop_reason: StopReason::Stop,
+            usage: TokenUsage::default(),
+        });
+
+        let turn = projector.turn();
+        assert!(turn
+            .items
+            .windows(2)
+            .all(|items| items[0].sequence < items[1].sequence));
+        assert_eq!(
+            turn.items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.content,
+                        ConversationItemContent::AssistantMessage { .. }
+                    )
+                })
+                .count(),
+            2
+        );
+        assert!(["tool:call-1", "tool:call-2"].iter().all(|id| {
+            turn.items
+                .iter()
+                .any(|item| item.item_id == *id && item.status == ConversationStatus::Completed)
+        }));
+    }
+
+    #[test]
+    fn failure_and_interrupt_finalize_active_items() {
+        let mut failed = projector();
+        failed.apply_agent_event(AgentEvent::Reasoning {
+            delta: "thinking".into(),
+        });
+        failed.apply_agent_event(AgentEvent::ToolStart {
+            tool_name: "shell".into(),
+            tool_call_id: "call".into(),
+            arguments: serde_json::json!({"command":"false"}),
+        });
+        failed.apply_agent_event(AgentEvent::Error {
+            message: "provider failed".into(),
+        });
+        assert_eq!(failed.turn().status, ConversationStatus::Failed);
+        assert!(failed
+            .turn()
+            .items
+            .iter()
+            .all(|item| { item.sequence == 0 || item.status != ConversationStatus::Running }));
+
+        let mut interrupted = projector();
+        interrupted.apply_agent_event(AgentEvent::TextDelta {
+            delta: "partial".into(),
+        });
+        let events = interrupted.interrupt("cancelled");
+        assert!(matches!(
+            events.last(),
+            Some(ConversationEvent::TurnCompleted {
+                status: ConversationStatus::Interrupted,
+                ..
+            })
+        ));
+        assert_eq!(
+            interrupted.turn().items[1].status,
+            ConversationStatus::Interrupted
+        );
+    }
+
+    #[test]
+    fn duplicate_boundary_events_are_idempotent() {
+        let turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
+        let mut projection = ConversationProjection::new(turn.clone());
+        let start = ConversationEvent::TurnStarted {
+            session_id: "session".into(),
+            run_id: "run".into(),
+            turn,
+        };
+        assert!(!projection.apply(&start));
+
+        let completed = ConversationEvent::TurnCompleted {
+            session_id: "session".into(),
+            run_id: "run".into(),
+            status: ConversationStatus::Completed,
+            completed_at_ts: 2,
+            error: None,
+            usage: None,
+        };
+        assert!(projection.apply(&completed));
+        assert!(!projection.apply(&completed));
     }
 }

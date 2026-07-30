@@ -20,7 +20,6 @@ use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 
 pub(super) const RIGHT_PANEL_WIDTH: u16 = 42;
 pub(super) const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
-pub(super) const MAX_CONVERSATION_TURNS: usize = 256;
 pub(super) const MAX_ACTIVITY_ENTRIES: usize = 64;
 pub(super) const MAX_TASKS_ENTRIES: usize = 32;
 pub(super) const MAX_SUB_AGENTS_ENTRIES: usize = 32;

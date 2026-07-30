@@ -22,8 +22,7 @@ use super::commands::build_prompt;
 use super::slash::SlashRegistry;
 use super::state::{
     AppEvent, ChatTuiApp, DetailOverlay, FocusPane, TuiTerminal, EVENT_POLL_TIMEOUT,
-    MAX_ACTIVITY_ENTRIES, MAX_CONVERSATION_TURNS, MAX_INPUT_HISTORY_ENTRIES,
-    MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES,
+    MAX_ACTIVITY_ENTRIES, MAX_INPUT_HISTORY_ENTRIES, MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES,
 };
 use super::support::{
     extract_agent_mention, load_agents, load_skill_entries, rect_contains, restore_terminal,
@@ -199,7 +198,7 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
+    pub(super) async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
         match event {
             AppEvent::Conversation(event) => self.handle_conversation_event(event),
             AppEvent::ConversationSnapshot(turn) => self.replace_conversation_turn(turn),
@@ -942,8 +941,24 @@ impl ChatTuiApp {
         self.handle_conversation_event(ConversationEvent::TurnStarted {
             session_id: session_id.clone(),
             run_id: run_id.clone(),
-            turn: initial_turn,
+            turn: initial_turn.clone(),
         });
+        if let Err(error) = self
+            .runtime
+            .store
+            .upsert_conversation_turn(&initial_turn)
+            .await
+        {
+            self.handle_conversation_event(ConversationEvent::TurnCompleted {
+                session_id,
+                run_id,
+                status: ConversationStatus::Failed,
+                completed_at_ts: chrono::Utc::now().timestamp_millis().max(0) as u64,
+                error: Some(format!("Could not persist the new turn: {error}")),
+                usage: None,
+            });
+            return Ok(());
+        }
 
         let rt = runtime.clone();
         runtime
@@ -1061,7 +1076,6 @@ impl ChatTuiApp {
         }
 
         apply_conversation_event(&mut self.conversation, &event);
-        trim_vec(&mut self.conversation, MAX_CONVERSATION_TURNS);
         if terminal {
             self.pending = false;
         }
@@ -1080,7 +1094,6 @@ impl ChatTuiApp {
             return;
         }
         replace_turn(&mut self.conversation, turn);
-        trim_vec(&mut self.conversation, MAX_CONVERSATION_TURNS);
         if self.follow_latest {
             self.select_last_conversation_block();
         }
@@ -1102,6 +1115,7 @@ impl ChatTuiApp {
                 if let Some(entry) = self.tasks.iter_mut().find(|entry| entry.id == id) {
                     entry.status = status;
                     entry.error = error;
+                    entry.progress = None;
                     entry.finished_at_ts = Some(chrono::Utc::now().timestamp_millis());
                 }
                 evict_tasks(&mut self.tasks);
@@ -1146,7 +1160,6 @@ impl ChatTuiApp {
         let session_id = self.active_session.session_id().to_string();
         self.conversation
             .push(notice_turn(&session_id, body, NoticeLevel::Info));
-        trim_vec(&mut self.conversation, MAX_CONVERSATION_TURNS);
         self.follow_latest = true;
         self.select_last_conversation_block();
     }
@@ -1209,7 +1222,7 @@ impl ChatTuiApp {
         else {
             return;
         };
-        if !block.is_collapsible() {
+        if !block.is_collapsible() || block.status != ConversationStatus::Completed {
             return;
         }
         let expanded = block.expanded(
@@ -1246,11 +1259,14 @@ impl ChatTuiApp {
                 "## Command\n\n`{command}`\n\nExit code: `{}`\n\n```text\n{output}\n```",
                 exit_code
                     .map(|code| code.to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                output = neutralize_markdown_fence(&output),
             ),
             TimelineBlockKind::Workflow { name, output } => format!(
                 "## Workflow\n\n`{name}`\n\n```json\n{}\n```",
-                serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
+                neutralize_markdown_fence(
+                    &serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
+                )
             ),
             TimelineBlockKind::Activity { items } => {
                 let mut sections = Vec::new();
@@ -1283,7 +1299,9 @@ impl ChatTuiApp {
                                         .map(|error| format!("\n\nError: {error}"))
                                         .unwrap_or_default();
                                     format!(
-                                        "## Tool: {tool_name}\n\n{summary}\n\n### Arguments\n\n```json\n{arguments}\n```\n\n### Result\n\n```json\n{result}\n```{error}"
+                                        "## Tool: {tool_name}\n\n{summary}\n\n### Arguments\n\n```json\n{arguments}\n```\n\n### Result\n\n```json\n{result}\n```{error}",
+                                        arguments = neutralize_markdown_fence(&arguments),
+                                        result = neutralize_markdown_fence(&result),
                                     )
                                 }
                                 Ok(None) => format!(
@@ -1382,6 +1400,10 @@ fn pretty_json_or_text(text: &str) -> String {
         .ok()
         .and_then(|value| serde_json::to_string_pretty(&value).ok())
         .unwrap_or_else(|| text.to_string())
+}
+
+fn neutralize_markdown_fence(text: &str) -> String {
+    text.replace("```", "`` `")
 }
 
 /// Drop oldest finished tasks when the mirror exceeds `MAX_TASKS_ENTRIES`.
@@ -1523,7 +1545,12 @@ fn one_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::tool_result_summary;
+    use super::{apply_conversation_event, replace_turn, tool_result_summary};
+    use crate::runtime::conversation::{
+        ConversationEvent, ConversationItemContent, ConversationItemRecord, ConversationStatus,
+        ConversationTurnRecord,
+    };
+    use crate::runtime::run::RunKind;
 
     #[test]
     fn tool_result_summary_is_compact_and_status_first() {
@@ -1567,5 +1594,58 @@ mod tests {
             ),
             "completed: 2 results for \"Rust\" | Rust Language | Rust Book"
         );
+    }
+
+    #[test]
+    fn broadcast_resync_replaces_partial_turn_with_durable_snapshot() {
+        let turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
+        let mut turns = vec![turn];
+        let item = ConversationItemRecord {
+            item_id: "answer".to_string(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Running,
+            started_at_ts: 1,
+            completed_at_ts: None,
+            content: ConversationItemContent::AssistantMessage {
+                text: String::new(),
+            },
+        };
+        assert!(apply_conversation_event(
+            &mut turns,
+            &ConversationEvent::ItemStarted {
+                session_id: "session".to_string(),
+                run_id: "run".to_string(),
+                item,
+            },
+        ));
+        assert!(apply_conversation_event(
+            &mut turns,
+            &ConversationEvent::ItemDelta {
+                session_id: "session".to_string(),
+                run_id: "run".to_string(),
+                item_id: "answer".to_string(),
+                revision: 2,
+                delta: "partial".to_string(),
+            },
+        ));
+
+        let mut snapshot = turns[0].clone();
+        snapshot.status = ConversationStatus::Completed;
+        snapshot.completed_at_ts = Some(3);
+        snapshot.items[1].revision = 4;
+        snapshot.items[1].status = ConversationStatus::Completed;
+        snapshot.items[1].completed_at_ts = Some(3);
+        snapshot.items[1].content = ConversationItemContent::AssistantMessage {
+            text: "complete durable answer".to_string(),
+        };
+        replace_turn(&mut turns, snapshot);
+
+        assert_eq!(turns[0].status, ConversationStatus::Completed);
+        assert!(matches!(
+            &turns[0].items[1].content,
+            ConversationItemContent::AssistantMessage { text }
+                if text == "complete durable answer"
+        ));
     }
 }

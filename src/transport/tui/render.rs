@@ -489,7 +489,7 @@ impl ChatTuiApp {
             .take(content_height)
             .collect::<Vec<_>>();
         let title = fit_width(
-            &format!("Detail  {}  Esc close", detail.title),
+            &format!("Detail  {}  Esc close", inert_inline(&detail.title)),
             overlay.width.saturating_sub(4) as usize,
         );
         let widget = Paragraph::new(Text::from(visible))
@@ -520,6 +520,7 @@ fn render_timeline_block(
                 false,
                 expanded,
                 selected,
+                width,
             ));
             let body = if text.is_empty() && block.status == ConversationStatus::Running {
                 vec![Line::from(Span::styled(
@@ -539,6 +540,7 @@ fn render_timeline_block(
                 true,
                 expanded,
                 selected,
+                width,
             ));
             if expanded {
                 for item in items {
@@ -564,7 +566,7 @@ fn render_timeline_block(
                             let preview = preview_text(summary, 5);
                             let body = markdown_lines(
                                 &preview,
-                                width.saturating_sub(4).max(1),
+                                width.saturating_sub(5).max(1),
                                 Style::default().fg(status_color(item.status)),
                             );
                             lines.extend(indent_lines(
@@ -586,6 +588,7 @@ fn render_timeline_block(
                 true,
                 expanded,
                 selected,
+                width,
             ));
             if expanded {
                 let preview = preview_text(output, 25);
@@ -605,6 +608,7 @@ fn render_timeline_block(
                 true,
                 expanded,
                 selected,
+                width,
             ));
             if expanded {
                 let output =
@@ -631,6 +635,7 @@ fn render_timeline_block(
                 block.is_collapsible(),
                 expanded,
                 selected,
+                width,
             ));
             if expanded && text.lines().count() > 1 {
                 let body = markdown_lines(text, body_width, Style::default().fg(color));
@@ -645,6 +650,7 @@ fn render_timeline_block(
                 false,
                 true,
                 selected,
+                width,
             ));
             let body = markdown_lines(text, body_width, Style::default().fg(Color::Red));
             lines.extend(indent_lines(body, "  ", Style::default()));
@@ -661,6 +667,7 @@ fn header_line(
     collapsible: bool,
     expanded: bool,
     selected: bool,
+    width: usize,
 ) -> Line<'static> {
     let disclosure = if collapsible {
         if expanded {
@@ -675,10 +682,11 @@ fn header_line(
     if selected {
         style = style.add_modifier(Modifier::REVERSED);
     }
+    let title = fit_width(&inert_inline(title), width.saturating_sub(6));
     Line::from(vec![
         Span::styled(disclosure.to_string(), style),
         Span::styled(format!("{} ", status_glyph(status)), style),
-        Span::styled(title.to_string(), style),
+        Span::styled(title, style),
     ])
 }
 
@@ -713,6 +721,18 @@ fn preview_text(text: &str, edge_lines: usize) -> String {
 
 fn neutralize_fence(text: &str) -> String {
     text.replace("```", "`` `")
+}
+
+fn inert_inline(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\u{1b}' => output.push_str("^["),
+            character if character.is_control() => output.push(' '),
+            character => output.push(character),
+        }
+    }
+    output
 }
 
 fn status_color(status: ConversationStatus) -> Color {
