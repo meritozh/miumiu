@@ -48,6 +48,14 @@ fn lexical_boost(record: &MemoryRecord, query_tokens: &HashSet<String>) -> f64 {
         + lexical_overlap(summary_str, query_tokens) * 0.2
 }
 
+fn is_relevant(
+    record: &MemoryRecord,
+    query_tokens: &HashSet<String>,
+    query_date: Option<&str>,
+) -> bool {
+    lexical_boost(record, query_tokens) > 0.0 || date_boost(record, query_date) > 0.0
+}
+
 fn date_boost(record: &MemoryRecord, query_date: Option<&str>) -> f64 {
     let Some(qd) = query_date else {
         return 0.0;
@@ -85,8 +93,8 @@ fn score_and_rank(
     scored.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Retrieve memories from the store using FTS search with token-overlap scoring.
-/// Falls back to structural ranking over all active records if FTS returns nothing.
+/// Retrieve relevant memories using recall candidates plus token-overlap scoring.
+/// Falls back to relevant active records when recall returns no usable match.
 pub async fn retrieve_memories(
     store: &MemoryStore,
     query: &str,
@@ -97,12 +105,21 @@ pub async fn retrieve_memories(
     let query_tokens = tokenize(query);
 
     let fts_results = store.fts_search(query, Some(limit)).await?;
-    if !fts_results.is_empty() {
-        let ranked = score_and_rank(fts_results, &query_tokens, date);
+    let relevant = fts_results
+        .into_iter()
+        .filter(|record| is_relevant(record, &query_tokens, date))
+        .collect::<Vec<_>>();
+    if !relevant.is_empty() {
+        let ranked = score_and_rank(relevant, &query_tokens, date);
         return Ok(ranked.into_iter().take(limit).collect());
     }
 
-    let all_active = store.list_records(None, Some(MemoryStatus::Active)).await?;
+    let all_active = store
+        .list_records(None, Some(MemoryStatus::Active))
+        .await?
+        .into_iter()
+        .filter(|record| is_relevant(record, &query_tokens, date))
+        .collect();
     let ranked = score_and_rank(all_active, &query_tokens, date);
     Ok(ranked.into_iter().take(limit).collect())
 }
