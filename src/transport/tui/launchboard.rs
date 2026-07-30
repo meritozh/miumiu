@@ -599,9 +599,10 @@ impl Launchboard {
             Step::ApiKey => {
                 let provider = self.chosen_provider();
                 if provider.uses_subscription() {
-                    "MiuMiu uses the official Codex CLI login and never reads \
-                     your ChatGPT credentials. Press Enter to connect or \
-                     continue when already logged in."
+                    "MiuMiu reads your existing Codex ChatGPT session and sends \
+                     Responses requests directly. Credentials stay out of MiuMiu \
+                     config and storage. Press Enter to connect or continue when \
+                     already logged in."
                         .to_string()
                 } else {
                     format!(
@@ -783,10 +784,10 @@ impl Launchboard {
 
     fn draw_codex_auth_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let mut lines = vec![Line::from("")];
-        let (status, color) = if self.codex_status.binary.is_none() {
-            ("  Codex CLI not found".to_string(), Color::Red)
-        } else if self.codex_status.chatgpt_logged_in {
+        let (status, color) = if self.codex_status.chatgpt_logged_in {
             ("  Connected with ChatGPT".to_string(), Color::Green)
+        } else if self.codex_status.binary.is_none() {
+            ("  Codex CLI not found".to_string(), Color::Red)
         } else {
             ("  ChatGPT login required".to_string(), Color::Yellow)
         };

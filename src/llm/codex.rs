@@ -1,25 +1,58 @@
-//! Local integration points for the official Codex CLI.
+//! Read-only integration with Codex's local ChatGPT subscription state.
 //!
-//! MiuMiu never reads Codex credential files. Authentication is detected and
-//! initiated through `codex login`, while model metadata comes from Codex's
-//! non-secret local model cache.
+//! Inference uses Rig's direct ChatGPT Responses provider. MiuMiu reads only
+//! the access token and account id from Codex's auth file; it never writes or
+//! refreshes Codex credentials. The CLI is optional and used only to launch
+//! the user's explicit `codex login` setup flow.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::Deserialize;
 
+use crate::llm::secret::SecretString;
 use crate::llm::types::{
     Capabilities, Modalities, Modality, ModelInfo, ModelLimit, ModelStatus, ProviderId,
 };
 
-const MIN_APP_SERVER_VERSION: (u32, u32, u32) = (0, 145, 0);
+const TOKEN_EXPIRY_SKEW_SECONDS: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexStatus {
     pub binary: Option<PathBuf>,
     pub chatgpt_logged_in: bool,
     pub detail: String,
+}
+
+pub struct CodexCredentials {
+    access_token: SecretString,
+    account_id: Option<String>,
+}
+
+impl CodexCredentials {
+    pub fn access_token(&self) -> &str {
+        self.access_token.expose()
+    }
+
+    pub fn account_id(&self) -> Option<&str> {
+        self.account_id.as_deref()
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexAuthFile {
+    auth_mode: Option<String>,
+    tokens: Option<CodexAuthTokens>,
+}
+
+#[derive(Deserialize)]
+struct CodexAuthTokens {
+    access_token: Option<SecretString>,
+    account_id: Option<String>,
 }
 
 pub fn binary() -> Option<PathBuf> {
@@ -48,37 +81,64 @@ pub fn binary() -> Option<PathBuf> {
 }
 
 pub fn status() -> CodexStatus {
-    let Some(binary) = binary() else {
+    let binary = binary();
+    let Some(path) = auth_file_path() else {
         return CodexStatus {
-            binary: None,
+            binary,
             chatgpt_logged_in: false,
-            detail: "Codex CLI not found".to_string(),
+            detail: "Cannot resolve the Codex auth file".to_string(),
         };
     };
 
-    match Command::new(&binary).args(["login", "status"]).output() {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let text = if stdout.is_empty() { stderr } else { stdout };
-            let chatgpt_logged_in =
-                output.status.success() && text.to_ascii_lowercase().contains("chatgpt");
-            CodexStatus {
-                binary: Some(binary),
-                chatgpt_logged_in,
-                detail: if text.is_empty() {
-                    "Codex login status unavailable".to_string()
-                } else {
-                    text
-                },
-            }
-        }
+    match credentials_from_path(&path) {
+        Ok(_) => CodexStatus {
+            binary,
+            chatgpt_logged_in: true,
+            detail: format!("Using ChatGPT credentials from {}", path.display()),
+        },
         Err(error) => CodexStatus {
-            binary: Some(binary),
+            binary,
             chatgpt_logged_in: false,
-            detail: format!("failed to run Codex: {error}"),
+            detail: error.to_string(),
         },
     }
+}
+
+pub fn auth_file_path() -> Option<PathBuf> {
+    codex_home().map(|home| home.join("auth.json"))
+}
+
+pub fn credentials() -> Result<CodexCredentials> {
+    let path = auth_file_path().context("cannot resolve the Codex auth file")?;
+    credentials_from_path(&path)
+}
+
+fn credentials_from_path(path: &Path) -> Result<CodexCredentials> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read Codex authentication at {}", path.display()))?;
+    let auth: CodexAuthFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid Codex authentication at {}", path.display()))?;
+    if auth.auth_mode.as_deref() != Some("chatgpt") {
+        bail!("Codex is not signed in with ChatGPT; run `codex login`");
+    }
+    let tokens = auth
+        .tokens
+        .context("Codex ChatGPT authentication has no tokens; run `codex login`")?;
+    let access_token = tokens
+        .access_token
+        .filter(|token| !token.is_empty())
+        .context("Codex ChatGPT authentication has no access token; run `codex login`")?;
+    if token_expired(access_token.expose()) {
+        bail!("Codex ChatGPT access token expired; run `codex login`");
+    }
+    let account_id = tokens
+        .account_id
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| jwt_string_claim(access_token.expose(), "chatgpt_account_id"));
+    Ok(CodexCredentials {
+        access_token,
+        account_id,
+    })
 }
 
 /// Run the official interactive login flow with the caller's terminal.
@@ -106,10 +166,13 @@ pub fn login() -> Result<CodexStatus> {
 }
 
 pub fn models_cache_path() -> Option<PathBuf> {
-    if let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
-        return Some(home.join("models_cache.json"));
-    }
-    dirs::home_dir().map(|home| home.join(".codex/models_cache.json"))
+    codex_home().map(|home| home.join("models_cache.json"))
+}
+
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
 }
 
 pub fn load_cached_models() -> Result<Vec<ModelInfo>> {
@@ -191,45 +254,39 @@ pub fn parse_cached_models(json: &str) -> Result<Vec<ModelInfo>> {
     Ok(models)
 }
 
-pub fn ensure_app_server(binary: &Path) -> Result<()> {
-    let output = Command::new(binary)
-        .arg("--version")
-        .output()
-        .context("failed to inspect Codex CLI version")?;
-    if !output.status.success() {
-        bail!("Codex CLI version check failed");
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let version = parse_version(&text)
-        .with_context(|| format!("cannot parse Codex CLI version from {text:?}"))?;
-    if version < MIN_APP_SERVER_VERSION {
-        bail!(
-            "Codex {}.{}.{} is too old; MiuMiu requires {}.{}.{} or newer",
-            version.0,
-            version.1,
-            version.2,
-            MIN_APP_SERVER_VERSION.0,
-            MIN_APP_SERVER_VERSION.1,
-            MIN_APP_SERVER_VERSION.2
-        );
-    }
-    Ok(())
+fn token_expired(token: &str) -> bool {
+    let Some(expiry) = jwt_i64_claim(token, "exp") else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
+    now >= expiry - TOKEN_EXPIRY_SKEW_SECONDS
 }
 
-fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    text.split_whitespace().find_map(|token| {
-        let token = token.trim_start_matches('v');
-        let mut parts = token.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch = parts
-            .next()?
-            .split(|c: char| !c.is_ascii_digit())
-            .next()?
-            .parse()
-            .ok()?;
-        Some((major, minor, patch))
-    })
+fn jwt_i64_claim(token: &str, claim: &str) -> Option<i64> {
+    let claims = jwt_claims(token)?;
+    let value = claims.get(claim)?;
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().map(|value| value as i64))
+}
+
+fn jwt_string_claim(token: &str, claim: &str) -> Option<String> {
+    let claims = jwt_claims(token)?;
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|auth| auth.get(claim))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn jwt_claims(token: &str) -> Option<serde_json::Value> {
+    let payload = token.split('.').nth(1)?;
+    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice(&decoded).ok()
 }
 
 #[cfg(test)]
@@ -265,9 +322,55 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_cli_versions() {
-        assert_eq!(parse_version("codex-cli 0.145.0"), Some((0, 145, 0)));
-        assert_eq!(parse_version("codex 1.2.3-beta"), Some((1, 2, 3)));
-        assert_eq!(parse_version("not a version"), None);
+    fn reads_only_required_codex_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("auth.json");
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "exp": expiry,
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "account-from-jwt"
+                }
+            }))
+            .unwrap(),
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": format!("header.{payload}.signature"),
+                    "refresh_token": "must-not-be-used"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let credentials = credentials_from_path(&path).unwrap();
+        assert!(credentials.access_token().starts_with("header."));
+        assert_eq!(credentials.account_id(), Some("account-from-jwt"));
+    }
+
+    #[test]
+    fn rejects_expired_codex_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("auth.json");
+        let payload = URL_SAFE_NO_PAD.encode(br#"{"exp":1}"#);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"header.{payload}.sig"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let error = credentials_from_path(&path).err().unwrap();
+        assert!(error.to_string().contains("expired"));
     }
 }

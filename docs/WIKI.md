@@ -271,20 +271,22 @@ log can't leak them. `expose()` returns the underlying value.
 
 #### Codex subscription provider
 
-`codex` routes use the installed official Codex CLI and the user's own ChatGPT
-login. Run `miumiu setup`, choose **codex**, and follow `codex login`; MiuMiu
-never reads or stores Codex OAuth tokens. Visible models are loaded from Codex's
-non-secret local model cache, and turns run through `codex app-server`.
+`codex` routes use the user's existing Codex ChatGPT login. Run `miumiu setup`,
+choose **codex**, and follow `codex login` when needed. MiuMiu reads the access
+token and account id from Codex's auth file for each run, never writes or
+refreshes that file, and never copies credentials into config or mmdb. Visible
+models continue to come from Codex's non-secret local model cache.
 
-MiuMiu exposes its permission-gated `ToolRegistry` as Codex dynamic tools.
-App-server is launched with an ephemeral thread, read-only sandbox, disabled web
-search, no environment, and no approvals. Any attempted built-in shell, file,
-MCP, web, or sub-agent action aborts the turn.
+Turns use Rig's direct ChatGPT Responses provider and MiuMiu's normal agent
+loop. Tool calls therefore stay inside the permission-gated `ToolRegistry` and
+House path used by every other provider; no Codex subprocess or built-in Codex
+tool runtime participates in inference.
 
 This mode is for the signed-in user's local client use. Codex usage limits and
 the terms governing that ChatGPT account still apply: do not share or resell
-account access, extract credentials, or bypass limits. The app-server protocol
-is experimental and may require adapter updates after Codex upgrades.
+account access or bypass limits. The subscription Responses endpoint is
+compatibility-sensitive and may require provider updates when its contract
+changes.
 
 ---
 
