@@ -4,6 +4,9 @@ use crate::memory::types::{
     CompleteDreamRunInput, DreamRun, DreamRunStatus, EvolutionAction, EvolutionActionType,
     MemoryAudit, MemoryKind, MemoryRecord, MemoryStatus, MemoryTier,
 };
+use crate::runtime::conversation::{
+    ConversationDisposition, ConversationStatus, ConversationTurnRecord,
+};
 use crate::skills::SkillPackage;
 use mmdb::core::{Edge, MemoryState, NodeKind};
 use mmdb::{Database, NodeBuilder, RecallRequest};
@@ -21,6 +24,7 @@ const NS_CHAT_SESSIONS: &str = "runtime.chat_sessions";
 const NS_CHAT_TURNS: &str = "runtime.chat_turns";
 const NS_CHAT_MESSAGES: &str = "runtime.chat_messages";
 const NS_TOOL_CALLS: &str = "runtime.tool_calls";
+const NS_CONVERSATION_TURNS: &str = "runtime.conversation_turns";
 const NS_MCP_SERVERS: &str = "runtime.mcp_servers";
 const NS_MCP_TOOLS: &str = "runtime.mcp_tools";
 const NS_SKILLS: &str = "runtime.skills";
@@ -641,6 +645,86 @@ impl MemoryStore {
         Ok(calls)
     }
 
+    pub async fn get_tool_call(&self, tool_call_id: &str) -> anyhow::Result<Option<ToolCallEntry>> {
+        self.get_state(NS_TOOL_CALLS, tool_call_id.as_bytes())
+    }
+
+    pub async fn upsert_conversation_turn(
+        &self,
+        turn: &ConversationTurnRecord,
+    ) -> anyhow::Result<()> {
+        self.put_state(NS_CONVERSATION_TURNS, &conversation_turn_key(turn), turn)
+    }
+
+    pub async fn load_conversation_turns(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<ConversationTurnRecord>> {
+        let mut turns = self.scan_state_prefix(NS_CONVERSATION_TURNS, scoped_prefix(session_id))?;
+        turns.sort_by_key(|turn: &ConversationTurnRecord| turn.started_at_ts);
+        Ok(turns)
+    }
+
+    pub async fn get_conversation_turn(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<ConversationTurnRecord>> {
+        Ok(self
+            .load_conversation_turns(session_id)
+            .await?
+            .into_iter()
+            .find(|turn| turn.run_id == run_id))
+    }
+
+    pub async fn set_conversation_disposition(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        disposition: ConversationDisposition,
+    ) -> anyhow::Result<bool> {
+        let Some(mut turn) = self.get_conversation_turn(session_id, run_id).await? else {
+            return Ok(false);
+        };
+        turn.disposition = disposition;
+        self.upsert_conversation_turn(&turn).await?;
+        Ok(true)
+    }
+
+    pub async fn clear_conversation_turns(&self, session_id: &str) -> anyhow::Result<()> {
+        let prefix = scoped_prefix(session_id);
+        self.db
+            .state()
+            .replace_prefix(NS_CONVERSATION_TURNS, &prefix, Vec::new())?;
+        Ok(())
+    }
+
+    pub(crate) async fn interrupt_running_conversation_turns(
+        &self,
+        error: &str,
+    ) -> anyhow::Result<usize> {
+        let mut interrupted = 0;
+        for mut turn in self.scan_state::<ConversationTurnRecord>(NS_CONVERSATION_TURNS)? {
+            if turn.status != ConversationStatus::Running {
+                continue;
+            }
+            let now = now_u64();
+            turn.status = ConversationStatus::Interrupted;
+            turn.completed_at_ts = Some(now);
+            turn.error = Some(error.to_string());
+            for item in &mut turn.items {
+                if item.status == ConversationStatus::Running {
+                    item.status = ConversationStatus::Interrupted;
+                    item.completed_at_ts = Some(now);
+                    item.revision = item.revision.saturating_add(1);
+                }
+            }
+            self.upsert_conversation_turn(&turn).await?;
+            interrupted += 1;
+        }
+        Ok(interrupted)
+    }
+
     pub async fn upsert_mcp_statuses(
         &self,
         statuses: &[McpConnectionStatus],
@@ -779,6 +863,14 @@ fn scoped_prefix(scope: &str) -> Vec<u8> {
     key
 }
 
+fn conversation_turn_key(turn: &ConversationTurnRecord) -> Vec<u8> {
+    let mut key = scoped_prefix(&turn.session_id);
+    key.extend_from_slice(&turn.started_at_ts.to_be_bytes());
+    key.extend_from_slice(&(turn.run_id.len() as u32).to_be_bytes());
+    key.extend_from_slice(turn.run_id.as_bytes());
+    key
+}
+
 fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -886,6 +978,58 @@ mod tests {
             store.list_recent_tool_calls(10).await.unwrap()[0].status,
             "completed"
         );
+    }
+
+    #[tokio::test]
+    async fn conversation_turns_round_trip_and_recover() {
+        let (_tmp, store) = setup().await;
+        let turn = ConversationTurnRecord::new(
+            "sess-1",
+            "run-1",
+            crate::runtime::run::RunKind::Chat,
+            "hello",
+        );
+        store.upsert_conversation_turn(&turn).await.unwrap();
+
+        let loaded = store.load_conversation_turns("sess-1").await.unwrap();
+        assert_eq!(loaded, vec![turn]);
+        assert_eq!(
+            store
+                .get_conversation_turn("sess-1", "run-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+
+        assert_eq!(
+            store
+                .interrupt_running_conversation_turns("restart")
+                .await
+                .unwrap(),
+            1
+        );
+        let recovered = store.load_conversation_turns("sess-1").await.unwrap();
+        assert_eq!(recovered[0].status, ConversationStatus::Interrupted);
+        assert_eq!(recovered[0].error.as_deref(), Some("restart"));
+
+        assert!(store
+            .set_conversation_disposition("sess-1", "run-1", ConversationDisposition::Undone)
+            .await
+            .unwrap());
+        assert_eq!(
+            store.load_conversation_turns("sess-1").await.unwrap()[0].disposition,
+            ConversationDisposition::Undone
+        );
+
+        store.clear_conversation_turns("sess-1").await.unwrap();
+        assert!(store
+            .load_conversation_turns("sess-1")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

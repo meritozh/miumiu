@@ -75,7 +75,7 @@ pub struct RunContext {
 }
 
 impl RunContext {
-    pub fn chat(thread_id: impl Into<String>, agent_kind: AgentKind) -> Self {
+    pub fn root(thread_id: impl Into<String>, kind: RunKind, agent_kind: AgentKind) -> Self {
         Self {
             run_id: uuid::Uuid::new_v4().to_string(),
             thread_id: thread_id.into(),
@@ -83,8 +83,12 @@ impl RunContext {
             step_id: 0,
             agent_kind,
             attempt: 1,
-            kind: RunKind::Chat,
+            kind,
         }
+    }
+
+    pub fn chat(thread_id: impl Into<String>, agent_kind: AgentKind) -> Self {
+        Self::root(thread_id, RunKind::Chat, agent_kind)
     }
 
     pub fn external(
@@ -159,6 +163,7 @@ pub struct RecoveryReport {
     pub runs: usize,
     pub steps: usize,
     pub chat_turns: usize,
+    pub conversation_turns: usize,
 }
 
 #[derive(Clone)]
@@ -268,11 +273,16 @@ impl RunEngine {
             .store
             .interrupt_running_chat_turns("turn interrupted by process restart")
             .await?;
+        let recovered_conversation_turns = self
+            .store
+            .interrupt_running_conversation_turns("turn interrupted by process restart")
+            .await?;
 
         Ok(RecoveryReport {
             runs: recovered_runs,
             steps: recovered_steps,
             chat_turns: recovered_turns,
+            conversation_turns: recovered_conversation_turns,
         })
     }
 

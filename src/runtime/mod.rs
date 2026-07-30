@@ -1,5 +1,6 @@
 pub mod chat_runtime;
 pub mod config;
+pub mod conversation;
 pub mod dynamic_context;
 pub mod memory_context;
 pub mod memory_writeback;

@@ -8,6 +8,9 @@ use crate::llm::types::{content_parts_text, ChatContentPart, TaskType};
 use crate::mcp::client::McpClientManager;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::store::MemoryStore;
+use crate::runtime::conversation::{
+    ConversationEvent, ConversationProjector, ConversationStatus, ConversationTurnRecord,
+};
 use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunKind, RunPhase};
 use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
@@ -22,7 +25,7 @@ use mmdb::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinSet;
 
 const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "\
@@ -115,9 +118,25 @@ pub struct SessionAgent {
     postprocess_tasks: Arc<tokio::sync::Mutex<JoinSet<()>>>,
     dynamic_context: Arc<crate::runtime::dynamic_context::DynamicContext>,
     metrics: Arc<crate::runtime::metrics::Metrics>,
+    conversation_tx: broadcast::Sender<ConversationEvent>,
     prompt_lock: Mutex<()>,
     /// Timestamp of last activity (turn start). Used for LRU eviction.
     last_active: std::sync::atomic::AtomicU64,
+}
+
+pub struct PreparedChatTurn {
+    context: RunContext,
+    initial_turn: ConversationTurnRecord,
+}
+
+impl PreparedChatTurn {
+    pub fn run_id(&self) -> &str {
+        &self.context.run_id
+    }
+
+    pub fn initial_turn(&self) -> &ConversationTurnRecord {
+        &self.initial_turn
+    }
 }
 
 impl SessionAgent {
@@ -133,12 +152,39 @@ impl SessionAgent {
         self.agent.restore_history(messages).await
     }
 
+    pub fn subscribe_conversation(&self) -> broadcast::Receiver<ConversationEvent> {
+        self.conversation_tx.subscribe()
+    }
+
+    pub fn prepare_turn(&self, display_text: impl Into<String>) -> PreparedChatTurn {
+        let context = RunContext::chat(&self.session_id, AgentKind::Main);
+        let initial_turn = ConversationTurnRecord::new(
+            &self.session_id,
+            &context.run_id,
+            RunKind::Chat,
+            display_text,
+        );
+        PreparedChatTurn {
+            context,
+            initial_turn,
+        }
+    }
+
     pub async fn run_turn(&self, input: &str) -> anyhow::Result<()> {
         self.run_turn_parts(vec![ChatContentPart::text(input)])
             .await
     }
 
     pub async fn run_turn_parts(&self, parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
+        let prepared = self.prepare_turn(content_parts_text(&parts));
+        self.run_prepared_turn(prepared, parts).await
+    }
+
+    pub async fn run_prepared_turn(
+        &self,
+        prepared: PreparedChatTurn,
+        parts: Vec<ChatContentPart>,
+    ) -> anyhow::Result<()> {
         let _guard = self.prompt_lock.lock().await;
         let user_text = content_parts_text(&parts);
 
@@ -148,21 +194,69 @@ impl SessionAgent {
             std::sync::atomic::Ordering::Relaxed,
         );
 
-        let context = RunContext::chat(&self.session_id, AgentKind::Main);
+        let PreparedChatTurn {
+            context,
+            mut initial_turn,
+        } = prepared;
         let turn_id = context.run_id.clone();
         self.metrics.turn_started();
         let _turn_guard = TurnGuard::new(&self.metrics, &turn_id, &self.session_id);
         tracing::info!(turn_id = %turn_id, session_id = %self.session_id, "starting turn");
 
-        let mut run = self.run_engine.begin(context).await?;
+        let start_event = ConversationEvent::TurnStarted {
+            session_id: self.session_id.clone(),
+            run_id: turn_id.clone(),
+            turn: initial_turn.clone(),
+        };
+        let _ = self.conversation_tx.send(start_event);
+        self.store.upsert_conversation_turn(&initial_turn).await?;
+
+        let mut run = match self.run_engine.begin(context).await {
+            Ok(run) => run,
+            Err(error) => {
+                initial_turn.status = ConversationStatus::Failed;
+                initial_turn.completed_at_ts = Some(now_u64());
+                initial_turn.error = Some(error.to_string());
+                let _ = self.store.upsert_conversation_turn(&initial_turn).await;
+                let _ = self.conversation_tx.send(ConversationEvent::TurnCompleted {
+                    session_id: self.session_id.clone(),
+                    run_id: turn_id.clone(),
+                    status: ConversationStatus::Failed,
+                    completed_at_ts: initial_turn.completed_at_ts.unwrap_or_else(now_u64),
+                    error: initial_turn.error.clone(),
+                    usage: None,
+                });
+                return Err(error);
+            }
+        };
         let execution = self
-            .execute_turn(&mut run, parts, &user_text, &turn_id)
+            .execute_turn(&mut run, parts, &user_text, &turn_id, initial_turn.clone())
             .await;
 
         match execution {
             Ok(()) => run.complete().await,
             Err(error) => {
                 let message = error.to_string();
+                if let Ok(Some(mut turn)) = self
+                    .store
+                    .get_conversation_turn(&self.session_id, &turn_id)
+                    .await
+                {
+                    if turn.status == ConversationStatus::Running {
+                        turn.status = ConversationStatus::Failed;
+                        turn.completed_at_ts = Some(now_u64());
+                        turn.error = Some(message.clone());
+                        let _ = self.store.upsert_conversation_turn(&turn).await;
+                        let _ = self.conversation_tx.send(ConversationEvent::TurnCompleted {
+                            session_id: self.session_id.clone(),
+                            run_id: turn_id.clone(),
+                            status: ConversationStatus::Failed,
+                            completed_at_ts: turn.completed_at_ts.unwrap_or_else(now_u64),
+                            error: turn.error.clone(),
+                            usage: None,
+                        });
+                    }
+                }
                 if let Err(finalize_error) = run.fail(&message).await {
                     return Err(anyhow::anyhow!(
                         "{message}; additionally failed to finalize run: {finalize_error}"
@@ -179,6 +273,7 @@ impl SessionAgent {
         mut parts: Vec<ChatContentPart>,
         user_text: &str,
         run_id: &str,
+        initial_turn: ConversationTurnRecord,
     ) -> anyhow::Result<()> {
         run.begin_step(RunPhase::Prepare)?;
 
@@ -204,43 +299,86 @@ impl SessionAgent {
         let store = self.store.clone();
         let session_id = self.session_id.clone();
         let recorder_run_id = run_id.to_string();
+        let conversation_tx = self.conversation_tx.clone();
         let mut recorder = tokio::spawn(async move {
+            let mut projector = ConversationProjector::new(initial_turn);
+            let mut last_flush = std::time::Instant::now();
+            let mut pending_delta_bytes = 0_usize;
             loop {
-                match recorder_rx.recv().await {
-                    Ok(AgentEvent::ToolStart {
+                let agent_event = match recorder_rx.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            run_id = %recorder_run_id,
+                            skipped,
+                            "conversation recorder lagged behind agent events"
+                        );
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let terminal = matches!(
+                    agent_event,
+                    AgentEvent::Done { .. } | AgentEvent::Error { .. }
+                );
+                let conversation_events = projector.apply_agent_event(agent_event.clone());
+                let boundary = conversation_events
+                    .iter()
+                    .any(ConversationEvent::is_boundary);
+                for event in &conversation_events {
+                    if let ConversationEvent::ItemDelta { delta, .. } = event {
+                        pending_delta_bytes = pending_delta_bytes.saturating_add(delta.len());
+                    }
+                    let _ = conversation_tx.send(event.clone());
+                }
+
+                match &agent_event {
+                    AgentEvent::ToolStart {
                         tool_name,
                         tool_call_id,
                         arguments,
-                    }) => {
+                    } => {
                         store
                             .record_tool_call_start(
                                 &session_id,
                                 &recorder_run_id,
-                                &tool_call_id,
-                                &tool_name,
-                                &arguments,
+                                tool_call_id,
+                                tool_name,
+                                arguments,
                             )
                             .await?;
                     }
-                    Ok(AgentEvent::ToolEnd {
+                    AgentEvent::ToolEnd {
                         tool_call_id,
                         result,
                         success,
                         error,
                         ..
-                    }) => {
+                    } => {
                         store
-                            .record_tool_call_end(&tool_call_id, &result, success, error.as_deref())
+                            .record_tool_call_end(tool_call_id, result, *success, error.as_deref())
                             .await?;
                     }
-                    Ok(AgentEvent::Done { .. }) | Ok(AgentEvent::Error { .. }) => break,
-                    Ok(AgentEvent::TextDelta { .. })
-                    | Ok(AgentEvent::Reasoning { .. })
-                    | Ok(AgentEvent::TurnStart { .. }) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    AgentEvent::TextDelta { .. }
+                    | AgentEvent::Reasoning { .. }
+                    | AgentEvent::TurnStart { .. }
+                    | AgentEvent::Done { .. }
+                    | AgentEvent::Error { .. } => {}
+                }
+
+                if boundary
+                    || pending_delta_bytes >= 4 * 1024
+                    || last_flush.elapsed() >= std::time::Duration::from_millis(250)
+                {
+                    store.upsert_conversation_turn(projector.turn()).await?;
+                    pending_delta_bytes = 0;
+                    last_flush = std::time::Instant::now();
+                }
+                if terminal {
+                    break;
                 }
             }
+            store.upsert_conversation_turn(projector.turn()).await?;
             anyhow::Ok(())
         });
 
@@ -546,11 +684,16 @@ impl ChatRuntime {
         let house = Arc::new(House::new(policies));
         let run_engine = Arc::new(RunEngine::new(store.clone(), house.clone()));
         let recovery = run_engine.recover_incomplete().await?;
-        if recovery.runs > 0 || recovery.steps > 0 || recovery.chat_turns > 0 {
+        if recovery.runs > 0
+            || recovery.steps > 0
+            || recovery.chat_turns > 0
+            || recovery.conversation_turns > 0
+        {
             tracing::warn!(
                 runs = recovery.runs,
                 steps = recovery.steps,
                 chat_turns = recovery.chat_turns,
+                conversation_turns = recovery.conversation_turns,
                 "recovered incomplete executions"
             );
         }
@@ -661,6 +804,7 @@ impl ChatRuntime {
             postprocess_tasks: postprocess_tasks.clone(),
             dynamic_context: dynamic_context.clone(),
             metrics: metrics.clone(),
+            conversation_tx: broadcast::channel(1_024).0,
             prompt_lock: Mutex::new(()),
             last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
         });
@@ -832,6 +976,7 @@ impl ChatRuntime {
             postprocess_tasks: self.postprocess_tasks.clone(),
             dynamic_context: self.dynamic_context.clone(),
             metrics: self.metrics.clone(),
+            conversation_tx: broadcast::channel(1_024).0,
             prompt_lock: Mutex::new(()),
             last_active: std::sync::atomic::AtomicU64::new(now),
         });
@@ -995,6 +1140,10 @@ impl ChatRuntime {
     pub async fn dispose(self) -> anyhow::Result<()> {
         self.shutdown(std::time::Duration::from_secs(10)).await
     }
+}
+
+fn now_u64() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
 #[cfg(test)]
@@ -1177,9 +1326,11 @@ mod tests {
             postprocess_tasks: runtime.postprocess_tasks.clone(),
             dynamic_context: runtime.dynamic_context.clone(),
             metrics: runtime.metrics.clone(),
+            conversation_tx: broadcast::channel(1_024).0,
             prompt_lock: Mutex::new(()),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
+        let mut conversation_rx = session.subscribe_conversation();
 
         let error = session.run_turn("exercise the runtime").await.unwrap_err();
 
@@ -1213,6 +1364,24 @@ mod tests {
             runtime.store.list_recent_turns(1).await.unwrap()[0].status,
             "failed"
         );
+        let conversation = runtime
+            .store
+            .load_conversation_turns("durable-session")
+            .await
+            .unwrap();
+        assert_eq!(conversation.len(), 1);
+        assert_eq!(conversation[0].status, ConversationStatus::Failed);
+        let events = std::iter::from_fn(|| conversation_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ConversationEvent::TurnStarted { .. })));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ConversationEvent::TurnCompleted {
+                status: ConversationStatus::Failed,
+                ..
+            }
+        )));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1241,6 +1410,7 @@ mod tests {
             postprocess_tasks: runtime.postprocess_tasks.clone(),
             dynamic_context: runtime.dynamic_context.clone(),
             metrics: runtime.metrics.clone(),
+            conversation_tx: broadcast::channel(1_024).0,
             prompt_lock: Mutex::new(()),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };

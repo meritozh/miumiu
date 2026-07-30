@@ -39,7 +39,7 @@ pub enum AgentEvent {
 /// Token usage for one agent turn. Mirrors rig's `Usage` shape closely enough
 /// for our display and accounting needs without taking a dependency on its
 /// exact type.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
