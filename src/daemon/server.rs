@@ -2,6 +2,14 @@ use crate::agent::types::AgentEvent;
 use crate::llm::types::ChatContentPart;
 use crate::memory::retriever::retrieve_memories;
 use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
+use crate::runtime::graph::model::{
+    GraphRun, TemplateCandidate, TemplateRef, WorkflowTemplateVersion,
+};
+use crate::runtime::graph::store::Stored;
+use crate::runtime::graph::{
+    DraftCandidateRequest, EffectResolution, GraphRunRequest, InputParameterization,
+    PromotionRequest, TemplateManager, TemplateSelector,
+};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -10,9 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -31,6 +39,20 @@ const SSE_TURN_TIMEOUT_SECS: u64 = 600; // 10 minutes
 /// Maximum request body size in bytes. Multimodal requests may carry base64
 /// image payloads, so keep the cap bounded but large enough for screenshots.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
+const MAX_GRAPH_LIST_LIMIT: usize = 100;
+const DEFAULT_GRAPH_EVENT_LIMIT: usize = 100;
+const MAX_GRAPH_EVENT_LIMIT: usize = 500;
+const DEFAULT_GRAPH_RECORD_LIMIT: usize = 256;
+const MAX_GRAPH_RECORD_LIMIT: usize = 512;
+const MAX_GRAPH_ID_BYTES: usize = 256;
+const MAX_GRAPH_GOAL_BYTES: usize = 32 * 1024;
+const MAX_GRAPH_INPUT_BYTES: usize = 64 * 1024;
+const MAX_GRAPH_OPERATOR_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_GRAPH_SCHEMA_BYTES: usize = 256 * 1024;
+const MAX_GRAPH_INTENT_BYTES: usize = 32 * 1024;
+const MAX_GRAPH_DESCRIPTION_BYTES: usize = 32 * 1024;
+const MAX_GRAPH_COLLECTION_ITEMS: usize = 128;
 
 /// Sliding-window rate limiter backed by an in-memory `HashMap` of request
 /// timestamps keyed by client identifier (IP address or session ID).
@@ -234,7 +256,7 @@ async fn auth_middleware(
 fn sanitize_error(err: &impl std::fmt::Display) -> String {
     let raw = err.to_string();
     // Remove anything that looks like an absolute filesystem path.
-    let sanitized = regex_lite(&raw);
+    let sanitized = redact_secret_tokens(&regex_lite(&raw));
     if sanitized.is_empty() {
         "internal error".to_string()
     } else {
@@ -281,12 +303,419 @@ fn regex_lite(s: &str) -> String {
 /// Sanitize a string error message (for use when the value is already
 /// a `&str` rather than a type implementing `Display`).
 fn sanitize_error_str(err: &str) -> String {
-    let sanitized = regex_lite(err);
+    let sanitized = redact_secret_tokens(&regex_lite(err));
     if sanitized.is_empty() {
         "internal error".to_string()
     } else {
         sanitized
     }
+}
+
+fn redact_secret_tokens(value: &str) -> String {
+    let mut redact_next = false;
+    value
+        .split_whitespace()
+        .map(|word| {
+            let normalized = word
+                .trim_matches(|character: char| {
+                    matches!(character, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+                })
+                .to_ascii_lowercase();
+            let secret = redact_next
+                || normalized.starts_with("sk-")
+                || normalized.starts_with("ghp_")
+                || normalized.starts_with("github_pat_")
+                || normalized.starts_with("xoxb-")
+                || normalized.starts_with("xoxp-")
+                || normalized.starts_with("api_key=")
+                || normalized.starts_with("apikey=")
+                || normalized.starts_with("access_token=")
+                || normalized.starts_with("token=");
+            redact_next = normalized == "bearer" || normalized.ends_with("authorization:");
+            if secret {
+                "<redacted>".to_string()
+            } else {
+                word.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn empty_json_object() -> Value {
+    json!({})
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Default)]
+struct PresentJsonValue {
+    present: bool,
+    value: Value,
+}
+
+fn deserialize_present_json<'de, D>(deserializer: D) -> Result<PresentJsonValue, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(PresentJsonValue {
+        present: true,
+        value: Value::deserialize(deserializer)?,
+    })
+}
+
+fn current_timestamp() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+fn validate_identifier(label: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if value.len() > MAX_GRAPH_ID_BYTES {
+        return Err(format!(
+            "{label} is {} bytes; maximum is {MAX_GRAPH_ID_BYTES}",
+            value.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_text(label: &str, value: &str, maximum: usize) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if value.len() > maximum {
+        return Err(format!(
+            "{label} is {} bytes; maximum is {maximum}",
+            value.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_json_size(label: &str, value: &Value, maximum: usize) -> Result<(), String> {
+    let size = serde_json::to_vec(value)
+        .map_err(|error| format!("{label} cannot be serialized: {error}"))?
+        .len();
+    if size > maximum {
+        return Err(format!("{label} is {size} bytes; maximum is {maximum}"));
+    }
+    Ok(())
+}
+
+fn validate_json_object(label: &str, value: &Value) -> Result<(), String> {
+    if value.is_object() {
+        Ok(())
+    } else {
+        Err(format!("{label} must be a JSON object"))
+    }
+}
+
+fn bounded_limit(
+    label: &str,
+    requested: Option<usize>,
+    default: usize,
+    maximum: usize,
+) -> Result<usize, String> {
+    let limit = requested.unwrap_or(default);
+    if limit == 0 {
+        return Err(format!("{label} must be at least 1"));
+    }
+    if limit > maximum {
+        return Err(format!("{label} must not exceed {maximum}"));
+    }
+    Ok(limit)
+}
+
+fn public_json<T: Serialize>(value: &T) -> Value {
+    let mut value = serde_json::to_value(value).unwrap_or(Value::Null);
+    sanitize_public_json(&mut value);
+    value
+}
+
+fn sanitize_public_json(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if key.to_ascii_lowercase().ends_with("schema") {
+                    sanitize_public_schema(child);
+                    continue;
+                }
+                if key == "toolSchemaHashes" {
+                    continue;
+                }
+                if is_public_secret_key(key) {
+                    *child = Value::String("[REDACTED]".to_string());
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("error") {
+                    if let Value::String(error) = child {
+                        *error = sanitize_error_str(error);
+                        continue;
+                    }
+                }
+                if key.eq_ignore_ascii_case("diagnostics") {
+                    if let Value::Array(diagnostics) = child {
+                        for diagnostic in diagnostics {
+                            if let Value::String(message) = diagnostic {
+                                *message = sanitize_error_str(message);
+                            }
+                        }
+                    }
+                }
+                sanitize_public_json(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_public_json(item);
+            }
+        }
+        Value::String(text) => {
+            let redacted = redact_secret_tokens(text);
+            if redacted.contains("<redacted>") {
+                *text = redacted;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn sanitize_public_schema(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            if let Some(Value::Object(properties)) = object.get_mut("properties") {
+                for (property_name, property_schema) in properties {
+                    if is_public_secret_key(property_name) {
+                        if let Value::Object(property_schema) = property_schema {
+                            for key in ["default", "const", "enum", "example", "examples"] {
+                                property_schema.remove(key);
+                            }
+                            property_schema.insert("writeOnly".to_string(), Value::Bool(true));
+                        }
+                    }
+                    sanitize_public_schema(property_schema);
+                }
+            }
+            for (key, child) in object {
+                if key != "properties" {
+                    if matches!(
+                        key.as_str(),
+                        "default" | "const" | "enum" | "example" | "examples"
+                    ) {
+                        sanitize_public_json(child);
+                    } else {
+                        sanitize_public_schema(child);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_public_schema(item);
+            }
+        }
+        Value::String(text) => {
+            let redacted = redact_secret_tokens(text);
+            if redacted.contains("<redacted>") {
+                *text = redacted;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn is_public_secret_key(key: &str) -> bool {
+    let normalized = key
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    matches!(
+        normalized.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "apikey"
+            | "authorization"
+            | "cookie"
+            | "sessioncookie"
+            | "privatekey"
+            | "clientsecret"
+            | "accesskey"
+            | "secretkey"
+            | "credential"
+            | "credentials"
+    ) || normalized.ends_with("password")
+        || normalized.ends_with("passwd")
+        || normalized.ends_with("secret")
+        || normalized.ends_with("token")
+        || normalized.ends_with("apikey")
+        || normalized.ends_with("privatekey")
+        || normalized.ends_with("clientsecret")
+}
+
+fn stored_public_json<T: Serialize>(stored: &Stored<T>) -> Value {
+    json!({
+        "storeRevision": stored.revision,
+        "value": public_json(&stored.value),
+    })
+}
+
+fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
+    let mut summary = json!({
+        "storeRevision": stored.revision,
+        "runId": stored.value.run_id,
+        "threadId": stored.value.thread_id,
+        "parentRunId": stored.value.parent_run_id,
+        "parentExecutionId": stored.value.parent_execution_id,
+        "template": stored.value.template,
+        "candidateTest": stored.value.candidate_test,
+        "activePlanRevision": stored.value.active_plan_revision,
+        "status": stored.value.status,
+        "stateRevision": stored.value.state_revision,
+        "readyNodeIds": stored.value.ready_node_ids,
+        "runningNodeId": stored.value.running_node_id,
+        "replanCount": stored.value.replan_count,
+        "suspension": stored.value.suspension.as_ref().map(|suspension| json!({
+            "reason": suspension.reason,
+            "nodeId": suspension.node_id,
+        })),
+        "startedAtTs": stored.value.started_at_ts,
+        "updatedAtTs": stored.value.updated_at_ts,
+        "completedAtTs": stored.value.completed_at_ts,
+        "error": stored.value.error,
+    });
+    sanitize_public_json(&mut summary);
+    summary
+}
+
+fn candidate_summary_json(stored: &Stored<TemplateCandidate>) -> Value {
+    let latest_validation = stored.value.validation_reports.last().map(|report| {
+        json!({
+            "validator": report.validator,
+            "passed": report.passed,
+            "diagnosticCount": report.diagnostics.len(),
+            "testedRunCount": report.tested_run_ids.len(),
+            "createdAtTs": report.created_at_ts,
+        })
+    });
+    let mut summary = json!({
+        "storeRevision": stored.revision,
+        "candidateId": stored.value.candidate_id,
+        "revision": stored.value.revision,
+        "status": stored.value.status,
+        "originRunIds": stored.value.origin_run_ids,
+        "intent": stored.value.intent,
+        "validationReportCount": stored.value.validation_reports.len(),
+        "latestValidation": latest_validation,
+        "createdAtTs": stored.value.created_at_ts,
+        "updatedAtTs": stored.value.updated_at_ts,
+    });
+    sanitize_public_json(&mut summary);
+    summary
+}
+
+fn template_version_summary_json(stored: &Stored<WorkflowTemplateVersion>) -> Value {
+    let mut summary = json!({
+        "storeRevision": stored.revision,
+        "templateId": stored.value.template_id,
+        "version": stored.value.version,
+        "name": stored.value.name,
+        "description": stored.value.description,
+        "intent": stored.value.intent,
+        "originCandidateId": stored.value.origin_candidate_id,
+        "originRunIds": stored.value.origin_run_ids,
+        "contentHash": stored.value.content_hash,
+        "requiredPermissions": stored.value.required_permissions,
+        "createdAtTs": stored.value.created_at_ts,
+        "publishedAtTs": stored.value.published_at_ts,
+    });
+    sanitize_public_json(&mut summary);
+    summary
+}
+
+fn bad_graph_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "ok": false, "error": message.into() })),
+    )
+        .into_response()
+}
+
+fn graph_error_status(message: &str) -> StatusCode {
+    let message = message.to_ascii_lowercase();
+    if message.contains("unknown ")
+        || message.contains("does not exist")
+        || message.contains(" is missing")
+        || message.contains("not found")
+    {
+        StatusCode::NOT_FOUND
+    } else if message.contains("planner llm request failed")
+        || message.contains("planner returned")
+        || message.contains("planner response")
+    {
+        StatusCode::BAD_GATEWAY
+    } else if message.contains("revision conflict")
+        || message.contains("already exists")
+        || message.contains("already promoted")
+        || message.contains("immutable")
+        || message.contains("disabled")
+        || message.contains("no active version")
+        || message.contains("is not suspended")
+        || message.contains("is not active")
+        || message.contains("not awaiting")
+        || message.contains("unresolved effect")
+        || message.contains("cannot manually suspend")
+    {
+        StatusCode::CONFLICT
+    } else if message.contains("not configured") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+fn graph_operation_error(operation: &str, error: &anyhow::Error) -> Response {
+    let sanitized = sanitize_error(error);
+    tracing::warn!(operation, error = %sanitized, "graph operator request failed");
+    (
+        graph_error_status(&error.to_string()),
+        Json(json!({ "ok": false, "error": sanitized })),
+    )
+        .into_response()
+}
+
+fn graph_internal_error(operation: &str, error: &anyhow::Error) -> Response {
+    tracing::error!(
+        operation,
+        error = %sanitize_error(error),
+        "graph API storage request failed"
+    );
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "ok": false, "error": "internal error" })),
+    )
+        .into_response()
+}
+
+fn validate_template_inputs(
+    template: &WorkflowTemplateVersion,
+    inputs: &Value,
+) -> Result<(), String> {
+    validate_json_size("inputs", inputs, MAX_GRAPH_INPUT_BYTES)?;
+    let validator = jsonschema::Validator::new(&template.input_schema)
+        .map_err(|error| format!("template input schema is invalid: {error}"))?;
+    validator
+        .validate(inputs)
+        .map_err(|_| "inputs do not match template schema".to_string())
 }
 
 #[derive(Deserialize)]
@@ -318,6 +747,175 @@ struct RunsQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphRunsQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphRunDetailQuery {
+    after_event: Option<u64>,
+    events_limit: Option<usize>,
+    node_executions_limit: Option<usize>,
+    effects_limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DynamicGraphRunRequest {
+    thread_id: String,
+    goal: String,
+    #[serde(default = "empty_json_object")]
+    inputs: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManualSuspendRequest {
+    #[serde(default = "empty_json_object")]
+    reason: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalResolutionRequest {
+    approved: bool,
+    #[serde(default = "empty_json_object")]
+    payload: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EffectResolutionRequest {
+    committed: bool,
+    #[serde(default, deserialize_with = "deserialize_present_json")]
+    output: PresentJsonValue,
+    #[serde(default)]
+    external_receipt_id: Option<String>,
+    #[serde(default)]
+    retry: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateListQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateParameterizationRequest {
+    node_id: String,
+    target_pointer: String,
+    input_pointer: String,
+    #[serde(default)]
+    schema: Option<Value>,
+    #[serde(default = "default_true")]
+    required: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateDraftBody {
+    #[serde(default)]
+    candidate_id: Option<String>,
+    origin_run_id: String,
+    intent: String,
+    #[serde(default)]
+    parameterizations: Vec<CandidateParameterizationRequest>,
+    #[serde(default)]
+    input_schema: Option<Value>,
+    #[serde(default)]
+    state_schema: Option<Value>,
+    #[serde(default)]
+    output_schema: Option<Value>,
+    #[serde(default)]
+    required_permissions: Vec<String>,
+    #[serde(default)]
+    tool_schema_hashes: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateValidationBody {
+    expected_revision: u64,
+    #[serde(default)]
+    tested_run_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateTestRunBody {
+    thread_id: String,
+    #[serde(default = "empty_json_object")]
+    inputs: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidatePromotionBody {
+    expected_revision: u64,
+    template_id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateListQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateVersionListQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateActivateBody {
+    version: u64,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateRollbackBody {
+    target_version: u64,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateDisableBody {
+    expected_revision: u64,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "selector",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum TemplateInvocationSelector {
+    Active,
+    Version { version: u64 },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateInvocationBody {
+    thread_id: String,
+    #[serde(default = "empty_json_object")]
+    inputs: Value,
+    #[serde(flatten)]
+    selector: TemplateInvocationSelector,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum IncomingChatContent {
     Text(String),
@@ -326,6 +924,7 @@ enum IncomingChatContent {
 
 pub struct ChatServer {
     pub port: u16,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
 async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
@@ -503,6 +1102,830 @@ async fn workflow_runs_handler(
             )
                 .into_response()
         }
+    }
+}
+
+async fn graph_dynamic_run_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<DynamicGraphRunRequest>,
+) -> Response {
+    if let Err(error) = validate_identifier("threadId", &body.thread_id)
+        .and_then(|_| validate_text("goal", &body.goal, MAX_GRAPH_GOAL_BYTES))
+        .and_then(|_| validate_json_object("inputs", &body.inputs))
+        .and_then(|_| validate_json_size("inputs", &body.inputs, MAX_GRAPH_INPUT_BYTES))
+    {
+        return bad_graph_request(error);
+    }
+
+    match runtime
+        .graph_engine
+        .plan_and_run(body.thread_id, body.goal, body.inputs)
+        .await
+    {
+        Ok(run) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "run": public_json(&run) })),
+        )
+            .into_response(),
+        Err(error) => graph_operation_error("dynamicPlanAndRun", &error),
+    }
+}
+
+async fn graph_runs_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Query(query): Query<GraphRunsQuery>,
+) -> Response {
+    let limit = match bounded_limit(
+        "limit",
+        query.limit,
+        DEFAULT_GRAPH_LIST_LIMIT,
+        MAX_GRAPH_LIST_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return bad_graph_request(error),
+    };
+    match runtime.graph_engine.store().list_runs(limit) {
+        Ok(runs) => {
+            let runs = runs.iter().map(graph_run_summary_json).collect::<Vec<_>>();
+            Json(json!({ "runs": runs, "limit": limit })).into_response()
+        }
+        Err(error) => graph_internal_error("listRuns", &error),
+    }
+}
+
+async fn graph_run_detail_handler(
+    Path(run_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Query(query): Query<GraphRunDetailQuery>,
+) -> Response {
+    if let Err(error) = validate_identifier("runId", &run_id) {
+        return bad_graph_request(error);
+    }
+    let event_limit = match bounded_limit(
+        "eventsLimit",
+        query.events_limit,
+        DEFAULT_GRAPH_EVENT_LIMIT,
+        MAX_GRAPH_EVENT_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return bad_graph_request(error),
+    };
+    let node_limit = match bounded_limit(
+        "nodeExecutionsLimit",
+        query.node_executions_limit,
+        DEFAULT_GRAPH_RECORD_LIMIT,
+        MAX_GRAPH_RECORD_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return bad_graph_request(error),
+    };
+    let effect_limit = match bounded_limit(
+        "effectsLimit",
+        query.effects_limit,
+        DEFAULT_GRAPH_RECORD_LIMIT,
+        MAX_GRAPH_RECORD_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return bad_graph_request(error),
+    };
+    let store = runtime.graph_engine.store();
+    let run = match store.get_run(&run_id) {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "unknown graph run" })),
+            )
+                .into_response()
+        }
+        Err(error) => return graph_internal_error("getRun", &error),
+    };
+    let plan = match store.get_plan(&run_id, run.value.active_plan_revision) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            return graph_internal_error(
+                "getActivePlan",
+                &anyhow::anyhow!("active plan record is missing"),
+            )
+        }
+        Err(error) => return graph_internal_error("getActivePlan", &error),
+    };
+    let mut nodes = match store.list_node_executions(&run_id) {
+        Ok(nodes) => nodes,
+        Err(error) => return graph_internal_error("listNodeExecutions", &error),
+    };
+    let nodes_truncated = nodes.len() > node_limit;
+    if nodes_truncated {
+        let drop_count = nodes.len().saturating_sub(node_limit);
+        nodes.drain(..drop_count);
+    }
+
+    let mut events =
+        match store.list_events(&run_id, query.after_event, event_limit.saturating_add(1)) {
+            Ok(events) => events,
+            Err(error) => return graph_internal_error("listEvents", &error),
+        };
+    let has_more_events = events.len() > event_limit;
+    events.truncate(event_limit);
+    let next_event_cursor = events.last().map(|event| event.value.sequence);
+
+    let mut effects = match store.list_effects(&run_id) {
+        Ok(effects) => effects,
+        Err(error) => return graph_internal_error("listEffects", &error),
+    };
+    let effects_truncated = effects.len() > effect_limit;
+    if effects_truncated {
+        let drop_count = effects.len().saturating_sub(effect_limit);
+        effects.drain(..drop_count);
+    }
+    let consistent = match store.get_run(&run_id) {
+        Ok(Some(latest)) => latest.revision == run.revision,
+        Ok(None) => false,
+        Err(error) => return graph_internal_error("verifyRunSnapshot", &error),
+    };
+
+    Json(json!({
+        "run": stored_public_json(&run),
+        "activePlan": stored_public_json(&plan),
+        "consistent": consistent,
+        "nodeExecutions": nodes.iter().map(stored_public_json).collect::<Vec<_>>(),
+        "nodeExecutionsTruncated": nodes_truncated,
+        "events": events.iter().map(stored_public_json).collect::<Vec<_>>(),
+        "nextEventCursor": next_event_cursor,
+        "hasMoreEvents": has_more_events,
+        "effects": effects.iter().map(stored_public_json).collect::<Vec<_>>(),
+        "effectsTruncated": effects_truncated,
+    }))
+    .into_response()
+}
+
+async fn graph_cancel_handler(
+    Path(run_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+) -> Response {
+    if let Err(error) = validate_identifier("runId", &run_id) {
+        return bad_graph_request(error);
+    }
+    match runtime.cancel_graph_operator_run(run_id).await {
+        Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
+        Err(error) => graph_operation_error("cancelRun", &error),
+    }
+}
+
+async fn graph_suspend_handler(
+    Path(run_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<ManualSuspendRequest>,
+) -> Response {
+    if let Err(error) = validate_identifier("runId", &run_id)
+        .and_then(|_| validate_json_size("reason", &body.reason, MAX_GRAPH_OPERATOR_PAYLOAD_BYTES))
+    {
+        return bad_graph_request(error);
+    }
+    match runtime
+        .suspend_graph_operator_run(run_id, body.reason)
+        .await
+    {
+        Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
+        Err(error) => graph_operation_error("suspendRun", &error),
+    }
+}
+
+async fn graph_resume_handler(
+    Path(run_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+) -> Response {
+    if let Err(error) = validate_identifier("runId", &run_id) {
+        return bad_graph_request(error);
+    }
+    match runtime.resume_graph_operator_run(run_id).await {
+        Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
+        Err(error) => graph_operation_error("resumeRun", &error),
+    }
+}
+
+async fn graph_approval_handler(
+    Path(run_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<ApprovalResolutionRequest>,
+) -> Response {
+    if let Err(error) = validate_identifier("runId", &run_id).and_then(|_| {
+        validate_json_size(
+            "approval payload",
+            &body.payload,
+            MAX_GRAPH_OPERATOR_PAYLOAD_BYTES,
+        )
+    }) {
+        return bad_graph_request(error);
+    }
+    match runtime
+        .resolve_graph_approval_operator_run(run_id, body.approved, body.payload)
+        .await
+    {
+        Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
+        Err(error) => graph_operation_error("resolveApproval", &error),
+    }
+}
+
+async fn graph_effect_handler(
+    Path(run_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<EffectResolutionRequest>,
+) -> Response {
+    if let Err(error) = validate_identifier("runId", &run_id) {
+        return bad_graph_request(error);
+    }
+    let resolution = if body.committed {
+        if body.retry.is_some() {
+            return bad_graph_request("retry is only valid when committed is false");
+        }
+        if !body.output.present {
+            return bad_graph_request("output is required when committed is true");
+        }
+        if let Err(error) = validate_json_size(
+            "output",
+            &body.output.value,
+            MAX_GRAPH_OPERATOR_PAYLOAD_BYTES,
+        ) {
+            return bad_graph_request(error);
+        }
+        if let Some(receipt) = body.external_receipt_id.as_deref() {
+            if let Err(error) = validate_identifier("externalReceiptId", receipt) {
+                return bad_graph_request(error);
+            }
+        }
+        EffectResolution::Committed {
+            output: body.output.value,
+            external_receipt_id: body.external_receipt_id,
+        }
+    } else {
+        if body.output.present || body.external_receipt_id.is_some() {
+            return bad_graph_request(
+                "output and externalReceiptId are only valid when committed is true",
+            );
+        }
+        EffectResolution::NotCommitted {
+            retry: body.retry.unwrap_or(false),
+        }
+    };
+    match runtime
+        .resolve_graph_effect_operator_run(run_id, resolution)
+        .await
+    {
+        Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
+        Err(error) => graph_operation_error("resolveEffect", &error),
+    }
+}
+
+async fn graph_candidates_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Query(query): Query<CandidateListQuery>,
+) -> Response {
+    let limit = match bounded_limit(
+        "limit",
+        query.limit,
+        DEFAULT_GRAPH_LIST_LIMIT,
+        MAX_GRAPH_LIST_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return bad_graph_request(error),
+    };
+    match runtime.graph_engine.store().list_candidates(limit) {
+        Ok(candidates) => Json(json!({
+            "candidates": candidates.iter().map(candidate_summary_json).collect::<Vec<_>>(),
+            "limit": limit,
+        }))
+        .into_response(),
+        Err(error) => graph_internal_error("listCandidates", &error),
+    }
+}
+
+async fn graph_candidate_handler(
+    Path(candidate_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+) -> Response {
+    if let Err(error) = validate_identifier("candidateId", &candidate_id) {
+        return bad_graph_request(error);
+    }
+    match runtime.graph_engine.store().get_candidate(&candidate_id) {
+        Ok(Some(candidate)) => {
+            Json(json!({ "candidate": stored_public_json(&candidate) })).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown template candidate" })),
+        )
+            .into_response(),
+        Err(error) => graph_internal_error("getCandidate", &error),
+    }
+}
+
+async fn graph_candidate_draft_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<CandidateDraftBody>,
+) -> Response {
+    if let Some(candidate_id) = body.candidate_id.as_deref() {
+        if let Err(error) = validate_identifier("candidateId", candidate_id) {
+            return bad_graph_request(error);
+        }
+    }
+    if let Err(error) = validate_identifier("originRunId", &body.origin_run_id)
+        .and_then(|_| validate_text("intent", &body.intent, MAX_GRAPH_INTENT_BYTES))
+    {
+        return bad_graph_request(error);
+    }
+    if body.parameterizations.len() > MAX_GRAPH_COLLECTION_ITEMS
+        || body.required_permissions.len() > MAX_GRAPH_COLLECTION_ITEMS
+        || body.tool_schema_hashes.len() > MAX_GRAPH_COLLECTION_ITEMS
+    {
+        return bad_graph_request(format!(
+            "candidate collections must not exceed {MAX_GRAPH_COLLECTION_ITEMS} items"
+        ));
+    }
+    for parameter in &body.parameterizations {
+        if let Err(error) = validate_identifier("parameterization nodeId", &parameter.node_id)
+            .and_then(|_| {
+                validate_text(
+                    "parameterization targetPointer",
+                    &parameter.target_pointer,
+                    4 * 1024,
+                )
+            })
+            .and_then(|_| {
+                validate_text(
+                    "parameterization inputPointer",
+                    &parameter.input_pointer,
+                    4 * 1024,
+                )
+            })
+        {
+            return bad_graph_request(error);
+        }
+        if let Some(schema) = parameter.schema.as_ref() {
+            if let Err(error) =
+                validate_json_size("parameterization schema", schema, MAX_GRAPH_SCHEMA_BYTES)
+            {
+                return bad_graph_request(error);
+            }
+        }
+    }
+    for (label, schema) in [
+        ("inputSchema", body.input_schema.as_ref()),
+        ("stateSchema", body.state_schema.as_ref()),
+        ("outputSchema", body.output_schema.as_ref()),
+    ] {
+        if let Some(schema) = schema {
+            if let Err(error) = validate_json_size(label, schema, MAX_GRAPH_SCHEMA_BYTES) {
+                return bad_graph_request(error);
+            }
+        }
+    }
+    for permission in &body.required_permissions {
+        if let Err(error) = validate_identifier("required permission", permission) {
+            return bad_graph_request(error);
+        }
+    }
+    for (tool_name, schema_hash) in &body.tool_schema_hashes {
+        if let Err(error) = validate_identifier("tool name", tool_name)
+            .and_then(|_| validate_identifier("tool schema hash", schema_hash))
+        {
+            return bad_graph_request(error);
+        }
+    }
+
+    let mut request = DraftCandidateRequest::new(
+        body.candidate_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        body.origin_run_id,
+        body.intent,
+        current_timestamp(),
+    );
+    request.parameterizations = body
+        .parameterizations
+        .into_iter()
+        .map(|parameter| InputParameterization {
+            node_id: parameter.node_id,
+            target_pointer: parameter.target_pointer,
+            input_pointer: parameter.input_pointer,
+            schema: parameter.schema,
+            required: parameter.required,
+        })
+        .collect();
+    if let Some(schema) = body.input_schema {
+        request.input_schema = schema;
+    }
+    if let Some(schema) = body.state_schema {
+        request.state_schema = schema;
+    }
+    if let Some(schema) = body.output_schema {
+        request.output_schema = schema;
+    }
+    request.required_permissions = body.required_permissions;
+    request.tool_schema_hashes = body.tool_schema_hashes;
+
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.create_draft_from_successful_run(request) {
+        Ok(candidate) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "ok": true,
+                "candidate": stored_public_json(&candidate),
+                "promoted": false,
+                "activated": false,
+            })),
+        )
+            .into_response(),
+        Err(error) => graph_operation_error("createCandidateDraft", &error),
+    }
+}
+
+async fn graph_candidate_validate_handler(
+    Path(candidate_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<CandidateValidationBody>,
+) -> Response {
+    if let Err(error) = validate_identifier("candidateId", &candidate_id) {
+        return bad_graph_request(error);
+    }
+    if body.tested_run_ids.len() > MAX_GRAPH_COLLECTION_ITEMS {
+        return bad_graph_request(format!(
+            "testedRunIds must not exceed {MAX_GRAPH_COLLECTION_ITEMS} items"
+        ));
+    }
+    for run_id in &body.tested_run_ids {
+        if let Err(error) = validate_identifier("tested runId", run_id) {
+            return bad_graph_request(error);
+        }
+    }
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.validate_candidate(
+        &candidate_id,
+        body.expected_revision,
+        body.tested_run_ids,
+        current_timestamp(),
+    ) {
+        Ok(candidate) => Json(json!({
+            "ok": true,
+            "candidate": stored_public_json(&candidate),
+            "promoted": false,
+            "activated": false,
+        }))
+        .into_response(),
+        Err(error) => graph_operation_error("validateCandidate", &error),
+    }
+}
+
+async fn graph_candidate_test_run_handler(
+    Path(candidate_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<CandidateTestRunBody>,
+) -> Response {
+    if let Err(error) = validate_identifier("candidateId", &candidate_id)
+        .and_then(|_| validate_identifier("threadId", &body.thread_id))
+        .and_then(|_| validate_json_object("inputs", &body.inputs))
+        .and_then(|_| validate_json_size("inputs", &body.inputs, MAX_GRAPH_INPUT_BYTES))
+    {
+        return bad_graph_request(error);
+    }
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let prepared = match manager.prepare_candidate_test_run(&candidate_id, &body.inputs) {
+        Ok(prepared) => prepared,
+        Err(error) => return graph_operation_error("prepareCandidateTestRun", &error),
+    };
+    let mut request = GraphRunRequest::new(body.thread_id, prepared.graph, body.inputs);
+    request.candidate_test = Some(prepared.provenance);
+    match runtime.graph_engine.run(request).await {
+        Ok(run) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "ok": true,
+                "candidateId": candidate_id,
+                "validationEvidenceRunId": run.run_id,
+                "run": public_json(&run),
+                "promoted": false,
+                "activated": false,
+            })),
+        )
+            .into_response(),
+        Err(error) => graph_operation_error("runCandidateTest", &error),
+    }
+}
+
+async fn graph_candidate_promote_handler(
+    Path(candidate_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<CandidatePromotionBody>,
+) -> Response {
+    if let Err(error) = validate_identifier("candidateId", &candidate_id)
+        .and_then(|_| validate_identifier("templateId", &body.template_id))
+        .and_then(|_| validate_text("name", &body.name, MAX_GRAPH_ID_BYTES))
+    {
+        return bad_graph_request(error);
+    }
+    if body.description.len() > MAX_GRAPH_DESCRIPTION_BYTES {
+        return bad_graph_request(format!(
+            "description is {} bytes; maximum is {MAX_GRAPH_DESCRIPTION_BYTES}",
+            body.description.len()
+        ));
+    }
+    let already_published = match runtime
+        .graph_engine
+        .store()
+        .list_template_versions(&body.template_id)
+    {
+        Ok(versions) => versions
+            .iter()
+            .any(|version| version.value.origin_candidate_id == candidate_id),
+        Err(error) => return graph_internal_error("inspectCandidatePromotion", &error),
+    };
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.promote_candidate(PromotionRequest {
+        candidate_id,
+        expected_candidate_revision: body.expected_revision,
+        template_id: body.template_id,
+        name: body.name,
+        description: body.description,
+        now_ts: current_timestamp(),
+    }) {
+        Ok(result) => (
+            if already_published {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            },
+            Json(json!({
+                "ok": true,
+                "templateVersion": stored_public_json(&result.version),
+                "candidate": stored_public_json(&result.candidate),
+                "activated": false,
+            })),
+        )
+            .into_response(),
+        Err(error) => graph_operation_error("promoteCandidate", &error),
+    }
+}
+
+async fn graph_templates_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Query(query): Query<TemplateListQuery>,
+) -> Response {
+    let limit = match bounded_limit(
+        "limit",
+        query.limit,
+        DEFAULT_GRAPH_LIST_LIMIT,
+        MAX_GRAPH_LIST_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return bad_graph_request(error),
+    };
+    let store = runtime.graph_engine.store();
+    let mut versions =
+        match store.list_all_template_versions(MAX_GRAPH_RECORD_LIMIT.saturating_add(1)) {
+            Ok(versions) => versions,
+            Err(error) => return graph_internal_error("listAllTemplateVersions", &error),
+        };
+    let version_scan_truncated = versions.len() > MAX_GRAPH_RECORD_LIMIT;
+    versions.truncate(MAX_GRAPH_RECORD_LIMIT);
+    let aliases = match store.list_aliases() {
+        Ok(aliases) => aliases,
+        Err(error) => return graph_internal_error("listTemplateAliases", &error),
+    };
+    let aliases = aliases
+        .into_iter()
+        .map(|alias| (alias.value.template_id.clone(), alias))
+        .collect::<BTreeMap<_, _>>();
+    let mut grouped = BTreeMap::<String, (usize, Stored<WorkflowTemplateVersion>)>::new();
+    for version in versions {
+        let template_id = version.value.template_id.clone();
+        grouped
+            .entry(template_id)
+            .and_modify(|entry| {
+                entry.0 += 1;
+                if version.value.version > entry.1.value.version {
+                    entry.1 = version.clone();
+                }
+            })
+            .or_insert((1, version));
+    }
+    let truncated = grouped.len() > limit;
+    let templates = grouped
+        .into_iter()
+        .take(limit)
+        .map(|(template_id, (version_count, latest))| {
+            let alias = aliases.get(&template_id);
+            let mut summary = json!({
+                "templateId": template_id,
+                "name": latest.value.name,
+                "description": latest.value.description,
+                "latestVersion": latest.value.version,
+                "latestPublishedAtTs": latest.value.published_at_ts,
+                "versionCount": version_count,
+                "activeVersion": alias.and_then(|alias| alias.value.active_version),
+                "disabledVersions": alias
+                    .map(|alias| alias.value.disabled_versions.clone())
+                    .unwrap_or_default(),
+                "aliasStoreRevision": alias.map(|alias| alias.revision),
+            });
+            sanitize_public_json(&mut summary);
+            summary
+        })
+        .collect::<Vec<_>>();
+    Json(json!({
+        "templates": templates,
+        "truncated": truncated,
+        "versionScanTruncated": version_scan_truncated,
+        "limit": limit,
+    }))
+    .into_response()
+}
+
+async fn graph_template_versions_handler(
+    Path(template_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Query(query): Query<TemplateVersionListQuery>,
+) -> Response {
+    if let Err(error) = validate_identifier("templateId", &template_id) {
+        return bad_graph_request(error);
+    }
+    let limit = match bounded_limit(
+        "limit",
+        query.limit,
+        DEFAULT_GRAPH_LIST_LIMIT,
+        MAX_GRAPH_LIST_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(error) => return bad_graph_request(error),
+    };
+    let store = runtime.graph_engine.store();
+    let mut versions = match store.list_template_versions(&template_id) {
+        Ok(versions) => versions,
+        Err(error) => return graph_internal_error("listTemplateVersions", &error),
+    };
+    versions.reverse();
+    let truncated = versions.len() > limit;
+    versions.truncate(limit);
+    let alias = match store.get_alias(&template_id) {
+        Ok(alias) => alias.as_ref().map(stored_public_json),
+        Err(error) => return graph_internal_error("getTemplateAlias", &error),
+    };
+    Json(json!({
+        "templateId": template_id,
+        "alias": alias,
+        "versions": versions.iter().map(template_version_summary_json).collect::<Vec<_>>(),
+        "truncated": truncated,
+        "limit": limit,
+    }))
+    .into_response()
+}
+
+async fn graph_template_version_handler(
+    Path((template_id, version)): Path<(String, u64)>,
+    State(runtime): State<Arc<ChatRuntime>>,
+) -> Response {
+    if let Err(error) = validate_identifier("templateId", &template_id) {
+        return bad_graph_request(error);
+    }
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.resolve(&template_id, TemplateSelector::Version(version)) {
+        Ok(template) => Json(json!({
+            "templateVersion": stored_public_json(&template),
+            "selector": { "type": "version", "version": version },
+        }))
+        .into_response(),
+        Err(error) => graph_operation_error("resolveTemplateVersion", &error),
+    }
+}
+
+async fn graph_template_active_handler(
+    Path(template_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+) -> Response {
+    if let Err(error) = validate_identifier("templateId", &template_id) {
+        return bad_graph_request(error);
+    }
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.resolve(&template_id, TemplateSelector::Active) {
+        Ok(template) => Json(json!({
+            "templateVersion": stored_public_json(&template),
+            "selector": { "type": "active" },
+        }))
+        .into_response(),
+        Err(error) => graph_operation_error("resolveActiveTemplate", &error),
+    }
+}
+
+async fn graph_template_activate_handler(
+    Path(template_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<TemplateActivateBody>,
+) -> Response {
+    if let Err(error) = validate_identifier("templateId", &template_id) {
+        return bad_graph_request(error);
+    }
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.set_active_alias(
+        &template_id,
+        body.version,
+        body.expected_revision,
+        current_timestamp(),
+    ) {
+        Ok(alias) => (
+            if body.expected_revision == 0 {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            Json(json!({ "ok": true, "alias": stored_public_json(&alias) })),
+        )
+            .into_response(),
+        Err(error) => graph_operation_error("activateTemplate", &error),
+    }
+}
+
+async fn graph_template_rollback_handler(
+    Path(template_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<TemplateRollbackBody>,
+) -> Response {
+    if let Err(error) = validate_identifier("templateId", &template_id) {
+        return bad_graph_request(error);
+    }
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.rollback_alias(
+        &template_id,
+        body.target_version,
+        body.expected_revision,
+        current_timestamp(),
+    ) {
+        Ok(alias) => {
+            Json(json!({ "ok": true, "alias": stored_public_json(&alias) })).into_response()
+        }
+        Err(error) => graph_operation_error("rollbackTemplate", &error),
+    }
+}
+
+async fn graph_template_disable_handler(
+    Path(template_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<TemplateDisableBody>,
+) -> Response {
+    if let Err(error) = validate_identifier("templateId", &template_id) {
+        return bad_graph_request(error);
+    }
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    match manager.disable_active_alias(&template_id, body.expected_revision, current_timestamp()) {
+        Ok(alias) => {
+            Json(json!({ "ok": true, "alias": stored_public_json(&alias) })).into_response()
+        }
+        Err(error) => graph_operation_error("disableTemplate", &error),
+    }
+}
+
+async fn graph_template_run_handler(
+    Path(template_id): Path<String>,
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(body): Json<TemplateInvocationBody>,
+) -> Response {
+    if let Err(error) = validate_identifier("templateId", &template_id)
+        .and_then(|_| validate_identifier("threadId", &body.thread_id))
+        .and_then(|_| validate_json_object("inputs", &body.inputs))
+        .and_then(|_| validate_json_size("inputs", &body.inputs, MAX_GRAPH_INPUT_BYTES))
+    {
+        return bad_graph_request(error);
+    }
+    let selector = match body.selector {
+        TemplateInvocationSelector::Active => TemplateSelector::Active,
+        TemplateInvocationSelector::Version { version } => TemplateSelector::Version(version),
+    };
+    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let template = match manager.resolve(&template_id, selector) {
+        Ok(template) => template,
+        Err(error) => return graph_operation_error("resolveTemplateForRun", &error),
+    };
+    if let Err(error) = validate_template_inputs(&template.value, &body.inputs) {
+        return bad_graph_request(error);
+    }
+    let template_version = template.value.version;
+    let mut request =
+        GraphRunRequest::new(body.thread_id, template.value.graph.clone(), body.inputs);
+    request.template = Some(TemplateRef {
+        template_id: template_id.clone(),
+        version: template_version,
+    });
+    match runtime.graph_engine.run(request).await {
+        Ok(run) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "ok": true,
+                "template": {
+                    "templateId": template_id,
+                    "version": template_version,
+                },
+                "run": public_json(&run),
+            })),
+        )
+            .into_response(),
+        Err(error) => graph_operation_error("runTemplate", &error),
     }
 }
 
@@ -770,6 +2193,67 @@ impl ChatServer {
             .route("/workflows/{id}/run", post(workflow_run_handler))
             .route("/workflows/{id}/runs", get(workflow_runs_handler))
             .route("/rhai/{name}/run", post(rhai_run_handler))
+            .route("/graph/runs/dynamic", post(graph_dynamic_run_handler))
+            .route("/graph/runs", get(graph_runs_handler))
+            .route("/graph/runs/{run_id}", get(graph_run_detail_handler))
+            .route("/graph/runs/{run_id}/cancel", post(graph_cancel_handler))
+            .route("/graph/runs/{run_id}/suspend", post(graph_suspend_handler))
+            .route("/graph/runs/{run_id}/resume", post(graph_resume_handler))
+            .route(
+                "/graph/runs/{run_id}/approval",
+                post(graph_approval_handler),
+            )
+            .route("/graph/runs/{run_id}/effect", post(graph_effect_handler))
+            .route("/graph/candidates", get(graph_candidates_handler))
+            .route(
+                "/graph/candidates/from-success",
+                post(graph_candidate_draft_handler),
+            )
+            .route(
+                "/graph/candidates/{candidate_id}",
+                get(graph_candidate_handler),
+            )
+            .route(
+                "/graph/candidates/{candidate_id}/validate",
+                post(graph_candidate_validate_handler),
+            )
+            .route(
+                "/graph/candidates/{candidate_id}/runs",
+                post(graph_candidate_test_run_handler),
+            )
+            .route(
+                "/graph/candidates/{candidate_id}/promote",
+                post(graph_candidate_promote_handler),
+            )
+            .route("/graph/templates", get(graph_templates_handler))
+            .route(
+                "/graph/templates/{template_id}/versions",
+                get(graph_template_versions_handler),
+            )
+            .route(
+                "/graph/templates/{template_id}/versions/{version}",
+                get(graph_template_version_handler),
+            )
+            .route(
+                "/graph/templates/{template_id}/active",
+                get(graph_template_active_handler),
+            )
+            .route(
+                "/graph/templates/{template_id}/activate",
+                post(graph_template_activate_handler),
+            )
+            .route(
+                "/graph/templates/{template_id}/rollback",
+                post(graph_template_rollback_handler),
+            )
+            .route(
+                "/graph/templates/{template_id}/disable",
+                post(graph_template_disable_handler),
+            )
+            .route(
+                "/graph/templates/{template_id}/runs",
+                post(graph_template_run_handler),
+            )
             // Middleware stack (applied bottom-up):
             //   1. RequestBodyLimitLayer  (outermost — enforces body size cap)
             //   2. rate_limit_middleware   (per-IP + per-session rate limiting)
@@ -788,17 +2272,258 @@ impl ChatServer {
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
         tracing::info!("miumiu daemon listening on 127.0.0.1:{port}");
 
-        tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, app)
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown.changed().await;
                 })
                 .await
-            {
-                tracing::error!("axum::serve exited with error: {error}");
-            }
+                .map_err(anyhow::Error::from)
         });
 
-        Ok(Self { port })
+        Ok(Self { port, task })
+    }
+
+    /// Wait for Axum to finish draining after its shutdown signal.
+    ///
+    /// A stuck connection must not keep daemon teardown open-ended, so the
+    /// retained server task is aborted once `timeout` elapses.
+    pub async fn wait_for_shutdown(mut self, timeout: Duration) -> anyhow::Result<()> {
+        match tokio::time::timeout(timeout, &mut self.task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(anyhow::anyhow!(
+                "daemon server task on port {} failed: {error}",
+                self.port
+            )),
+            Err(_) => {
+                self.task.abort();
+                let _ = self.task.await;
+                anyhow::bail!(
+                    "daemon server on port {} did not shut down within {timeout:?} and was aborted",
+                    self.port
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn server_shutdown_timeout_aborts_retained_task() {
+        struct AbortMarker(Arc<std::sync::atomic::AtomicBool>);
+
+        impl Drop for AbortMarker {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = AbortMarker(aborted.clone());
+        let server = ChatServer {
+            port: 0,
+            task: tokio::spawn(async move {
+                let _marker = marker;
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        };
+
+        let error = server
+            .wait_for_shutdown(Duration::from_millis(1))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("was aborted"));
+        assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn graph_limits_reject_zero_and_oversized_values() {
+        assert_eq!(
+            bounded_limit("limit", None, 20, 100).unwrap(),
+            DEFAULT_GRAPH_LIST_LIMIT
+        );
+        assert!(bounded_limit("limit", Some(0), 20, 100)
+            .unwrap_err()
+            .contains("at least 1"));
+        assert!(bounded_limit("limit", Some(101), 20, 100)
+            .unwrap_err()
+            .contains("must not exceed 100"));
+        assert!(validate_json_object("inputs", &json!({})).is_ok());
+        assert_eq!(
+            validate_json_object("inputs", &json!([])).unwrap_err(),
+            "inputs must be a JSON object"
+        );
+    }
+
+    #[test]
+    fn public_graph_json_redacts_credentials_and_sanitizes_errors() {
+        let value = json!({
+            "inputs": {
+                "apiKey": "sk-example-secret",
+                "nested": { "authorization": "Bearer token-value" },
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "apiKey": {
+                        "type": "string",
+                        "default": "sk-example-secret",
+                    },
+                },
+            },
+            "error": "provider failed at /Users/example/config with Bearer token-value",
+        });
+
+        let public = public_json(&value);
+        assert_eq!(public["inputs"]["apiKey"], "[REDACTED]");
+        assert_eq!(public["inputs"]["nested"]["authorization"], "[REDACTED]");
+        assert!(!public["error"].as_str().unwrap().contains("/Users"));
+        assert!(!public["error"].as_str().unwrap().contains("token-value"));
+        assert_eq!(
+            public["inputSchema"]["properties"]["apiKey"]["type"],
+            "string"
+        );
+        assert_eq!(
+            public["inputSchema"]["properties"]["apiKey"]["writeOnly"],
+            true
+        );
+        assert!(public["inputSchema"]["properties"]["apiKey"]
+            .get("default")
+            .is_none());
+    }
+
+    #[test]
+    fn effect_resolution_payload_is_explicit() {
+        let committed: EffectResolutionRequest = serde_json::from_value(json!({
+            "committed": true,
+            "output": { "id": "receipt-1" },
+            "externalReceiptId": "external-1",
+        }))
+        .unwrap();
+        assert!(committed.committed);
+        assert!(committed.output.present);
+        assert_eq!(committed.output.value["id"], "receipt-1");
+        assert_eq!(committed.external_receipt_id.as_deref(), Some("external-1"));
+
+        let committed_null: EffectResolutionRequest = serde_json::from_value(json!({
+            "committed": true,
+            "output": null,
+        }))
+        .unwrap();
+        assert!(committed_null.output.present);
+        assert!(committed_null.output.value.is_null());
+
+        let not_committed: EffectResolutionRequest = serde_json::from_value(json!({
+            "committed": false,
+            "retry": true,
+        }))
+        .unwrap();
+        assert!(!not_committed.committed);
+        assert!(!not_committed.output.present);
+        assert_eq!(not_committed.retry, Some(true));
+    }
+
+    #[test]
+    fn template_invocation_requires_an_explicit_selector() {
+        let active: TemplateInvocationBody = serde_json::from_value(json!({
+            "threadId": "thread-1",
+            "selector": "active",
+            "inputs": {},
+        }))
+        .unwrap();
+        assert_eq!(active.selector, TemplateInvocationSelector::Active);
+
+        let version: TemplateInvocationBody = serde_json::from_value(json!({
+            "threadId": "thread-1",
+            "selector": "version",
+            "version": 3,
+            "inputs": {},
+        }))
+        .unwrap();
+        assert_eq!(
+            version.selector,
+            TemplateInvocationSelector::Version { version: 3 }
+        );
+
+        assert!(serde_json::from_value::<TemplateInvocationBody>(json!({
+            "threadId": "thread-1",
+            "inputs": {},
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn candidate_parameterizations_default_to_required() {
+        let parameter: CandidateParameterizationRequest = serde_json::from_value(json!({
+            "nodeId": "fetch",
+            "targetPointer": "/query",
+            "inputPointer": "/query",
+        }))
+        .unwrap();
+        assert!(parameter.required);
+    }
+
+    #[test]
+    fn template_input_validation_never_echoes_instance_values() {
+        let template = WorkflowTemplateVersion {
+            schema_version: 1,
+            template_id: "safe-template".to_string(),
+            version: 1,
+            name: "Safe".to_string(),
+            description: String::new(),
+            intent: "validate inputs".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "password": { "type": "integer" } },
+                "required": ["password"],
+            }),
+            state_schema: json!({}),
+            output_schema: json!({}),
+            graph: crate::runtime::graph::model::GraphDefinition {
+                schema_version: 1,
+                graph_id: "unused".to_string(),
+                entry_node_id: "unused".to_string(),
+                terminal_node_ids: vec!["unused".to_string()],
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                limits: Default::default(),
+            },
+            required_permissions: Vec::new(),
+            tool_schema_hashes: BTreeMap::new(),
+            origin_candidate_id: "candidate".to_string(),
+            origin_run_ids: vec!["run".to_string()],
+            content_hash: "unused".to_string(),
+            created_at_ts: 1,
+            published_at_ts: 1,
+        };
+        let error = validate_template_inputs(&template, &json!({ "password": "do-not-echo-me" }))
+            .unwrap_err();
+        assert_eq!(error, "inputs do not match template schema");
+        assert!(!error.contains("do-not-echo-me"));
+    }
+
+    #[test]
+    fn graph_errors_map_not_found_and_conflicts_without_leaking_internals() {
+        assert_eq!(
+            graph_error_status("unknown graph run: run-1"),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            graph_error_status("candidate revision conflict: expected 2, found 3"),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            graph_error_status("graph run is not suspended"),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            graph_error_status("dynamic graph planner is not configured"),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

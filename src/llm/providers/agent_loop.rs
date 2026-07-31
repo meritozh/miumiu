@@ -335,7 +335,7 @@ mod tests {
     use super::*;
     use crate::house::broker::House;
     use crate::tools::registry::ToolRegistry;
-    use crate::tools::types::{Tool, ToolHandler};
+    use crate::tools::types::{Tool, ToolEffectContract, ToolHandler};
     use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
     use serde_json::json;
 
@@ -359,11 +359,13 @@ mod tests {
             name: "echo".into(),
             description: "echoes input".into(),
             input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
             required_tickets: vec![],
             allowed_agent_types: vec![
                 crate::tools::types::AgentKind::Main,
                 crate::tools::types::AgentKind::Subagent,
             ],
+            effect: ToolEffectContract::pure(),
             handler: Arc::new(EchoHandler),
         });
         Arc::new(registry)

@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "miumiu", version = "0.1.0")]
@@ -88,8 +88,213 @@ pub enum EvolutionCommands {
 
 #[derive(Subcommand)]
 pub enum WorkflowCommands {
+    /// List legacy declarative workflows.
     List,
+    /// Run a legacy declarative workflow by ID.
     Run { id: String },
+    /// Ask the configured planner to create a one-run graph and execute it.
+    PlanRun {
+        /// Natural-language goal for the dynamic planner.
+        #[arg(long)]
+        goal: String,
+        /// JSON object supplied as the graph's run inputs.
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        /// Durable thread identifier (generated when omitted).
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Inspect and operate durable graph runs.
+    Graph {
+        #[command(subcommand)]
+        subcommand: GraphCommands,
+    },
+    /// Manage reusable-workflow candidates.
+    Candidate {
+        #[command(subcommand)]
+        subcommand: CandidateCommands,
+    },
+    /// Manage immutable reusable-workflow templates.
+    Template {
+        #[command(subcommand)]
+        subcommand: TemplateCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GraphCommands {
+    /// List recent graph runs.
+    List {
+        #[arg(long, default_value = "20")]
+        limit: usize,
+    },
+    /// Print a graph run with its plans, node executions, effects, and events.
+    Inspect {
+        run_id: String,
+        #[arg(long, default_value = "200")]
+        event_limit: usize,
+    },
+    /// Cancel an active graph run.
+    Cancel { run_id: String },
+    /// Manually suspend an idle active graph run.
+    Suspend {
+        run_id: String,
+        /// JSON value recorded as the suspension reason payload.
+        #[arg(long, default_value = "{}")]
+        reason: String,
+    },
+    /// Resume a manually or administratively suspended graph run.
+    Resume { run_id: String },
+    /// Resolve an approval node. Approval is the default; pass --reject to reject.
+    Approve {
+        run_id: String,
+        #[arg(long, action = ArgAction::SetTrue)]
+        reject: bool,
+        /// JSON value stored with the approval decision.
+        #[arg(long, default_value = "{}")]
+        payload: String,
+    },
+    /// Resolve an external effect whose commit outcome is unknown.
+    Effect {
+        run_id: String,
+        #[command(subcommand)]
+        resolution: EffectCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum EffectCommands {
+    /// Confirm that the effect committed and provide its durable output.
+    Committed {
+        #[arg(long)]
+        output: String,
+        #[arg(long)]
+        external_receipt_id: Option<String>,
+    },
+    /// Confirm that the effect did not commit.
+    NotCommitted {
+        /// Requeue the node after recording that the prior effect did not commit.
+        #[arg(long, action = ArgAction::SetTrue)]
+        retry: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum CandidateCommands {
+    /// Create a draft candidate from a successfully completed graph run.
+    Create {
+        candidate_id: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        intent: String,
+        /// Repeatable JSON parameterization object.
+        #[arg(long = "parameter")]
+        parameters: Vec<String>,
+        #[arg(long)]
+        input_schema: Option<String>,
+        #[arg(long)]
+        state_schema: Option<String>,
+        #[arg(long)]
+        output_schema: Option<String>,
+        /// Repeatable required permission.
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+        /// Repeatable TOOL=SCHEMA_HASH entry.
+        #[arg(long = "tool-schema-hash")]
+        tool_schema_hashes: Vec<String>,
+    },
+    /// List recent candidates.
+    List {
+        #[arg(long, default_value = "20")]
+        limit: usize,
+    },
+    /// Execute the exact current candidate graph as validation evidence.
+    TestRun {
+        candidate_id: String,
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Validate the current candidate revision.
+    Validate {
+        candidate_id: String,
+        /// Current candidate storage revision.
+        #[arg(long)]
+        revision: u64,
+        /// Repeatable completed graph run used as validation evidence.
+        #[arg(long = "tested-run")]
+        tested_runs: Vec<String>,
+    },
+    /// Promote a validated candidate to a new immutable version.
+    ///
+    /// Promotion deliberately does not activate the new version.
+    Promote {
+        candidate_id: String,
+        /// Current candidate storage revision.
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        template: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TemplateCommands {
+    /// List aliases and immutable versions, optionally filtered by template ID.
+    List {
+        template_id: Option<String>,
+        #[arg(long, default_value = "100")]
+        limit: usize,
+    },
+    /// Explicitly point a template alias at an immutable version.
+    Activate {
+        template_id: String,
+        version: u64,
+        /// Current alias storage revision, or 0 when creating the alias.
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Move an active alias to an earlier immutable version.
+    Rollback {
+        template_id: String,
+        version: u64,
+        /// Current alias storage revision.
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Disable the currently active version and clear the alias target.
+    Disable {
+        template_id: String,
+        /// Current alias storage revision.
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Run a published immutable template using either its active alias or an
+    /// explicit version. Exactly one selector is required.
+    Run {
+        template_id: String,
+        #[arg(
+            long,
+            action = ArgAction::SetTrue,
+            conflicts_with = "version",
+            required_unless_present = "version"
+        )]
+        active: bool,
+        #[arg(long, conflicts_with = "active", required_unless_present = "active")]
+        version: Option<u64>,
+        /// JSON object supplied as template inputs.
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        /// Durable thread identifier (generated when omitted).
+        #[arg(long)]
+        thread: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -130,7 +335,12 @@ pub fn parse_args_help() -> Option<Cli> {
     match result {
         Ok(cli) => Some(cli),
         Err(e) => {
-            if e.use_stderr() {
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                print!("{e}");
+            } else if e.use_stderr() {
                 let mut buf = Vec::new();
                 let _ = Cli::command().write_long_help(&mut buf);
                 let help = String::from_utf8(buf).unwrap_or_default();
@@ -151,10 +361,157 @@ pub fn format_help() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn command_definition_builds_without_duplicate_subcommands() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn legacy_workflow_commands_remain_parseable() {
+        let list = Cli::try_parse_from(["miumiu", "workflow", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Commands::Workflow {
+                subcommand: WorkflowCommands::List
+            }
+        ));
+
+        let run = Cli::try_parse_from(["miumiu", "workflow", "run", "daily"]).unwrap();
+        assert!(matches!(
+            run.command,
+            Commands::Workflow {
+                subcommand: WorkflowCommands::Run { id }
+            } if id == "daily"
+        ));
+    }
+
+    #[test]
+    fn graph_operator_commands_parse() {
+        let inspect = Cli::try_parse_from([
+            "miumiu",
+            "workflow",
+            "graph",
+            "inspect",
+            "run-1",
+            "--event-limit",
+            "25",
+        ])
+        .unwrap();
+        assert!(matches!(
+            inspect.command,
+            Commands::Workflow {
+                subcommand: WorkflowCommands::Graph {
+                    subcommand: GraphCommands::Inspect {
+                        run_id,
+                        event_limit: 25
+                    }
+                }
+            } if run_id == "run-1"
+        ));
+
+        let effect = Cli::try_parse_from([
+            "miumiu",
+            "workflow",
+            "graph",
+            "effect",
+            "run-1",
+            "not-committed",
+            "--retry",
+        ])
+        .unwrap();
+        assert!(matches!(
+            effect.command,
+            Commands::Workflow {
+                subcommand: WorkflowCommands::Graph {
+                    subcommand: GraphCommands::Effect {
+                        resolution: EffectCommands::NotCommitted { retry: true },
+                        ..
+                    }
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn template_run_requires_exactly_one_selector() {
+        assert!(
+            Cli::try_parse_from(["miumiu", "workflow", "template", "run", "research",]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "miumiu",
+            "workflow",
+            "template",
+            "run",
+            "research",
+            "--active",
+            "--version",
+            "2",
+        ])
+        .is_err());
+
+        let active = Cli::try_parse_from([
+            "miumiu",
+            "workflow",
+            "template",
+            "run",
+            "research",
+            "--active",
+            "--inputs",
+            r#"{"query":"rust"}"#,
+        ])
+        .unwrap();
+        assert!(matches!(
+            active.command,
+            Commands::Workflow {
+                subcommand: WorkflowCommands::Template {
+                    subcommand: TemplateCommands::Run {
+                        active: true,
+                        version: None,
+                        ..
+                    }
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn candidate_test_run_is_explicit_and_parameterized() {
+        let command = Cli::try_parse_from([
+            "miumiu",
+            "workflow",
+            "candidate",
+            "test-run",
+            "candidate-1",
+            "--inputs",
+            r#"{"query":"rust"}"#,
+            "--thread",
+            "candidate-validation",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command.command,
+            Commands::Workflow {
+                subcommand: WorkflowCommands::Candidate {
+                    subcommand: CandidateCommands::TestRun {
+                        candidate_id,
+                        thread: Some(thread),
+                        ..
+                    }
+                }
+            } if candidate_id == "candidate-1" && thread == "candidate-validation"
+        ));
+    }
+
+    #[test]
+    fn nested_help_describes_the_requested_operator_command() {
+        let help = Cli::try_parse_from(["miumiu", "workflow", "template", "run", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("--active"));
+        assert!(help.contains("--version"));
+        assert!(help.contains("--inputs"));
     }
 }

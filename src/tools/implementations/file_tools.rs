@@ -1,6 +1,8 @@
 use crate::tools::registry::ToolRegistry;
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{
+    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
+};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -377,8 +379,18 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 "properties": { "path": { "type": "string" } },
                 "required": ["path"],
             }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" },
+                    "truncated": { "type": "boolean" },
+                    "file_size_bytes": { "type": "integer" }
+                },
+                "required": ["content", "truncated", "file_size_bytes"]
+            }),
             required_tickets: vec!["read".into()],
             allowed_agent_types: all_agents.clone(),
+            effect: ToolEffectContract::read_only(),
             handler: Arc::new(ReadHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -394,8 +406,14 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 },
                 "required": ["path", "content"],
             }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "ok": { "const": true } },
+                "required": ["ok"]
+            }),
             required_tickets: vec!["write".into()],
             allowed_agent_types: all_agents.clone(),
+            effect: ToolEffectContract::non_idempotent_write(),
             handler: Arc::new(WriteHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -412,8 +430,14 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 },
                 "required": ["path", "oldText", "newText"],
             }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "ok": { "const": true } },
+                "required": ["ok"]
+            }),
             required_tickets: vec!["read".into(), "write".into()],
             allowed_agent_types: all_agents.clone(),
+            effect: ToolEffectContract::non_idempotent_write(),
             handler: Arc::new(EditHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -429,8 +453,19 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 },
                 "required": ["pattern"],
             }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    }
+                },
+                "required": ["files"]
+            }),
             required_tickets: vec!["query".into()],
             allowed_agent_types: all_agents.clone(),
+            effect: ToolEffectContract::read_only(),
             handler: Arc::new(GlobHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -446,8 +481,27 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 },
                 "required": ["pattern"],
             }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "matches": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "file": { "type": "string" },
+                                "line": { "type": "integer" },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["file", "line", "content"]
+                        }
+                    }
+                },
+                "required": ["matches"]
+            }),
             required_tickets: vec!["query".into()],
             allowed_agent_types: all_agents,
+            effect: ToolEffectContract::read_only(),
             handler: Arc::new(GrepHandler { sandbox }),
         },
     ];

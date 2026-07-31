@@ -5,9 +5,10 @@
 //! shim carries the definition of the single tool it represents and emits
 //! `AgentEvent::ToolStart`/`ToolEnd` around the call.
 //!
-//! Transient tool failures are retried with exponential backoff (see
-//! `MAX_RETRIES` and `retry_delay`). Permanent failures (schema errors,
-//! permission denied, explicit tool error) are returned immediately.
+//! Transient failures from retry-safe tools use bounded exponential backoff
+//! (see `MAX_RETRIES` and `retry_delay`). Non-idempotent writes and permanent
+//! failures (schema errors, permission denied, explicit tool errors) are
+//! returned immediately.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +26,9 @@ use crate::runtime::run::RunContext;
 /// exhausting the model's context window on the next turn.
 const MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, Tool, ToolInvocationContext};
+use crate::tools::types::{
+    AgentKind, GraphToolInvocationContext, Tool, ToolEffectContract, ToolInvocationContext,
+};
 
 /// Maximum number of retry attempts for transient tool failures.
 const MAX_RETRIES: u32 = 2;
@@ -37,6 +40,14 @@ const RETRY_BASE_DELAY_MS: u64 = 500;
 fn retry_delay(attempt: u32) -> Duration {
     let ms = RETRY_BASE_DELAY_MS * (1u64 << attempt.min(10));
     Duration::from_millis(ms)
+}
+
+fn max_internal_retries(effect: ToolEffectContract) -> u32 {
+    if effect.is_automatic_retry_safe() {
+        MAX_RETRIES
+    } else {
+        0
+    }
 }
 
 /// Validate tool arguments against the tool's JSON Schema definition.
@@ -70,7 +81,9 @@ pub struct MiumiuTool {
     description: String,
     parameters: serde_json::Value,
     agent_kind: AgentKind,
+    effect: ToolEffectContract,
     run_context: Option<RunContext>,
+    graph_context: Option<GraphToolInvocationContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
 }
 
@@ -82,7 +95,9 @@ impl MiumiuTool {
             description: tool.description.clone(),
             parameters: tool.input_schema.clone(),
             agent_kind,
+            effect: tool.effect,
             run_context: None,
+            graph_context: None,
             events: None,
         }
     }
@@ -97,6 +112,14 @@ impl MiumiuTool {
     /// and extension-level lineage.
     pub fn with_run_context(mut self, run_context: RunContext) -> Self {
         self.run_context = Some(run_context);
+        self
+    }
+
+    /// Associate this shim with one durable graph node attempt. The stable
+    /// idempotency key is forwarded to the handler and used as the tool-call
+    /// identity instead of generating a random UUID.
+    pub fn with_graph_context(mut self, graph_context: GraphToolInvocationContext) -> Self {
+        self.graph_context = Some(graph_context);
         self
     }
 
@@ -125,10 +148,14 @@ impl ToolDyn for MiumiuTool {
 
     fn call<'a>(&'a self, args: String) -> WasmBoxedFuture<'a, Result<String, ToolError>> {
         Box::pin(async move {
-            let id = uuid::Uuid::new_v4().to_string();
             let name = self.name.clone();
             let run_context = self.run_context.clone();
+            let graph_context = self.graph_context.clone();
             let run_id = run_context.as_ref().map(|run| run.run_id.clone());
+            let id = graph_context
+                .as_ref()
+                .map(|graph| graph.node_execution_id.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
             let parsed = serde_json::from_str::<serde_json::Value>(&args);
             let start_args = parsed
@@ -188,15 +215,19 @@ impl ToolDyn for MiumiuTool {
             if let Some(run_context) = run_context {
                 ctx = ctx.with_run(run_context);
             }
+            if let Some(graph_context) = graph_context {
+                ctx = ctx.with_graph(graph_context);
+            }
 
             let mut last_error: Option<String> = None;
-            for attempt in 0..=MAX_RETRIES {
+            let max_retries = max_internal_retries(self.effect);
+            for attempt in 0..=max_retries {
                 if attempt > 0 {
                     let delay = retry_delay(attempt);
                     tracing::debug!(
                         "retrying tool '{name}' (attempt {}/{}) after {:.1}s",
                         attempt,
-                        MAX_RETRIES,
+                        max_retries,
                         delay.as_secs_f64()
                     );
                     tokio::time::sleep(delay).await;
@@ -271,9 +302,10 @@ impl ToolDyn for MiumiuTool {
                             run_id = ?run_id,
                             attempt = attempt,
                             permanent = is_permanent,
+                            effect_class = ?self.effect.effect_class,
                             "tool call error: {message}"
                         );
-                        if is_permanent || attempt == MAX_RETRIES {
+                        if is_permanent || attempt == max_retries {
                             let result = format_tool_error(&name, &message, attempt);
                             if let Some(ref events) = self.events {
                                 let _ = events.send(AgentEvent::ToolEnd {
@@ -371,6 +403,20 @@ pub fn build_tool_set(
     run_context: Option<RunContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
 ) -> Vec<Box<dyn ToolDyn>> {
+    build_tool_set_with_graph_context(registry, agent_kind, run_context, None, events)
+}
+
+/// Build rig tools for a durable graph-node attempt.
+///
+/// The existing `build_tool_set` remains the compatibility entry point for
+/// chat and legacy workflows; graph execution opts into this variant.
+pub fn build_tool_set_with_graph_context(
+    registry: Arc<ToolRegistry>,
+    agent_kind: AgentKind,
+    run_context: Option<RunContext>,
+    graph_context: Option<GraphToolInvocationContext>,
+    events: Option<broadcast::Sender<AgentEvent>>,
+) -> Vec<Box<dyn ToolDyn>> {
     registry
         .list_tools()
         .into_iter()
@@ -381,6 +427,9 @@ pub fn build_tool_set(
             let mut rig_tool = MiumiuTool::new(registry.clone(), &tool, agent_kind);
             if let Some(ref context) = run_context {
                 rig_tool = rig_tool.with_run_context(context.clone());
+            }
+            if let Some(ref context) = graph_context {
+                rig_tool = rig_tool.with_graph_context(context.clone());
             }
             if let Some(ref tx) = events {
                 rig_tool = rig_tool.with_events(tx.clone());
@@ -430,8 +479,10 @@ mod tests {
             name: "echo".into(),
             description: "echoes input".into(),
             input_schema: serde_json::json!({"type": "object"}),
+            output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
+            effect: ToolEffectContract::pure(),
             handler: Arc::new(EchoHandler),
         });
         Arc::new(registry)
@@ -492,8 +543,10 @@ mod tests {
             name: "capture".into(),
             description: "captures context".into(),
             input_schema: serde_json::json!({"type": "object"}),
+            output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main],
+            effect: ToolEffectContract::pure(),
             handler: Arc::new(CapturingHandler {
                 observed: observed.clone(),
             }),
@@ -511,6 +564,63 @@ mod tests {
         let invocation = observed.lock().unwrap().clone().unwrap();
         assert_eq!(invocation.run.as_ref(), Some(&context));
         assert_eq!(invocation.run_id(), Some(context.run_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn durable_graph_context_reaches_handler_and_stabilizes_event_id() {
+        struct CapturingHandler {
+            observed: Arc<StdMutex<Option<ToolInvocationContext>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHandler for CapturingHandler {
+            async fn execute(
+                &self,
+                input: &serde_json::Value,
+                context: &ToolInvocationContext,
+            ) -> anyhow::Result<serde_json::Value> {
+                *self.observed.lock().unwrap() = Some(context.clone());
+                Ok(input.clone())
+            }
+        }
+
+        let observed = Arc::new(StdMutex::new(None));
+        let house = Arc::new(House::new(vec![]));
+        let mut registry = ToolRegistry::new(house);
+        registry.register(Tool {
+            name: "capture_graph".into(),
+            description: "captures graph context".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: serde_json::json!({"type": "object"}),
+            required_tickets: vec![],
+            allowed_agent_types: vec![AgentKind::Main],
+            effect: ToolEffectContract::read_only(),
+            handler: Arc::new(CapturingHandler {
+                observed: observed.clone(),
+            }),
+        });
+        let graph_context = GraphToolInvocationContext::new("node-execution-1", "effect-key-1", 3);
+        let (tx, mut rx) = broadcast::channel(16);
+        let tools = build_tool_set_with_graph_context(
+            Arc::new(registry),
+            AgentKind::Main,
+            None,
+            Some(graph_context.clone()),
+            Some(tx),
+        );
+
+        tools[0].call("{}".to_string()).await.unwrap();
+
+        let invocation = observed.lock().unwrap().clone().unwrap();
+        assert_eq!(invocation.graph, Some(graph_context));
+        let start = rx.try_recv().unwrap();
+        assert!(matches!(
+            start,
+            AgentEvent::ToolStart {
+                tool_call_id,
+                ..
+            } if tool_call_id == "node-execution-1"
+        ));
     }
 
     #[tokio::test]
@@ -536,8 +646,10 @@ mod tests {
                 },
                 "required": ["name"]
             }),
+            output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main],
+            effect: ToolEffectContract::pure(),
             handler: Arc::new(EchoHandler),
         });
         let registry = Arc::new(registry);
@@ -573,8 +685,10 @@ mod tests {
                 },
                 "required": ["name"]
             }),
+            output_schema: serde_json::json!({"type": "object"}),
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main],
+            effect: ToolEffectContract::pure(),
             handler: Arc::new(EchoHandler),
         });
         let registry = Arc::new(registry);
@@ -628,6 +742,30 @@ mod tests {
     fn retry_delay_caps_at_safe_value() {
         let d = retry_delay(100);
         assert!(d.as_secs() < 3600);
+    }
+
+    #[test]
+    fn non_idempotent_effects_are_never_retried_internally() {
+        assert_eq!(
+            max_internal_retries(ToolEffectContract::non_idempotent_write()),
+            0
+        );
+    }
+
+    #[test]
+    fn retry_safe_effects_retain_bounded_internal_retries() {
+        assert_eq!(
+            max_internal_retries(ToolEffectContract::pure()),
+            MAX_RETRIES
+        );
+        assert_eq!(
+            max_internal_retries(ToolEffectContract::read_only()),
+            MAX_RETRIES
+        );
+        assert_eq!(
+            max_internal_retries(ToolEffectContract::idempotent_write()),
+            MAX_RETRIES
+        );
     }
 
     #[test]

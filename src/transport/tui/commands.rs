@@ -1,6 +1,9 @@
+use std::future::Future;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::llm::types::{ChatContentPart, ChatMessage};
 use crate::memory::retriever::retrieve_memories;
@@ -9,6 +12,12 @@ use crate::runtime::conversation::{
     ConversationDisposition, ConversationEvent, ConversationItemContent, ConversationItemRecord,
     ConversationStatus, ConversationTurnRecord, NoticeLevel, ToolCategory,
 };
+use crate::runtime::graph::model::{
+    GraphRun, GraphRunStatus, TemplateAlias, TemplateRef, WorkflowTemplateVersion,
+};
+use crate::runtime::graph::store::Stored;
+use crate::runtime::graph::templates::{TemplateManager, TemplateSelector};
+use crate::runtime::graph::{EffectResolution, GraphEngine, GraphRunRequest};
 use crate::runtime::run::{RunContext, RunKind, RunPhase};
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
 use crate::tools::types::{AgentKind, ToolInvocationContext};
@@ -22,6 +31,86 @@ const MAX_FILE_CONTEXT_BYTES: usize = 128 * 1024;
 const MAX_FILE_COMPLETIONS: usize = 50;
 const MAX_FILE_CANDIDATES: usize = 5_000;
 const MAX_FILE_CANDIDATE_DEPTH: usize = 16;
+const MAX_GRAPH_LIST_LIMIT: usize = 50;
+const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
+const MAX_GRAPH_EVENT_LIMIT: usize = 50;
+const DEFAULT_GRAPH_EVENT_LIMIT: usize = 12;
+const MAX_GRAPH_GOAL_BYTES: usize = 32 * 1024;
+const MAX_GRAPH_JSON_BYTES: usize = 64 * 1024;
+const MAX_GRAPH_IDENTIFIER_BYTES: usize = 256;
+const MAX_GRAPH_NODE_SUMMARIES: usize = 10;
+const MAX_GRAPH_READY_SUMMARIES: usize = 16;
+const MAX_GRAPH_PAYLOAD_SUMMARY_CHARS: usize = 512;
+
+const GRAPH_COMMAND_HELP: &str = "\
+Graph workflow commands:
+/graph list [limit]
+/graph inspect <run-id> [event-limit]
+/graph goal <goal> [--inputs <json-object>]
+/graph cancel <run-id>
+/graph suspend <run-id> [reason-json]
+/graph resume <run-id>
+/graph approve <run-id> [approve|reject] [payload-json]
+/graph effect <run-id> committed <output-json> [--receipt <id>]
+/graph effect <run-id> not-committed [retry|fail]
+
+Limits: list <= 50, inspect events <= 50, goal <= 32 KiB, JSON <= 64 KiB.";
+
+const TEMPLATE_COMMAND_HELP: &str = "\
+Published graph template commands:
+/template list [template-id]
+/template run <template-id> active [--inputs <json-object>]
+/template run <template-id> version <number> [--inputs <json-object>]
+
+Only published immutable versions are runnable. These commands never promote or activate candidates.";
+
+#[derive(Debug, Clone, PartialEq)]
+enum GraphSlashOperation {
+    Help,
+    List {
+        limit: usize,
+    },
+    Inspect {
+        run_id: String,
+        event_limit: usize,
+    },
+    Goal {
+        goal: String,
+        inputs: Value,
+    },
+    Cancel {
+        run_id: String,
+    },
+    Suspend {
+        run_id: String,
+        reason: Value,
+    },
+    Resume {
+        run_id: String,
+    },
+    Approve {
+        run_id: String,
+        approved: bool,
+        payload: Value,
+    },
+    ResolveEffect {
+        run_id: String,
+        resolution: EffectResolution,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TemplateSlashOperation {
+    Help,
+    List {
+        template_id: Option<String>,
+    },
+    Run {
+        template_id: String,
+        selector: TemplateSelector,
+        inputs: Value,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileReferenceQuery {
@@ -32,10 +121,8 @@ struct FileReferenceQuery {
 
 impl ChatTuiApp {
     pub(super) async fn handle_command(&mut self, input: &str) -> Result<()> {
-        let mut parts = input.split_whitespace();
-        let token = parts.next().unwrap_or_default();
+        let (token, tail) = split_command_head(input);
         let command = token.trim_start_matches('/');
-        let tail = parts.collect::<Vec<_>>().join(" ");
 
         let Some(entry) = self.slash_registry.find_exact(command).cloned() else {
             self.push_system_message(&format!("Unknown command: /{command}. Try /help"));
@@ -223,6 +310,12 @@ impl ChatTuiApp {
                     self.start_workflow_run(name.to_string()).await?;
                 }
             }
+            SlashEntryKind::Command(SlashCommand::Graph) => {
+                self.handle_graph_workflow_command(tail).await;
+            }
+            SlashEntryKind::Command(SlashCommand::Template) => {
+                self.handle_graph_template_command(tail).await;
+            }
         }
 
         Ok(())
@@ -262,6 +355,359 @@ impl ChatTuiApp {
             "Commands:\n{}\n\nKeyboard: Ctrl+P commands, Ctrl+B details, Esc abort, Ctrl+C quit.\nEditing: Shift+Enter newline, Up/Down history, Ctrl+A/E move, Ctrl+W/U/K delete.\nInline: @agent routes, @path attaches file context, !cmd runs shell when House grants shell.\n\n{skill_hint}",
             commands.join("\n")
         )
+    }
+
+    async fn handle_graph_workflow_command(&mut self, tail: &str) {
+        let operation = match parse_graph_slash_operation(tail) {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.push_system_message(&format!("{error}\n\n{GRAPH_COMMAND_HELP}"));
+                return;
+            }
+        };
+
+        match operation {
+            GraphSlashOperation::Help => self.push_system_message(GRAPH_COMMAND_HELP),
+            GraphSlashOperation::List { limit } => {
+                let result = self
+                    .runtime
+                    .graph_engine
+                    .store()
+                    .list_runs(limit)
+                    .map(|runs| format_graph_run_list(&runs));
+                self.push_graph_notice_result("Could not list graph runs", result)
+                    .await;
+            }
+            GraphSlashOperation::Inspect {
+                run_id,
+                event_limit,
+            } => {
+                let result =
+                    inspect_graph_run(self.runtime.graph_engine.as_ref(), &run_id, event_limit);
+                self.push_graph_notice_result("Could not inspect graph run", result)
+                    .await;
+            }
+            GraphSlashOperation::Goal { goal, inputs } => {
+                let engine = self.runtime.graph_engine.clone();
+                let session_id = self.active_session.session_id().to_string();
+                let display = format!("/graph goal {goal}");
+                let result = self
+                    .start_graph_operation(display, "Dynamic graph goal".to_string(), async move {
+                        engine.plan_and_run(session_id, goal, inputs).await
+                    })
+                    .await;
+                if let Err(error) = result {
+                    self.pending = false;
+                    self.push_system_message(&format!("Could not start graph goal: {error}"));
+                }
+            }
+            GraphSlashOperation::Cancel { run_id } => {
+                let result = match self.runtime.cancel_graph_operator_run(run_id).await {
+                    Ok(run) => inspect_graph_run(
+                        self.runtime.graph_engine.as_ref(),
+                        &run.run_id,
+                        DEFAULT_GRAPH_EVENT_LIMIT,
+                    ),
+                    Err(error) => Err(error),
+                };
+                self.push_graph_notice_result("Could not cancel graph run", result)
+                    .await;
+            }
+            GraphSlashOperation::Suspend { run_id, reason } => {
+                let result = match self
+                    .runtime
+                    .suspend_graph_operator_run(run_id, reason)
+                    .await
+                {
+                    Ok(run) => inspect_graph_run(
+                        self.runtime.graph_engine.as_ref(),
+                        &run.run_id,
+                        DEFAULT_GRAPH_EVENT_LIMIT,
+                    ),
+                    Err(error) => Err(error),
+                };
+                self.push_graph_notice_result("Could not suspend graph run", result)
+                    .await;
+            }
+            GraphSlashOperation::Resume { run_id } => {
+                let runtime = self.runtime.clone();
+                let display = format!("/graph resume {run_id}");
+                let result = self
+                    .start_graph_operation(display, "Resumed graph run".to_string(), async move {
+                        runtime.resume_graph_operator_run(run_id).await
+                    })
+                    .await;
+                if let Err(error) = result {
+                    self.pending = false;
+                    self.push_system_message(&format!("Could not resume graph run: {error}"));
+                }
+            }
+            GraphSlashOperation::Approve {
+                run_id,
+                approved,
+                payload,
+            } => {
+                let runtime = self.runtime.clone();
+                let decision = if approved { "approve" } else { "reject" };
+                let display = format!("/graph approve {run_id} {decision}");
+                let result = self
+                    .start_graph_operation(
+                        display,
+                        "Graph approval resolution".to_string(),
+                        async move {
+                            runtime
+                                .resolve_graph_approval_operator_run(run_id, approved, payload)
+                                .await
+                        },
+                    )
+                    .await;
+                if let Err(error) = result {
+                    self.pending = false;
+                    self.push_system_message(&format!("Could not resolve graph approval: {error}"));
+                }
+            }
+            GraphSlashOperation::ResolveEffect { run_id, resolution } => {
+                let runtime = self.runtime.clone();
+                let display = format!("/graph effect {run_id}");
+                let result = self
+                    .start_graph_operation(
+                        display,
+                        "Graph effect resolution".to_string(),
+                        async move {
+                            runtime
+                                .resolve_graph_effect_operator_run(run_id, resolution)
+                                .await
+                        },
+                    )
+                    .await;
+                if let Err(error) = result {
+                    self.pending = false;
+                    self.push_system_message(&format!("Could not resolve graph effect: {error}"));
+                }
+            }
+        }
+    }
+
+    async fn handle_graph_template_command(&mut self, tail: &str) {
+        let operation = match parse_template_slash_operation(tail) {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.push_system_message(&format!("{error}\n\n{TEMPLATE_COMMAND_HELP}"));
+                return;
+            }
+        };
+
+        match operation {
+            TemplateSlashOperation::Help => self.push_system_message(TEMPLATE_COMMAND_HELP),
+            TemplateSlashOperation::List { template_id } => {
+                let result = format_template_list(
+                    self.runtime.graph_engine.as_ref(),
+                    template_id.as_deref(),
+                );
+                self.push_graph_notice_result("Could not list graph templates", result)
+                    .await;
+            }
+            TemplateSlashOperation::Run {
+                template_id,
+                selector,
+                inputs,
+            } => {
+                let engine = self.runtime.graph_engine.clone();
+                let session_id = self.active_session.session_id().to_string();
+                let selector_label = match selector {
+                    TemplateSelector::Active => "active".to_string(),
+                    TemplateSelector::Version(version) => format!("version {version}"),
+                };
+                let display = format!("/template run {template_id} {selector_label}");
+                let result = self
+                    .start_graph_operation(
+                        display,
+                        format!("Graph template {template_id}"),
+                        async move {
+                            let manager = TemplateManager::new(engine.store().clone());
+                            let template = manager.resolve(&template_id, selector)?;
+                            validate_graph_template_inputs(&template.value.input_schema, &inputs)?;
+                            let version = template.value.version;
+                            engine
+                                .run(GraphRunRequest {
+                                    run_id: None,
+                                    thread_id: session_id,
+                                    parent_run_id: None,
+                                    parent_execution_id: None,
+                                    template: Some(TemplateRef {
+                                        template_id,
+                                        version,
+                                    }),
+                                    candidate_test: None,
+                                    graph: template.value.graph,
+                                    inputs,
+                                })
+                                .await
+                        },
+                    )
+                    .await;
+                if let Err(error) = result {
+                    self.pending = false;
+                    self.push_system_message(&format!("Could not start graph template: {error}"));
+                }
+            }
+        }
+    }
+
+    async fn push_graph_notice_result(&mut self, prefix: &str, result: Result<String>) {
+        match result {
+            Ok(text) => self.push_durable_notice(&text, NoticeLevel::Info).await,
+            Err(error) => {
+                self.push_system_message(&format!("{prefix}: {error}"));
+            }
+        }
+    }
+
+    async fn start_graph_operation<F>(
+        &mut self,
+        display_text: String,
+        label: String,
+        operation: F,
+    ) -> Result<()>
+    where
+        F: Future<Output = Result<GraphRun>> + Send + 'static,
+    {
+        if self.pending {
+            self.push_system_message("A turn is already running. Wait for it to finish.");
+            return Ok(());
+        }
+
+        self.pending = true;
+        self.redo_inputs.clear();
+        self.follow_latest = true;
+
+        let runtime = self.runtime.clone();
+        let events_tx = self.events_tx.clone();
+        let session_id = self.active_session.session_id().to_string();
+        let conversation_run_id = format!("graph-ui-{}", uuid::Uuid::new_v4());
+        let mut turn = ConversationTurnRecord::new(
+            &session_id,
+            &conversation_run_id,
+            RunKind::Workflow,
+            display_text,
+        );
+        let workflow_item = conversation_item(
+            &conversation_run_id,
+            1,
+            ConversationStatus::Running,
+            ConversationItemContent::Workflow {
+                name: label.clone(),
+                output: json!({"status": "starting"}),
+            },
+        );
+
+        self.handle_conversation_event(ConversationEvent::TurnStarted {
+            session_id: session_id.clone(),
+            run_id: conversation_run_id.clone(),
+            turn: turn.clone(),
+        });
+        self.handle_conversation_event(ConversationEvent::ItemStarted {
+            session_id: session_id.clone(),
+            run_id: conversation_run_id.clone(),
+            item: workflow_item.clone(),
+        });
+        turn.items.push(workflow_item.clone());
+
+        if let Err(error) = runtime.store.upsert_conversation_turn(&turn).await {
+            self.pending = false;
+            let now = now_u64();
+            let mut failed_item = workflow_item;
+            failed_item.status = ConversationStatus::Failed;
+            failed_item.revision = failed_item.revision.saturating_add(1);
+            failed_item.completed_at_ts = Some(now);
+            self.handle_conversation_event(ConversationEvent::ItemCompleted {
+                session_id: session_id.clone(),
+                run_id: conversation_run_id.clone(),
+                item: failed_item,
+            });
+            self.handle_conversation_event(ConversationEvent::TurnCompleted {
+                session_id,
+                run_id: conversation_run_id,
+                status: ConversationStatus::Failed,
+                completed_at_ts: now,
+                error: Some(format!("Could not persist graph operation: {error}")),
+                usage: None,
+            });
+            return Ok(());
+        }
+
+        runtime
+            .clone()
+            .spawn_tracked(async move {
+                let execution = match operation.await {
+                    Ok(run) => {
+                        let result = graph_run_snapshot_value(
+                            runtime.graph_engine.as_ref(),
+                            &run,
+                            MAX_GRAPH_NODE_SUMMARIES,
+                            DEFAULT_GRAPH_EVENT_LIMIT,
+                        );
+                        match result {
+                            Ok(output) => {
+                                let now = now_u64();
+                                let conversation_status = conversation_status_for_graph(run.status);
+                                let mut completed_item = workflow_item;
+                                completed_item.status = conversation_status;
+                                completed_item.revision = completed_item.revision.saturating_add(1);
+                                completed_item.completed_at_ts = Some(now);
+                                completed_item.content = ConversationItemContent::Workflow {
+                                    name: label,
+                                    output,
+                                };
+                                let _ = events_tx
+                                    .send(AppEvent::Conversation(
+                                        ConversationEvent::ItemCompleted {
+                                            session_id: session_id.clone(),
+                                            run_id: conversation_run_id.clone(),
+                                            item: completed_item.clone(),
+                                        },
+                                    ))
+                                    .await;
+                                turn.items[1] = completed_item;
+                                turn.status = conversation_status;
+                                turn.completed_at_ts = Some(now);
+                                turn.error = run.error.clone();
+                                let _ = events_tx
+                                    .send(AppEvent::Conversation(
+                                        ConversationEvent::TurnCompleted {
+                                            session_id: session_id.clone(),
+                                            run_id: conversation_run_id.clone(),
+                                            status: turn.status,
+                                            completed_at_ts: now,
+                                            error: turn.error.clone(),
+                                            usage: None,
+                                        },
+                                    ))
+                                    .await;
+                                runtime.store.upsert_conversation_turn(&turn).await
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+
+                if let Err(error) = &execution {
+                    emit_direct_failure(
+                        &events_tx,
+                        runtime.as_ref(),
+                        &mut turn,
+                        &conversation_run_id,
+                        &session_id,
+                        error.to_string(),
+                    )
+                    .await;
+                }
+                let _ = events_tx.send(AppEvent::TurnFinished(execution)).await;
+            })
+            .await;
+
+        Ok(())
     }
 
     pub(super) fn handle_abort_command(&mut self) {
@@ -2339,6 +2785,596 @@ fn legacy_item(
     }
 }
 
+fn split_command_head(input: &str) -> (&str, &str) {
+    let trimmed = input.trim();
+    match trimmed.find(char::is_whitespace) {
+        Some(index) => (&trimmed[..index], trimmed[index..].trim_start()),
+        None => (trimmed, ""),
+    }
+}
+
+fn take_word(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(index) => Some((&trimmed[..index], trimmed[index..].trim_start())),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn parse_graph_slash_operation(input: &str) -> Result<GraphSlashOperation> {
+    let Some((verb, rest)) = take_word(input) else {
+        return Ok(GraphSlashOperation::Help);
+    };
+    match verb {
+        "help" => {
+            require_no_trailing_arguments(rest)?;
+            Ok(GraphSlashOperation::Help)
+        }
+        "list" => {
+            let limit = parse_optional_limit(
+                rest,
+                DEFAULT_GRAPH_LIST_LIMIT,
+                MAX_GRAPH_LIST_LIMIT,
+                "graph run list limit",
+            )?;
+            Ok(GraphSlashOperation::List { limit })
+        }
+        "inspect" => {
+            let (run_id, rest) = required_word(rest, "run ID")?;
+            validate_graph_identifier("run ID", run_id)?;
+            let event_limit = parse_optional_limit(
+                rest,
+                DEFAULT_GRAPH_EVENT_LIMIT,
+                MAX_GRAPH_EVENT_LIMIT,
+                "graph event limit",
+            )?;
+            Ok(GraphSlashOperation::Inspect {
+                run_id: run_id.to_string(),
+                event_limit,
+            })
+        }
+        "goal" => {
+            let (goal, inputs) = parse_goal_and_inputs(rest)?;
+            Ok(GraphSlashOperation::Goal { goal, inputs })
+        }
+        "cancel" => {
+            let run_id = parse_single_identifier(rest, "run ID")?;
+            Ok(GraphSlashOperation::Cancel { run_id })
+        }
+        "suspend" => {
+            let (run_id, reason) = required_word(rest, "run ID")?;
+            validate_graph_identifier("run ID", run_id)?;
+            let reason = if reason.trim().is_empty() {
+                json!({})
+            } else {
+                parse_bounded_json("suspension reason", reason)?
+            };
+            Ok(GraphSlashOperation::Suspend {
+                run_id: run_id.to_string(),
+                reason,
+            })
+        }
+        "resume" => {
+            let run_id = parse_single_identifier(rest, "run ID")?;
+            Ok(GraphSlashOperation::Resume { run_id })
+        }
+        "approve" => parse_approval_operation(rest),
+        "effect" => parse_effect_operation(rest),
+        _ => anyhow::bail!("Unknown /graph operation '{verb}'."),
+    }
+}
+
+fn parse_template_slash_operation(input: &str) -> Result<TemplateSlashOperation> {
+    let Some((verb, rest)) = take_word(input) else {
+        return Ok(TemplateSlashOperation::Help);
+    };
+    match verb {
+        "help" => {
+            require_no_trailing_arguments(rest)?;
+            Ok(TemplateSlashOperation::Help)
+        }
+        "list" => {
+            let template_id = if rest.trim().is_empty() {
+                None
+            } else {
+                Some(parse_single_identifier(rest, "template ID")?)
+            };
+            Ok(TemplateSlashOperation::List { template_id })
+        }
+        "run" => {
+            let (template_id, rest) = required_word(rest, "template ID")?;
+            validate_graph_identifier("template ID", template_id)?;
+            let (selector_word, rest) = required_word(rest, "template selector")?;
+            let (selector, rest) = match selector_word {
+                "active" => (TemplateSelector::Active, rest),
+                "version" => {
+                    let (version, rest) = required_word(rest, "template version")?;
+                    (
+                        TemplateSelector::Version(parse_template_version(version)?),
+                        rest,
+                    )
+                }
+                compact if compact.starts_with('v') => (
+                    TemplateSelector::Version(parse_template_version(&compact[1..])?),
+                    rest,
+                ),
+                _ => anyhow::bail!("template selector must be 'active' or 'version <number>'"),
+            };
+            let inputs = parse_inputs_flag(rest)?;
+            Ok(TemplateSlashOperation::Run {
+                template_id: template_id.to_string(),
+                selector,
+                inputs,
+            })
+        }
+        _ => anyhow::bail!("Unknown /template operation '{verb}'."),
+    }
+}
+
+fn parse_goal_and_inputs(input: &str) -> Result<(String, Value)> {
+    let input = input.trim();
+    if input.is_empty() {
+        anyhow::bail!("graph goal must not be empty");
+    }
+    let (goal, inputs) = match input.rsplit_once(" --inputs ") {
+        Some((goal, raw_inputs)) => {
+            let goal = goal.trim();
+            if goal.is_empty() {
+                anyhow::bail!("graph goal must not be empty");
+            }
+            (
+                goal,
+                parse_bounded_json_object("graph inputs", raw_inputs.trim())?,
+            )
+        }
+        None => {
+            if input.ends_with(" --inputs") {
+                anyhow::bail!("--inputs requires a JSON object");
+            }
+            (input, json!({}))
+        }
+    };
+    if goal.len() > MAX_GRAPH_GOAL_BYTES {
+        anyhow::bail!(
+            "graph goal is {} bytes; maximum is {}",
+            goal.len(),
+            MAX_GRAPH_GOAL_BYTES
+        );
+    }
+    Ok((goal.to_string(), inputs))
+}
+
+fn parse_inputs_flag(input: &str) -> Result<Value> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(json!({}));
+    }
+    let (flag, raw) = required_word(input, "--inputs")?;
+    if flag != "--inputs" {
+        anyhow::bail!("unexpected template argument '{flag}'; expected --inputs <json-object>");
+    }
+    if raw.trim().is_empty() {
+        anyhow::bail!("--inputs requires a JSON object");
+    }
+    parse_bounded_json_object("template inputs", raw)
+}
+
+fn parse_approval_operation(input: &str) -> Result<GraphSlashOperation> {
+    let (run_id, rest) = required_word(input, "run ID")?;
+    validate_graph_identifier("run ID", run_id)?;
+    let (approved, raw_payload) = match take_word(rest) {
+        None => (true, ""),
+        Some(("approve", payload)) => (true, payload),
+        Some(("reject", payload)) => (false, payload),
+        Some(_) => (true, rest),
+    };
+    let payload = if raw_payload.trim().is_empty() {
+        json!({})
+    } else {
+        parse_bounded_json("approval payload", raw_payload)?
+    };
+    Ok(GraphSlashOperation::Approve {
+        run_id: run_id.to_string(),
+        approved,
+        payload,
+    })
+}
+
+fn parse_effect_operation(input: &str) -> Result<GraphSlashOperation> {
+    let (run_id, rest) = required_word(input, "run ID")?;
+    validate_graph_identifier("run ID", run_id)?;
+    let (outcome, rest) = required_word(rest, "effect resolution")?;
+    let resolution = match outcome {
+        "committed" => {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                anyhow::bail!("committed effect resolution requires output JSON");
+            }
+            let (raw_output, external_receipt_id) = match rest.rsplit_once(" --receipt ") {
+                Some((output, receipt)) => {
+                    let receipt = receipt.trim();
+                    validate_graph_identifier("external receipt ID", receipt)?;
+                    (output.trim(), Some(receipt.to_string()))
+                }
+                None => {
+                    if rest.ends_with(" --receipt") {
+                        anyhow::bail!("--receipt requires an ID");
+                    }
+                    (rest, None)
+                }
+            };
+            EffectResolution::Committed {
+                output: parse_bounded_json("effect output", raw_output)?,
+                external_receipt_id,
+            }
+        }
+        "not-committed" => {
+            let retry = match rest.trim() {
+                "" | "fail" => false,
+                "retry" => true,
+                other => {
+                    anyhow::bail!("unknown not-committed action '{other}'; expected retry or fail")
+                }
+            };
+            EffectResolution::NotCommitted { retry }
+        }
+        _ => anyhow::bail!(
+            "effect resolution must be 'committed <output-json>' or 'not-committed [retry|fail]'"
+        ),
+    };
+    Ok(GraphSlashOperation::ResolveEffect {
+        run_id: run_id.to_string(),
+        resolution,
+    })
+}
+
+fn parse_optional_limit(input: &str, default: usize, maximum: usize, label: &str) -> Result<usize> {
+    if input.trim().is_empty() {
+        return Ok(default);
+    }
+    let (raw, trailing) = required_word(input, label)?;
+    require_no_trailing_arguments(trailing)?;
+    let value = raw
+        .parse::<usize>()
+        .with_context(|| format!("{label} must be a positive integer"))?;
+    if !(1..=maximum).contains(&value) {
+        anyhow::bail!("{label} must be between 1 and {maximum}");
+    }
+    Ok(value)
+}
+
+fn parse_template_version(raw: &str) -> Result<u64> {
+    let version = raw
+        .parse::<u64>()
+        .context("template version must be a positive integer")?;
+    if version == 0 {
+        anyhow::bail!("template version must be at least 1");
+    }
+    Ok(version)
+}
+
+fn parse_single_identifier(input: &str, label: &str) -> Result<String> {
+    let (identifier, trailing) = required_word(input, label)?;
+    require_no_trailing_arguments(trailing)?;
+    validate_graph_identifier(label, identifier)?;
+    Ok(identifier.to_string())
+}
+
+fn validate_graph_identifier(label: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("{label} must not be empty");
+    }
+    if value.len() > MAX_GRAPH_IDENTIFIER_BYTES {
+        anyhow::bail!(
+            "{label} is {} bytes; maximum is {}",
+            value.len(),
+            MAX_GRAPH_IDENTIFIER_BYTES
+        );
+    }
+    if value.chars().any(char::is_control) {
+        anyhow::bail!("{label} must not contain control characters");
+    }
+    Ok(())
+}
+
+fn required_word<'a>(input: &'a str, label: &str) -> Result<(&'a str, &'a str)> {
+    take_word(input).ok_or_else(|| anyhow::anyhow!("{label} is required"))
+}
+
+fn require_no_trailing_arguments(input: &str) -> Result<()> {
+    if !input.trim().is_empty() {
+        anyhow::bail!("unexpected trailing arguments: {}", input.trim());
+    }
+    Ok(())
+}
+
+fn parse_bounded_json(label: &str, input: &str) -> Result<Value> {
+    if input.len() > MAX_GRAPH_JSON_BYTES {
+        anyhow::bail!(
+            "{label} is {} bytes; maximum is {}",
+            input.len(),
+            MAX_GRAPH_JSON_BYTES
+        );
+    }
+    serde_json::from_str(input).with_context(|| format!("{label} must be valid JSON"))
+}
+
+fn parse_bounded_json_object(label: &str, input: &str) -> Result<Value> {
+    let value = parse_bounded_json(label, input)?;
+    if !value.is_object() {
+        anyhow::bail!("{label} must be a JSON object");
+    }
+    Ok(value)
+}
+
+fn inspect_graph_run(engine: &GraphEngine, run_id: &str, event_limit: usize) -> Result<String> {
+    let run = engine
+        .store()
+        .get_run(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?
+        .value;
+    let snapshot = graph_run_snapshot_value(engine, &run, MAX_GRAPH_NODE_SUMMARIES, event_limit)?;
+    Ok(format!(
+        "Graph run snapshot:\n{}",
+        serde_json::to_string_pretty(&snapshot)?
+    ))
+}
+
+fn graph_run_snapshot_value(
+    engine: &GraphEngine,
+    run: &GraphRun,
+    node_limit: usize,
+    event_limit: usize,
+) -> Result<Value> {
+    let mut nodes = engine.store().list_node_executions(&run.run_id)?;
+    let node_start = nodes.len().saturating_sub(node_limit);
+    let nodes = nodes.split_off(node_start);
+
+    let after_sequence = run.next_event_seq.checked_sub(event_limit as u64 + 1);
+    let events = engine
+        .store()
+        .list_events(&run.run_id, after_sequence, event_limit)?;
+
+    let ready = run
+        .ready_node_ids
+        .iter()
+        .take(MAX_GRAPH_READY_SUMMARIES)
+        .cloned()
+        .collect::<Vec<_>>();
+    let suspension = run.suspension.as_ref().map(|suspension| {
+        json!({
+            "reason": serialized_label(suspension.reason),
+            "nodeId": suspension.node_id,
+            "payload": compact_value_summary(&suspension.payload),
+        })
+    });
+    let node_summaries = nodes
+        .into_iter()
+        .map(|stored| {
+            let node = stored.value;
+            json!({
+                "nodeId": node.node_id,
+                "attempt": node.attempt,
+                "status": serialized_label(node.status),
+                "planRevision": node.plan_revision,
+                "executionId": node.execution_id,
+                "errorCode": node.error_code,
+                "error": node.error.map(|error| truncate_graph_summary(&error)),
+            })
+        })
+        .collect::<Vec<_>>();
+    let event_summaries = events
+        .into_iter()
+        .map(|stored| {
+            let event = stored.value;
+            json!({
+                "sequence": event.sequence,
+                "kind": serialized_label(event.kind),
+                "planRevision": event.plan_revision,
+                "stateRevision": event.state_revision,
+                "nodeExecutionId": event.node_execution_id,
+                "payload": compact_value_summary(&event.payload),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    Ok(json!({
+        "runId": run.run_id,
+        "status": serialized_label(run.status),
+        "activePlanRevision": run.active_plan_revision,
+        "stateRevision": run.state_revision,
+        "readyNodeIds": ready,
+        "readyNodeCount": run.ready_node_ids.len(),
+        "runningNodeId": run.running_node_id,
+        "suspension": suspension,
+        "template": run.template,
+        "candidateTest": run.candidate_test,
+        "error": run.error,
+        "recentNodes": node_summaries,
+        "recentEvents": event_summaries,
+    }))
+}
+
+fn format_graph_run_list(runs: &[Stored<GraphRun>]) -> String {
+    if runs.is_empty() {
+        return "No durable graph runs recorded.".to_string();
+    }
+    let mut lines = vec![format!("Durable graph runs ({}):", runs.len())];
+    lines.extend(runs.iter().map(|stored| {
+        let run = &stored.value;
+        let ready = if run.ready_node_ids.is_empty() {
+            "-".to_string()
+        } else {
+            run.ready_node_ids
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let running = run.running_node_id.as_deref().unwrap_or("-");
+        let candidate_test = run
+            .candidate_test
+            .as_ref()
+            .map(|candidate| {
+                format!(
+                    " candidateTest={}@r{}",
+                    candidate.candidate_id, candidate.revision
+                )
+            })
+            .unwrap_or_default();
+        let suspension = run
+            .suspension
+            .as_ref()
+            .map(|value| {
+                format!(
+                    " suspension={}@{}",
+                    serialized_label(value.reason),
+                    value.node_id
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "- {} status={} plan={} state={} ready={} running={}{}{}",
+            run.run_id,
+            serialized_label(run.status),
+            run.active_plan_revision,
+            run.state_revision,
+            ready,
+            running,
+            candidate_test,
+            suspension,
+        )
+    }));
+    lines.join("\n")
+}
+
+fn format_template_list(engine: &GraphEngine, template_id: Option<&str>) -> Result<String> {
+    match template_id {
+        None => {
+            let aliases = engine.store().list_aliases()?;
+            if aliases.is_empty() {
+                return Ok(
+                    "No active template aliases recorded. Use /template list <template-id> to inspect known immutable versions."
+                        .to_string(),
+                );
+            }
+            let total = aliases.len();
+            let lines = aliases
+                .iter()
+                .take(MAX_GRAPH_LIST_LIMIT)
+                .map(|stored| format_template_alias(&stored.value, stored.revision))
+                .collect::<Vec<_>>();
+            let suffix = if total > lines.len() {
+                format!("\n… {} more alias(es) omitted", total - lines.len())
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "Graph template aliases:\n{}{}",
+                lines.join("\n"),
+                suffix
+            ))
+        }
+        Some(template_id) => {
+            validate_graph_identifier("template ID", template_id)?;
+            let alias = engine.store().get_alias(template_id)?;
+            let versions = engine.store().list_template_versions(template_id)?;
+            if alias.is_none() && versions.is_empty() {
+                return Ok(format!(
+                    "No graph template recorded with ID '{template_id}'."
+                ));
+            }
+            let mut lines = Vec::new();
+            if let Some(alias) = alias {
+                lines.push(format_template_alias(&alias.value, alias.revision));
+            } else {
+                lines.push(format!("{template_id}: no active alias"));
+            }
+            let total = versions.len();
+            let start = total.saturating_sub(MAX_GRAPH_LIST_LIMIT);
+            lines.extend(
+                versions[start..]
+                    .iter()
+                    .map(|stored| format_template_version(&stored.value)),
+            );
+            if start > 0 {
+                lines.push(format!("… {start} older version(s) omitted"));
+            }
+            Ok(format!(
+                "Graph template '{template_id}':\n{}",
+                lines.join("\n")
+            ))
+        }
+    }
+}
+
+fn format_template_alias(alias: &TemplateAlias, storage_revision: u64) -> String {
+    let active = alias
+        .active_version
+        .map(|version| format!("v{version}"))
+        .unwrap_or_else(|| "disabled".to_string());
+    format!(
+        "- {} active={} aliasRevision={} storageRevision={} disabled={:?}",
+        alias.template_id, active, alias.revision, storage_revision, alias.disabled_versions
+    )
+}
+
+fn format_template_version(version: &WorkflowTemplateVersion) -> String {
+    format!(
+        "- {}@{} name={} origin={} published={}",
+        version.template_id,
+        version.version,
+        version.name,
+        version.origin_candidate_id,
+        format_ts(version.published_at_ts),
+    )
+}
+
+fn validate_graph_template_inputs(schema: &Value, inputs: &Value) -> Result<()> {
+    let validator = jsonschema::Validator::new(schema)
+        .map_err(|error| anyhow::anyhow!("template has invalid input schema: {error}"))?;
+    validator
+        .validate(inputs)
+        .map_err(|error| anyhow::anyhow!("template inputs failed validation: {error}"))
+}
+
+fn conversation_status_for_graph(status: GraphRunStatus) -> ConversationStatus {
+    match status {
+        GraphRunStatus::Failed => ConversationStatus::Failed,
+        GraphRunStatus::Cancelled => ConversationStatus::Interrupted,
+        _ => ConversationStatus::Completed,
+    }
+}
+
+fn serialized_label<T: Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn compact_value_summary(value: &Value) -> String {
+    let encoded = serde_json::to_string(value).unwrap_or_else(|_| "<unserializable>".to_string());
+    truncate_graph_summary(&encoded)
+}
+
+fn truncate_graph_summary(value: &str) -> String {
+    let mut chars = value.chars();
+    let prefix = chars
+        .by_ref()
+        .take(MAX_GRAPH_PAYLOAD_SUMMARY_CHARS)
+        .collect::<String>();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 fn legacy_tool_category(tool_name: &str) -> ToolCategory {
     match tool_name {
         "read" | "glob" | "grep" | "list" => ToolCategory::Explore,
@@ -2572,6 +3608,182 @@ pub(super) async fn build_prompt(
 mod tests {
     use super::*;
     use crate::memory::paths::RuntimePaths;
+    use crate::runtime::graph::model::{
+        EffectClass, GraphDefinition, GraphLimits, GraphNode, NodeKind, Predicate, RetryPolicy,
+        ValueBinding, GRAPH_SCHEMA_VERSION,
+    };
+
+    #[test]
+    fn graph_goal_parser_preserves_goal_and_json_string_whitespace() {
+        let (_, tail) =
+            split_command_head(r#"/graph goal compare  both --inputs {"query":"a  b"}"#);
+        let operation = parse_graph_slash_operation(tail).unwrap();
+        assert_eq!(
+            operation,
+            GraphSlashOperation::Goal {
+                goal: "compare  both".to_string(),
+                inputs: json!({"query": "a  b"}),
+            }
+        );
+    }
+
+    #[test]
+    fn graph_parser_covers_approval_and_effect_resolutions() {
+        assert_eq!(
+            parse_graph_slash_operation(r#"approve run-1 reject {"reason":"unsafe"}"#).unwrap(),
+            GraphSlashOperation::Approve {
+                run_id: "run-1".to_string(),
+                approved: false,
+                payload: json!({"reason": "unsafe"}),
+            }
+        );
+        assert_eq!(
+            parse_graph_slash_operation(r#"effect run-1 committed {"id":7} --receipt external-42"#)
+                .unwrap(),
+            GraphSlashOperation::ResolveEffect {
+                run_id: "run-1".to_string(),
+                resolution: EffectResolution::Committed {
+                    output: json!({"id": 7}),
+                    external_receipt_id: Some("external-42".to_string()),
+                },
+            }
+        );
+        assert_eq!(
+            parse_graph_slash_operation("effect run-1 not-committed retry").unwrap(),
+            GraphSlashOperation::ResolveEffect {
+                run_id: "run-1".to_string(),
+                resolution: EffectResolution::NotCommitted { retry: true },
+            }
+        );
+    }
+
+    #[test]
+    fn graph_parser_rejects_unbounded_or_non_object_inputs() {
+        assert!(parse_graph_slash_operation("list 51").is_err());
+        assert!(parse_graph_slash_operation("inspect run-1 0").is_err());
+        assert!(parse_graph_slash_operation("goal do it --inputs [1,2]").is_err());
+        assert!(parse_graph_slash_operation("effect run-1 not-committed maybe").is_err());
+    }
+
+    #[test]
+    fn template_parser_requires_an_explicit_published_selector() {
+        assert_eq!(
+            parse_template_slash_operation(r#"run report active --inputs {"region":"cn"}"#)
+                .unwrap(),
+            TemplateSlashOperation::Run {
+                template_id: "report".to_string(),
+                selector: TemplateSelector::Active,
+                inputs: json!({"region": "cn"}),
+            }
+        );
+        assert_eq!(
+            parse_template_slash_operation("run report version 3").unwrap(),
+            TemplateSlashOperation::Run {
+                template_id: "report".to_string(),
+                selector: TemplateSelector::Version(3),
+                inputs: json!({}),
+            }
+        );
+        assert!(parse_template_slash_operation("run report").is_err());
+        assert!(parse_template_slash_operation("run report draft").is_err());
+        assert!(parse_template_slash_operation("run report version 0").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn graph_inspect_command_projects_durable_state_as_typed_notice() {
+        let (_tmp, runtime, mut app) = command_test_app().await;
+        app.conversation.clear();
+        let run = runtime
+            .graph_engine
+            .create_run(GraphRunRequest::new(
+                "tui-test",
+                test_guard_graph("tui-inspect"),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+
+        app.handle_command(&format!("/graph inspect {} 5", run.run_id))
+            .await
+            .unwrap();
+
+        let notice = app
+            .conversation
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .find_map(|item| match &item.content {
+                ConversationItemContent::Notice { text, .. }
+                    if text.contains("Graph run snapshot") =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .expect("graph snapshot notice");
+        assert!(notice.contains(r#""status": "planned""#));
+        assert!(notice.contains(r#""activePlanRevision": 1"#));
+        assert!(notice.contains(r#""ready-node""#));
+        assert!(notice.contains(r#""recentEvents""#));
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn graph_operation_projects_completion_as_typed_workflow() {
+        let (_tmp, runtime, mut app) = command_test_app().await;
+        app.conversation.clear();
+        let engine = runtime.graph_engine.clone();
+
+        app.start_graph_operation(
+            "/graph goal local guard".to_string(),
+            "Dynamic graph goal".to_string(),
+            async move {
+                engine
+                    .run(GraphRunRequest::new(
+                        "tui-test",
+                        test_guard_graph("tui-complete"),
+                        json!({}),
+                    ))
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+        assert!(app.pending);
+        finish_pending_turn(&mut app).await;
+        assert!(!app.pending);
+
+        let output = app
+            .conversation
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .find_map(|item| match &item.content {
+                ConversationItemContent::Workflow { name, output }
+                    if name == "Dynamic graph goal" =>
+                {
+                    Some(output)
+                }
+                _ => None,
+            })
+            .expect("typed graph workflow output");
+        assert_eq!(output["status"], "completed");
+        assert_eq!(output["activePlanRevision"], 1);
+        assert_eq!(output["readyNodeCount"], 0);
+        assert_eq!(output["runningNodeId"], Value::Null);
+        assert_eq!(output["recentNodes"][0]["nodeId"], "ready-node");
+        assert_eq!(output["recentNodes"][0]["status"], "succeeded");
+        assert!(output["recentEvents"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty()));
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn extracts_path_like_file_references() {
@@ -3051,6 +4263,35 @@ mod tests {
         let runtime = std::sync::Arc::new(ChatRuntime::start(&paths).await.unwrap());
         let app = ChatTuiApp::new(runtime.clone(), paths);
         (tmp, runtime, app)
+    }
+
+    fn test_guard_graph(graph_id: &str) -> GraphDefinition {
+        GraphDefinition {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            graph_id: graph_id.to_string(),
+            entry_node_id: "ready-node".to_string(),
+            terminal_node_ids: vec!["ready-node".to_string()],
+            nodes: vec![GraphNode {
+                node_id: "ready-node".to_string(),
+                kind: NodeKind::Guard {
+                    predicate: Predicate::Truthy {
+                        value: ValueBinding::Literal {
+                            value: Value::Bool(true),
+                        },
+                    },
+                },
+                effect_class: EffectClass::Pure,
+                input_bindings: Vec::new(),
+                output_pointer: None,
+                idempotency_key: None,
+                retry_policy: RetryPolicy::default(),
+                timeout_ms: None,
+                required_permissions: Vec::new(),
+                postcondition: None,
+            }],
+            edges: Vec::new(),
+            limits: GraphLimits::default(),
+        }
     }
 
     async fn finish_pending_turn(app: &mut ChatTuiApp) {

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const SNAPSHOT_CAP: usize = 32;
@@ -71,6 +72,10 @@ pub struct SubAgentRegistry {
     /// sub-agent ID. `abort_all()` sets each to `true` so the agent loop
     /// terminates at the next model-call / tool-call / text-delta boundary.
     abort_handles: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Cancellation tokens for durable child graph runs. These complement
+    /// agent-loop flags because graph-backed delegates are no longer driven
+    /// by a directly owned `Agent`.
+    graph_cancellation: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl SubAgentRegistry {
@@ -80,6 +85,7 @@ impl SubAgentRegistry {
             inner: Mutex::new(Vec::new()),
             tx,
             abort_handles: Mutex::new(HashMap::new()),
+            graph_cancellation: Mutex::new(HashMap::new()),
         }
     }
 
@@ -132,6 +138,27 @@ impl SubAgentRegistry {
         guard.insert(id.to_string(), handle);
     }
 
+    /// Register cancellation for a durable child graph. If the visible child
+    /// was already marked aborted during a registration race, cancel the
+    /// token immediately.
+    pub fn register_graph_cancellation(&self, id: &str, token: CancellationToken) {
+        let already_aborted = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|entry| entry.id == id)
+            .is_some_and(|entry| entry.status == SubAgentStatus::Aborted);
+        if already_aborted {
+            token.cancel();
+            return;
+        }
+        self.graph_cancellation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id.to_string(), token);
+    }
+
     /// Abort all currently running sub-agents by setting their cooperative-
     /// cancellation flags. Each sub-agent's agent loop checks the flag at
     /// every model-call / tool-call / text-delta boundary (via `AbortHook`),
@@ -150,6 +177,16 @@ impl SubAgentRegistry {
 
         for flag in handles.values() {
             flag.store(true, Ordering::SeqCst);
+        }
+        let graph_cancellation = {
+            let mut guard = self
+                .graph_cancellation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for token in graph_cancellation.values() {
+            token.cancel();
         }
 
         // 2. Mark in-flight entries as Aborted in the snapshot and emit
@@ -180,11 +217,15 @@ impl SubAgentRegistry {
             });
         }
 
-        if !handles.is_empty() || !aborted_ids.is_empty() {
+        if !handles.is_empty() || !graph_cancellation.is_empty() || !aborted_ids.is_empty() {
             tracing::info!(
-                "aborted {} sub-agent(s) ({} abort handles, {} in-flight entries)",
-                aborted_ids.len().max(handles.len()),
+                "aborted {} sub-agent(s) ({} agent handles, {} graph handles, {} in-flight entries)",
+                aborted_ids
+                    .len()
+                    .max(handles.len())
+                    .max(graph_cancellation.len()),
                 handles.len(),
+                graph_cancellation.len(),
                 aborted_ids.len()
             );
         }
@@ -192,6 +233,7 @@ impl SubAgentRegistry {
         // Keep the handles alive until here so the stores are visible before
         // the Arcs are dropped.
         drop(handles);
+        drop(graph_cancellation);
     }
 
     pub fn record_status(&self, id: &str, status: SubAgentStatus) {
@@ -245,6 +287,13 @@ impl SubAgentRegistry {
         {
             let mut handles = self.abort_handles.lock().unwrap_or_else(|e| e.into_inner());
             handles.remove(id);
+        }
+        {
+            let mut tokens = self
+                .graph_cancellation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            tokens.remove(id);
         }
         let _ = self.tx.send(SubAgentEvent::Finished {
             id: id.to_string(),
@@ -448,6 +497,33 @@ mod tests {
             }
         }
         assert_eq!(aborted_events, 2);
+    }
+
+    #[tokio::test]
+    async fn abort_all_cancels_durable_graph_tokens() {
+        let registry = fresh_registry();
+        let handle = registry.register(None, "graph-child");
+        handle.mark_running();
+        let token = CancellationToken::new();
+        registry.register_graph_cancellation(handle.id(), token.clone());
+
+        registry.abort_all();
+
+        assert!(token.is_cancelled());
+        assert_eq!(registry.snapshot()[0].status, SubAgentStatus::Aborted);
+    }
+
+    #[tokio::test]
+    async fn graph_registration_after_abort_is_cancelled_immediately() {
+        let registry = fresh_registry();
+        let handle = registry.register(None, "racing-graph-child");
+        handle.mark_running();
+        registry.abort_all();
+
+        let token = CancellationToken::new();
+        registry.register_graph_cancellation(handle.id(), token.clone());
+
+        assert!(token.is_cancelled());
     }
 
     #[tokio::test]

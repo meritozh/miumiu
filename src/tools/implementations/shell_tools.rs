@@ -1,6 +1,8 @@
 use crate::tools::registry::ToolRegistry;
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{
+    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
+};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -88,8 +90,26 @@ pub fn register_shell_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) 
             },
             "required": ["command"],
         }),
+        output_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "exit_code": { "type": ["integer", "null"] },
+                "success": { "type": "boolean" },
+                "stdout": { "type": "string" },
+                "stderr": { "type": "string" },
+                "stdout_truncated": { "type": "boolean" },
+                "stderr_truncated": { "type": "boolean" },
+                "duration_ms": { "type": "integer" }
+            },
+            "required": [
+                "command", "exit_code", "success", "stdout", "stderr",
+                "stdout_truncated", "stderr_truncated", "duration_ms"
+            ]
+        }),
         required_tickets: vec!["shell".into()],
         allowed_agent_types: vec![AgentKind::Main],
+        effect: ToolEffectContract::non_idempotent_write(),
         handler: Arc::new(ShellHandler { sandbox }),
     });
 }

@@ -1,5 +1,5 @@
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, Tool, ToolHandler};
+use crate::tools::types::{AgentKind, Tool, ToolEffectContract, ToolHandler};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -180,8 +180,19 @@ pub fn register_skill_tools(packages: &[SkillPackage], registry: &mut ToolRegist
                         }
                     }
                 }),
+                output_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": ["integer", "null"] },
+                        "success": { "type": "boolean" },
+                        "stdout": { "type": "string" },
+                        "stderr": { "type": "string" }
+                    },
+                    "required": ["status", "success", "stdout", "stderr"]
+                }),
                 required_tickets: vec!["carrier".to_string()],
                 allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
+                effect: ToolEffectContract::non_idempotent_write(),
                 handler: Arc::new(SkillScriptHandler {
                     script_path: script.path.clone(),
                     root_path: package.root_path.clone(),

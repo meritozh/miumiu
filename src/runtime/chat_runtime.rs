@@ -11,6 +11,10 @@ use crate::memory::store::MemoryStore;
 use crate::runtime::conversation::{
     ConversationEvent, ConversationProjector, ConversationStatus, ConversationTurnRecord,
 };
+use crate::runtime::graph::{
+    EffectResolution, GraphEngine, GraphRun, GraphRunStatus, GraphStore, LlmGraphPlanner,
+    RuntimeGraphExecutor, ToolContract,
+};
 use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunKind, RunPhase};
 use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
@@ -23,7 +27,9 @@ use mmdb::{
     AuditContext, ClientRegistry, Database, DreamProfile, MaintenanceTrigger, MemoryProfile,
 };
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinSet;
@@ -575,6 +581,7 @@ pub struct ChatRuntime {
     pub agent: Arc<Agent>,
     pub store: Arc<MemoryStore>,
     pub run_engine: Arc<RunEngine>,
+    pub graph_engine: Arc<GraphEngine>,
     pub router: Arc<LlmRouter>,
     pub mcp_manager: Arc<McpClientManager>,
     pub skills: Arc<Vec<SkillPackage>>,
@@ -751,18 +758,59 @@ impl ChatRuntime {
 
         let registry = Arc::new(registry);
 
-        // Register the delegate tool via interior mutability — it needs
-        // runtime state (router, sub-agent registry) not available at init.
+        let graph_executor = Arc::new(RuntimeGraphExecutor::new(
+            registry.clone(),
+            router.clone(),
+            store.clone(),
+        ));
+        let graph_engine = Arc::new(
+            GraphEngine::new(GraphStore::new(store.clone()), graph_executor)
+                .with_planner(Arc::new(LlmGraphPlanner::new(router.clone()))),
+        );
+
+        // The delegate tool creates durable child graph runs, so register it
+        // after the graph engine exists. RuntimeGraphExecutor holds the same
+        // interior-mutable registry and sees the tool immediately.
         {
             let delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(
-                router.clone(),
-                registry.clone(),
+                graph_engine.clone(),
                 sub_agents.clone(),
                 standing_orders_text.clone(),
             );
             registry.register_shared(delegate);
         }
 
+        let tool_contracts = registry
+            .list_tools()
+            .into_iter()
+            .map(|tool| {
+                let schema_hash =
+                    crate::runtime::graph::runtime_executor::tool_contract_schema_hash(
+                        &tool.input_schema,
+                        &tool.output_schema,
+                        tool.effect,
+                    )?;
+                Ok(ToolContract {
+                    name: tool.name,
+                    description: tool.description,
+                    input_schema: tool.input_schema,
+                    output_schema: tool.output_schema,
+                    schema_hash: Some(schema_hash),
+                    effect_class: tool.effect.effect_class,
+                    required_permissions: tool.required_tickets,
+                    supports_idempotency: tool.effect.supports_idempotency_key,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        graph_engine.set_tool_contracts(tool_contracts).await;
+        let graph_recovery = graph_engine.recover_incomplete().await?;
+        if graph_recovery.resumed > 0 || graph_recovery.effect_unknown > 0 {
+            tracing::warn!(
+                resumed = graph_recovery.resumed,
+                effect_unknown = graph_recovery.effect_unknown,
+                "recovered incomplete graph executions"
+            );
+        }
         let workflow_paths = if config.workflows.paths.is_empty() {
             vec![paths.workflows_dir.clone()]
         } else {
@@ -774,11 +822,40 @@ impl ChatRuntime {
                 store.clone(),
                 registry.clone(),
                 router.clone(),
+                graph_engine.clone(),
             )
             .await?,
         );
         for diagnostic in workflow_runner.diagnostics() {
             tracing::warn!("failed to load workflow: {diagnostic}");
+        }
+        let workflow_recovery = workflow_runner.reconcile_startup_runs().await?;
+        for diagnostic in &workflow_recovery.diagnostics {
+            tracing::warn!("workflow startup reconciliation: {diagnostic}");
+        }
+        if !workflow_recovery.reconciled_run_ids.is_empty()
+            || !workflow_recovery.orphaned_run_ids.is_empty()
+        {
+            tracing::info!(
+                reconciled = workflow_recovery.reconciled_run_ids.len(),
+                orphaned = workflow_recovery.orphaned_run_ids.len(),
+                "repaired legacy workflow projections during startup"
+            );
+        }
+        let mut resumable = graph_recovery
+            .resumable_run_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        resumable.extend(workflow_recovery.active_run_ids.iter().cloned());
+        let mut recovered_run_ids = graph_recovery
+            .recovered_run_ids
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        recovered_run_ids.extend(workflow_recovery.active_run_ids);
+        for run_id in recovered_run_ids {
+            let should_drive = resumable.contains(&run_id);
+            workflow_runner.spawn_recovered_graph_run(run_id, should_drive)?;
         }
 
         let builder = Arc::new(AgentBuilder {
@@ -816,6 +893,7 @@ impl ChatRuntime {
             agent,
             store,
             run_engine,
+            graph_engine,
             router,
             mcp_manager,
             skills,
@@ -866,6 +944,143 @@ impl ChatRuntime {
         *runtime.mcp_reconnect_task.lock().await = Some(reconnect_handle);
 
         Ok(runtime)
+    }
+
+    /// Finish an operator-driven graph transition and refresh the legacy
+    /// declarative-workflow projection when this graph belongs to one.
+    ///
+    /// Graph-native runs make the reconciliation call a no-op. Keeping this
+    /// boundary in the shared runtime prevents the API, CLI, and TUI from
+    /// advancing durable graph truth without also updating workflow history
+    /// and datasource cursors.
+    pub fn continue_graph_operator_run(
+        &self,
+        run: GraphRun,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>> {
+        let run_id = run.run_id.clone();
+        self.own_graph_operator(run_id, async move { Ok(run) })
+    }
+
+    pub fn cancel_graph_operator_run(
+        &self,
+        run_id: String,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>> {
+        let engine = self.graph_engine.clone();
+        let transition_run_id = run_id.clone();
+        self.own_graph_operator(
+            run_id,
+            async move { engine.cancel(&transition_run_id).await },
+        )
+    }
+
+    pub fn suspend_graph_operator_run(
+        &self,
+        run_id: String,
+        reason: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>> {
+        let engine = self.graph_engine.clone();
+        let transition_run_id = run_id.clone();
+        self.own_graph_operator(run_id, async move {
+            engine.suspend(&transition_run_id, reason).await
+        })
+    }
+
+    pub fn resume_graph_operator_run(
+        &self,
+        run_id: String,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>> {
+        let engine = self.graph_engine.clone();
+        let transition_run_id = run_id.clone();
+        self.own_graph_operator(
+            run_id,
+            async move { engine.resume(&transition_run_id).await },
+        )
+    }
+
+    pub fn resolve_graph_approval_operator_run(
+        &self,
+        run_id: String,
+        approved: bool,
+        payload: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>> {
+        let engine = self.graph_engine.clone();
+        let transition_run_id = run_id.clone();
+        self.own_graph_operator(run_id, async move {
+            engine
+                .resolve_approval(&transition_run_id, approved, payload)
+                .await
+        })
+    }
+
+    pub fn resolve_graph_effect_operator_run(
+        &self,
+        run_id: String,
+        resolution: EffectResolution,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>> {
+        let engine = self.graph_engine.clone();
+        let transition_run_id = run_id.clone();
+        self.own_graph_operator(run_id, async move {
+            engine.resolve_effect(&transition_run_id, resolution).await
+        })
+    }
+
+    fn own_graph_operator<F>(
+        &self,
+        run_id: String,
+        transition: F,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>>
+    where
+        F: Future<Output = anyhow::Result<GraphRun>> + Send + 'static,
+    {
+        let engine = self.graph_engine.clone();
+        let workflow_runner = self.workflow_runner.clone();
+        let projection_guard = match workflow_runner.acquire_graph_projection_guard(&run_id) {
+            Ok(guard) => guard,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        let activity = workflow_runner.driver_activity();
+        let task = tokio::spawn(async move {
+            let _activity = activity;
+            // Keep workflow exclusion through graph advancement, datasource
+            // cursor writes, and the final legacy summary write.
+            let _projection_guard = projection_guard;
+            let run_result = match transition.await {
+                Ok(run) if run.run_id != run_id => Err(anyhow::anyhow!(
+                    "graph operator transition returned run '{}' while '{}' was requested",
+                    run.run_id,
+                    run_id
+                )),
+                Ok(run)
+                    if matches!(
+                        run.status,
+                        GraphRunStatus::Planned
+                            | GraphRunStatus::Running
+                            | GraphRunStatus::Replanning
+                    ) =>
+                {
+                    engine.run_to_completion(&run_id).await
+                }
+                result => result,
+            };
+            let engine_error = run_result.as_ref().err().map(ToString::to_string);
+            let reconciliation = workflow_runner
+                .reconcile_recovered_graph_run_with_error(&run_id, engine_error.as_deref())
+                .await;
+
+            match (run_result, reconciliation) {
+                (Ok(run), Ok(_)) => Ok(run),
+                (Err(error), Ok(_)) => Err(error),
+                (Ok(_), Err(error)) => Err(error),
+                (Err(engine_error), Err(reconciliation_error)) => Err(anyhow::anyhow!(
+                    "graph operator failed: {engine_error}; workflow reconciliation also failed: \
+                     {reconciliation_error}"
+                )),
+            }
+        });
+        Box::pin(async move {
+            task.await
+                .map_err(|error| anyhow::anyhow!("graph operator task failed: {error}"))?
+        })
     }
 
     /// Hot-reload configuration from disk. Re-reads `config.json` and applies
@@ -1110,7 +1325,64 @@ impl ChatRuntime {
             drain_tasks(&self.turn_tasks, drain_timeout, "turn").await;
             drain_tasks(&self.postprocess_tasks, drain_timeout, "postprocess").await;
 
-            // 3. Stop the MCP reconnection background task so it doesn't try
+            // 3. Let runtime-owned workflow/graph drivers reach a durable
+            // boundary before their tool transports are torn down.
+            let driver_timeout =
+                std::time::Duration::min(timeout.mul_f64(0.3), std::time::Duration::from_secs(8));
+            let drivers_idle = async {
+                tokio::join!(
+                    self.workflow_runner.wait_for_idle_drivers(),
+                    self.graph_engine.wait_for_idle_drivers()
+                );
+            };
+            if tokio::time::timeout(driver_timeout, drivers_idle)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    graph_drivers = self.graph_engine.active_driver_count(),
+                    workflow_drivers = self.workflow_runner.active_driver_count(),
+                    "graph drivers did not drain; cancelling active durable runs"
+                );
+                let active_run_ids = self
+                    .graph_engine
+                    .store()
+                    .list_runs(usize::MAX)?
+                    .into_iter()
+                    .filter(|run| {
+                        matches!(
+                            run.value.status,
+                            GraphRunStatus::Planned
+                                | GraphRunStatus::Running
+                                | GraphRunStatus::Replanning
+                        )
+                    })
+                    .map(|run| run.value.run_id)
+                    .collect::<Vec<_>>();
+                for run_id in active_run_ids {
+                    if let Err(error) = self.graph_engine.cancel(&run_id).await {
+                        tracing::warn!(run_id, "failed to cancel graph during shutdown: {error}");
+                    }
+                }
+                let final_driver_wait = async {
+                    tokio::join!(
+                        self.workflow_runner.wait_for_idle_drivers(),
+                        self.graph_engine.wait_for_idle_drivers()
+                    );
+                };
+                if tokio::time::timeout(std::time::Duration::from_secs(2), final_driver_wait)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        graph_drivers = self.graph_engine.active_driver_count(),
+                        workflow_drivers = self.workflow_runner.active_driver_count(),
+                        "runtime-owned drivers remain after shutdown cancellation"
+                    );
+                }
+            }
+
+            // 4. Stop the MCP reconnection background task so it doesn't try
             //    to reconnect servers we're about to disconnect.
             {
                 let mut task_guard = self.mcp_reconnect_task.lock().await;
@@ -1120,7 +1392,7 @@ impl ChatRuntime {
                 }
             }
 
-            // 4. Disconnect all MCP servers so stdio pipes are closed cleanly.
+            // 5. Disconnect all MCP servers so stdio pipes are closed cleanly.
             if let Err(e) = self.mcp_manager.disconnect_all().await {
                 tracing::warn!("MCP disconnect error: {e}");
             }

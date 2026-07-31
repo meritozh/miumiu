@@ -1,20 +1,37 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use miumiu::agent::types::AgentEvent;
 use miumiu::daemon::{r#loop, service};
 use miumiu::memory::paths::RuntimePaths;
 use miumiu::memory::store::MemoryStore;
 use miumiu::runtime::chat_runtime::ChatRuntime;
+use miumiu::runtime::graph::model::{
+    GraphRun, GraphRunStatus, TemplateAlias, TemplateCandidateStatus, TemplateRef,
+    WorkflowTemplateVersion,
+};
+use miumiu::runtime::graph::{
+    DraftCandidateRequest, EffectResolution, GraphEngine, GraphRunRequest, InputParameterization,
+    PromotionRequest, TemplateManager, TemplateSelector,
+};
 use miumiu::transport::cli::{
-    parse_args_help, CatalogCommands, Cli, Commands, EvolutionCommands, LogCommands, McpCommands,
-    ServiceCommands, SkillsCommands, WorkflowCommands,
+    parse_args_help, CandidateCommands, CatalogCommands, Cli, Commands, EffectCommands,
+    EvolutionCommands, GraphCommands, LogCommands, McpCommands, ServiceCommands, SkillsCommands,
+    TemplateCommands, WorkflowCommands,
 };
 use mmdb::Database;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+const MAX_WORKFLOW_JSON_ARGUMENT_BYTES: usize = 256 * 1024;
+const MAX_WORKFLOW_COLLECTION_ITEMS: usize = 128;
+const MAX_GRAPH_LIST_LIMIT: usize = 1_000;
+const MAX_GRAPH_EVENT_LIMIT: usize = 10_000;
 
 #[tokio::main]
 async fn main() {
@@ -297,6 +314,19 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     paths.bootstrap_directories()?;
     let runtime = ChatRuntime::start(&paths).await?;
 
+    let command_result = run_workflow_command(&runtime, subcommand).await;
+    let shutdown_result = runtime.shutdown(Duration::from_secs(10)).await;
+    match (command_result, shutdown_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(command_error), Ok(())) => Err(command_error),
+        (Ok(()), Err(shutdown_error)) => Err(shutdown_error),
+        (Err(command_error), Err(shutdown_error)) => Err(anyhow::anyhow!(
+            "{command_error}; runtime shutdown also failed: {shutdown_error}"
+        )),
+    }
+}
+
+async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommands) -> Result<()> {
     match subcommand {
         WorkflowCommands::List => {
             let workflows = runtime.workflow_runner.definitions();
@@ -323,16 +353,693 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
         WorkflowCommands::Run { id } => {
             let run = runtime.workflow_runner.run_once(&id).await?;
             println!(
-                "workflow {} completed run {} ({})",
+                "workflow {} run {} status {}",
                 run.workflow_id, run.run_id, run.status
             );
             if let Some(output) = run.output {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             }
         }
+        WorkflowCommands::PlanRun {
+            goal,
+            inputs,
+            thread,
+        } => {
+            let inputs = parse_json_object_argument("inputs", &inputs)?;
+            let thread_id =
+                thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
+            let run = runtime
+                .graph_engine
+                .plan_and_run(thread_id, goal, inputs)
+                .await?;
+            print_graph_run_status(&run)?;
+        }
+        WorkflowCommands::Graph { subcommand } => {
+            run_graph_command(runtime, subcommand).await?;
+        }
+        WorkflowCommands::Candidate { subcommand } => {
+            let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+            run_candidate_command(runtime.graph_engine.as_ref(), &manager, subcommand).await?;
+        }
+        WorkflowCommands::Template { subcommand } => {
+            let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+            run_template_command(runtime.graph_engine.as_ref(), &manager, subcommand).await?;
+        }
     }
 
     Ok(())
+}
+
+async fn run_graph_command(runtime: &ChatRuntime, subcommand: GraphCommands) -> Result<()> {
+    let engine = runtime.graph_engine.as_ref();
+    match subcommand {
+        GraphCommands::List { limit } => {
+            ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+            let runs = engine.store().list_runs(limit)?;
+            if runs.is_empty() {
+                println!("No graph runs recorded.");
+            } else {
+                for stored in runs {
+                    let run = stored.value;
+                    let suspension = run
+                        .suspension
+                        .as_ref()
+                        .map(|record| {
+                            format!("\tsuspension={}", serialized_enum_label(record.reason))
+                        })
+                        .unwrap_or_default();
+                    let template = run
+                        .template
+                        .as_ref()
+                        .map(|template| {
+                            format!("\ttemplate={}@{}", template.template_id, template.version)
+                        })
+                        .unwrap_or_default();
+                    let candidate_test = run
+                        .candidate_test
+                        .as_ref()
+                        .map(|candidate| {
+                            format!(
+                                "\tcandidateTest={}@r{}",
+                                candidate.candidate_id, candidate.revision
+                            )
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "{}\t{}\tplan={}\tstateRevision={}\tupdated={}{}{}{}",
+                        run.run_id,
+                        graph_status_label(run.status),
+                        run.active_plan_revision,
+                        run.state_revision,
+                        format_ts(run.updated_at_ts),
+                        template,
+                        candidate_test,
+                        suspension,
+                    );
+                }
+            }
+        }
+        GraphCommands::Inspect {
+            run_id,
+            event_limit,
+        } => {
+            ensure_limit("graph event limit", event_limit, MAX_GRAPH_EVENT_LIMIT)?;
+            let stored_run = engine
+                .store()
+                .get_run(&run_id)?
+                .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
+            let plans = engine
+                .store()
+                .list_plans(&run_id)?
+                .into_iter()
+                .map(|stored| {
+                    json!({
+                        "storageRevision": stored.revision,
+                        "value": stored.value,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let node_executions = engine
+                .store()
+                .list_node_executions(&run_id)?
+                .into_iter()
+                .map(|stored| {
+                    json!({
+                        "storageRevision": stored.revision,
+                        "value": stored.value,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let effects = engine
+                .store()
+                .list_effects(&run_id)?
+                .into_iter()
+                .map(|stored| {
+                    json!({
+                        "storageRevision": stored.revision,
+                        "value": stored.value,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let event_limit_u64 =
+                u64::try_from(event_limit).context("graph event limit does not fit u64")?;
+            let after_sequence =
+                if event_limit > 0 && stored_run.value.next_event_seq > event_limit_u64 {
+                    Some(
+                        stored_run
+                            .value
+                            .next_event_seq
+                            .saturating_sub(event_limit_u64)
+                            .saturating_sub(1),
+                    )
+                } else {
+                    None
+                };
+            let events = engine
+                .store()
+                .list_events(&run_id, after_sequence, event_limit)?
+                .into_iter()
+                .map(|stored| {
+                    json!({
+                        "storageRevision": stored.revision,
+                        "value": stored.value,
+                    })
+                })
+                .collect::<Vec<_>>();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "run": {
+                        "storageRevision": stored_run.revision,
+                        "value": stored_run.value,
+                    },
+                    "plans": plans,
+                    "nodeExecutions": node_executions,
+                    "effects": effects,
+                    "events": events,
+                }))?
+            );
+        }
+        GraphCommands::Cancel { run_id } => {
+            let run = runtime.cancel_graph_operator_run(run_id).await?;
+            print_graph_run_status(&run)?;
+        }
+        GraphCommands::Suspend { run_id, reason } => {
+            let reason = parse_json_argument("suspension reason", &reason)?;
+            let run = runtime.suspend_graph_operator_run(run_id, reason).await?;
+            print_graph_run_status(&run)?;
+        }
+        GraphCommands::Resume { run_id } => {
+            let run = runtime.resume_graph_operator_run(run_id).await?;
+            print_graph_run_status(&run)?;
+        }
+        GraphCommands::Approve {
+            run_id,
+            reject,
+            payload,
+        } => {
+            let payload = parse_json_argument("approval payload", &payload)?;
+            let run = runtime
+                .resolve_graph_approval_operator_run(run_id, !reject, payload)
+                .await?;
+            print_graph_run_status(&run)?;
+        }
+        GraphCommands::Effect { run_id, resolution } => {
+            let resolution = match resolution {
+                EffectCommands::Committed {
+                    output,
+                    external_receipt_id,
+                } => EffectResolution::Committed {
+                    output: parse_json_argument("effect output", &output)?,
+                    external_receipt_id,
+                },
+                EffectCommands::NotCommitted { retry } => EffectResolution::NotCommitted { retry },
+            };
+            let run = runtime
+                .resolve_graph_effect_operator_run(run_id, resolution)
+                .await?;
+            print_graph_run_status(&run)?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_candidate_command(
+    engine: &GraphEngine,
+    manager: &TemplateManager,
+    subcommand: CandidateCommands,
+) -> Result<()> {
+    match subcommand {
+        CandidateCommands::Create {
+            candidate_id,
+            run,
+            intent,
+            parameters,
+            input_schema,
+            state_schema,
+            output_schema,
+            permissions,
+            tool_schema_hashes,
+        } => {
+            ensure_collection("parameterization", &parameters)?;
+            ensure_total_argument_bytes("parameterizations", &parameters)?;
+            ensure_collection("permission", &permissions)?;
+            ensure_collection("tool schema hash", &tool_schema_hashes)?;
+            let mut request =
+                DraftCandidateRequest::new(candidate_id, run, intent, current_timestamp_ms());
+            request.parameterizations = parameters
+                .iter()
+                .enumerate()
+                .map(|(index, raw)| parse_parameterization(index, raw))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(schema) = input_schema {
+                request.input_schema = parse_json_argument("input schema", &schema)?;
+            }
+            if let Some(schema) = state_schema {
+                request.state_schema = parse_json_argument("state schema", &schema)?;
+            }
+            if let Some(schema) = output_schema {
+                request.output_schema = parse_json_argument("output schema", &schema)?;
+            }
+            request.required_permissions = nonempty_unique_values("permission", permissions)?;
+            request.tool_schema_hashes = parse_tool_schema_hashes(tool_schema_hashes)?;
+
+            let candidate = manager.create_draft_from_successful_run(request)?;
+            println!(
+                "candidate {} status {} revision {}",
+                candidate.value.candidate_id,
+                candidate_status_label(candidate.value.status),
+                candidate.revision,
+            );
+        }
+        CandidateCommands::List { limit } => {
+            ensure_limit("candidate list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+            let candidates = engine.store().list_candidates(limit)?;
+            if candidates.is_empty() {
+                println!("No workflow candidates recorded.");
+            } else {
+                for candidate in candidates {
+                    println!(
+                        "{}\t{}\trevision={}\torigins={}\tupdated={}",
+                        candidate.value.candidate_id,
+                        candidate_status_label(candidate.value.status),
+                        candidate.revision,
+                        candidate.value.origin_run_ids.len(),
+                        format_ts(candidate.value.updated_at_ts),
+                    );
+                }
+            }
+        }
+        CandidateCommands::TestRun {
+            candidate_id,
+            inputs,
+            thread,
+        } => {
+            let inputs = parse_json_object_argument("inputs", &inputs)?;
+            let prepared = manager.prepare_candidate_test_run(&candidate_id, &inputs)?;
+            let thread_id = thread.unwrap_or_else(|| {
+                format!("workflow:candidate:{candidate_id}:{}", uuid::Uuid::new_v4())
+            });
+            let mut request = GraphRunRequest::new(thread_id, prepared.graph, inputs);
+            request.candidate_test = Some(prepared.provenance);
+            let run = engine.run(request).await?;
+            print_graph_run_status(&run)?;
+        }
+        CandidateCommands::Validate {
+            candidate_id,
+            revision,
+            tested_runs,
+        } => {
+            require_existing_revision("candidate", revision)?;
+            ensure_collection("tested run", &tested_runs)?;
+            let candidate = manager.validate_candidate(
+                &candidate_id,
+                revision,
+                nonempty_unique_values("tested run", tested_runs)?,
+                current_timestamp_ms(),
+            )?;
+            println!(
+                "candidate {} status {} revision {}",
+                candidate.value.candidate_id,
+                candidate_status_label(candidate.value.status),
+                candidate.revision,
+            );
+            if let Some(report) = candidate.value.validation_reports.last() {
+                for diagnostic in &report.diagnostics {
+                    eprintln!("validation: {diagnostic}");
+                }
+            }
+        }
+        CandidateCommands::Promote {
+            candidate_id,
+            revision,
+            template,
+            name,
+            description,
+        } => {
+            require_existing_revision("candidate", revision)?;
+            let promoted = manager.promote_candidate(PromotionRequest {
+                candidate_id,
+                expected_candidate_revision: revision,
+                template_id: template,
+                name,
+                description,
+                now_ts: current_timestamp_ms(),
+            })?;
+            println!(
+                "promoted candidate {} as {}@{}; active alias unchanged",
+                promoted.candidate.value.candidate_id,
+                promoted.version.value.template_id,
+                promoted.version.value.version,
+            );
+            println!(
+                "candidate revision {} template storage revision {}",
+                promoted.candidate.revision, promoted.version.revision,
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_template_command(
+    engine: &GraphEngine,
+    manager: &TemplateManager,
+    subcommand: TemplateCommands,
+) -> Result<()> {
+    match subcommand {
+        TemplateCommands::List { template_id, limit } => {
+            ensure_limit("template list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+            match template_id {
+                Some(template_id) => {
+                    let alias = engine.store().get_alias(&template_id)?;
+                    let versions = engine.store().list_template_versions(&template_id)?;
+                    if alias.is_none() && versions.is_empty() {
+                        println!("No template recorded with ID '{template_id}'.");
+                    }
+                    if let Some(alias) = alias {
+                        print_template_alias(&alias.value, alias.revision);
+                    }
+                    for version in versions.into_iter().take(limit) {
+                        print_template_version(&version.value);
+                    }
+                }
+                None => {
+                    let aliases = engine.store().list_aliases()?;
+                    let versions = engine.store().list_all_template_versions(limit)?;
+                    if aliases.is_empty() && versions.is_empty() {
+                        println!("No workflow templates recorded.");
+                    } else {
+                        for alias in aliases.into_iter().take(limit) {
+                            print_template_alias(&alias.value, alias.revision);
+                        }
+                        for version in versions {
+                            print_template_version(&version.value);
+                        }
+                    }
+                }
+            }
+        }
+        TemplateCommands::Activate {
+            template_id,
+            version,
+            revision,
+        } => {
+            let alias = manager.set_active_alias(
+                &template_id,
+                version,
+                revision,
+                current_timestamp_ms(),
+            )?;
+            print_template_alias(&alias.value, alias.revision);
+        }
+        TemplateCommands::Rollback {
+            template_id,
+            version,
+            revision,
+        } => {
+            require_existing_revision("template alias", revision)?;
+            let alias =
+                manager.rollback_alias(&template_id, version, revision, current_timestamp_ms())?;
+            print_template_alias(&alias.value, alias.revision);
+        }
+        TemplateCommands::Disable {
+            template_id,
+            revision,
+        } => {
+            require_existing_revision("template alias", revision)?;
+            let alias =
+                manager.disable_active_alias(&template_id, revision, current_timestamp_ms())?;
+            print_template_alias(&alias.value, alias.revision);
+        }
+        TemplateCommands::Run {
+            template_id,
+            active,
+            version,
+            inputs,
+            thread,
+        } => {
+            let selector = if active {
+                TemplateSelector::Active
+            } else {
+                TemplateSelector::Version(version.ok_or_else(|| {
+                    anyhow::anyhow!("template run requires --active or --version")
+                })?)
+            };
+            let inputs = parse_json_object_argument("inputs", &inputs)?;
+            let template = manager.resolve(&template_id, selector)?;
+            validate_template_inputs(&template.value.input_schema, &inputs)?;
+            let version = template.value.version;
+            let thread_id = thread.unwrap_or_else(|| {
+                format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4())
+            });
+            let run = engine
+                .run(GraphRunRequest {
+                    run_id: None,
+                    thread_id,
+                    parent_run_id: None,
+                    parent_execution_id: None,
+                    template: Some(TemplateRef {
+                        template_id,
+                        version,
+                    }),
+                    candidate_test: None,
+                    graph: template.value.graph,
+                    inputs,
+                })
+                .await?;
+            print_graph_run_status(&run)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CandidateParameterArgument {
+    node_id: String,
+    target_pointer: String,
+    input_pointer: String,
+    #[serde(default)]
+    schema: Option<Value>,
+    #[serde(default = "default_parameter_required")]
+    required: bool,
+}
+
+fn default_parameter_required() -> bool {
+    true
+}
+
+fn parse_parameterization(index: usize, raw: &str) -> Result<InputParameterization> {
+    let label = format!("parameter {}", index.saturating_add(1));
+    let value = parse_json_argument(&label, raw)?;
+    let parsed: CandidateParameterArgument = serde_json::from_value(value)
+        .with_context(|| format!("{label} must be a parameterization object"))?;
+    require_nonempty_argument("parameter nodeId", &parsed.node_id)?;
+    require_nonempty_argument("parameter targetPointer", &parsed.target_pointer)?;
+    require_nonempty_argument("parameter inputPointer", &parsed.input_pointer)?;
+
+    let mut parameter =
+        InputParameterization::new(parsed.node_id, parsed.target_pointer, parsed.input_pointer);
+    parameter.schema = parsed.schema;
+    parameter.required = parsed.required;
+    Ok(parameter)
+}
+
+fn parse_json_argument(label: &str, raw: &str) -> Result<Value> {
+    if raw.len() > MAX_WORKFLOW_JSON_ARGUMENT_BYTES {
+        anyhow::bail!(
+            "{label} is {} bytes; maximum is {}",
+            raw.len(),
+            MAX_WORKFLOW_JSON_ARGUMENT_BYTES
+        );
+    }
+    serde_json::from_str(raw).with_context(|| format!("{label} must be valid JSON"))
+}
+
+fn parse_json_object_argument(label: &str, raw: &str) -> Result<Value> {
+    let value = parse_json_argument(label, raw)?;
+    if !value.is_object() {
+        anyhow::bail!("{label} must be a JSON object");
+    }
+    Ok(value)
+}
+
+fn parse_tool_schema_hashes(entries: Vec<String>) -> Result<BTreeMap<String, String>> {
+    let mut hashes = BTreeMap::new();
+    for entry in entries {
+        let (tool, hash) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("tool schema hash must use TOOL=SCHEMA_HASH"))?;
+        let tool = tool.trim();
+        let hash = hash.trim();
+        require_nonempty_argument("tool schema hash tool", tool)?;
+        require_nonempty_argument("tool schema hash value", hash)?;
+        if hashes.insert(tool.to_string(), hash.to_string()).is_some() {
+            anyhow::bail!("duplicate tool schema hash for '{tool}'");
+        }
+    }
+    Ok(hashes)
+}
+
+fn nonempty_unique_values(label: &str, values: Vec<String>) -> Result<Vec<String>> {
+    let mut result = Vec::with_capacity(values.len());
+    for value in values {
+        let trimmed = value.trim();
+        require_nonempty_argument(label, trimmed)?;
+        result.push(trimmed.to_string());
+    }
+    result.sort();
+    result.dedup();
+    Ok(result)
+}
+
+fn require_nonempty_argument(label: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        anyhow::bail!("{label} must not be empty");
+    }
+    Ok(())
+}
+
+fn require_existing_revision(label: &str, revision: u64) -> Result<()> {
+    if revision == 0 {
+        anyhow::bail!("{label} revision must be the current non-zero storage revision");
+    }
+    Ok(())
+}
+
+fn ensure_limit(label: &str, value: usize, maximum: usize) -> Result<()> {
+    if value > maximum {
+        anyhow::bail!("{label} {value} exceeds maximum {maximum}");
+    }
+    Ok(())
+}
+
+fn ensure_collection<T>(label: &str, values: &[T]) -> Result<()> {
+    ensure_limit(
+        &format!("{label} count"),
+        values.len(),
+        MAX_WORKFLOW_COLLECTION_ITEMS,
+    )
+}
+
+fn ensure_total_argument_bytes(label: &str, values: &[String]) -> Result<()> {
+    let total = values.iter().try_fold(0_usize, |total, value| {
+        total
+            .checked_add(value.len())
+            .ok_or_else(|| anyhow::anyhow!("{label} byte count overflow"))
+    })?;
+    if total > MAX_WORKFLOW_JSON_ARGUMENT_BYTES {
+        anyhow::bail!(
+            "{label} total {} bytes; maximum is {}",
+            total,
+            MAX_WORKFLOW_JSON_ARGUMENT_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn validate_template_inputs(schema: &Value, inputs: &Value) -> Result<()> {
+    let validator = jsonschema::Validator::new(schema)
+        .map_err(|error| anyhow::anyhow!("template has invalid input schema: {error}"))?;
+    validator
+        .validate(inputs)
+        .map_err(|error| anyhow::anyhow!("template inputs failed validation: {error}"))
+}
+
+fn print_graph_run_status(run: &GraphRun) -> Result<()> {
+    println!(
+        "graph run {} status {}",
+        run.run_id,
+        graph_status_label(run.status)
+    );
+    if let Some(template) = &run.template {
+        println!("template {}@{}", template.template_id, template.version);
+    }
+    if let Some(candidate) = &run.candidate_test {
+        println!(
+            "candidate test {} revision {} content {}",
+            candidate.candidate_id, candidate.revision, candidate.content_hash
+        );
+    }
+    if let Some(suspension) = &run.suspension {
+        println!(
+            "suspension {} at node {}",
+            serialized_enum_label(suspension.reason),
+            suspension.node_id,
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"payload": suspension.payload}))?
+        );
+    }
+    if let Some(error) = &run.error {
+        eprintln!("run error: {error}");
+    }
+    if run.status == GraphRunStatus::Completed {
+        println!("{}", serde_json::to_string_pretty(&run.state)?);
+    }
+    Ok(())
+}
+
+fn print_template_alias(alias: &TemplateAlias, storage_revision: u64) {
+    let active = alias
+        .active_version
+        .map(|version| version.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let disabled = alias
+        .disabled_versions
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "{}\tactive={}\trevision={}\tdisabled=[{}]",
+        alias.template_id, active, storage_revision, disabled,
+    );
+}
+
+fn print_template_version(version: &WorkflowTemplateVersion) {
+    println!(
+        "{}@{}\t{}\torigin={}\tpublished={}",
+        version.template_id,
+        version.version,
+        version.name,
+        version.origin_candidate_id,
+        format_ts(version.published_at_ts),
+    );
+}
+
+fn graph_status_label(status: GraphRunStatus) -> &'static str {
+    match status {
+        GraphRunStatus::Planned => "planned",
+        GraphRunStatus::Running => "running",
+        GraphRunStatus::Suspended => "suspended",
+        GraphRunStatus::Replanning => "replanning",
+        GraphRunStatus::Completed => "completed",
+        GraphRunStatus::Failed => "failed",
+        GraphRunStatus::Cancelled => "cancelled",
+        GraphRunStatus::EffectUnknown => "effectUnknown",
+    }
+}
+
+fn candidate_status_label(status: TemplateCandidateStatus) -> &'static str {
+    match status {
+        TemplateCandidateStatus::Draft => "draft",
+        TemplateCandidateStatus::Validated => "validated",
+        TemplateCandidateStatus::Rejected => "rejected",
+        TemplateCandidateStatus::Promoted => "promoted",
+    }
+}
+
+fn serialized_enum_label<T: serde::Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn current_timestamp_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
 async fn run_mcp(subcommand: McpCommands) -> Result<()> {
@@ -660,4 +1367,88 @@ async fn print_agent_output(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_json_arguments_are_bounded_and_inputs_require_objects() {
+        assert_eq!(
+            parse_json_object_argument("inputs", r#"{"query":"rust"}"#).unwrap()["query"],
+            "rust"
+        );
+        assert!(parse_json_object_argument("inputs", "[]")
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+
+        let oversized = " ".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES + 1);
+        assert!(parse_json_argument("payload", &oversized)
+            .unwrap_err()
+            .to_string()
+            .contains("maximum"));
+    }
+
+    #[test]
+    fn candidate_parameterizations_are_strict_and_default_to_required() {
+        let parameter = parse_parameterization(
+            0,
+            r#"{
+                "nodeId":"search",
+                "targetPointer":"/query",
+                "inputPointer":"/query"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parameter.node_id, "search");
+        assert!(parameter.required);
+
+        assert!(parse_parameterization(
+            0,
+            r#"{
+                "nodeId":"search",
+                "targetPointer":"/query",
+                "inputPointer":"/query",
+                "unexpected":true
+            }"#,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tool_schema_hashes_reject_ambiguous_or_duplicate_entries() {
+        let hashes =
+            parse_tool_schema_hashes(vec!["search=abc".to_string(), "write=def".to_string()])
+                .unwrap();
+        assert_eq!(hashes["search"], "abc");
+        assert!(parse_tool_schema_hashes(vec!["missing-separator".to_string()]).is_err());
+        assert!(parse_tool_schema_hashes(
+            vec!["search=abc".to_string(), "search=def".to_string(),]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn repeated_workflow_arguments_have_count_and_aggregate_byte_limits() {
+        let too_many = vec![String::new(); MAX_WORKFLOW_COLLECTION_ITEMS + 1];
+        assert!(ensure_collection("parameterization", &too_many).is_err());
+
+        let oversized = vec![
+            "x".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES / 2 + 1),
+            "y".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES / 2 + 1),
+        ];
+        assert!(ensure_total_argument_bytes("parameters", &oversized).is_err());
+    }
+
+    #[test]
+    fn graph_status_labels_do_not_collapse_operator_states_into_completed() {
+        assert_eq!(graph_status_label(GraphRunStatus::Completed), "completed");
+        assert_eq!(graph_status_label(GraphRunStatus::Suspended), "suspended");
+        assert_eq!(
+            graph_status_label(GraphRunStatus::EffectUnknown),
+            "effectUnknown"
+        );
+    }
 }

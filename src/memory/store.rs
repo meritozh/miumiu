@@ -908,9 +908,18 @@ impl MemoryStore {
         namespace: &str,
         prefix: impl AsRef<[u8]>,
     ) -> anyhow::Result<Vec<T>> {
+        self.scan_state_prefix_limit(namespace, prefix, usize::MAX)
+    }
+
+    pub(crate) fn scan_state_prefix_limit<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        prefix: impl AsRef<[u8]>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<T>> {
         self.db
             .state()
-            .scan_prefix(namespace, prefix, usize::MAX)?
+            .scan_prefix(namespace, prefix, limit)?
             .into_iter()
             .map(|entry| serde_json::from_value(entry.value))
             .collect::<Result<Vec<_>, _>>()

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 const DREAM_CYCLE_INTERVAL_SECS: u64 = 1800; // 30 minutes
+const SERVER_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 
 pub async fn run_daemon_loop(
     paths: RuntimePaths,
@@ -185,6 +186,15 @@ pub async fn run_daemon_loop(
                 }
             }
         }
+    }
+
+    // Stop accepting requests and let in-flight HTTP work drain while the
+    // runtime it depends on is still available.
+    if let Err(e) = server
+        .wait_for_shutdown(std::time::Duration::from_secs(SERVER_SHUTDOWN_TIMEOUT_SECS))
+        .await
+    {
+        tracing::warn!("daemon server shutdown error: {e}");
     }
 
     // Run cleanup: WAL checkpoint, MCP disconnect, etc.

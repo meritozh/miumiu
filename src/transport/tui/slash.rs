@@ -31,6 +31,8 @@ pub(super) enum SlashCommand {
     Models,
     Workflows,
     Workflow,
+    Graph,
+    Template,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +240,18 @@ impl SlashRegistry {
             SlashCommand::Workflow,
             true,
         );
+        self.register_command(
+            "graph",
+            "Plan, inspect, and control durable graph runs",
+            SlashCommand::Graph,
+            true,
+        );
+        self.register_command(
+            "template",
+            "List or run published graph workflow templates",
+            SlashCommand::Template,
+            true,
+        );
 
         for skill in skills {
             self.register_skill(skill);
@@ -324,8 +338,8 @@ mod tests {
     fn registry_includes_interactive_control_commands() {
         let registry = SlashRegistry::new().register_defaults(&[]);
         for command in [
-            "abort", "compact", "details", "logs", "memory", "q", "redo", "reload", "status",
-            "thinking", "undo",
+            "abort", "compact", "details", "graph", "logs", "memory", "q", "redo", "reload",
+            "status", "template", "thinking", "undo",
         ] {
             assert!(
                 registry.find_exact(command).is_some(),

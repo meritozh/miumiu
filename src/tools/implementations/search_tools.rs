@@ -1,5 +1,7 @@
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, Tool, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{
+    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
+};
 use futures::StreamExt;
 use reqwest::{header, StatusCode, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -172,8 +174,18 @@ pub fn register_search_tools(registry: &mut ToolRegistry) {
             "properties": { "query": { "type": "string" } },
             "required": ["query"],
         }),
+        output_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "provider": { "type": "string" },
+                "results": { "type": "array" }
+            },
+            "required": ["query", "provider", "results"]
+        }),
         required_tickets: vec!["carrier".into()],
         allowed_agent_types: main_only.clone(),
+        effect: ToolEffectContract::read_only(),
         handler: Arc::new(WebSearchHandler { http: http.clone() }),
     });
 
@@ -192,8 +204,20 @@ pub fn register_search_tools(registry: &mut ToolRegistry) {
             },
             "required": ["url"],
         }),
+        output_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string" },
+                "status": { "type": "integer" },
+                "content_type": { "type": ["string", "null"] },
+                "content": { "type": "string" },
+                "truncated": { "type": "boolean" }
+            },
+            "required": ["url", "status", "content_type", "content", "truncated"]
+        }),
         required_tickets: vec!["carrier".into()],
         allowed_agent_types: main_only,
+        effect: ToolEffectContract::read_only(),
         handler: Arc::new(WebFetchHandler { http }),
     });
 }
