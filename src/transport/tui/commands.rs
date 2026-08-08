@@ -794,7 +794,38 @@ impl ChatTuiApp {
 
     async fn handle_memory_command(&mut self, query: &str) {
         if query.is_empty() {
-            self.push_system_message("Usage: /memory <query>");
+            self.push_system_message("Usage: /memory <query> | /memory forget <id>");
+            return;
+        }
+
+        if query == "forget" {
+            self.push_system_message("Usage: /memory forget <id>");
+            return;
+        }
+        if let Some(id) = query.strip_prefix("forget ").map(str::trim) {
+            let session_id = self.active_session.session_id().to_string();
+            match self
+                .runtime
+                .store
+                .forget_memory(
+                    id,
+                    &crate::memory::semantic::MemoryOperationContext {
+                        actor: Some("miumiu-tui".to_string()),
+                        session_id: Some(session_id),
+                        reason: Some("user_forget".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(outcome) => self.push_system_message(&format!(
+                    "Forgot {} memory node(s) from current recall. Historical audit evidence is retained.",
+                    outcome.affected_ids.len()
+                )),
+                Err(error) => {
+                    self.push_system_message(&format!("Could not forget memory: {error}"))
+                }
+            }
             return;
         }
 
@@ -805,20 +836,7 @@ impl ChatTuiApp {
             Ok(memories) => {
                 let body = memories
                     .iter()
-                    .map(|memory| {
-                        let text = memory
-                            .summary
-                            .as_deref()
-                            .filter(|summary| !summary.trim().is_empty())
-                            .unwrap_or(&memory.content)
-                            .replace('\n', " ");
-                        format!(
-                            "- {} [{}] {}",
-                            short_id(&memory.memory_id),
-                            memory.tier,
-                            truncate_str(&text, 150)
-                        )
-                    })
+                    .map(format_memory_search_result)
                     .collect::<Vec<_>>()
                     .join("\n");
                 self.push_system_message(&format!("Memory results for '{query}':\n{body}"));
@@ -2286,6 +2304,22 @@ impl ChatTuiApp {
     }
 }
 
+fn format_memory_search_result(memory: &crate::memory::semantic::RecalledMemory) -> String {
+    let text = memory
+        .summary
+        .as_deref()
+        .filter(|summary| !summary.trim().is_empty())
+        .unwrap_or(&memory.content)
+        .replace('\n', " ");
+    format!(
+        "- {} [{} · {}] {}",
+        memory.memory_id,
+        memory.tier,
+        memory.source,
+        truncate_str(&text, 150)
+    )
+}
+
 fn truncate_str(s: &str, width: usize) -> String {
     if s.chars().count() <= width {
         s.to_string()
@@ -3608,10 +3642,40 @@ pub(super) async fn build_prompt(
 mod tests {
     use super::*;
     use crate::memory::paths::RuntimePaths;
+    use crate::memory::semantic::{MemorySource, RecalledMemory};
+    use crate::memory::types::MemoryTier;
     use crate::runtime::graph::model::{
         EffectClass, GraphDefinition, GraphLimits, GraphNode, NodeKind, Predicate, RetryPolicy,
         ValueBinding, GRAPH_SCHEMA_VERSION,
     };
+
+    #[test]
+    fn memory_search_result_displays_the_full_operator_id() {
+        let memory = RecalledMemory {
+            memory_id: "01JFULLMEMORYIDENTIFIER00001".to_string(),
+            node_id: "01JFULLMEMORYIDENTIFIER00001".to_string(),
+            node_kind: "fact".to_string(),
+            content: "prefers oolong tea".to_string(),
+            summary: None,
+            tier: MemoryTier::Middle,
+            source_type: "conversation".to_string(),
+            source: MemorySource::Miumiu,
+            score: 0.9,
+            lexical_score: Some(0.8),
+            vector_score: Some(0.7),
+            provenance: Vec::new(),
+            conflicts: Vec::new(),
+            verified: true,
+            reuse_count: 2,
+            last_used_at_ts: Some(1),
+            stability_score: 0.8,
+        };
+
+        assert_eq!(
+            format_memory_search_result(&memory),
+            "- 01JFULLMEMORYIDENTIFIER00001 [middle · miumiu] prefers oolong tea"
+        );
+    }
 
     #[test]
     fn graph_goal_parser_preserves_goal_and_json_string_whitespace() {

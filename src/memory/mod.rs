@@ -6,5 +6,6 @@ pub mod judge;
 pub mod knowledge;
 pub mod paths;
 pub mod retriever;
+pub mod semantic;
 pub mod store;
 pub mod types;

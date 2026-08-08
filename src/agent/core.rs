@@ -78,12 +78,14 @@ impl Agent {
     /// internally; we forward its streamed events onto the broadcast channel
     /// and store the resulting history.
     pub async fn prompt(&self, user_input: &str) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::User(user_input.to_string()), None)
+        let user_message = ChatMessage::User(user_input.to_string());
+        self.prompt_message(user_message.clone(), user_message, None)
             .await
     }
 
     pub async fn prompt_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::UserParts(user_parts), None)
+        let user_message = ChatMessage::UserParts(user_parts);
+        self.prompt_message(user_message.clone(), user_message, None)
             .await
     }
 
@@ -92,7 +94,8 @@ impl Agent {
         user_input: &str,
         run_context: RunContext,
     ) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::User(user_input.to_string()), Some(run_context))
+        let user_message = ChatMessage::User(user_input.to_string());
+        self.prompt_message(user_message.clone(), user_message, Some(run_context))
             .await
     }
 
@@ -101,18 +104,52 @@ impl Agent {
         user_parts: Vec<ChatContentPart>,
         run_context: RunContext,
     ) -> anyhow::Result<()> {
-        self.prompt_message(ChatMessage::UserParts(user_parts), Some(run_context))
+        let user_message = ChatMessage::UserParts(user_parts);
+        self.prompt_message(user_message.clone(), user_message, Some(run_context))
             .await
+    }
+
+    /// Run a turn with request-only context prepended to the model prompt.
+    ///
+    /// The model sees `ephemeral_prefix_parts` followed by `user_parts`, but
+    /// only the original `user_parts` become canonical conversation history.
+    /// This keeps recalled memory and other per-turn context out of persisted
+    /// messages and later compaction summaries.
+    pub async fn prompt_parts_with_ephemeral_context(
+        &self,
+        user_parts: Vec<ChatContentPart>,
+        ephemeral_prefix_parts: Vec<ChatContentPart>,
+        run_context: RunContext,
+    ) -> anyhow::Result<()> {
+        let canonical_user_message = ChatMessage::UserParts(user_parts.clone());
+        let mut model_parts = ephemeral_prefix_parts;
+        model_parts.extend(user_parts);
+        self.prompt_message(
+            ChatMessage::UserParts(model_parts),
+            canonical_user_message,
+            Some(run_context),
+        )
+        .await
     }
 
     async fn prompt_message(
         &self,
-        user_message: ChatMessage,
+        model_user_message: ChatMessage,
+        canonical_user_message: ChatMessage,
         run_context: Option<RunContext>,
     ) -> anyhow::Result<()> {
         self.aborted.store(false, Ordering::SeqCst);
 
-        let prompt = match chat_message_to_rig(&user_message) {
+        let prompt = match chat_message_to_rig(&model_user_message) {
+            Ok(message) => message,
+            Err(error) => {
+                let _ = self.event_sender.send(AgentEvent::Error {
+                    message: error.to_string(),
+                });
+                return Err(error);
+            }
+        };
+        let canonical_prompt = match chat_message_to_rig(&canonical_user_message) {
             Ok(message) => message,
             Err(error) => {
                 let _ = self.event_sender.send(AgentEvent::Error {
@@ -123,6 +160,7 @@ impl Agent {
         };
 
         let history = { self.history.read().await.clone() };
+        let prior_history_len = history.len();
 
         // Build system prompt, appending the rolling conversation summary if
         // we have one (from prior message trims).
@@ -163,6 +201,11 @@ impl Agent {
                     // (prior history + this turn).
                     let mut history = self.history.write().await;
                     *history = output.history;
+                    restore_canonical_turn_prompt(
+                        &mut history,
+                        prior_history_len,
+                        canonical_prompt,
+                    );
 
                     // Capture messages that will be dropped so we can
                     // summarize them instead of losing context. We clone
@@ -403,6 +446,24 @@ fn is_user_message(message: &RigMessage) -> bool {
     matches!(message, RigMessage::User { .. })
 }
 
+/// Replace the request-only augmented prompt returned by the provider with
+/// the canonical user message. Providers are expected to return the turn
+/// prompt at the prior-history boundary. If a provider omits it, insert the
+/// canonical prompt at that boundary so history still records the user turn.
+fn restore_canonical_turn_prompt(
+    history: &mut Vec<RigMessage>,
+    prior_history_len: usize,
+    canonical_prompt: RigMessage,
+) {
+    if history.get(prior_history_len).is_some_and(is_user_message) {
+        history[prior_history_len] = canonical_prompt;
+    } else if prior_history_len <= history.len() {
+        history.insert(prior_history_len, canonical_prompt);
+    } else {
+        history.push(canonical_prompt);
+    }
+}
+
 fn local_compact_summary(messages: &[RigMessage]) -> String {
     let mut lines = vec![format!(
         "Local compact summary of {} earlier message(s):",
@@ -574,6 +635,7 @@ mod tests {
     struct MockRouter {
         events: StdMutex<Vec<AgentEvent>>,
         turn_messages: Vec<RigMessage>,
+        observed_prompts: Option<Arc<StdMutex<Vec<RigMessage>>>>,
         fail: bool,
     }
 
@@ -585,6 +647,22 @@ mod tests {
                     .iter()
                     .map(|m| chat_message_to_rig(m).unwrap())
                     .collect(),
+                observed_prompts: None,
+                fail: false,
+            }
+        }
+
+        fn capturing(
+            observed_prompts: Arc<StdMutex<Vec<RigMessage>>>,
+            turn_messages: Vec<ChatMessage>,
+        ) -> Self {
+            Self {
+                events: StdMutex::new(Vec::new()),
+                turn_messages: turn_messages
+                    .iter()
+                    .map(|m| chat_message_to_rig(m).unwrap())
+                    .collect(),
+                observed_prompts: Some(observed_prompts),
                 fail: false,
             }
         }
@@ -593,6 +671,7 @@ mod tests {
             Self {
                 events: StdMutex::new(Vec::new()),
                 turn_messages: Vec::new(),
+                observed_prompts: None,
                 fail: true,
             }
         }
@@ -610,6 +689,9 @@ mod tests {
             }
             if self.fail {
                 anyhow::bail!("router boom");
+            }
+            if let Some(observed) = &self.observed_prompts {
+                observed.lock().unwrap().push(params.prompt.clone());
             }
             for event in self.events.lock().unwrap().drain(..) {
                 let _ = params.events.send(event);
@@ -691,6 +773,63 @@ mod tests {
         assert!(matches!(&msgs[0], ChatMessage::System(s) if s == "system"));
         assert!(matches!(&msgs[1], ChatMessage::User(u) if u == "hello"));
         assert!(matches!(&msgs[2], ChatMessage::Assistant(a) if a == "Hi!"));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_context_reaches_model_but_not_history_or_compaction() {
+        let observed = Arc::new(StdMutex::new(Vec::new()));
+        let augmented_parts = vec![
+            ChatContentPart::text("Context:\n- Current time: EPHEMERAL_TIME"),
+            ChatContentPart::text("<memories>EPHEMERAL_MEMORY</memories>"),
+            ChatContentPart::text("canonical user request"),
+        ];
+        let router = Arc::new(MockRouter::capturing(
+            observed.clone(),
+            vec![
+                ChatMessage::UserParts(augmented_parts),
+                ChatMessage::Assistant("canonical answer".into()),
+            ],
+        ));
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
+
+        agent
+            .prompt_parts_with_ephemeral_context(
+                vec![ChatContentPart::text("canonical user request")],
+                vec![
+                    ChatContentPart::text("Context:\n- Current time: EPHEMERAL_TIME"),
+                    ChatContentPart::text("<memories>EPHEMERAL_MEMORY</memories>"),
+                ],
+                RunContext::chat("ephemeral-test", AgentKind::Main),
+            )
+            .await
+            .unwrap();
+
+        let model_prompt = message_text_estimate(&observed.lock().unwrap()[0]);
+        assert!(model_prompt.contains("EPHEMERAL_TIME"));
+        assert!(model_prompt.contains("EPHEMERAL_MEMORY"));
+        assert!(model_prompt.contains("canonical user request"));
+
+        let stored_text = agent
+            .messages()
+            .await
+            .iter()
+            .map(ChatMessage::text_for_storage)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(stored_text.contains("canonical user request"));
+        assert!(!stored_text.contains("EPHEMERAL_TIME"));
+        assert!(!stored_text.contains("EPHEMERAL_MEMORY"));
+
+        assert_eq!(agent.compact_history(1).await, 1);
+        let summary = agent
+            .conversation_summary
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default();
+        assert!(summary.contains("canonical user request"));
+        assert!(!summary.contains("EPHEMERAL_TIME"));
+        assert!(!summary.contains("EPHEMERAL_MEMORY"));
     }
 
     #[tokio::test]

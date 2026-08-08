@@ -149,7 +149,7 @@ pub async fn run_daemon_loop(
                 }
             }
             _ = dream_interval.tick() => {
-                match store.db().maintain(
+                match store.maintain(
                     MaintenanceTrigger::ContextCompaction,
                     AuditContext {
                         actor: Some("miumiu-daemon".to_string()),
@@ -165,6 +165,22 @@ pub async fn run_daemon_loop(
                     Err(e) => {
                         tracing::warn!("dream cycle failed: {e}");
                     }
+                }
+                match store.apply_retention(
+                    chrono::Utc::now().timestamp_millis(),
+                    &crate::memory::semantic::RetentionPolicy::default(),
+                    &crate::memory::semantic::MemoryOperationContext {
+                        actor: Some("miumiu-daemon".to_string()),
+                        reason: Some("scheduled_retention".to_string()),
+                        ..Default::default()
+                    },
+                ).await {
+                    Ok(report) if !report.retracted_ids.is_empty() => tracing::info!(
+                        retracted = report.retracted_ids.len(),
+                        "memory retention completed"
+                    ),
+                    Ok(_) => tracing::debug!("memory retention found nothing to retract"),
+                    Err(error) => tracing::warn!("memory retention failed: {error}"),
                 }
             }
             _ = workflow_interval.tick() => {

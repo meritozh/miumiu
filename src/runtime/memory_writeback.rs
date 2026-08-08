@@ -23,6 +23,7 @@ pub async fn run_writeback(
 
     // Create a judge for scoring.
     let score = judge::create_llm_judge(router.cloned());
+    let mut failures = Vec::new();
 
     for candidate in candidates {
         // Skip empty or trivial content.
@@ -34,54 +35,73 @@ pub async fn run_writeback(
         // Score the candidate using the LLM judge (or heuristic fallback).
         let scores = score(content.to_string()).await;
 
-        let record = crate::memory::types::MemoryRecord {
-            memory_id: ulid::Ulid::new().to_string(),
-            kind: candidate.kind,
-            content: content.to_string(),
-            summary: candidate.summary.clone(),
-            tier: crate::memory::types::MemoryTier::Short,
-            status: crate::memory::types::MemoryStatus::Active,
-            source_type: candidate.source_type.clone(),
-            importance_score: scores.importance_score,
-            core_identity_score: scores.core_identity_score,
-            mention_count: 1,
-            reuse_count: 0,
-            confidence: scores.confidence,
-            stability_score: 0.5,
-            contradiction_risk: scores.contradiction_risk,
-            first_seen_at_ts: chrono::Utc::now().timestamp_millis(),
-            last_seen_at_ts: chrono::Utc::now().timestamp_millis(),
-            last_used_at_ts: None,
-            origin_event_id: origin_event_id.map(str::to_string),
-        };
-
-        // Check if this is a create or update by looking for an existing record.
-        let existing = store.get_record(&record.memory_id).await?;
-        let is_update = existing.is_some();
-
-        if let Err(e) = store.upsert_record(&record).await {
-            tracing::warn!("memory writeback failed for {}: {e}", record.memory_id);
-        } else {
-            // Record the memory creation/update in mmdb audit state.
-            let action = if is_update {
-                "memory_updated"
-            } else {
-                "memory_created"
-            };
+        if !should_admit(&scores) {
             store
                 .insert_audit_entry(
-                    action,
-                    Some(&record.memory_id),
+                    "memory_candidate_rejected",
+                    None,
                     Some(serde_json::json!({
-                        "kind": record.kind.to_string(),
-                        "tier": record.tier.to_string(),
-                        "importance": record.importance_score,
+                        "importance": scores.importance_score,
+                        "core_identity": scores.core_identity_score,
+                        "contradiction_risk": scores.contradiction_risk,
+                        "confidence": scores.confidence,
                         "session_id": session_id,
                     })),
                     "writeback",
                 )
                 .await;
+            continue;
+        }
+
+        if let Err(error) = store
+            .remember_candidate(&candidate, &scores, session_id, origin_event_id)
+            .await
+        {
+            tracing::warn!(content = %content, "memory writeback failed: {error}");
+            failures.push(error.to_string());
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "{} memory candidate(s) failed: {}",
+            failures.len(),
+            failures.join("; ")
+        )
+    }
+}
+
+fn should_admit(scores: &crate::memory::types::JudgeScores) -> bool {
+    scores.confidence >= 0.25
+        && scores.contradiction_risk < 0.95
+        && (scores.importance_score >= 0.4 || scores.core_identity_score >= 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_admit;
+    use crate::memory::types::JudgeScores;
+
+    #[test]
+    fn admission_requires_value_and_minimum_confidence() {
+        assert!(should_admit(&JudgeScores {
+            importance_score: 0.7,
+            core_identity_score: 0.1,
+            contradiction_risk: 0.2,
+            confidence: 0.8,
+        }));
+        assert!(!should_admit(&JudgeScores {
+            importance_score: 0.2,
+            core_identity_score: 0.1,
+            contradiction_risk: 0.2,
+            confidence: 0.9,
+        }));
+        assert!(!should_admit(&JudgeScores {
+            importance_score: 0.9,
+            core_identity_score: 0.9,
+            contradiction_risk: 0.2,
+            confidence: 0.1,
+        }));
+    }
 }

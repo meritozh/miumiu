@@ -1,0 +1,30 @@
+[
+  {
+    "id": "zh-tea",
+    "locale": "zh-CN",
+    "writes": ["我最喜欢乌龙茶。", "我最喜欢乌龙茶"],
+    "query": "我喜欢什么茶？",
+    "mustInclude": "乌龙茶",
+    "expectedActive": 1,
+    "expectedMentions": 2
+  },
+  {
+    "id": "ja-name",
+    "locale": "ja-JP",
+    "writes": ["私の名前はミウです。", "私の名前はミウです"],
+    "query": "私の名前は？",
+    "mustInclude": "ミウ",
+    "memoryKey": "user.preferred_name",
+    "expectedActive": 1,
+    "expectedMentions": 2
+  },
+  {
+    "id": "en-theme",
+    "locale": "en",
+    "writes": ["I prefer dark mode.", "  i PREFER dark-mode  "],
+    "query": "Which display mode do I prefer?",
+    "mustInclude": "dark",
+    "expectedActive": 1,
+    "expectedMentions": 2
+  }
+]

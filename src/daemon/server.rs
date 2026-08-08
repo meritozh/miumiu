@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -999,15 +999,7 @@ async fn memory_search_handler(
     {
         Ok(records) => records
             .iter()
-            .map(|record| {
-                json!({
-                    "id": record.memory_id,
-                    "content": record.content,
-                    "summary": record.summary,
-                    "kind": record.kind.to_string(),
-                    "tier": record.tier.to_string(),
-                })
-            })
+            .map(memory_search_result_json)
             .collect::<Vec<_>>(),
         Err(error) => {
             tracing::error!("/memory/search failed: {error}");
@@ -1023,6 +1015,70 @@ async fn memory_search_handler(
         "query": query.q,
         "results": results,
     }))
+}
+
+fn memory_search_result_json(record: &crate::memory::semantic::RecalledMemory) -> Value {
+    json!({
+        "id": record.memory_id,
+        "nodeId": record.node_id,
+        "content": record.content,
+        "summary": record.summary,
+        // `kind` predates native mmdb node kinds and remains a compatibility
+        // discriminator for user memory. Expose the native kind separately.
+        "kind": "user",
+        "nodeKind": record.node_kind,
+        "tier": record.tier.to_string(),
+        "source": record.source,
+        "score": record.score,
+        "verified": record.verified,
+        "provenance": record.provenance,
+        "conflicts": record.conflicts,
+    })
+}
+
+async fn memory_forget_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Path(id): Path<String>,
+) -> Response {
+    if id.trim().is_empty() || id.len() > MAX_GRAPH_ID_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "invalid memory id"})),
+        )
+            .into_response();
+    }
+    match runtime
+        .store
+        .forget_memory(
+            &id,
+            &crate::memory::semantic::MemoryOperationContext {
+                actor: Some("miumiu-http".to_string()),
+                reason: Some("user_forget".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(outcome) => Json(json!({
+            "ok": true,
+            "requestedId": outcome.requested_id,
+            "affectedIds": outcome.affected_ids,
+            "alreadyInactiveIds": outcome.already_inactive_ids,
+            "retention": "historical audit evidence retained",
+        }))
+        .into_response(),
+        Err(error) => {
+            let message = sanitize_error(&error);
+            let status = if message.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("ambiguous") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"ok": false, "error": message}))).into_response()
+        }
+    }
 }
 
 async fn workflows_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
@@ -2189,6 +2245,7 @@ impl ChatServer {
             .route("/chat/new", post(chat_new_handler))
             .route("/chat", post(chat_handler))
             .route("/memory/search", get(memory_search_handler))
+            .route("/memory/{id}", delete(memory_forget_handler))
             .route("/workflows", get(workflows_handler))
             .route("/workflows/{id}/run", post(workflow_run_handler))
             .route("/workflows/{id}/runs", get(workflow_runs_handler))
@@ -2310,6 +2367,38 @@ impl ChatServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::semantic::{MemorySource, RecalledMemory};
+    use crate::memory::types::MemoryTier;
+
+    #[test]
+    fn memory_search_json_preserves_kind_and_exposes_native_node_kind() {
+        let record = RecalledMemory {
+            memory_id: "memory-1".to_string(),
+            node_id: "node-1".to_string(),
+            node_kind: "fact".to_string(),
+            content: "prefers oolong tea".to_string(),
+            summary: Some("tea preference".to_string()),
+            tier: MemoryTier::Long,
+            source_type: "conversation".to_string(),
+            source: MemorySource::Miumiu,
+            score: 0.9,
+            lexical_score: Some(0.8),
+            vector_score: Some(0.7),
+            provenance: vec!["episode-1".to_string()],
+            conflicts: vec!["memory-2".to_string()],
+            verified: true,
+            reuse_count: 3,
+            last_used_at_ts: Some(1),
+            stability_score: 0.9,
+        };
+
+        let result = memory_search_result_json(&record);
+
+        assert_eq!(result["kind"], "user");
+        assert_eq!(result["nodeKind"], "fact");
+        assert_eq!(result["id"], "memory-1");
+        assert_eq!(result["nodeId"], "node-1");
+    }
 
     #[tokio::test]
     async fn server_shutdown_timeout_aborts_retained_task() {

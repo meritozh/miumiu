@@ -294,20 +294,25 @@ impl RuntimeGraphExecutor {
                 ensure_declared_permission(&request.node.required_permissions, "query")?;
                 let records = self
                     .store
-                    .fts_search(&query, Some(limit.unwrap_or(10)))
+                    .recall_memories(
+                        &query,
+                        limit.unwrap_or(10),
+                        Some(&crate::memory::semantic::MemoryOperationContext {
+                            actor: Some("miumiu-graph".to_string()),
+                            session_id: Some(request.thread_id.clone()),
+                            request_id: Some(request.run_id.clone()),
+                            reason: Some("graph_memory_search".to_string()),
+                        }),
+                    )
                     .await
                     .map_err(|error| {
                         NodeExecutionFailure::transient("memory_search", error.to_string())
-                    })?;
+                    })?
+                    .memories;
                 bounded_output(
                     json!(records
                         .into_iter()
-                        .map(|record| json!({
-                            "memoryId": record.memory_id,
-                            "content": record.content,
-                            "summary": record.summary,
-                            "tier": record.tier.to_string(),
-                        }))
+                        .map(graph_memory_search_result_json)
                         .collect::<Vec<_>>()),
                     request.node.effect_class,
                 )
@@ -566,6 +571,22 @@ fn workflow_step_kind(step: &WorkflowStep) -> &'static str {
     }
 }
 
+fn graph_memory_search_result_json(record: crate::memory::semantic::RecalledMemory) -> Value {
+    json!({
+        "memoryId": record.memory_id,
+        "nodeId": record.node_id,
+        "nodeKind": record.node_kind,
+        "content": record.content,
+        "summary": record.summary,
+        "tier": record.tier.to_string(),
+        "source": record.source,
+        "score": record.score,
+        "verified": record.verified,
+        "provenance": record.provenance,
+        "conflicts": record.conflicts,
+    })
+}
+
 fn ensure_declared_permission(
     declared: &[String],
     required: &str,
@@ -583,6 +604,36 @@ fn ensure_declared_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::semantic::{MemorySource, RecalledMemory};
+    use crate::memory::types::MemoryTier;
+
+    #[test]
+    fn memory_search_output_preserves_first_class_reliability_fields() {
+        let result = graph_memory_search_result_json(RecalledMemory {
+            memory_id: "memory-1".to_string(),
+            node_id: "node-1".to_string(),
+            node_kind: "fact".to_string(),
+            content: "prefers oolong tea".to_string(),
+            summary: Some("tea preference".to_string()),
+            tier: MemoryTier::Middle,
+            source_type: "dream".to_string(),
+            source: MemorySource::Dream,
+            score: 0.75,
+            lexical_score: Some(0.5),
+            vector_score: Some(0.7),
+            provenance: vec!["episode-1".to_string()],
+            conflicts: vec!["memory-2".to_string()],
+            verified: false,
+            reuse_count: 2,
+            last_used_at_ts: Some(10),
+            stability_score: 0.8,
+        });
+
+        assert_eq!(result["nodeKind"], "fact");
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["provenance"], json!(["episode-1"]));
+        assert_eq!(result["conflicts"], json!(["memory-2"]));
+    }
 
     #[test]
     fn non_idempotent_failure_is_never_reported_as_safely_retryable() {

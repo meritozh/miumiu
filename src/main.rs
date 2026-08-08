@@ -20,10 +20,10 @@ use miumiu::runtime::graph::{
 };
 use miumiu::transport::cli::{
     parse_args_help, CandidateCommands, CatalogCommands, Cli, Commands, EffectCommands,
-    EvolutionCommands, GraphCommands, LogCommands, McpCommands, ServiceCommands, SkillsCommands,
-    TemplateCommands, WorkflowCommands,
+    EvolutionCommands, GraphCommands, LogCommands, McpCommands, MemoryCommands, ServiceCommands,
+    SkillsCommands, TemplateCommands, WorkflowCommands,
 };
-use mmdb::Database;
+use mmdb::{ClientRegistry, Database};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -86,6 +86,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
         Commands::Evolution { subcommand } => run_evolution(subcommand).await,
+        Commands::Memory { subcommand } => run_memory(subcommand).await,
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
@@ -285,7 +286,6 @@ async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
             )?;
             let result = runtime
                 .store
-                .db()
                 .maintain(
                     mmdb::MaintenanceTrigger::Manual,
                     mmdb::AuditContext {
@@ -306,6 +306,129 @@ async fn run_evolution(subcommand: EvolutionCommands) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
+    let paths = resolve_paths();
+    paths.bootstrap_directories()?;
+    let store = open_memory_cli_store(&paths).await?;
+
+    match subcommand {
+        MemoryCommands::Search { query, limit } => {
+            let batch = store.recall_memories(&query, limit, None).await?;
+            if batch.memories.is_empty() {
+                println!("No matching memories found.");
+                return Ok(());
+            }
+            for memory in batch.memories {
+                let text = memory
+                    .summary
+                    .as_deref()
+                    .filter(|summary| !summary.trim().is_empty())
+                    .unwrap_or(&memory.content)
+                    .replace('\n', " ");
+                println!(
+                    "{} [{} · {} · {:.4}] {}",
+                    memory.memory_id, memory.tier, memory.source, memory.score, text
+                );
+            }
+        }
+        MemoryCommands::Forget { id } => {
+            let outcome = store
+                .forget_memory(
+                    &id,
+                    &miumiu::memory::semantic::MemoryOperationContext {
+                        actor: Some("miumiu-cli".to_string()),
+                        reason: Some("user_forget".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!(
+                "Forgot {} memory node(s) from current recall. Historical audit evidence is retained.",
+                outcome.affected_ids.len()
+            );
+        }
+        MemoryCommands::Maintain => {
+            let projections = store
+                .backfill_embedding_client(miumiu::memory::embeddings::CLIENT_ID)
+                .await?;
+            let report = store
+                .apply_retention(
+                    chrono::Utc::now().timestamp_millis(),
+                    &miumiu::memory::semantic::RetentionPolicy::default(),
+                    &miumiu::memory::semantic::MemoryOperationContext {
+                        actor: Some("miumiu-cli".to_string()),
+                        reason: Some("manual_retention".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!(
+                "Memory maintenance complete: {} embeddings projected, {} projection failures, {} already ready; {} promoted, {} retracted, {} protected over quota.",
+                projections.projected,
+                projections.failed,
+                projections.already_ready,
+                report.promoted_ids.len(),
+                report.retracted_ids.len(),
+                report.protected_overflow
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn open_memory_cli_store(paths: &RuntimePaths) -> Result<MemoryStore> {
+    ensure_memory_cli_database_available(paths)?;
+    let config = miumiu::runtime::config::load_memory_runtime_config(paths)?;
+    let embedding_service =
+        Arc::new(miumiu::memory::embeddings::EmbeddingService::new(config.embeddings).await?);
+    let clients = ClientRegistry::new();
+    if matches!(
+        embedding_service.profile_state(),
+        miumiu::memory::embeddings::EmbeddingProfileState::Ready(_)
+    ) {
+        clients.register_embedding(
+            miumiu::memory::embeddings::CLIENT_ID,
+            embedding_service.clone(),
+        )?;
+    }
+    let db_path = config.database.path.as_deref().unwrap_or(&paths.store_dir);
+    let db = Database::builder(db_path).clients(clients).build()?;
+    let mut profile = db.memory_profile()?;
+    let profile_changed = miumiu::memory::embeddings::reconcile_owned_profiles(
+        &mut profile,
+        embedding_service.profile_state(),
+    );
+    if profile_changed {
+        db.set_memory_profile(
+            profile,
+            mmdb::AuditContext {
+                actor: Some("miumiu-cli".to_string()),
+                metadata: std::iter::once((
+                    "reason".to_string(),
+                    "configured_memory_client".to_string(),
+                ))
+                .collect(),
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(MemoryStore::new(Arc::new(db)))
+}
+
+fn ensure_memory_cli_database_available(paths: &RuntimePaths) -> Result<()> {
+    let status = service::service_status(paths);
+    if status.running {
+        let owner = status
+            .pid
+            .map(|pid| format!(" (pid {pid})"))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "the running miumiu service{owner} owns the memory database; use the TUI or HTTP memory API, or stop the service before running this command"
+        );
+    }
     Ok(())
 }
 
@@ -1373,6 +1496,20 @@ async fn print_agent_output(
 mod tests {
     use super::*;
 
+    fn test_embedding_profile(id: &str, client_id: &str, model: &str) -> mmdb::EmbeddingProfile {
+        mmdb::EmbeddingProfile {
+            id: id.to_string(),
+            client_id: client_id.to_string(),
+            model: model.to_string(),
+            model_revision: model.to_string(),
+            dimension: 4,
+            distance: mmdb::EmbeddingDistance::Cosine,
+            supported_content: vec![mmdb::SupportedContent::Text],
+            supported_mime_types: Vec::new(),
+            weight: 1.0,
+        }
+    }
+
     #[test]
     fn workflow_json_arguments_are_bounded_and_inputs_require_objects() {
         assert_eq!(
@@ -1450,5 +1587,130 @@ mod tests {
             graph_status_label(GraphRunStatus::EffectUnknown),
             "effectUnknown"
         );
+    }
+
+    #[test]
+    fn memory_cli_refuses_to_open_database_owned_by_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
+
+        let error = ensure_memory_cli_database_available(&paths).unwrap_err();
+
+        assert!(error.to_string().contains("owns the memory database"));
+        assert!(error.to_string().contains("stop the service"));
+    }
+
+    #[tokio::test]
+    async fn memory_cli_uses_configured_database_without_full_runtime_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        let configured_path = dir.path().join("configured-mmdb");
+        std::fs::write(
+            &paths.config,
+            serde_json::to_vec(&json!({
+                "llm": { "deliberately": "incomplete" },
+                "database": { "path": configured_path },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = open_memory_cli_store(&paths).await.unwrap();
+        store.write_memory("I prefer tea", "test").await.unwrap();
+        drop(store);
+
+        let reopened = Database::open(&configured_path).unwrap();
+        assert_eq!(reopened.scan_by_time(0, i64::MAX, 10).unwrap().len(), 1);
+        assert!(!std::path::Path::new(&paths.store_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn memory_cli_removes_stale_miumiu_profile_when_embeddings_are_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        let mut profile = mmdb::MemoryProfile::default();
+        profile.embedding_profiles.push(test_embedding_profile(
+            "external:model",
+            "external_embeddings",
+            "external-model",
+        ));
+        profile.embedding_profiles.push(test_embedding_profile(
+            "old:model",
+            miumiu::memory::embeddings::CLIENT_ID,
+            "old-model",
+        ));
+        drop(
+            Database::builder(&paths.store_dir)
+                .profile(profile)
+                .build()
+                .unwrap(),
+        );
+
+        let store = open_memory_cli_store(&paths).await.unwrap();
+        let profile = store.db().memory_profile().unwrap();
+
+        assert!(profile
+            .embedding_profiles
+            .iter()
+            .all(|profile| profile.client_id != miumiu::memory::embeddings::CLIENT_ID));
+        assert!(profile
+            .embedding_profiles
+            .iter()
+            .any(|profile| profile.id == "external:model"));
+    }
+
+    #[tokio::test]
+    async fn memory_cli_preserves_miumiu_profile_when_embeddings_are_temporarily_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::to_vec(&json!({
+                "embeddings": {
+                    "provider": "unsupported-test-provider",
+                    "model": "configured-model"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut profile = mmdb::MemoryProfile::default();
+        let persisted_miumiu = test_embedding_profile(
+            "old:model",
+            miumiu::memory::embeddings::CLIENT_ID,
+            "old-model",
+        );
+        let persisted_fingerprint = persisted_miumiu.fingerprint();
+        profile.embedding_profiles.push(test_embedding_profile(
+            "external:model",
+            "external_embeddings",
+            "external-model",
+        ));
+        profile.embedding_profiles.push(persisted_miumiu);
+        drop(
+            Database::builder(&paths.store_dir)
+                .profile(profile)
+                .build()
+                .unwrap(),
+        );
+
+        let store = open_memory_cli_store(&paths).await.unwrap();
+        let profile = store.db().memory_profile().unwrap();
+
+        assert_eq!(profile.embedding_profiles.len(), 2);
+        assert!(profile.embedding_profiles.iter().any(|profile| {
+            profile.client_id == miumiu::memory::embeddings::CLIENT_ID
+                && profile.fingerprint() == persisted_fingerprint
+        }));
+        assert!(profile
+            .embedding_profiles
+            .iter()
+            .any(|profile| profile.id == "external:model"));
     }
 }

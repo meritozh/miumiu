@@ -199,6 +199,61 @@ pub enum LoadConfigResult {
     StubWritten { path: String },
 }
 
+/// The configuration needed by memory-only commands.
+///
+/// Loading this view deliberately does not validate LLM routes or initialize
+/// agents, workflows, or MCP clients. That keeps inspection, forgetting, and
+/// retention usable as storage operations while still honoring the configured
+/// mmdb path and embedding client.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryRuntimeConfig {
+    pub database: DatabaseConfig,
+    pub embeddings: EmbeddingsConfig,
+}
+
+pub fn load_memory_runtime_config(
+    paths: &RuntimePaths,
+) -> Result<MemoryRuntimeConfig, ConfigError> {
+    let raw = match std::fs::read_to_string(&paths.config) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MemoryRuntimeConfig::default());
+        }
+        Err(error) => return Err(ConfigError::Io(error)),
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|error| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: error.to_string(),
+        })?;
+    let database = parsed
+        .get("database")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("database config: {error}"),
+        })?
+        .unwrap_or_default();
+    let embeddings: EmbeddingsConfig = parsed
+        .get("embeddings")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("embeddings config: {error}"),
+        })?
+        .unwrap_or_default();
+
+    validate_embeddings(&embeddings)?;
+    Ok(MemoryRuntimeConfig {
+        database,
+        embeddings,
+    })
+}
+
 fn stub_config_json() -> serde_json::Value {
     serde_json::json!({
         "llm": {
@@ -394,12 +449,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         .unwrap_or_default();
 
     // Validate numeric config bounds.
-    if embeddings.top_k == 0 || embeddings.top_k > 100 {
-        return Err(ConfigError::Validation(format!(
-            "embeddings.topK must be between 1 and 100, got {}",
-            embeddings.top_k
-        )));
-    }
+    validate_embeddings(&embeddings)?;
     if workflows.tick_interval_secs == 0 || workflows.tick_interval_secs > 86400 {
         return Err(ConfigError::Validation(format!(
             "workflows.tickIntervalSecs must be between 1 and 86400, got {}",
@@ -502,13 +552,6 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         }
     }
 
-    // Embeddings: if provider is set, model must also be set.
-    if !embeddings.provider.is_empty() && embeddings.model.is_empty() {
-        return Err(ConfigError::Validation(
-            "embeddings.model must be set when embeddings.provider is configured".into(),
-        ));
-    }
-
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
         llm,
         database,
@@ -521,6 +564,21 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         embeddings,
         daemon,
     })))
+}
+
+fn validate_embeddings(embeddings: &EmbeddingsConfig) -> Result<(), ConfigError> {
+    if embeddings.top_k == 0 || embeddings.top_k > 100 {
+        return Err(ConfigError::Validation(format!(
+            "embeddings.topK must be between 1 and 100, got {}",
+            embeddings.top_k
+        )));
+    }
+    if !embeddings.provider.is_empty() && embeddings.model.is_empty() {
+        return Err(ConfigError::Validation(
+            "embeddings.model must be set when embeddings.provider is configured".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -659,5 +717,44 @@ mod tests {
             }
             other => panic!("expected Validation, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn memory_runtime_config_ignores_unrelated_llm_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let paths = RuntimePaths {
+            config: config_path.to_string_lossy().to_string(),
+            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
+        };
+        let database_path = dir.path().join("custom-mmdb");
+        let json = serde_json::json!({
+            "llm": { "this": "is deliberately incomplete" },
+            "database": { "path": database_path },
+            "embeddings": {
+                "provider": "openai",
+                "model": "text-embedding-test",
+                "topK": 7
+            }
+        });
+        std::fs::write(&config_path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let config = load_memory_runtime_config(&paths).unwrap();
+        assert_eq!(config.database.path.as_deref(), database_path.to_str());
+        assert_eq!(config.embeddings.provider, "openai");
+        assert_eq!(config.embeddings.model, "text-embedding-test");
+        assert_eq!(config.embeddings.top_k, 7);
+    }
+
+    #[test]
+    fn memory_runtime_config_defaults_when_config_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
+
+        let config = load_memory_runtime_config(&paths).unwrap();
+
+        assert!(config.database.path.is_none());
+        assert!(config.embeddings.provider.is_empty());
+        assert!(!std::path::Path::new(&paths.config).exists());
     }
 }

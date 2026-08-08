@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::binding::{
     build_node_input, evaluate_predicate, record_expanded_node_output, record_node_output,
-    resolve_value, stable_effect_key, stable_hash, BindingContext,
+    resolve_value, stable_effect_key, stable_hash, BindingContext, MaterializedNodeInputTooLarge,
 };
 use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
@@ -1287,8 +1287,16 @@ impl GraphEngine {
         let mut input = match build_node_input(&node, &context) {
             Ok(input) => input,
             Err(error) => {
+                let error_code = if error
+                    .downcast_ref::<MaterializedNodeInputTooLarge>()
+                    .is_some()
+                {
+                    "input_too_large"
+                } else {
+                    "binding_error"
+                };
                 preflight_failure = Some(NodeExecutionFailure::permanent(
-                    "binding_error",
+                    error_code,
                     error.to_string(),
                 ));
                 Value::Null

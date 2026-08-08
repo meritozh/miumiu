@@ -119,6 +119,7 @@ then dispatches on the top-level command:
 | `service {status,start,stop}` | `run_service` | Manages the background daemon. `start --foreground` runs the daemon loop in-process. |
 | `config` | `run_config` | Prints resolved paths and the current config file. |
 | `evolution {history,dream}` | `run_evolution` | Prints memory actions or runs mmdb maintenance manually. |
+| `memory {search,forget,maintain}` | `run_memory` | Searches native evidence, retracts a memory from current recall, or applies retention now. |
 | `workflow ...` | `run_workflow` | Runs legacy workflows, dynamic graph goals, graph operations, and reusable template lifecycle commands. |
 | `mcp status` | `run_mcp` | Shows MCP server connection statuses. |
 | `skills list` | `run_skills` | Lists loaded skill packages. |
@@ -389,7 +390,14 @@ A local-first long-term memory and application-state system backed entirely by
   in typed metadata.
 - Every user turn is ingested first as an immutable `Episode`; extracted facts
   carry a `derived_from` evidence edge to that episode.
-- Recall uses mmdb's hybrid BM25/vector pipeline and filters inactive facts.
+- `semantic.rs` is the first-class seam: recall consumes mmdb `RecallEvidence`
+  directly, including dreamed `Fact`/`Entity` nodes, scores, provenance,
+  conflicts, verification, and deterministic/degraded/adjudicated status.
+- Legacy `miumiu_record` metadata remains a compatibility projection. New
+  records also carry indexed `miumiu.memory_key` and content-fingerprint fields.
+- mmdb keeps access count and last-access time in a durable sidecar, so recalling
+  a node does not revise it or rebuild its vector projection. Duplicate
+  consolidation atomically transfers these counters to the canonical node.
 - Chat sessions, turns, messages, tool calls, MCP metadata, skills, workflows,
   cursors, evolution actions, and audits live in mmdb's tenant-scoped
   `StateStore`.
@@ -405,23 +413,39 @@ A local-first long-term memory and application-state system backed entirely by
 
 ### Data access ([store.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/store.rs))
 
-`MemoryStore` is MiuMiu's typed adapter. Key methods include `upsert_record`,
-`get_record`, `list_records`, `fts_search`, and `write_episode`; it also provides
+`MemoryStore` is MiuMiu's typed adapter. Its semantic interface is
+`remember_candidate`, `recall_memories`, `forget_memory`, and `apply_retention`.
+Compatibility methods include `upsert_record`, `get_record`, `list_records`,
+`fts_search`, and `write_episode`; it also provides
 runtime/chat persistence used by every transport
 (`start_chat_turn`, `persist_session_messages`, `record_tool_call_*`,
 `upsert_mcp_*`, `upsert_skill_packages`).
 
 ### Retrieval ([retriever.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/retriever.rs))
 
-`retrieve_memories` starts with mmdb recall, then re-ranks with `score_and_rank`:
-`base = importance·0.45 + confidence·0.25 + min(mentions,10)·0.04 − contradiction·0.35`,
-plus lexical overlap and same-day date boosts. Falls back to ranking all active
-records when recall returns nothing.
+`retrieve_memories` is now a compatibility entry point over native mmdb recall.
+Ordering comes from mmdb's BM25/vector reciprocal-rank fusion and graph
+expansion. There is no ASCII-only overlap gate, so CJK and semantic-only vector
+matches are not discarded after retrieval. Pure-vector context hits must clear
+a raw-cosine floor of `0.65` (mmdb normalized affinity `0.825`); lexical
+evidence remains eligible on its own.
+Lifecycle and scope filters run before mmdb's candidate cutoff, so retracted or
+superseded nodes cannot crowd active memories out of a bounded result set.
 
 ### Extraction & Judging (LLM-assisted)
 
-- [extractor.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/extractor.rs): `create_llm_extractor` pulls discrete user facts as a JSON array via `TaskType::MemoryExtract`; falls back to wrapping the whole text on error.
+- [extractor.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/extractor.rs): `create_llm_extractor` pulls discrete user facts and stable semantic slots (`memoryKey`) as JSON via `TaskType::MemoryExtract`. Its no-LLM fallback admits only recognizable durable self-declarations instead of memorizing every request.
 - [judge.rs](file:///Users/bytedance/Workspace/miumiu/src/memory/judge.rs): `create_llm_judge` scores importance/core-identity/contradiction/confidence via `TaskType::MemoryJudge`; `heuristic_judge` recognizes identity signals ("my name is", "i am", …) as a fallback.
+- Writeback applies a minimum value/confidence admission gate. Canonically equal
+  facts reinforce one stable node and add fresh episode provenance. Semantic
+  mutations are serialized, repeated event IDs are idempotent, and legacy exact
+  duplicates are consolidated without losing counts, access statistics,
+  provenance, conflicts, or other active semantic links. A different claim in
+  the same semantic slot creates a new node and supersedes the old one. Conflict winners are
+  ordered by the immutable source episode time (with a deterministic ID
+  tiebreak), so a delayed older writeback cannot undo a newer correction. The
+  correction retracts the old claim's active derived closure; this deliberately
+  uses fail-safe cascading even when a descendant cites multiple sources.
 
 ### Evolution & Dream
 
@@ -437,9 +461,50 @@ records when recall returns nothing.
 
 ### Memory in the chat loop ([runtime/](file:///Users/bytedance/Workspace/miumiu/src/runtime))
 
-- [memory_context.rs](file:///Users/bytedance/Workspace/miumiu/src/runtime/memory_context.rs): `build_memory_prefix` retrieves up to 5 relevant memories and formats them as a "Relevant things you know about the user" preamble prepended to each prompt.
+- [memory_context.rs](file:///Users/bytedance/Workspace/miumiu/src/runtime/memory_context.rs):
+  `build_memory_prefix` retrieves up to 5 relevant memories and formats them as
+  bounded, untrusted JSON reference data. Content is truncated on character
+  boundaries, provenance/conflict IDs are capped while their full counts remain
+  visible, and the entire prefix is limited to 4 KiB. Only verified native/dream
+  memories (or MiuMiu-authored compatibility facts) are eligible; that gate runs
+  inside mmdb candidate selection so unverified high scorers cannot consume the
+  result budget. Only entries actually injected accrue access/reuse credit.
 - [memory_writeback.rs](file:///Users/bytedance/Workspace/miumiu/src/runtime/memory_writeback.rs): `run_writeback` extracts candidates from the user's text after each successful turn, stores them as active facts, and links them to the raw episode.
 - `SessionAgent::run_turn_parts` owns this lifecycle for TUI, plain CLI, and daemon transports, so all entry points behave consistently.
+- Turn-end writeback, dream maintenance, and retention are attempted
+  independently. A failure in one phase is reported without preventing the
+  remaining maintenance phases from running.
+- Native dream maintenance runs through `MemoryStore`'s lifecycle lock, so
+  recall cannot observe a partially applied consolidation.
+- The memory and dynamic-context prefixes are request-only. The model sees them,
+  but persisted chat history and compaction retain the canonical user message,
+  so a later correction or forget operation cannot be undone by stale injected
+  context surviving in conversation history.
+
+### Retention and forgetting
+
+- New short-tier facts expire after 30 inactive days; middle-tier and dreamed
+  memories expire after 180 inactive days. Long-tier and identity-critical
+  memories are protected. A soft 10,000 active semantic-node quota evicts the
+  oldest eligible low-tier nodes first.
+- Repeated mentions and recalled use increase stability and promote
+  `Short → Middle`; identity-critical memories reach `Long` after enough evidence.
+- Raw `Episode` evidence is never automatically evicted. TTL/quota actions use
+  audited mmdb retraction and cascade to currently-active derived memories.
+- `memory forget`, `/memory forget`, and `DELETE /memory/{id}` remove a memory
+  and its derived closure from current recall. This is deliberately described as
+  retraction, not secure erasure: historical as-of data and audit evidence remain.
+- Memory-only CLI commands honor `database.path` and the configured embedding
+  client without booting agents, MCP, workflow recovery, or graph execution. If
+  the daemon owns the fjall database, they refuse with guidance to use the TUI or
+  HTTP API, or to stop the service first. `memory maintain` backfills the current
+  embedding projection for active `Fact`/`Entity` nodes before retention and
+  reports projected, failed, and already-current counts. Disabling embeddings in
+  config removes MiuMiu's stale embedding profile rather than silently retaining
+  it; temporary initialization failures preserve it. Profiles owned by other
+  clients, custom dreamers, and lawyer configuration are preserved. Projection
+  currentness includes the complete profile fingerprint, and MiuMiu namespaces
+  vector indexes by provider, real model, and dimension.
 
 ---
 
@@ -470,6 +535,7 @@ body limit (for base64 image uploads) and graceful shutdown:
 | `POST /chat/new` | `chat_new_handler` | Create a session, returns `sessionId`. |
 | `POST /chat` | `chat_handler` | **SSE-streaming** chat turn (`text_delta`, `reasoning`, `tool_start`, `tool_end`, `done`, `error`). |
 | `GET /memory/search` | `memory_search_handler` | Retrieve memories. |
+| `DELETE /memory/{id}` | `memory_forget_handler` | Retract a memory and its derived closure from current recall. |
 | `GET /workflows` | `workflows_handler` | List workflow definitions + diagnostics. |
 | `POST /workflows/{id}/run` | `workflow_run_handler` | Run a workflow once. |
 | `GET /workflows/{id}/runs` | `workflow_runs_handler` | List recent runs. |
@@ -510,7 +576,9 @@ goals are limited to 32 KiB, run inputs to 64 KiB, operator resolution payloads 
 
 ### Memory maintenance
 
-The daemon calls mmdb's native maintenance pipeline on its existing cadence.
+The daemon calls mmdb's native dream pipeline and MiuMiu's tier/TTL/quota
+retention sweep on its existing cadence. Turn-end post-processing also applies
+the retention sweep after writeback and dream maintenance.
 [knowledge_writer.rs](file:///Users/bytedance/Workspace/miumiu/src/daemon/knowledge_writer.rs)
 can promote/remove markdown knowledge files. [client.rs](file:///Users/bytedance/Workspace/miumiu/src/daemon/client.rs)
 provides client-side helpers (`parse_sse`, `poll_health`, `post_new_session`, `post_chat_turn`).
@@ -835,7 +903,7 @@ A ratatui + crossterm terminal UI. Architecture:
 - **Render** ([render.rs](file:///Users/bytedance/Workspace/miumiu/src/transport/tui/render.rs)): a width-aware status bar, a conversation pane with inline tool progress, responsive runtime details (side-by-side when wide, full-width when narrow), and an adaptive multiline composer with slash/file completion plus a searchable two-line conversation picker.
 - **Keyboard UX**: `Ctrl+P` opens the command palette, `Ctrl+B` toggles details, `Esc` aborts a running turn, and `Ctrl+C` exits cleanly. `Shift+Enter` inserts a newline; Up/Down recall prompt history or move between composer lines; `Ctrl+A`/`Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Alt+B`, and `Alt+F` provide familiar terminal editing.
 - **Inline references**: a first-token `@agent` routes the next turn to a known agent; typing `@path` opens a fuzzy workspace file picker that skips bulky build/vendor directories, and completed path-like refs such as `@Cargo.toml` or `@src/main.rs:42` are read through the workspace `read` tool and injected into the prompt as bounded file context. `!cmd` runs a workspace shell command through the `shell` tool when House grants the `shell` domain.
-- **Slash commands** ([slash.rs](../src/transport/tui/slash.rs) + [commands.rs](../src/transport/tui/commands.rs)): `/help`, `/status`, `/abort`, `/panel`(`/details`), `/model`, `/providers`, `/models`, `/memory`, `/logs`, `/tasks`, `/reload`, `/export`, `/undo`, `/redo`, `/compact`, `/thinking`, `/clear`, `/new`, `/session <id>`, `/sessions`(`/resume`, `/continue`), `/tools`, `/tool`, `/agents`, `/agent`, `/skills`, `/skill`, `/workflows`, `/workflow`, `/graph`, `/template`, `/exit`(`/quit`, `/q`). Loaded skills are also first-class slash entries. `/model` hot-swaps the chat route via `llm_registry.set_chat_route` (no restart); `/thinking` shows or hides reasoning blocks already streamed for assistant turns.
+- **Slash commands** ([slash.rs](../src/transport/tui/slash.rs) + [commands.rs](../src/transport/tui/commands.rs)): `/help`, `/status`, `/abort`, `/panel`(`/details`), `/model`, `/providers`, `/models`, `/memory <query>`, `/memory forget <id>`, `/logs`, `/tasks`, `/reload`, `/export`, `/undo`, `/redo`, `/compact`, `/thinking`, `/clear`, `/new`, `/session <id>`, `/sessions`(`/resume`, `/continue`), `/tools`, `/tool`, `/agents`, `/agent`, `/skills`, `/skill`, `/workflows`, `/workflow`, `/graph`, `/template`, `/exit`(`/quit`, `/q`). Loaded skills are also first-class slash entries. `/model` hot-swaps the chat route via `llm_registry.set_chat_route` (no restart); `/thinking` shows or hides reasoning blocks already streamed for assistant turns.
 
 `/graph` can plan a goal, list or inspect runs, cancel or suspend a run, resume it,
 resolve approval, and resolve an unknown effect. `/template` lists published

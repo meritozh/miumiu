@@ -13,7 +13,6 @@ use crate::runtime::graph::model::{
 };
 
 pub const GRAPH_STATE_NAMESPACE: &str = "runtime.graph_v1";
-pub(crate) const MAX_RUN_STATE_BYTES: usize = 16 * 1024 * 1024;
 const KEY_WIDTH_U32: usize = 10;
 const KEY_WIDTH_U64: usize = 20;
 const RUN_UPDATED_INDEX_PREFIX: &[u8] = b"run-updated/";
@@ -312,6 +311,96 @@ impl GraphStore {
             }
             scan_limit = scan_limit.saturating_mul(2);
         }
+    }
+
+    fn should_initialize_run_updated_index(&self) -> Result<bool> {
+        if self
+            .get::<bool>(
+                RUN_UPDATED_INDEX_READY_KEY,
+                "read graph run updated index marker",
+            )?
+            .is_some_and(|marker| marker.value)
+        {
+            return Ok(false);
+        }
+
+        let state = self.store.db().state();
+        let has_runs = !state
+            .scan_prefix(GRAPH_STATE_NAMESPACE, b"run/", 1)
+            .context("inspect graph runs before initializing updated index")?
+            .is_empty();
+        let has_index_entries = !state
+            .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, 1)
+            .context("inspect graph run updated index before initialization")?
+            .is_empty();
+        Ok(!has_runs && !has_index_entries)
+    }
+
+    fn ensure_run_updated_index(&self) -> Result<()> {
+        if self
+            .get::<bool>(
+                RUN_UPDATED_INDEX_READY_KEY,
+                "read graph run updated index marker",
+            )?
+            .is_some_and(|marker| marker.value)
+        {
+            return Ok(());
+        }
+
+        let state = self.store.db().state();
+        let mut repairs = state
+            .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, usize::MAX)
+            .context("scan graph run updated index for initialization")?
+            .into_iter()
+            .map(|entry| (entry.key, None))
+            .collect::<BTreeMap<_, _>>();
+
+        for run in self.scan::<GraphRun>(
+            b"run/",
+            usize::MAX,
+            "scan graph runs for updated index initialization",
+        )? {
+            let entry = run_updated_index_entry(&run.value);
+            repairs.insert(
+                run_updated_index_key(entry.updated_at_ts, &entry.run_id),
+                Some(entry),
+            );
+        }
+
+        let mut mutations = run_updated_index_repair_mutations(repairs)?;
+        mutations.push(unconditional_put_mutation(
+            RUN_UPDATED_INDEX_READY_KEY.to_vec(),
+            &true,
+        )?);
+        self.apply(mutations, "initialize graph run updated index")
+    }
+
+    fn scan_run_updated_index(&self, limit: usize) -> Result<Vec<ScannedRunUpdatedIndexEntry>> {
+        self.store
+            .db()
+            .state()
+            .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, limit)
+            .context("scan graph run updated index")?
+            .into_iter()
+            .map(|entry| {
+                Ok(ScannedRunUpdatedIndexEntry {
+                    key: entry.key,
+                    value: serde_json::from_value(entry.value)
+                        .context("decode graph run updated index entry")?,
+                })
+            })
+            .collect()
+    }
+
+    fn apply_run_updated_index_repairs(
+        &self,
+        repairs: BTreeMap<Vec<u8>, Option<RunUpdatedIndexEntry>>,
+    ) -> Result<()> {
+        let mutations = run_updated_index_repair_mutations(repairs)?;
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        self.apply(mutations, "repair graph run updated index")
     }
 
     /// Insert an immutable plan revision. Existing `(run_id, revision)` keys
@@ -978,6 +1067,41 @@ fn append_event_mutations(mutations: &mut Vec<StateMutation>, events: &[RunEvent
     Ok(())
 }
 
+fn append_run_updated_index_transition(
+    mutations: &mut Vec<StateMutation>,
+    current: &GraphRun,
+    updated: &GraphRun,
+) -> Result<()> {
+    let current_key = run_updated_index_key(current.updated_at_ts, &current.run_id);
+    let updated_entry = run_updated_index_entry(updated);
+    let updated_key = run_updated_index_key(updated_entry.updated_at_ts, &updated_entry.run_id);
+    if current_key == updated_key {
+        return Ok(());
+    }
+
+    mutations.push(StateMutation::Delete {
+        key: current_key,
+        expected_revision: None,
+    });
+    mutations.push(unconditional_put_mutation(updated_key, &updated_entry)?);
+    Ok(())
+}
+
+fn run_updated_index_repair_mutations(
+    repairs: BTreeMap<Vec<u8>, Option<RunUpdatedIndexEntry>>,
+) -> Result<Vec<StateMutation>> {
+    repairs
+        .into_iter()
+        .map(|(key, value)| match value {
+            Some(value) => unconditional_put_mutation(key, &value),
+            None => Ok(StateMutation::Delete {
+                key,
+                expected_revision: None,
+            }),
+        })
+        .collect()
+}
+
 fn put_mutation<T: Serialize>(
     key: Vec<u8>,
     value: &T,
@@ -987,6 +1111,14 @@ fn put_mutation<T: Serialize>(
         key,
         value: serde_json::to_value(value).context("encode graph state value")?,
         expected_revision: Some(expected_revision),
+    })
+}
+
+fn unconditional_put_mutation<T: Serialize>(key: Vec<u8>, value: &T) -> Result<StateMutation> {
+    Ok(StateMutation::Put {
+        key,
+        value: serde_json::to_value(value).context("encode graph state value")?,
+        expected_revision: None,
     })
 }
 
@@ -1022,6 +1154,21 @@ fn require_next_record_revision(
 
 fn run_key(run_id: &str) -> Vec<u8> {
     format!("run/{}", encode_segment(run_id)).into_bytes()
+}
+
+fn run_updated_index_entry(run: &GraphRun) -> RunUpdatedIndexEntry {
+    RunUpdatedIndexEntry {
+        run_id: run.run_id.clone(),
+        updated_at_ts: run.updated_at_ts,
+    }
+}
+
+fn run_updated_index_key(updated_at_ts: u64, run_id: &str) -> Vec<u8> {
+    let descending_timestamp = u64::MAX - updated_at_ts;
+    let mut key = RUN_UPDATED_INDEX_PREFIX.to_vec();
+    key.extend_from_slice(format!("{descending_timestamp:0KEY_WIDTH_U64$}/").as_bytes());
+    key.extend_from_slice(encode_segment(run_id).as_bytes());
+    key
 }
 
 fn plan_prefix(run_id: &str) -> Vec<u8> {
@@ -1272,6 +1419,110 @@ mod tests {
         assert_eq!(store.list_runs(10).unwrap().len(), 1);
         assert_eq!(store.list_plans("run/one").unwrap().len(), 1);
         assert_eq!(store.list_events("run/one", None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_runs_is_updated_at_ordered_and_tracks_transitions() {
+        let (_tmp, store) = setup();
+        for (run_id, updated_at_ts) in [("older", 20), ("newer", 30)] {
+            let (mut run, plan, event) = initial_records(run_id);
+            run.updated_at_ts = updated_at_ts;
+            store.create_run(run, plan, event).unwrap();
+        }
+
+        let run_ids = store
+            .list_runs(10)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.value.run_id)
+            .collect::<Vec<_>>();
+        assert_eq!(run_ids, vec!["newer", "older"]);
+
+        let stored = store.get_run("older").unwrap().unwrap();
+        let mut updated = stored.value;
+        updated.status = GraphRunStatus::Suspended;
+        updated.next_event_seq = 2;
+        updated.updated_at_ts = 40;
+        store
+            .commit_run_events(
+                CasWrite::update(updated, stored.revision),
+                vec![RunEvent {
+                    schema_version: GRAPH_SCHEMA_VERSION,
+                    run_id: "older".to_string(),
+                    sequence: 1,
+                    plan_revision: 1,
+                    state_revision: 0,
+                    kind: RunEventKind::RunSuspended,
+                    node_execution_id: None,
+                    payload: json!({"reason": "test"}),
+                    created_at_ts: 40,
+                }],
+            )
+            .unwrap();
+
+        let run_ids = store
+            .list_runs(10)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.value.run_id)
+            .collect::<Vec<_>>();
+        assert_eq!(run_ids, vec!["older", "newer"]);
+        assert_eq!(
+            store
+                .store
+                .db()
+                .state()
+                .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, usize::MAX,)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn list_runs_backfills_the_updated_index_for_legacy_state() {
+        let (_tmp, store) = setup();
+        let (run, _, _) = initial_records("legacy");
+        store
+            .store
+            .db()
+            .state()
+            .put(
+                GRAPH_STATE_NAMESPACE,
+                run_key(&run.run_id),
+                serde_json::to_value(&run).unwrap(),
+            )
+            .unwrap();
+
+        assert!(store
+            .store
+            .db()
+            .state()
+            .get(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_READY_KEY)
+            .unwrap()
+            .is_none());
+        assert_eq!(store.list_runs(10).unwrap()[0].value, run);
+        assert_eq!(
+            store
+                .store
+                .db()
+                .state()
+                .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, usize::MAX,)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .store
+                .db()
+                .state()
+                .get(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_READY_KEY)
+                .unwrap()
+                .unwrap()
+                .value,
+            json!(true)
+        );
     }
 
     #[test]

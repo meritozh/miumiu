@@ -16,6 +16,11 @@ pub const IDENTITY_SIGNALS: &[&str] = &[
     "call me",
     "preferred name",
     "user's name",
+    "我叫",
+    "我的名字",
+    "请叫我",
+    "私の名前",
+    "と呼んで",
 ];
 
 const JUDGE_SYSTEM_PROMPT: &str = "\
@@ -142,6 +147,15 @@ mod tests {
     fn test_heuristic_preferred_name() {
         let scores = heuristic_judge("My preferred name is Alex");
         assert!((scores.importance_score - 0.95).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_heuristic_multilingual_identity() {
+        for content in ["我叫小雨", "我的名字是小雨", "私の名前はミウです"] {
+            let scores = heuristic_judge(content);
+            assert!(scores.core_identity_score >= 0.9, "{content}");
+            assert!(scores.importance_score >= 0.9, "{content}");
+        }
     }
 
     #[test]

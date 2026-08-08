@@ -25,6 +25,11 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: EvolutionCommands,
     },
+    /// Search and manage semantic memory.
+    Memory {
+        #[command(subcommand)]
+        subcommand: MemoryCommands,
+    },
     Workflow {
         #[command(subcommand)]
         subcommand: WorkflowCommands,
@@ -84,6 +89,20 @@ pub enum EvolutionCommands {
         #[arg(long, default_value = "50")]
         batch_size: Option<usize>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum MemoryCommands {
+    /// Search native mmdb evidence, including dreamed memories.
+    Search {
+        query: String,
+        #[arg(long, default_value = "10")]
+        limit: usize,
+    },
+    /// Retract a memory and its derived memories from current recall.
+    Forget { id: String },
+    /// Apply tier promotion, TTLs, and the semantic-memory quota now.
+    Maintain,
 }
 
 #[derive(Subcommand)]
@@ -431,6 +450,26 @@ mod tests {
                     }
                 }
             }
+        ));
+    }
+
+    #[test]
+    fn memory_commands_parse() {
+        let search =
+            Cli::try_parse_from(["miumiu", "memory", "search", "乌龙茶", "--limit", "3"]).unwrap();
+        assert!(matches!(
+            search.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Search { query, limit: 3 }
+            } if query == "乌龙茶"
+        ));
+
+        let forget = Cli::try_parse_from(["miumiu", "memory", "forget", "01ABC"]).unwrap();
+        assert!(matches!(
+            forget.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Forget { id }
+            } if id == "01ABC"
         ));
     }
 

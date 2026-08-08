@@ -114,7 +114,7 @@ impl SlashRegistry {
         self.register_command("status", "Show runtime status", SlashCommand::Status, false);
         self.register_command(
             "memory",
-            "Search remembered facts",
+            "Search memories or forget one by id",
             SlashCommand::Memory,
             true,
         );

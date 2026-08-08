@@ -2,7 +2,7 @@ use crate::llm::types::ChatMessage;
 use crate::mcp::client::{McpConnectionStatus, McpToolInfo};
 use crate::memory::types::{
     CompleteDreamRunInput, DreamRun, DreamRunStatus, EvolutionAction, EvolutionActionType,
-    MemoryAudit, MemoryKind, MemoryRecord, MemoryStatus, MemoryTier,
+    JudgeScores, MemoryAudit, MemoryCandidate, MemoryKind, MemoryRecord, MemoryStatus, MemoryTier,
 };
 use crate::runtime::conversation::{
     ConversationDisposition, ConversationItemContent, ConversationStatus, ConversationTurnRecord,
@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use ulid::Ulid;
 
@@ -86,11 +87,17 @@ struct StoredMessage {
 
 pub struct MemoryStore {
     db: Arc<Database>,
+    pub(crate) semantic_mutation_lock: tokio::sync::Mutex<()>,
+    last_episode_at_ms: AtomicI64,
 }
 
 impl MemoryStore {
     pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self {
+            db,
+            semantic_mutation_lock: tokio::sync::Mutex::new(()),
+            last_episode_at_ms: AtomicI64::new(chrono::Utc::now().timestamp_millis()),
+        }
     }
 
     pub fn db(&self) -> &Arc<Database> {
@@ -98,12 +105,42 @@ impl MemoryStore {
     }
 
     pub async fn upsert_record(&self, record: &MemoryRecord) -> anyhow::Result<()> {
+        let _guard = self.semantic_mutation_lock.lock().await;
+        self.upsert_record_unlocked(record).await
+    }
+
+    pub(crate) async fn upsert_record_unlocked(&self, record: &MemoryRecord) -> anyhow::Result<()> {
         let mut node = NodeBuilder::new(NodeKind::Fact)
             .id(memory_node_id(&record.memory_id))
             .text(record.content.clone())
             .created_at(record.first_seen_at_ts)
             .metadata("miumiu_record", serde_json::to_value(record)?)
             .build();
+        node.metadata.insert(
+            crate::memory::semantic::META_SCOPE.to_string(),
+            json!(crate::memory::semantic::SCOPE_USER_FACT),
+        );
+        node.metadata.insert(
+            crate::memory::semantic::META_CONTENT_FINGERPRINT.to_string(),
+            json!(record
+                .content_fingerprint
+                .clone()
+                .unwrap_or_else(|| crate::memory::semantic::content_fingerprint(&record.content))),
+        );
+        if let Some(memory_key) = &record.memory_key {
+            node.metadata.insert(
+                crate::memory::semantic::META_MEMORY_KEY.to_string(),
+                json!(memory_key),
+            );
+        }
+        node.metadata.insert(
+            crate::memory::semantic::META_TIER.to_string(),
+            json!(record.tier.to_string()),
+        );
+        node.metadata.insert(
+            crate::memory::semantic::META_STATUS.to_string(),
+            json!(record.status.to_string()),
+        );
         node.updated_at_ms = record.last_seen_at_ts;
         node.state = memory_state(record.status);
         node.valid_to_ms = if node.state == MemoryState::Active {
@@ -112,20 +149,35 @@ impl MemoryStore {
             Some(record.last_seen_at_ts)
         };
         let report = self.db.ingest(node).await?;
-        if let Some(source_id) = record
-            .origin_event_id
-            .as_deref()
-            .and_then(|id| id.parse::<Ulid>().ok())
+        let mut evidence_ids = record.evidence_event_ids.clone();
+        if let Some(origin) = &record.origin_event_id {
+            evidence_ids.push(origin.clone());
+        }
+        evidence_ids.sort();
+        evidence_ids.dedup();
+        let existing_evidence = self
+            .db
+            .neighbours_out(report.node_id, Some("derived_from"))?
+            .into_iter()
+            .map(|edge| edge.dst)
+            .collect::<std::collections::BTreeSet<_>>();
+        for source_id in evidence_ids
+            .into_iter()
+            .filter_map(|id| id.parse::<Ulid>().ok())
+            .filter(|id| !existing_evidence.contains(id))
         {
+            let Some(source) = self.db.get(source_id)? else {
+                continue;
+            };
             self.db.add_edge(Edge {
                 src: report.node_id,
                 dst: source_id,
                 label: "derived_from".to_string(),
                 weight: 1.0,
-                created_at_ms: record.last_seen_at_ts,
+                created_at_ms: source.created_at_ms,
                 metadata: BTreeMap::new(),
                 revision: 1,
-                valid_from_ms: Some(record.first_seen_at_ts),
+                valid_from_ms: Some(source.created_at_ms),
                 valid_to_ms: None,
                 evidence: vec![source_id],
             })?;
@@ -159,19 +211,21 @@ impl MemoryStore {
     }
 
     pub async fn update_status(&self, memory_id: &str, status: MemoryStatus) -> anyhow::Result<()> {
+        let _guard = self.semantic_mutation_lock.lock().await;
         if let Some(mut record) = self.get_record(memory_id).await? {
             record.status = status;
             record.last_seen_at_ts = chrono::Utc::now().timestamp_millis();
-            self.upsert_record(&record).await?;
+            self.upsert_record_unlocked(&record).await?;
         }
         Ok(())
     }
 
     pub async fn update_tier(&self, memory_id: &str, tier: MemoryTier) -> anyhow::Result<()> {
+        let _guard = self.semantic_mutation_lock.lock().await;
         if let Some(mut record) = self.get_record(memory_id).await? {
             record.tier = tier;
             record.last_seen_at_ts = chrono::Utc::now().timestamp_millis();
-            self.upsert_record(&record).await?;
+            self.upsert_record_unlocked(&record).await?;
         }
         Ok(())
     }
@@ -201,29 +255,33 @@ impl MemoryStore {
         content: impl Into<String>,
         source_type: impl Into<String>,
     ) -> anyhow::Result<String> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let record = MemoryRecord {
-            memory_id: Ulid::new().to_string(),
-            kind: MemoryKind::User,
-            content: content.into(),
+        let content = content.into();
+        let candidate = MemoryCandidate {
+            metadata: crate::memory::extractor::infer_memory_key(&content)
+                .map(|memory_key| {
+                    std::iter::once(("memory_key".to_string(), json!(memory_key))).collect()
+                })
+                .unwrap_or_default(),
+            content,
             summary: None,
-            tier: MemoryTier::Short,
-            status: MemoryStatus::Active,
+            kind: MemoryKind::User,
             source_type: source_type.into(),
-            importance_score: 0.5,
-            core_identity_score: 0.0,
-            mention_count: 1,
-            reuse_count: 0,
-            confidence: 0.8,
-            stability_score: 0.5,
-            contradiction_risk: 0.0,
-            first_seen_at_ts: now,
-            last_seen_at_ts: now,
-            last_used_at_ts: None,
-            origin_event_id: None,
+            source_session_id: None,
         };
-        self.upsert_record(&record).await?;
-        Ok(record.memory_id)
+        let outcome = self
+            .remember_candidate(
+                &candidate,
+                &JudgeScores {
+                    importance_score: 0.5,
+                    core_identity_score: 0.0,
+                    contradiction_risk: 0.0,
+                    confidence: 0.8,
+                },
+                "direct",
+                None,
+            )
+            .await?;
+        Ok(outcome.memory_id)
     }
 
     pub async fn write_episode(
@@ -233,15 +291,34 @@ impl MemoryStore {
         turn_id: &str,
     ) -> anyhow::Result<String> {
         let id = Ulid::new();
+        let created_at_ms = self.next_episode_timestamp();
         let node = NodeBuilder::new(NodeKind::Episode)
             .id(id)
             .text(content)
+            .created_at(created_at_ms)
             .metadata("session_id", json!(session_id))
             .metadata("turn_id", json!(turn_id))
             .metadata("source", json!("chat"))
             .build();
         self.db.ingest(node).await?;
         Ok(id.to_string())
+    }
+
+    fn next_episode_timestamp(&self) -> i64 {
+        let wall_clock = chrono::Utc::now().timestamp_millis();
+        let mut current = self.last_episode_at_ms.load(Ordering::Relaxed);
+        loop {
+            let next = wall_clock.max(current.saturating_add(1));
+            match self.last_episode_at_ms.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     pub async fn record_evolution_action(&self, action: &EvolutionAction) -> anyhow::Result<()> {
@@ -298,6 +375,7 @@ impl MemoryStore {
     }
 
     pub async fn delete_record(&self, memory_id: &str) -> anyhow::Result<()> {
+        let _guard = self.semantic_mutation_lock.lock().await;
         let existing = self.get_record(memory_id).await?;
         self.db.delete(memory_node_id(memory_id))?;
         self.insert_audit_entry(
@@ -936,7 +1014,7 @@ impl MemoryStore {
     }
 }
 
-fn memory_node_id(memory_id: &str) -> Ulid {
+pub(crate) fn memory_node_id(memory_id: &str) -> Ulid {
     if let Ok(id) = memory_id.parse() {
         return id;
     }
@@ -951,9 +1029,8 @@ fn memory_state(status: MemoryStatus) -> MemoryState {
         MemoryStatus::Active | MemoryStatus::Split | MemoryStatus::Conflicted => {
             MemoryState::Active
         }
-        MemoryStatus::Merged | MemoryStatus::Pruned | MemoryStatus::Superseded => {
-            MemoryState::Superseded
-        }
+        MemoryStatus::Merged | MemoryStatus::Superseded => MemoryState::Superseded,
+        MemoryStatus::Pruned => MemoryState::Retracted,
     }
 }
 
@@ -963,7 +1040,14 @@ fn node_record(node: mmdb::core::MemoryNode) -> anyhow::Result<MemoryRecord> {
         .get("miumiu_record")
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("mmdb node {} is not a miumiu memory", node.id))?;
-    Ok(serde_json::from_value(value)?)
+    let mut record: MemoryRecord = serde_json::from_value(value)?;
+    record.status = match (node.state, record.status) {
+        (MemoryState::Active | MemoryState::Pending, status) => status,
+        (MemoryState::Superseded, MemoryStatus::Merged | MemoryStatus::Superseded) => record.status,
+        (MemoryState::Superseded, _) => MemoryStatus::Superseded,
+        (MemoryState::Retracted, _) => MemoryStatus::Pruned,
+    };
+    Ok(record)
 }
 
 fn scoped_prefix(scope: &str) -> Vec<u8> {
@@ -1050,6 +1134,10 @@ mod tests {
             kind: MemoryKind::User,
             content: "test content for memory".to_string(),
             summary: Some("test summary".to_string()),
+            memory_key: None,
+            content_fingerprint: None,
+            evidence_event_ids: Vec::new(),
+            merged_memory_ids: Vec::new(),
             tier: MemoryTier::Short,
             status: MemoryStatus::Active,
             source_type: "test".to_string(),
@@ -1091,6 +1179,24 @@ mod tests {
             .await
             .unwrap();
         assert!(store.fts_search("rust", Some(5)).await.unwrap().is_empty());
+        assert_eq!(
+            store.get_record("mem-rust").await.unwrap().unwrap().status,
+            MemoryStatus::Merged
+        );
+
+        store
+            .update_status("mem-python", MemoryStatus::Pruned)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_record("mem-python")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MemoryStatus::Pruned
+        );
     }
 
     #[tokio::test]

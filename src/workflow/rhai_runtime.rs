@@ -580,19 +580,39 @@ async fn run_memory_search(
     query: &str,
     limit: usize,
 ) -> anyhow::Result<Dynamic> {
-    let records = store.fts_search(query, Some(limit)).await?;
+    let records = store
+        .recall_memories(
+            query,
+            limit,
+            Some(&crate::memory::semantic::MemoryOperationContext {
+                actor: Some("miumiu-rhai".to_string()),
+                reason: Some("workflow_memory_search".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .memories;
     let results: Vec<Value> = records
         .into_iter()
-        .map(|r| {
-            json!({
-                "memoryId": r.memory_id,
-                "content": r.content,
-                "summary": r.summary,
-                "tier": r.tier.to_string(),
-            })
-        })
+        .map(rhai_memory_search_result_json)
         .collect();
     Ok(json_to_dynamic(&json!(results)))
+}
+
+fn rhai_memory_search_result_json(record: crate::memory::semantic::RecalledMemory) -> Value {
+    json!({
+        "memoryId": record.memory_id,
+        "nodeId": record.node_id,
+        "nodeKind": record.node_kind,
+        "content": record.content,
+        "summary": record.summary,
+        "tier": record.tier.to_string(),
+        "source": record.source,
+        "score": record.score,
+        "verified": record.verified,
+        "provenance": record.provenance,
+        "conflicts": record.conflicts,
+    })
 }
 
 async fn run_memory_put(
@@ -673,6 +693,38 @@ fn dynamic_to_json(d: Dynamic) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::semantic::{MemorySource, RecalledMemory};
+    use crate::memory::types::MemoryTier;
+
+    #[test]
+    fn memory_search_output_preserves_first_class_reliability_fields() {
+        let result = dynamic_to_json(json_to_dynamic(&rhai_memory_search_result_json(
+            RecalledMemory {
+                memory_id: "memory-1".to_string(),
+                node_id: "node-1".to_string(),
+                node_kind: "entity".to_string(),
+                content: "Alice".to_string(),
+                summary: None,
+                tier: MemoryTier::Long,
+                source_type: "mmdb".to_string(),
+                source: MemorySource::Native,
+                score: 0.9,
+                lexical_score: Some(0.8),
+                vector_score: None,
+                provenance: vec!["episode-1".to_string()],
+                conflicts: vec!["entity-2".to_string()],
+                verified: false,
+                reuse_count: 1,
+                last_used_at_ts: Some(20),
+                stability_score: 0.7,
+            },
+        )));
+
+        assert_eq!(result["nodeKind"], "entity");
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["provenance"], json!(["episode-1"]));
+        assert_eq!(result["conflicts"], json!(["entity-2"]));
+    }
 
     #[test]
     fn json_dynamic_roundtrip() {

@@ -203,6 +203,25 @@ pub struct MemoryRecord {
     pub kind: MemoryKind,
     pub content: String,
     pub summary: Option<String>,
+    /// Stable semantic slot supplied by extraction (for example
+    /// `user.preferred_name`). Claims in the same non-content slot supersede
+    /// older claims instead of accumulating as unrelated facts.
+    #[serde(default)]
+    pub memory_key: Option<String>,
+    /// Canonical-content fingerprint used for deterministic reinforcement.
+    /// Older records omit this field and are upgraded lazily on their next
+    /// write.
+    #[serde(default)]
+    pub content_fingerprint: Option<String>,
+    /// Raw episode ids already counted as observations of this fact. This
+    /// makes writeback retries idempotent without weakening genuine repeated
+    /// mentions from later turns.
+    #[serde(default)]
+    pub evidence_event_ids: Vec<String>,
+    /// Legacy duplicate record ids whose counts and provenance have already
+    /// been folded into this canonical record.
+    #[serde(default)]
+    pub merged_memory_ids: Vec<String>,
     pub tier: MemoryTier,
     pub status: MemoryStatus,
     pub source_type: String,
