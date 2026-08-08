@@ -4,6 +4,7 @@ pub mod house;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
+pub mod plugins;
 pub mod runtime;
 pub mod skills;
 pub mod tools;

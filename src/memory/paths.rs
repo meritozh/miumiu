@@ -7,6 +7,7 @@ pub struct RuntimePaths {
     pub state_dir: String,
     pub store_dir: String,
     pub data_dir: String,
+    pub plugins_data_dir: String,
     pub memory_dir: String,
     pub knowledge_dir: String,
     pub agents_dir: String,
@@ -38,6 +39,7 @@ impl RuntimePaths {
             state_dir: state_dir.to_string_lossy().to_string(),
             store_dir: state_dir.join("mmdb").to_string_lossy().to_string(),
             data_dir: data_dir.to_string_lossy().to_string(),
+            plugins_data_dir: data_dir.join("plugins").to_string_lossy().to_string(),
             memory_dir: memory_dir.to_string_lossy().to_string(),
             knowledge_dir: memory_dir.join("knowledge").to_string_lossy().to_string(),
             agents_dir: memory_dir.join("agents").to_string_lossy().to_string(),
@@ -98,6 +100,7 @@ mod tests {
         assert_eq!(paths.state_dir, "/tmp/miumiu/state");
         assert_eq!(paths.store_dir, "/tmp/miumiu/state/mmdb");
         assert_eq!(paths.data_dir, "/tmp/miumiu/data");
+        assert_eq!(paths.plugins_data_dir, "/tmp/miumiu/data/plugins");
         assert_eq!(paths.memory_dir, "/tmp/miumiu/data/memory");
         assert_eq!(paths.knowledge_dir, "/tmp/miumiu/data/memory/knowledge");
         assert_eq!(paths.agents_dir, "/tmp/miumiu/data/memory/agents");
@@ -127,6 +130,7 @@ mod tests {
         assert!(std::path::Path::new(&paths.knowledge_dir).exists());
         assert!(std::path::Path::new(&paths.agents_dir).exists());
         assert!(std::path::Path::new(&paths.conversations_dir).exists());
+        assert!(!std::path::Path::new(&paths.plugins_data_dir).exists());
         assert!(std::path::Path::new(&paths.run_dir).exists());
         assert!(std::path::Path::new(&paths.skills_dir).exists());
         assert!(std::path::Path::new(&paths.workflows_dir).exists());

@@ -5,11 +5,12 @@
 MiuMiu is a single Rust binary that runs a personal AI agent on your machine. It
 talks to remote LLM providers (Codex, Anthropic, OpenAI, OpenRouter, DeepSeek, z.ai) but
 keeps **all state local**: conversation history, a long-term memory database, the
-model catalog, skills, and workflows all live under `~/.miumiu`. It ships a rich
+model catalog, native skills, and workflows all live under `~/.miumiu`. It ships a rich
 terminal UI (TUI), a background daemon with an HTTP API, an evolving memory system
-backed by mmdb's consolidation pipeline ("dream cycle"), an MCP client, a permission
-broker ("House"), a hook engine, a durable graph workflow runtime, reusable workflow
-templates, a skill/workflow runner, and a pluggable tool sandbox.
+backed by mmdb's consolidation pipeline ("dream cycle"), an MCP client, an Agent
+Plugins client, a permission broker ("House"), a hook engine, a durable graph workflow
+runtime, reusable workflow templates, a skill/workflow runner, and a pluggable tool
+sandbox.
 
 ---
 
@@ -23,7 +24,7 @@ templates, a skill/workflow runner, and a pluggable tool sandbox.
 6. [Tools, Sandbox, House & Hooks](#6-tools-sandbox-house--hooks)
 7. [Memory Subsystem](#7-memory-subsystem)
 8. [Daemon & HTTP Server](#8-daemon--http-server)
-9. [MCP, Skills & Workflows](#9-mcp-skills--workflows)
+9. [Agent Plugins, MCP, Skills & Workflows](#9-agent-plugins-mcp-skills--workflows)
 10. [Transport: CLI & TUI](#10-transport-cli--tui)
 11. [Dependency Relationships](#11-dependency-relationships)
 12. [Configuration Reference](#12-configuration-reference)
@@ -97,6 +98,7 @@ library (`src/lib.rs`). The library re-exports the following top-level modules
 | `llm` | [src/llm/](file:///Users/bytedance/Workspace/miumiu/src/llm) | Model catalog, runtime registry, per-task router, provider wire-protocol wrappers (built on rig). |
 | `mcp` | [src/mcp/](file:///Users/bytedance/Workspace/miumiu/src/mcp) | Model Context Protocol client manager and bridge that exposes MCP tools to the registry. |
 | `memory` | [src/memory/](file:///Users/bytedance/Workspace/miumiu/src/memory) | mmdb adapter for semantic memory and durable runtime state, plus extraction, judging, and retrieval. |
+| `plugins` | [src/plugins/](../src/plugins) | Validates exact Agent Plugin directory paths, isolates component failures, and adapts portable skills and MCP entries to MiuMiu. |
 | `runtime` | [src/runtime/](file:///Users/bytedance/Workspace/miumiu/src/runtime) | `ChatRuntime` wiring, config loading, graph execution and templates, memory context/writeback, and the background task broker. |
 | `skills` | [src/skills/](file:///Users/bytedance/Workspace/miumiu/src/skills) | Loads `SKILL.md` packages and registers their scripts as tools. |
 | `tools` | [src/tools/](file:///Users/bytedance/Workspace/miumiu/src/tools) | Tool registry (interfaces vs implementations), sandbox, builtin file/search tools, dispatch adapter. |
@@ -123,6 +125,7 @@ then dispatches on the top-level command:
 | `workflow ...` | `run_workflow` | Runs legacy workflows, dynamic graph goals, graph operations, and reusable template lifecycle commands. |
 | `mcp status` | `run_mcp` | Shows MCP server connection statuses. |
 | `skills list` | `run_skills` | Lists loaded skill packages. |
+| `plugins list` | `run_plugins` | Lists configured Agent Plugins and their isolated load diagnostics; it performs no installation or mutation. |
 | `catalog {show,refresh,reset,diff}` | `run_catalog` | Manages the model catalog (from `models.dev`). |
 
 ### `ChatRuntime::start`
@@ -135,7 +138,9 @@ is the central wiring function. In order it:
 3. Adapts the configured embedding model and LLM router to mmdb clients, then opens
    `~/.miumiu/state/mmdb` with the matching memory profile.
 4. Builds the `HookEngine`, the `House` broker (from config policies or defaults), and a `Sandbox` rooted at `workspace_root`.
-5. Creates a `ToolRegistry`, registers builtin tool interfaces+implementations, connects MCP servers and bridges their tools, then loads and registers skills.
+5. Creates a `ToolRegistry`, loads exact configured Agent Plugin directories, merges
+   their supported MCP servers with native MCP configuration, connects and bridges MCP
+   tools, then loads native skills alongside valid plugin skills.
 6. Builds `GraphStore`, `RuntimeGraphExecutor`, `LlmGraphPlanner`, and `GraphEngine`.
    It registers tool contracts with their schemas, permissions, effect classes, and
    idempotency support, then recovers incomplete graph runs.
@@ -585,26 +590,67 @@ provides client-side helpers (`parse_sse`, `poll_health`, `post_new_session`, `p
 
 ---
 
-## 9. MCP, Skills & Workflows
+## 9. Agent Plugins, MCP, Skills & Workflows
 
-### MCP ([mcp/](file:///Users/bytedance/Workspace/miumiu/src/mcp))
+### Agent Plugins ([plugins/mod.rs](../src/plugins/mod.rs))
 
-`McpClientManager` ([client.rs](file:///Users/bytedance/Workspace/miumiu/src/mcp/client.rs))
-connects to MCP servers over stdio using the **rmcp** crate's child-process transport.
-`connect` calls `env_clear()` then re-adds only the configured env — so daemon API
-keys never leak into child MCP processes. `call_tool` splits `"server:tool"` and
-forwards the call. [bridge.rs](file:///Users/bytedance/Workspace/miumiu/src/mcp/bridge.rs)'s
-`register_mcp_tools` registers each discovered MCP tool as a registry interface +
-implementation at **priority 10** (so MCP tools outrank builtins of the same name),
-gated by the `carrier` ticket.
+MiuMiu implements the portable compatibility floor of the [**Agent Plugins v1.0.0
+Working Draft**](https://agent-plugins.org/specification). `plugins.paths` contains exact plugin directory locators; each entry
+identifies one plugin root and MiuMiu does not scan its sibling or child directories
+for additional plugins. Relative locators resolve against the directory containing
+`config.json`, not the process working directory. A valid root has `plugin.json`, with
+portable components discovered only from the standard fixed locations:
 
-### Skills ([skills/mod.rs](file:///Users/bytedance/Workspace/miumiu/src/skills/mod.rs))
+- Agent Skills are immediate child directories under `skills/` containing a regular
+  `SKILL.md`.
+- MCP configuration is the single root `mcp.json`. MiuMiu supports `stdio` and
+  `streamable-http`. It recognizes legacy `sse` entries but skips them as unsupported
+  and reports a diagnostic.
+
+Manifest and MCP interpretation is selected from the locally supported canonical
+`$schema`; startup does not download schemas. Filesystem-resolved package reads and
+executables must remain inside the resolved plugin root. Failure boundaries stay
+narrow: a fatal manifest error rejects that plugin, an invalid fixed location disables
+only that component type, an invalid skill or MCP entry skips only that entry, and a
+server connection failure does not suppress valid sibling components.
+
+Each configured locator has a stable client-owned instance ID. When a stdio component
+is activated, MiuMiu lazily creates and verifies its dedicated writable directory at
+`~/.miumiu/data/plugins/<instance-id>`; skills and remote-only plugins do not materialize
+it. Stdio servers receive the resolved package root as `PLUGIN_ROOT` and this persistent
+directory as `PLUGIN_DATA`; MiuMiu expands only those standard placeholders in the
+fields allowed by the specification. The locator-derived identity keeps data across an
+in-place plugin update.
+`miumiu plugins list` reports the instance, manifest name/version, supported component
+counts, and load diagnostics, but does not print the `PLUGIN_DATA` filesystem path.
+
+Agent Plugins standardizes a directory package, not distribution. MiuMiu provides no
+plugin marketplace, registry, installation, add/remove, or update behavior. Editing
+`plugins.paths` is the enablement mechanism. Plugin paths and components are fixed for
+the lifetime of `ChatRuntime`, so changes require a restart; `/reload` deliberately
+does not hot-add, replace, or remove plugins.
+
+### Native MCP configuration and shared runtime ([mcp/](../src/mcp))
+
+`McpClientManager` ([client.rs](../src/mcp/client.rs))
+connects both native and plugin-provided servers using the **rmcp** crate. Native
+`mcp.servers` entries remain stdio configuration. Agent Plugins may additionally use
+stdio or Streamable HTTP; each declared transport is retained rather than inferred.
+The manager keeps an opaque connection ID separate from each tool name and continues
+other connections when one fails. [bridge.rs](../src/mcp/bridge.rs)'s
+`McpToolBridge::reconcile` exposes discovered tools through the same registry and
+`carrier` ticket used by native MCP tools. Reconnect and reload reconcile additions,
+schema changes, and removals, then refresh the graph runtime's tool-contract snapshot.
+
+### Native skills and plugin skills ([skills/mod.rs](../src/skills/mod.rs))
 
 A skill is a directory containing a `SKILL.md` (with YAML-ish frontmatter `name`/
 `description`) and a `scripts/` folder. `load_skill_roots` discovers packages;
 `register_skill_tools` registers each **executable** script as a tool named
-`skill:{id}:{script}` (ticket `carrier`), whose handler runs the script with
-`env_clear()` in the skill's directory.
+`skill:{id}:{script}` (ticket `carrier`), whose handler runs the script in the skill's
+directory. Native `skills.roots` retains its existing behavior. Plugin skills use the
+stricter Agent Skills validation and fixed-location/containment rules described above,
+then enter the same runtime and TUI skill surfaces with an origin-aware identity.
 
 ### Workflows ([workflow/mod.rs](../src/workflow/mod.rs))
 
@@ -842,9 +888,14 @@ The existing surfaces remain valid:
 ### CLI ([cli.rs](../src/transport/cli.rs))
 
 A clap-derive definition. `Cli → Commands` with subcommand enums `ServiceCommands`,
-`EvolutionCommands`, `WorkflowCommands`, `McpCommands`, `SkillsCommands`,
+`EvolutionCommands`, `WorkflowCommands`, `McpCommands`, `SkillsCommands`, `PluginsCommands`,
 `CatalogCommands`. `parse_args_help` prints the requested nested help or long
 top-level help on a parse error.
+
+`miumiu plugins list` is intentionally inspection-only. It validates configured
+packages without starting their MCP processes or requiring an LLM credential, then
+prints loaded plugin identities, component counts, and isolated diagnostics. There are
+no plugin install, add, remove, update, or marketplace subcommands.
 
 Graph workflow commands are grouped under `miumiu workflow`:
 
@@ -905,6 +956,9 @@ A ratatui + crossterm terminal UI. Architecture:
 - **Inline references**: a first-token `@agent` routes the next turn to a known agent; typing `@path` opens a fuzzy workspace file picker that skips bulky build/vendor directories, and completed path-like refs such as `@Cargo.toml` or `@src/main.rs:42` are read through the workspace `read` tool and injected into the prompt as bounded file context. `!cmd` runs a workspace shell command through the `shell` tool when House grants the `shell` domain.
 - **Slash commands** ([slash.rs](../src/transport/tui/slash.rs) + [commands.rs](../src/transport/tui/commands.rs)): `/help`, `/status`, `/abort`, `/panel`(`/details`), `/model`, `/providers`, `/models`, `/memory <query>`, `/memory forget <id>`, `/logs`, `/tasks`, `/reload`, `/export`, `/undo`, `/redo`, `/compact`, `/thinking`, `/clear`, `/new`, `/session <id>`, `/sessions`(`/resume`, `/continue`), `/tools`, `/tool`, `/agents`, `/agent`, `/skills`, `/skill`, `/workflows`, `/workflow`, `/graph`, `/template`, `/exit`(`/quit`, `/q`). Loaded skills are also first-class slash entries. `/model` hot-swaps the chat route via `llm_registry.set_chat_route` (no restart); `/thinking` shows or hides reasoning blocks already streamed for assistant turns.
 
+`/reload` can refresh its documented native runtime settings, but Agent Plugin path or
+component changes require restarting the TUI or daemon.
+
 `/graph` can plan a goal, list or inspect runs, cancel or suspend a run, resume it,
 resolve approval, and resolve an unknown effect. `/template` lists published
 versions and runs either an active alias or an explicit version. Graph operations
@@ -931,6 +985,7 @@ transport ──▶ runtime ──▶ agent ──▶ llm ──▶ (rig-core)
     │            │                   └─▶ sandbox
     │            ├─▶ graph ─▶ tools + llm + memory
     │            ├─▶ memory ─▶ (mmdb ─▶ fjall)
+    │            ├─▶ plugins ─▶ skills + mcp
     │            ├─▶ mcp ─▶ (rmcp)        ──▶ tools (bridge)
     │            ├─▶ skills              ──▶ tools
     │            └─▶ workflow ─▶ memory + tools + agent
@@ -944,7 +999,7 @@ Key external crates ([Cargo.toml](file:///Users/bytedance/Workspace/miumiu/Cargo
 | `tokio` | async runtime (full features). |
 | `rig-core` | LLM wire protocol: SSE decoding, tool-call accumulation, multi-turn loop. |
 | `mmdb` | embedded semantic memory, graph/evidence, hybrid recall, and durable state. |
-| `rmcp` | Model Context Protocol client (child-process transport). |
+| `rmcp` | Model Context Protocol client (stdio child processes and Streamable HTTP). |
 | `axum` / `tower-http` | daemon HTTP server, CORS, body limits. |
 | `reqwest` | HTTP client (catalog refresh, `web_fetch`, workflow `httpFetch`). |
 | `clap` | CLI parsing. |
@@ -991,6 +1046,7 @@ Shape ([AppConfig](file:///Users/bytedance/Workspace/miumiu/src/runtime/config.r
   "house":      [ /* HousePolicy[] */ ],          // empty → main: read,write,query,carrier,shell; subagent: read,write,query
   "mcp":        { "servers": { "name": { "command": "...", "args": [], "env": {} } } },
   "skills":     { "roots": [] },                  // empty → ~/.miumiu/skills
+  "plugins":    { "paths": [] },                  // exact dirs; relative → config.json directory
   "workflows":  { "paths": [], "tickIntervalSecs": 60 },
   "standingOrders": []
 }
@@ -1010,6 +1066,7 @@ rooted at `~/.miumiu`:
 ├── catalog/catalog.json
 ├── state/mmdb/
 ├── data/memory/{knowledge,agents,conversations}/ + profile.md, index.md
+├── data/plugins/<instance-id>/        # created lazily for activated plugin stdio
 ├── run/{miumiu.pid, daemon.log}
 ├── skills/
 ├── workflows/
@@ -1060,6 +1117,7 @@ cargo run -- service status
 cargo run -- service stop
 
 # Other utilities
+cargo run -- plugins list
 cargo run -- skills list
 cargo run -- mcp status
 cargo run -- workflow list
@@ -1138,7 +1196,8 @@ and requires network access for LLM calls.
 | **Memory tier** | `Short → Middle → Long`; promotion driven by evolution rules. |
 | **Dream cycle** | A periodic background job that consolidates/merges memories (sleep analogy). |
 | **Evolution** | Rules that adjust a memory's tier/status based on accumulated signals. |
-| **MCP** | Model Context Protocol — external tool servers connected over stdio. |
+| **Agent Plugin** | A v1 directory package with root `plugin.json` and optional fixed-location Agent Skills and MCP servers. |
+| **MCP** | Model Context Protocol — external tool servers connected over stdio or Streamable HTTP. |
 | **Skill** | A `SKILL.md` package whose scripts become callable tools. |
 | **Execution graph** | A bounded DAG executed from durable run, plan, node, effect, and event records. |
 | **Plan revision** | One immutable graph shape used by a run; replanning creates a child revision for that run only. |

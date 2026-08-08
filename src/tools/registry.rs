@@ -39,10 +39,25 @@ impl ToolRegistry {
     /// so tools can be added after the registry is wrapped in `Arc` (e.g.
     /// the delegate tool, which needs runtime state like the router).
     pub fn register_shared(&self, tool: Tool) {
+        self.replace_shared(tool);
+    }
+
+    /// Replace a tool through a shared reference, returning the prior entry.
+    /// Runtime-owned bridges use this to restore a shadowed tool when a
+    /// dynamic provider disappears.
+    pub fn replace_shared(&self, tool: Tool) -> Option<Tool> {
         self.tools
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tool.name.clone(), tool);
+            .insert(tool.name.clone(), tool)
+    }
+
+    /// Remove one exact tool name through a shared reference.
+    pub fn unregister_shared(&self, name: &str) -> Option<Tool> {
+        self.tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name)
     }
 
     /// Look up a tool by name.

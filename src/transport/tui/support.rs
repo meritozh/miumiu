@@ -123,10 +123,23 @@ pub(super) fn load_skill_entries(packages: &[SkillPackage]) -> Vec<SkillEntry> {
     let mut skills = packages
         .iter()
         .filter_map(|package| {
-            let content = fs::read_to_string(&package.skill_md_path).ok()?;
+            let skill_md_path = if let Some(boundary_root) = &package.boundary_root {
+                let path = fs::canonicalize(&package.skill_md_path).ok()?;
+                if !path.starts_with(boundary_root) || !path.is_file() {
+                    return None;
+                }
+                path
+            } else {
+                PathBuf::from(&package.skill_md_path)
+            };
+            let content = fs::read_to_string(&skill_md_path).ok()?;
             Some(SkillEntry {
-                name: package.name.clone(),
-                path: PathBuf::from(&package.skill_md_path),
+                name: if package.invocation_name.is_empty() {
+                    package.name.clone()
+                } else {
+                    package.invocation_name.clone()
+                },
+                path: skill_md_path,
                 preview: skill_preview(package, &content),
                 content,
             })
@@ -270,10 +283,12 @@ mod tests {
 
         let entries = load_skill_entries(&[SkillPackage {
             id: "demo".to_string(),
+            invocation_name: "Demo".to_string(),
             name: "Demo".to_string(),
             description: "Demo skill".to_string(),
             root_path: tmp.path().join("demo").to_string_lossy().to_string(),
             skill_md_path: skill_md_path.to_string_lossy().to_string(),
+            boundary_root: None,
             scripts: Vec::new(),
         }]);
 

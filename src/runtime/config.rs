@@ -38,6 +38,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub skills: SkillsConfig,
     #[serde(default)]
+    pub plugins: PluginsConfig,
+    #[serde(default)]
     pub workflows: WorkflowsConfig,
     #[serde(default)]
     pub standing_orders: Vec<serde_json::Value>,
@@ -95,6 +97,15 @@ pub struct McpConfig {
 pub struct SkillsConfig {
     #[serde(default)]
     pub roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsConfig {
+    /// Exact Agent Plugin directory locators. Relative locators are resolved
+    /// against the directory containing config.json.
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +265,34 @@ pub fn load_memory_runtime_config(
     })
 }
 
+/// Read only the Agent Plugins portion of config.json. Inspection commands use
+/// this narrow path so plugin validation does not require an LLM credential or
+/// start plugin MCP processes.
+pub fn load_plugins_config(paths: &RuntimePaths) -> Result<PluginsConfig, ConfigError> {
+    let raw = match std::fs::read_to_string(&paths.config) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PluginsConfig::default());
+        }
+        Err(error) => return Err(ConfigError::Io(error)),
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|error| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: error.to_string(),
+        })?;
+    parsed
+        .get("plugins")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("plugins config: {error}"),
+        })
+        .map(Option::unwrap_or_default)
+}
+
 fn stub_config_json() -> serde_json::Value {
     serde_json::json!({
         "llm": {
@@ -287,6 +326,9 @@ fn stub_config_json() -> serde_json::Value {
         },
         "skills": {
             "roots": []
+        },
+        "plugins": {
+            "paths": []
         },
         "workflows": {
             "paths": [],
@@ -401,6 +443,17 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         .map_err(|e| ConfigError::InvalidJson {
             path: paths.config.clone(),
             reason: format!("skills config: {e}"),
+        })?
+        .unwrap_or_default();
+
+    let plugins: PluginsConfig = parsed
+        .get("plugins")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("plugins config: {e}"),
         })?
         .unwrap_or_default();
 
@@ -559,6 +612,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         house,
         mcp,
         skills,
+        plugins,
         workflows,
         standing_orders,
         embeddings,
@@ -756,5 +810,24 @@ mod tests {
         assert!(config.database.path.is_none());
         assert!(config.embeddings.provider.is_empty());
         assert!(!std::path::Path::new(&paths.config).exists());
+    }
+
+    #[test]
+    fn plugin_config_load_is_independent_of_llm_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": { "deliberately": "invalid" },
+                "plugins": { "paths": ["./plugins/demo"] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let config = load_plugins_config(&paths).unwrap();
+
+        assert_eq!(config.paths, vec!["./plugins/demo"]);
     }
 }

@@ -1220,6 +1220,7 @@ fn stub_config_json() -> serde_json::Value {
         "database": { "path": serde_json::Value::Null },
         "mcp": { "servers": {} },
         "skills": { "roots": [] },
+        "plugins": { "paths": [] },
         "workflows": { "paths": [], "tickIntervalSecs": 60 },
         "standingOrders": [],
         "embeddings": { "provider": "", "model": "", "topK": 5 },
@@ -1448,6 +1449,7 @@ mod tests {
             Some("")
         );
         assert!(cfg.pointer("/mcp/servers").is_some());
+        assert!(cfg.pointer("/plugins/paths").is_some());
     }
 
     #[test]
@@ -1487,6 +1489,11 @@ mod tests {
             state_dir: tmp.path().join("state").to_string_lossy().to_string(),
             store_dir: tmp.path().join("state/mmdb").to_string_lossy().to_string(),
             data_dir: tmp.path().join("data").to_string_lossy().to_string(),
+            plugins_data_dir: tmp
+                .path()
+                .join("data/plugins")
+                .to_string_lossy()
+                .to_string(),
             memory_dir: tmp.path().join("data/memory").to_string_lossy().to_string(),
             knowledge_dir: tmp
                 .path()
@@ -1614,6 +1621,11 @@ mod tests {
             state_dir: tmp.path().join("state").to_string_lossy().to_string(),
             store_dir: tmp.path().join("state/mmdb").to_string_lossy().to_string(),
             data_dir: tmp.path().join("data").to_string_lossy().to_string(),
+            plugins_data_dir: tmp
+                .path()
+                .join("data/plugins")
+                .to_string_lossy()
+                .to_string(),
             memory_dir: tmp.path().join("data/memory").to_string_lossy().to_string(),
             knowledge_dir: tmp
                 .path()

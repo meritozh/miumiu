@@ -42,6 +42,11 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: SkillsCommands,
     },
+    /// Inspect Agent Plugins loaded from configured directory paths.
+    Plugins {
+        #[command(subcommand)]
+        subcommand: PluginsCommands,
+    },
     /// Manage the model catalog (capabilities, context length, modalities, cost).
     Catalog {
         #[command(subcommand)]
@@ -327,6 +332,12 @@ pub enum SkillsCommands {
 }
 
 #[derive(Subcommand)]
+pub enum PluginsCommands {
+    /// List loaded plugins and component diagnostics.
+    List,
+}
+
+#[derive(Subcommand)]
 pub enum CatalogCommands {
     /// Print the effective catalog (counts per provider and full entries).
     Show {
@@ -471,6 +482,21 @@ mod tests {
                 subcommand: MemoryCommands::Forget { id }
             } if id == "01ABC"
         ));
+    }
+
+    #[test]
+    fn plugins_list_has_no_mutating_subcommands_and_is_parseable() {
+        let command = Cli::try_parse_from(["miumiu", "plugins", "list"]).unwrap();
+        assert!(matches!(
+            command.command,
+            Commands::Plugins {
+                subcommand: PluginsCommands::List
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["miumiu", "plugins", "install", "example"]).is_err());
+        assert!(Cli::try_parse_from(["miumiu", "plugins", "remove", "example"]).is_err());
+        assert!(Cli::try_parse_from(["miumiu", "plugins", "update", "example"]).is_err());
     }
 
     #[test]

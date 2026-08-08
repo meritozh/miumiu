@@ -20,8 +20,8 @@ use miumiu::runtime::graph::{
 };
 use miumiu::transport::cli::{
     parse_args_help, CandidateCommands, CatalogCommands, Cli, Commands, EffectCommands,
-    EvolutionCommands, GraphCommands, LogCommands, McpCommands, MemoryCommands, ServiceCommands,
-    SkillsCommands, TemplateCommands, WorkflowCommands,
+    EvolutionCommands, GraphCommands, LogCommands, McpCommands, MemoryCommands, PluginsCommands,
+    ServiceCommands, SkillsCommands, TemplateCommands, WorkflowCommands,
 };
 use mmdb::{ClientRegistry, Database};
 use serde::Deserialize;
@@ -90,6 +90,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
+        Commands::Plugins { subcommand } => run_plugins(subcommand).await,
         Commands::Catalog { subcommand } => run_catalog(subcommand).await,
         Commands::Log { subcommand } => run_log(subcommand).await,
     }
@@ -1226,6 +1227,85 @@ async fn run_skills(subcommand: SkillsCommands) -> Result<()> {
     Ok(())
 }
 
+async fn run_plugins(subcommand: PluginsCommands) -> Result<()> {
+    let paths = resolve_paths();
+    let config = miumiu::runtime::config::load_plugins_config(&paths)?;
+    let config_dir = std::path::Path::new(&paths.config)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let report = miumiu::plugins::inspect_plugin_paths(
+        &config.paths,
+        config_dir,
+        std::path::Path::new(&paths.plugins_data_dir),
+    );
+
+    match subcommand {
+        PluginsCommands::List => {
+            if report.plugins.is_empty() {
+                println!("No Agent Plugins loaded.");
+            } else {
+                for plugin in &report.plugins {
+                    println!(
+                        "{}\t{}\t{}\t{} skill(s)\t{} MCP server(s)",
+                        terminal_safe(&plugin.instance_id),
+                        terminal_safe(&plugin.name),
+                        terminal_safe(plugin.version.as_deref().unwrap_or("unversioned")),
+                        plugin.skill_ids.len(),
+                        plugin.mcp_server_ids.len(),
+                    );
+                }
+            }
+
+            if !report.diagnostics.is_empty() {
+                eprintln!("Agent Plugin diagnostics:");
+                for diagnostic in &report.diagnostics {
+                    let plugin = terminal_safe(diagnostic.plugin.as_deref().unwrap_or("unknown"));
+                    let path = redact_plugin_data(&diagnostic.path, &paths.plugins_data_dir);
+                    let error = redact_plugin_data(&diagnostic.error, &paths.plugins_data_dir);
+                    eprintln!(
+                        "{}\t{}\t{}\t{}",
+                        plugin,
+                        terminal_safe(&diagnostic.component),
+                        terminal_safe(&path),
+                        terminal_safe(&error)
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn redact_plugin_data(value: &str, plugin_data_root: &str) -> String {
+    let mut redacted = value.replace(plugin_data_root, "<PLUGIN_DATA>");
+    if let Ok(canonical) = std::fs::canonicalize(plugin_data_root) {
+        let canonical = canonical.to_string_lossy();
+        if canonical != plugin_data_root {
+            redacted = redacted.replace(canonical.as_ref(), "<PLUGIN_DATA>");
+        }
+    }
+    redacted
+}
+
+fn terminal_safe(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut safe = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\n' => safe.push_str("\\n"),
+            '\r' => safe.push_str("\\r"),
+            '\t' => safe.push_str("\\t"),
+            character if character.is_control() => {
+                write!(safe, "\\u{{{:x}}}", character as u32)
+                    .expect("writing terminal-safe text to a String cannot fail");
+            }
+            character => safe.push(character),
+        }
+    }
+    safe
+}
+
 async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
     let paths = resolve_paths();
     paths.bootstrap_directories()?;
@@ -1587,6 +1667,30 @@ mod tests {
             graph_status_label(GraphRunStatus::EffectUnknown),
             "effectUnknown"
         );
+    }
+
+    #[test]
+    fn plugin_diagnostics_do_not_expose_plugin_data_paths() {
+        let root = "/Users/example/.miumiu/data/plugins";
+        let diagnostic = format!("failed to create {root}/instance/cache");
+
+        let redacted = redact_plugin_data(&diagnostic, root);
+
+        assert_eq!(redacted, "failed to create <PLUGIN_DATA>/instance/cache");
+        assert!(!redacted.contains(root));
+    }
+
+    #[test]
+    fn plugin_cli_text_neutralizes_terminal_controls_and_record_breaks() {
+        let unsafe_text = "v1\nserver\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07";
+
+        let safe = terminal_safe(unsafe_text);
+
+        assert_eq!(
+            safe,
+            "v1\\nserver\\u{1b}]8;;https://example.invalid\\u{7}link\\u{1b}]8;;\\u{7}"
+        );
+        assert!(!safe.chars().any(char::is_control));
     }
 
     #[test]
