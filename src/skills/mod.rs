@@ -452,6 +452,7 @@ pub fn register_skill_tools(packages: &[SkillPackage], registry: &mut ToolRegist
                 required_tickets: vec!["carrier".to_string()],
                 allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
                 effect: ToolEffectContract::non_idempotent_write(),
+                memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                 handler: Arc::new(SkillScriptHandler {
                     script_path: script.path.clone(),
                     root_path: package.root_path.clone(),

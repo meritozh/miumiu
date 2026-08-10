@@ -10,6 +10,142 @@ use std::sync::Arc;
 use crate::runtime::graph::model::EffectClass;
 use crate::runtime::run::RunContext;
 
+pub const MEMORY_EXPOSURE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_MEMORY_EXPOSURE_FIELDS: usize = 32;
+pub const MAX_MEMORY_EXPOSURE_BYTES: usize = 8 * 1024;
+pub const MAX_MEMORY_EXPOSURE_POINTER_BYTES: usize = 256;
+
+/// Exact, replayable allowlist for values a tool permits Dream/Lawyer to see.
+///
+/// Fields are RFC 6901 JSON Pointers evaluated independently against the
+/// invocation arguments, successful result, and structured error value. An
+/// empty list exposes no values. The projection layer applies an additional
+/// sensitivity filter; an allowlist is permission, never a guarantee that a
+/// value will cross the provider boundary.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MemoryExposureContract {
+    schema_version: u32,
+    argument_fields: Vec<String>,
+    result_fields: Vec<String>,
+    error_fields: Vec<String>,
+    max_bytes: usize,
+}
+
+impl MemoryExposureContract {
+    pub fn none() -> Self {
+        Self {
+            schema_version: MEMORY_EXPOSURE_SCHEMA_VERSION,
+            argument_fields: Vec::new(),
+            result_fields: Vec::new(),
+            error_fields: Vec::new(),
+            max_bytes: MAX_MEMORY_EXPOSURE_BYTES,
+        }
+    }
+
+    pub fn json_pointers(
+        argument_fields: Vec<String>,
+        result_fields: Vec<String>,
+        error_fields: Vec<String>,
+        max_bytes: usize,
+    ) -> anyhow::Result<Self> {
+        let contract = Self {
+            schema_version: MEMORY_EXPOSURE_SCHEMA_VERSION,
+            argument_fields,
+            result_fields,
+            error_fields,
+            max_bytes,
+        };
+        contract.validate()?;
+        Ok(contract)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.schema_version == MEMORY_EXPOSURE_SCHEMA_VERSION,
+            "unsupported memory exposure schema version"
+        );
+        anyhow::ensure!(
+            self.max_bytes > 0 && self.max_bytes <= MAX_MEMORY_EXPOSURE_BYTES,
+            "memory exposure byte bound must be in 1..={MAX_MEMORY_EXPOSURE_BYTES}"
+        );
+        let field_count =
+            self.argument_fields.len() + self.result_fields.len() + self.error_fields.len();
+        anyhow::ensure!(
+            field_count <= MAX_MEMORY_EXPOSURE_FIELDS,
+            "memory exposure cannot allow more than {MAX_MEMORY_EXPOSURE_FIELDS} fields"
+        );
+        validate_json_pointers(&self.argument_fields, "argument")?;
+        validate_json_pointers(&self.result_fields, "result")?;
+        validate_json_pointers(&self.error_fields, "error")?;
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    pub fn argument_fields(&self) -> &[String] {
+        &self.argument_fields
+    }
+
+    pub fn result_fields(&self) -> &[String] {
+        &self.result_fields
+    }
+
+    pub fn error_fields(&self) -> &[String] {
+        &self.error_fields
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
+impl Default for MemoryExposureContract {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+fn validate_json_pointers(pointers: &[String], label: &str) -> anyhow::Result<()> {
+    let mut unique = std::collections::BTreeSet::new();
+    let mut total_bytes = 0_usize;
+    for pointer in pointers {
+        anyhow::ensure!(
+            !pointer.is_empty() && pointer.starts_with('/'),
+            "memory exposure {label} field must be a non-root JSON Pointer"
+        );
+        anyhow::ensure!(
+            pointer.len() <= MAX_MEMORY_EXPOSURE_POINTER_BYTES,
+            "memory exposure {label} JSON Pointer exceeds {MAX_MEMORY_EXPOSURE_POINTER_BYTES} bytes"
+        );
+        total_bytes = total_bytes.saturating_add(pointer.len());
+        anyhow::ensure!(
+            total_bytes <= MAX_MEMORY_EXPOSURE_BYTES,
+            "memory exposure {label} JSON Pointers exceed {MAX_MEMORY_EXPOSURE_BYTES} bytes"
+        );
+        let bytes = pointer.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'~' {
+                anyhow::ensure!(
+                    index + 1 < bytes.len() && matches!(bytes[index + 1], b'0' | b'1'),
+                    "memory exposure {label} field contains an invalid JSON Pointer escape"
+                );
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        anyhow::ensure!(
+            unique.insert(pointer),
+            "memory exposure {label} fields contain a duplicate JSON Pointer"
+        );
+    }
+    Ok(())
+}
+
 /// Which kind of agent is allowed to invoke a tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,6 +334,32 @@ impl Default for ToolEffectContract {
     }
 }
 
+/// Durable result of one tool attempt, classified at the execution boundary.
+///
+/// Failure variants distinguish calls rejected before a handler ran from calls
+/// whose external effect is either proven absent or cannot be known safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolOutcome {
+    Succeeded,
+    RejectedBeforeDispatch,
+    FailedNoEffect,
+    EffectUnknown,
+}
+
+impl ToolOutcome {
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+
+    pub const fn dispatched_failure(effect: ToolEffectContract) -> Self {
+        match effect.effect_class {
+            EffectClass::Pure | EffectClass::ReadOnly => Self::FailedNoEffect,
+            EffectClass::IdempotentWrite | EffectClass::NonIdempotentWrite => Self::EffectUnknown,
+        }
+    }
+}
+
 /// Async handler trait — the actual logic a tool executes.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
@@ -225,6 +387,7 @@ pub struct Tool {
     pub required_tickets: Vec<String>,
     pub allowed_agent_types: Vec<AgentKind>,
     pub effect: ToolEffectContract,
+    pub memory_exposure: MemoryExposureContract,
     pub handler: Arc<dyn ToolHandler>,
 }
 
@@ -237,6 +400,7 @@ impl std::fmt::Debug for Tool {
             .field("required_tickets", &self.required_tickets)
             .field("allowed_agent_types", &self.allowed_agent_types)
             .field("effect", &self.effect)
+            .field("memory_exposure", &self.memory_exposure)
             .finish()
     }
 }
@@ -246,6 +410,7 @@ impl std::fmt::Debug for Tool {
 pub struct ToolResult {
     pub success: bool,
     pub output: serde_json::Value,
+    pub outcome: ToolOutcome,
     pub error: Option<String>,
 }
 
@@ -298,5 +463,77 @@ mod tests {
         assert!(!ToolEffectContract::non_idempotent_write()
             .accepts_graph_declaration(EffectClass::ReadOnly));
         assert!(!ToolEffectContract::read_only().accepts_graph_declaration(EffectClass::Pure));
+    }
+
+    #[test]
+    fn tool_outcomes_serialize_and_preserve_dispatch_uncertainty() {
+        assert_eq!(
+            serde_json::to_value(ToolOutcome::RejectedBeforeDispatch).unwrap(),
+            "rejectedBeforeDispatch"
+        );
+        assert_eq!(
+            ToolOutcome::dispatched_failure(ToolEffectContract::read_only()),
+            ToolOutcome::FailedNoEffect
+        );
+        assert_eq!(
+            ToolOutcome::dispatched_failure(ToolEffectContract::idempotent_write()),
+            ToolOutcome::EffectUnknown
+        );
+    }
+
+    #[test]
+    fn memory_exposure_is_default_deny_and_rejects_ambiguous_pointers() {
+        let none = MemoryExposureContract::default();
+        assert!(none.argument_fields().is_empty());
+        assert!(none.result_fields().is_empty());
+        assert!(none.error_fields().is_empty());
+
+        assert!(
+            MemoryExposureContract::json_pointers(vec!["".into()], vec![], vec![], 128).is_err()
+        );
+        assert!(
+            MemoryExposureContract::json_pointers(vec!["/a~2b".into()], vec![], vec![], 128)
+                .is_err()
+        );
+        assert!(MemoryExposureContract::json_pointers(
+            vec!["/same".into(), "/same".into()],
+            vec![],
+            vec![],
+            128
+        )
+        .is_err());
+        assert!(
+            MemoryExposureContract::json_pointers(vec!["/safe".into()], vec![], vec![], 0).is_err()
+        );
+        assert!(MemoryExposureContract::json_pointers(
+            vec!["/safe".into()],
+            vec![],
+            vec![],
+            MAX_MEMORY_EXPOSURE_BYTES + 1
+        )
+        .is_err());
+        assert!(MemoryExposureContract::json_pointers(
+            vec![format!(
+                "/{}",
+                "x".repeat(MAX_MEMORY_EXPOSURE_POINTER_BYTES)
+            )],
+            vec![],
+            vec![],
+            128
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn memory_exposure_accepts_exact_rfc6901_pointer_escapes() {
+        let contract = MemoryExposureContract::json_pointers(
+            vec!["/place".into(), "/a~1b".into(), "/tilde~0key".into()],
+            vec!["/weather/summary".into()],
+            vec!["/code".into()],
+            512,
+        )
+        .unwrap();
+        assert_eq!(contract.schema_version(), MEMORY_EXPOSURE_SCHEMA_VERSION);
+        assert_eq!(contract.max_bytes(), 512);
     }
 }

@@ -366,6 +366,7 @@ mod tests {
                 crate::tools::types::AgentKind::Subagent,
             ],
             effect: ToolEffectContract::pure(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(EchoHandler),
         });
         Arc::new(registry)

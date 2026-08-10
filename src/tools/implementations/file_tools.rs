@@ -391,6 +391,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
             required_tickets: vec!["read".into()],
             allowed_agent_types: all_agents.clone(),
             effect: ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(ReadHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -414,6 +415,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
             required_tickets: vec!["write".into()],
             allowed_agent_types: all_agents.clone(),
             effect: ToolEffectContract::non_idempotent_write(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(WriteHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -438,6 +440,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
             required_tickets: vec!["read".into(), "write".into()],
             allowed_agent_types: all_agents.clone(),
             effect: ToolEffectContract::non_idempotent_write(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(EditHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -466,6 +469,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
             required_tickets: vec!["query".into()],
             allowed_agent_types: all_agents.clone(),
             effect: ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(GlobHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -502,6 +506,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
             required_tickets: vec!["query".into()],
             allowed_agent_types: all_agents,
             effect: ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(GrepHandler { sandbox }),
         },
     ];

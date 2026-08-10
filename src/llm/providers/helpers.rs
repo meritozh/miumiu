@@ -1,5 +1,5 @@
 //! Provider-agnostic helper that runs a rig `CompletionModel` for the
-//! single-shot `chat` path (memory judge/extract) and converts the response
+//! single-shot `chat` path (MemoryDream/MemoryLawyer) and converts the response
 //! into our internal `AssistantMessage`. The multi-turn agent path lives in
 //! [`crate::llm::providers::agent_loop`].
 

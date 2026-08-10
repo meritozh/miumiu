@@ -1,7 +1,7 @@
 //! Provider dispatch.
 //!
 //! Two paths per provider:
-//! - `chat` — single-shot completion (memory judge/extract) via
+//! - `chat` — single-shot completion (MemoryDream/MemoryLawyer) via
 //!   `helpers::run_chat` + `convert::chat_request_to_rig`.
 //! - `run_agent` — the multi-turn agent loop via `agent_loop::run_agent_with_model`,
 //!   which drives `rig::Agent` over `MiumiuTool` tools.
@@ -30,7 +30,7 @@ use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId};
 /// Internal alias for `ProviderId` used at the dispatch boundary.
 pub type ProviderKind = ProviderId;
 
-/// Single-shot completion (no tool loop) — memory judge/extract.
+/// Single-shot completion (no tool loop) — MemoryDream/MemoryLawyer.
 pub async fn dispatch_chat(
     kind: ProviderKind,
     routed: &RoutedModel<'_>,

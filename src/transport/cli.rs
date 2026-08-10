@@ -1,4 +1,4 @@
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(name = "miumiu", version = "0.1.0")]
@@ -20,10 +20,6 @@ pub enum Commands {
     Service {
         #[command(subcommand)]
         subcommand: ServiceCommands,
-    },
-    Evolution {
-        #[command(subcommand)]
-        subcommand: EvolutionCommands,
     },
     /// Search and manage semantic memory.
     Memory {
@@ -86,28 +82,258 @@ pub enum ServiceCommands {
 }
 
 #[derive(Subcommand)]
-pub enum EvolutionCommands {
-    History,
-    /// Run the memory dream cycle (merge duplicates, evolve tiers).
-    Dream {
-        /// Maximum number of memories to process.
-        #[arg(long, default_value = "50")]
-        batch_size: Option<usize>,
-    },
-}
-
-#[derive(Subcommand)]
 pub enum MemoryCommands {
-    /// Search native mmdb evidence, including dreamed memories.
+    /// Recall native evidence and claims.
     Search {
         query: String,
         #[arg(long, default_value = "10")]
         limit: usize,
+        /// Emit the complete structured recall batch instead of a bounded terminal excerpt.
+        #[arg(long)]
+        json: bool,
     },
-    /// Retract a memory and its derived memories from current recall.
-    Forget { id: String },
-    /// Apply tier promotion, TTLs, and the semantic-memory quota now.
-    Maintain,
+    /// Preserve the user's exact assertion and an explicit personal claim.
+    Remember {
+        /// Stable ULID for safe retry after an unknown result.
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long, value_enum)]
+        domain: MemoryClaimDomainArg,
+        /// The user's original assertion, stored as immutable evidence.
+        evidence: String,
+        /// The claim proposition; defaults to the exact assertion.
+        #[arg(long)]
+        proposition: Option<String>,
+    },
+    /// Inspect one typed native record at its head or an exact revision.
+    Inspect {
+        /// Typed id: evidence, claim, entity, relation, proposal, review, or artifact family.
+        record: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Supersede one active user claim with correction evidence.
+    Correct {
+        /// Stable ULID for safe retry after an unknown result.
+        #[arg(long)]
+        operation_id: String,
+        /// `claim:<ulid>`.
+        claim: String,
+        #[arg(long)]
+        expected_revision: u64,
+        /// The user's original correction text.
+        evidence: String,
+        #[arg(long)]
+        proposition: String,
+    },
+    /// CAS-retract one active typed record and invalidate dependants.
+    Retract {
+        /// Typed id: evidence, claim, entity, relation, proposal, review, or artifact family.
+        record: String,
+        #[arg(long)]
+        expected_revision: u64,
+    },
+    /// Privacy purge with a durable preview/confirm token.
+    Purge {
+        #[command(subcommand)]
+        subcommand: MemoryPurgeCommands,
+    },
+    /// Inspect and explicitly adjudicate Dream/Lawyer proposals.
+    Proposals {
+        #[command(subcommand)]
+        subcommand: MemoryProposalCommands,
+    },
+    /// Inspect and recover crash-safe memory processing jobs.
+    Jobs {
+        #[command(subcommand)]
+        subcommand: MemoryJobCommands,
+    },
+    /// Attach structured feedback to one pinned recall case.
+    Feedback {
+        /// Stable ULID for safe retry after an unknown result.
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        case_id: String,
+        #[arg(long)]
+        case_revision: u64,
+        #[arg(long, value_enum)]
+        kind: MemoryFeedbackKindArg,
+        /// Typed candidate record. Omit only for `missing-expected-record`.
+        #[arg(long, requires = "candidate_revision")]
+        candidate: Option<String>,
+        #[arg(long, requires = "candidate")]
+        candidate_revision: Option<u64>,
+    },
+    /// Import immutable artifact snapshots and exact cited passages.
+    Artifacts {
+        #[command(subcommand)]
+        subcommand: MemoryArtifactCommands,
+    },
+    /// Resolve one evidence citation back to its exact local runtime source.
+    SourceExport {
+        /// `evidence:<ulid>`.
+        evidence: String,
+        /// New file path; existing files are never overwritten.
+        #[arg(long)]
+        output: String,
+    },
+    /// Replace the closed semantic-memory store after exact interactive confirmation.
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MemoryClaimDomainArg {
+    Profile,
+    Preference,
+    Note,
+}
+
+#[derive(Subcommand)]
+pub enum MemoryPurgeCommands {
+    /// Preview exact-record payload removal and dependent invalidation.
+    Preview {
+        /// Typed id: evidence, claim, entity, relation, proposal, review, or artifact family.
+        record: String,
+    },
+    /// Commit a previously previewed exact-record purge.
+    Confirm { preview_token: String },
+}
+
+#[derive(Subcommand)]
+pub enum MemoryProposalCommands {
+    /// List proposal headers and their latest structured review.
+    List {
+        #[arg(long, value_enum, default_value = "awaiting-adjudication")]
+        queue: MemoryProposalQueueArg,
+        #[arg(long, default_value = "25")]
+        limit: usize,
+    },
+    /// Explicitly accept a reviewed proposal using exact revision pins.
+    Accept {
+        #[arg(long)]
+        operation_id: String,
+        proposal: String,
+        #[arg(long)]
+        proposal_revision: u64,
+        #[arg(long)]
+        review: String,
+        #[arg(long)]
+        review_revision: u64,
+    },
+    /// Explicitly reject a reviewed proposal using exact revision pins.
+    Reject {
+        #[arg(long)]
+        operation_id: String,
+        proposal: String,
+        #[arg(long)]
+        proposal_revision: u64,
+        #[arg(long)]
+        review: String,
+        #[arg(long)]
+        review_revision: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MemoryProposalQueueArg {
+    All,
+    PendingReview,
+    AwaitingAdjudication,
+}
+
+#[derive(Subcommand)]
+pub enum MemoryJobCommands {
+    /// List every unresolved outbox job.
+    List {
+        #[arg(long, default_value = "25")]
+        limit: usize,
+    },
+    /// List jobs parked after bounded failures.
+    Dead {
+        #[arg(long, default_value = "25")]
+        limit: usize,
+    },
+    /// Retry one exact dead-letter revision.
+    Retry {
+        #[arg(long)]
+        operation_id: String,
+        run_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+    },
+    /// Permanently discard one exact dead-letter revision.
+    Discard {
+        #[arg(long)]
+        operation_id: String,
+        run_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MemoryFeedbackKindArg {
+    Relevant,
+    Irrelevant,
+    Outdated,
+    Unsafe,
+    MissingExpectedRecord,
+}
+
+#[derive(Subcommand)]
+pub enum MemoryArtifactCommands {
+    /// Recall passages from one explicit artifact collection.
+    Search {
+        query: String,
+        #[arg(long)]
+        collection: String,
+        #[arg(long, default_value = "10")]
+        limit: usize,
+        /// Emit the complete structured recall batch, including artifact provenance.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a provenance collection.
+    CollectionCreate {
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        label: String,
+    },
+    /// Import exact local file bytes as an immutable snapshot.
+    SnapshotImport {
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        collection: String,
+        #[arg(long)]
+        expected_collection_revision: u64,
+        #[arg(long)]
+        media_type: String,
+        #[arg(long)]
+        file: String,
+    },
+    /// Import a JSON array of typed passage objects.
+    #[command(
+        after_long_help = "JSON example:\n  [{\"locator\":{\"ordinal\":0,\"byte_range\":{\"start\":0,\"end_exclusive\":128},\"page_range\":null,\"time_range_ms\":null},\"text\":\"Exact passage text\"}]\n\nFields use snake_case. Ordinals must be strictly increasing and unique across every batch for the snapshot. Every range is a non-empty half-open [start, end_exclusive) interval; byte ranges must fit the snapshot."
+    )]
+    PassagesImport {
+        #[arg(long)]
+        operation_id: String,
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        expected_snapshot_revision: u64,
+        #[arg(long)]
+        file: String,
+    },
+    /// Materialize exact snapshot bytes into a new local file.
+    SnapshotExport {
+        snapshot: String,
+        #[arg(long)]
+        output: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -471,17 +697,278 @@ mod tests {
         assert!(matches!(
             search.command,
             Commands::Memory {
-                subcommand: MemoryCommands::Search { query, limit: 3 }
+                subcommand: MemoryCommands::Search {
+                    query,
+                    limit: 3,
+                    json: false,
+                }
             } if query == "乌龙茶"
         ));
 
-        let forget = Cli::try_parse_from(["miumiu", "memory", "forget", "01ABC"]).unwrap();
+        let remember = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "remember",
+            "--operation-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--domain",
+            "preference",
+            "I prefer tea",
+            "--proposition",
+            "The owner prefers tea",
+        ])
+        .unwrap();
         assert!(matches!(
-            forget.command,
+            remember.command,
             Commands::Memory {
-                subcommand: MemoryCommands::Forget { id }
-            } if id == "01ABC"
+                subcommand: MemoryCommands::Remember {
+                    domain: MemoryClaimDomainArg::Preference,
+                    evidence,
+                    proposition: Some(proposition),
+                    ..
+                }
+            } if evidence == "I prefer tea" && proposition == "The owner prefers tea"
         ));
+
+        let correct = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "correct",
+            "--operation-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--expected-revision",
+            "2",
+            "Correction text",
+            "--proposition",
+            "Replacement proposition",
+        ])
+        .unwrap();
+        assert!(matches!(
+            correct.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Correct {
+                    expected_revision: 2,
+                    ..
+                }
+            }
+        ));
+
+        let preview = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "purge",
+            "preview",
+            "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ])
+        .unwrap();
+        assert!(matches!(
+            preview.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Purge {
+                    subcommand: MemoryPurgeCommands::Preview { .. }
+                }
+            }
+        ));
+
+        let reset = Cli::try_parse_from(["miumiu", "memory", "reset"]).unwrap();
+        assert!(matches!(
+            reset.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Reset
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["miumiu", "memory", "forget", "01ABC"]).is_err());
+        assert!(Cli::try_parse_from(["miumiu", "memory", "maintain"]).is_err());
+        assert!(Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "remember",
+            "--domain",
+            "preference",
+            "I prefer tea",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "correct",
+            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--expected-revision",
+            "2",
+            "Correction text",
+            "--proposition",
+            "Replacement proposition",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn memory_proposal_job_feedback_and_artifact_commands_parse() {
+        let proposals = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "proposals",
+            "list",
+            "--queue",
+            "awaiting-adjudication",
+            "--limit",
+            "12",
+        ])
+        .unwrap();
+        assert!(matches!(
+            proposals.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Proposals {
+                    subcommand: MemoryProposalCommands::List {
+                        queue: MemoryProposalQueueArg::AwaitingAdjudication,
+                        limit: 12,
+                    }
+                }
+            }
+        ));
+
+        let retry = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "jobs",
+            "retry",
+            "--operation-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "run-1",
+            "--expected-revision",
+            "4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            retry.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Jobs {
+                    subcommand: MemoryJobCommands::Retry {
+                        expected_revision: 4,
+                        ..
+                    }
+                }
+            }
+        ));
+
+        let feedback = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "feedback",
+            "--operation-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--case-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--case-revision",
+            "1",
+            "--kind",
+            "relevant",
+            "--candidate",
+            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--candidate-revision",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            feedback.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Feedback {
+                    kind: MemoryFeedbackKindArg::Relevant,
+                    candidate_revision: Some(2),
+                    ..
+                }
+            }
+        ));
+
+        let import = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "artifacts",
+            "snapshot-import",
+            "--operation-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--collection",
+            "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--expected-collection-revision",
+            "1",
+            "--media-type",
+            "text/plain",
+            "--file",
+            "book.txt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            import.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Artifacts {
+                    subcommand: MemoryArtifactCommands::SnapshotImport {
+                        expected_collection_revision: 1,
+                        ..
+                    }
+                }
+            }
+        ));
+
+        let artifact_search = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "artifacts",
+            "search",
+            "oolong",
+            "--collection",
+            "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            artifact_search.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Artifacts {
+                    subcommand: MemoryArtifactCommands::Search { json: true, .. }
+                }
+            }
+        ));
+
+        let source = Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "source-export",
+            "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--output",
+            "canonical.txt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            source.command,
+            Commands::Memory {
+                subcommand: MemoryCommands::SourceExport { output, .. }
+            } if output == "canonical.txt"
+        ));
+
+        assert!(Cli::try_parse_from([
+            "miumiu",
+            "memory",
+            "feedback",
+            "--operation-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--case-id",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--case-revision",
+            "1",
+            "--kind",
+            "relevant",
+            "--candidate",
+            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn retired_evolution_command_is_not_admitted() {
+        assert!(Cli::try_parse_from(["miumiu", "evolution", "history"]).is_err());
+        assert!(Cli::try_parse_from(["miumiu", "evolution", "dream"]).is_err());
     }
 
     #[test]
@@ -578,5 +1065,13 @@ mod tests {
         assert!(help.contains("--active"));
         assert!(help.contains("--version"));
         assert!(help.contains("--inputs"));
+
+        let passages =
+            Cli::try_parse_from(["miumiu", "memory", "artifacts", "passages-import", "--help"])
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(passages.contains("end_exclusive"));
+        assert!(passages.contains("half-open"));
     }
 }

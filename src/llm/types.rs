@@ -9,15 +9,15 @@ use std::collections::HashMap;
 #[serde(rename_all = "snake_case")]
 pub enum TaskType {
     Chat,
-    MemoryJudge,
-    MemoryExtract,
+    MemoryDream,
+    MemoryLawyer,
     General,
 }
 
 pub const REQUIRED_TASK_TYPES: [TaskType; 4] = [
     TaskType::Chat,
-    TaskType::MemoryJudge,
-    TaskType::MemoryExtract,
+    TaskType::MemoryDream,
+    TaskType::MemoryLawyer,
     TaskType::General,
 ];
 
@@ -63,6 +63,33 @@ pub struct LlmConfig {
     /// Providers to hide regardless of catalog content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_providers: Vec<ProviderId>,
+    /// Provider-boundary policy for content-bearing Dream/Lawyer requests.
+    ///
+    /// The chat route's primary provider is trusted implicitly because it
+    /// already receives the conversation. Any independently configured
+    /// memory provider (including a fallback) must be listed explicitly.
+    #[serde(
+        default,
+        rename = "memoryInference",
+        alias = "memory_inference",
+        skip_serializing_if = "MemoryInferenceConfig::is_default"
+    )]
+    pub memory_inference: MemoryInferenceConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct MemoryInferenceConfig {
+    /// Providers allowed to receive memory content even when they differ from
+    /// the configured primary chat provider. Empty is the safe default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_providers: Vec<ProviderId>,
+}
+
+impl MemoryInferenceConfig {
+    fn is_default(&self) -> bool {
+        self.trusted_providers.is_empty()
+    }
 }
 
 // ── Provider id ──────────────────────────────────────────────────────
@@ -475,4 +502,23 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_routes_use_dream_and_lawyer_names_only() {
+        assert_eq!(
+            serde_json::to_value(TaskType::MemoryDream).unwrap(),
+            "memory_dream"
+        );
+        assert_eq!(
+            serde_json::to_value(TaskType::MemoryLawyer).unwrap(),
+            "memory_lawyer"
+        );
+        assert!(serde_json::from_str::<TaskType>("\"memory_judge\"").is_err());
+        assert!(serde_json::from_str::<TaskType>("\"memory_extract\"").is_err());
+    }
 }

@@ -125,11 +125,6 @@ fn compile_step(
             EffectClass::ReadOnly,
             Vec::new(),
         ),
-        WorkflowStep::WriteMemory { .. } => (
-            opaque_legacy("writeMemory", step)?,
-            EffectClass::NonIdempotentWrite,
-            Vec::new(),
-        ),
         WorkflowStep::Agent { .. } => (
             opaque_legacy("agent", step)?,
             // The legacy agent may invoke tools, so its effects are not known
@@ -282,11 +277,6 @@ mod tests {
                 query: "graph".to_string(),
                 limit: Some(5),
             },
-            WorkflowStep::WriteMemory {
-                id: None,
-                content: "remember this".to_string(),
-                memory_kind: "fact".to_string(),
-            },
             WorkflowStep::Agent {
                 id: None,
                 prompt: "Continue".to_string(),
@@ -312,10 +302,9 @@ mod tests {
             &json!({ "city": "Shanghai" })
         );
 
-        for (node, adapter) in
-            graph.nodes[2..]
-                .iter()
-                .zip(["httpFetch", "memorySearch", "writeMemory", "agent"])
+        for (node, adapter) in graph.nodes[2..]
+            .iter()
+            .zip(["httpFetch", "memorySearch", "agent"])
         {
             assert!(matches!(
                 &node.kind,
@@ -325,11 +314,11 @@ mod tests {
         }
         assert_eq!(legacy_config(&graph.nodes[2])["kind"], "httpFetch");
         assert_eq!(
-            legacy_config(&graph.nodes[4]),
+            legacy_config(&graph.nodes[3]),
             &json!({
-                "kind": "writeMemory",
-                "content": "remember this",
-                "memoryKind": "fact"
+                "kind": "memorySearch",
+                "query": "graph",
+                "limit": 5
             })
         );
     }
@@ -353,11 +342,6 @@ mod tests {
                 url: "https://example.com".to_string(),
                 method: "POST".to_string(),
                 body: Some(json!({ "value": 1 })),
-            },
-            WorkflowStep::WriteMemory {
-                id: Some("write".to_string()),
-                content: "remember this".to_string(),
-                memory_kind: "fact".to_string(),
             },
             WorkflowStep::Tool {
                 id: Some("unknown-tool".to_string()),

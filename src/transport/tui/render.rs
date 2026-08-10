@@ -740,6 +740,7 @@ fn status_color(status: ConversationStatus) -> Color {
         ConversationStatus::Running => Color::Cyan,
         ConversationStatus::Completed => Color::Green,
         ConversationStatus::Failed => Color::Red,
+        ConversationStatus::Cancelled => Color::Yellow,
         ConversationStatus::Interrupted => Color::Yellow,
     }
 }
@@ -749,6 +750,7 @@ fn status_glyph(status: ConversationStatus) -> &'static str {
         ConversationStatus::Running => "..",
         ConversationStatus::Completed => "ok",
         ConversationStatus::Failed => "!!",
+        ConversationStatus::Cancelled => "--",
         ConversationStatus::Interrupted => "--",
     }
 }
@@ -1526,8 +1528,8 @@ mod tests {
                     },
                     "routing": {
                         "chat": { "provider": "openrouter", "model": "vendor/model" },
-                        "memory_judge": { "provider": "openrouter", "model": "vendor/model" },
-                        "memory_extract": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_dream": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "vendor/model" },
                         "general": { "provider": "openrouter", "model": "vendor/model" }
                     }
                 }

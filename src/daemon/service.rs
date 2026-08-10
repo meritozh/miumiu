@@ -1,6 +1,11 @@
 use crate::memory::paths::RuntimePaths;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
+
+const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
+const DAEMON_READY_IO_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct ServiceStatusResult {
     pub running: bool,
@@ -53,6 +58,24 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
             reason: Some("already running".to_string()),
         };
     }
+
+    let daemon_port = match crate::runtime::config::load_config(paths) {
+        Ok(crate::runtime::config::LoadConfigResult::Ok(config)) => config.daemon.port,
+        Ok(crate::runtime::config::LoadConfigResult::StubWritten { .. }) => {
+            return ServiceStartResult {
+                started: false,
+                pid: None,
+                reason: Some("config stub written; configure MiuMiu before starting".to_string()),
+            };
+        }
+        Err(error) => {
+            return ServiceStartResult {
+                started: false,
+                pid: None,
+                reason: Some(format!("cannot load daemon config: {error}")),
+            };
+        }
+    };
 
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -131,28 +154,88 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
         };
     }
 
-    // The wrapper PID returned by spawn() is the short-lived intermediate;
-    // wait briefly for the daemon itself to write the PID file, then return
-    // that.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // The PID file is an ownership claim, not a readiness signal. Wait until
+    // the daemon has loaded its private memory capability and its health
+    // endpoint identifies this MiuMiu build before reporting startup success.
+    let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
+    let mut observed_pid = None;
     while Instant::now() < deadline {
         if let Some(pid) = read_pid_file(paths) {
             if is_pid_alive(pid) {
+                observed_pid = Some(pid);
+                if daemon_is_ready(paths, daemon_port, pid) {
+                    return ServiceStartResult {
+                        started: true,
+                        pid: Some(pid),
+                        reason: None,
+                    };
+                }
+            } else if observed_pid == Some(pid) {
                 return ServiceStartResult {
-                    started: true,
+                    started: false,
                     pid: Some(pid),
-                    reason: None,
+                    reason: Some("daemon exited before becoming ready".to_string()),
                 };
             }
+        } else if observed_pid.is_some_and(|pid| !is_pid_alive(pid)) {
+            return ServiceStartResult {
+                started: false,
+                pid: observed_pid,
+                reason: Some("daemon exited before becoming ready".to_string()),
+            };
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 
     ServiceStartResult {
         started: false,
-        pid: None,
-        reason: Some("daemon failed to write PID file within 3s".to_string()),
+        pid: observed_pid,
+        reason: Some("daemon failed to become ready within 45s".to_string()),
     }
+}
+
+fn daemon_is_ready(paths: &RuntimePaths, port: u16, expected_pid: u32) -> bool {
+    if crate::daemon::memory_wire::read_capability(&paths.memory_operator_capability()).is_err() {
+        return false;
+    }
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, DAEMON_READY_IO_TIMEOUT) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(DAEMON_READY_IO_TIMEOUT))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(DAEMON_READY_IO_TIMEOUT))
+            .is_err()
+        || stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .is_err()
+    {
+        return false;
+    }
+    let mut response = Vec::new();
+    if stream.take(64 * 1024).read_to_end(&mut response).is_err() {
+        return false;
+    }
+    health_response_matches(&response, expected_pid)
+}
+
+fn health_response_matches(response: &[u8], expected_pid: u32) -> bool {
+    let Some(boundary) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let (headers, body_with_separator) = response.split_at(boundary);
+    let body = &body_with_separator[4..];
+    if !headers.starts_with(b"HTTP/1.1 200") {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|health| {
+        health.get("status").and_then(|value| value.as_str()) == Some("ok")
+            && health.get("version").and_then(|value| value.as_str())
+                == Some(env!("CARGO_PKG_VERSION"))
+            && health.get("pid").and_then(|value| value.as_u64()) == Some(u64::from(expected_pid))
+    })
 }
 
 pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
@@ -220,5 +303,37 @@ fn try_remove_pid_file_if_matches(paths: &RuntimePaths, pid: u32) {
         if contents.trim().parse::<u32>().ok() == Some(pid) {
             let _ = std::fs::remove_file(&paths.pid_file);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_response_identifies_the_exact_daemon_process() {
+        let expected_pid = std::process::id();
+        let response = |pid| {
+            let body = serde_json::json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": pid,
+            })
+            .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+
+        assert!(!health_response_matches(
+            response(expected_pid.saturating_add(1)).as_bytes(),
+            expected_pid,
+        ));
+        assert!(health_response_matches(
+            response(expected_pid).as_bytes(),
+            expected_pid,
+        ));
     }
 }

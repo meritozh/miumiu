@@ -38,8 +38,8 @@ mod tests {
                 },
                 "routing": {
                     "chat": { "provider": "openrouter", "model": "test-model" },
-                    "memory_judge": { "provider": "openrouter", "model": "judge-model" },
-                    "memory_extract": { "provider": "openrouter", "model": "extract-model" },
+                    "memory_dream": { "provider": "openrouter", "model": "dream-model" },
+                    "memory_lawyer": { "provider": "openrouter", "model": "lawyer-model" },
                     "general": { "provider": "openrouter", "model": "general-model" }
                 }
             }
@@ -80,6 +80,22 @@ mod tests {
     }
 
     #[test]
+    fn memory_inference_trust_defaults_to_same_chat_provider_only() {
+        let config = load_llm_config(&valid_raw_config()).unwrap();
+        assert!(config.memory_inference.trusted_providers.is_empty());
+
+        let mut raw = valid_raw_config();
+        raw["llm"]["memoryInference"] = serde_json::json!({
+            "trustedProviders": ["anthropic"]
+        });
+        let config = load_llm_config(&raw).unwrap();
+        assert_eq!(
+            config.memory_inference.trusted_providers,
+            vec![crate::llm::types::ProviderId::Anthropic]
+        );
+    }
+
+    #[test]
     fn load_llm_config_accepts_optional_provider_overrides_and_filters() {
         let raw = serde_json::json!({
             "llm": {
@@ -96,8 +112,8 @@ mod tests {
                 },
                 "routing": {
                     "chat": { "provider": "anthropic", "model": "claude-sonnet-4-6" },
-                    "memory_judge": { "provider": "anthropic", "model": "claude-haiku-4-5" },
-                    "memory_extract": { "provider": "anthropic", "model": "claude-haiku-4-5" },
+                    "memory_dream": { "provider": "anthropic", "model": "claude-haiku-4-5" },
+                    "memory_lawyer": { "provider": "anthropic", "model": "claude-haiku-4-5" },
                     "general": { "provider": "anthropic", "model": "claude-haiku-4-5" }
                 },
                 "disabled_providers": ["openai"]

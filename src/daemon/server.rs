@@ -1,6 +1,16 @@
 use crate::agent::types::AgentEvent;
+use crate::daemon::memory_wire::{
+    capability_matches, digest_hex, validate_request_id, MemoryOperatorRequestV1,
+    MemoryOperatorResponseV1, MEMORY_API_VERSION_HEADER, MEMORY_COLLECTION_ID_HEADER,
+    MEMORY_CONTENT_DIGEST_HEADER, MEMORY_EXPECTED_REVISION_HEADER, MEMORY_OBSERVED_AT_HEADER,
+    MEMORY_OPERATION_ID_HEADER, MEMORY_OPERATOR_API_VERSION, MEMORY_OPERATOR_CAPABILITY_HEADER,
+    MEMORY_REQUEST_ID_HEADER, MEMORY_SOURCE_RUN_HEADER, MEMORY_SOURCE_SESSION_HEADER,
+    MEMORY_SOURCE_STATE_REVISION_HEADER,
+};
 use crate::llm::types::ChatContentPart;
-use crate::memory::retriever::retrieve_memories;
+use crate::memory::system::{
+    MemoryCitation, MemoryResponse, OperatorMemoryCommand, RuntimeMemoryCommand,
+};
 use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
 use crate::runtime::graph::model::{
     GraphRun, TemplateCandidate, TemplateRef, WorkflowTemplateVersion,
@@ -10,18 +20,24 @@ use crate::runtime::graph::{
     DraftCandidateRequest, EffectResolution, GraphRunRequest, InputParameterization,
     PromotionRequest, TemplateManager, TemplateSelector,
 };
-use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
+use crate::runtime::memory_record::{parse_record_ref, record_ref_label};
+use anyhow::Context;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
+use futures::StreamExt;
+use mmdb::native_memory::OperationId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,9 +52,11 @@ const SSE_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 /// stream is forcibly closed. This bounds resource usage for stuck turns.
 const SSE_TURN_TIMEOUT_SECS: u64 = 600; // 10 minutes
 
-/// Maximum request body size in bytes. Multimodal requests may carry base64
-/// image payloads, so keep the cap bounded but large enough for screenshots.
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MEMORY_OPERATOR_JSON_BYTES: usize =
+    mmdb::native_memory::MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
+const MAX_ARTIFACT_UPLOAD_BYTES: usize = mmdb::native_memory::MAX_ARTIFACT_SNAPSHOT_BYTES;
 const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
 const MAX_GRAPH_LIST_LIMIT: usize = 100;
 const DEFAULT_GRAPH_EVENT_LIMIT: usize = 100;
@@ -55,7 +73,7 @@ const MAX_GRAPH_DESCRIPTION_BYTES: usize = 32 * 1024;
 const MAX_GRAPH_COLLECTION_ITEMS: usize = 128;
 
 /// Sliding-window rate limiter backed by an in-memory `HashMap` of request
-/// timestamps keyed by client identifier (IP address or session ID).
+/// timestamps keyed by the transport peer address.
 ///
 /// Each call to [`RateLimiter::check`] prunes timestamps older than
 /// `window_secs` and compares the remaining count against `limit`.
@@ -83,10 +101,11 @@ impl RateLimiter {
         let window = Duration::from_secs(self.window_secs);
 
         let mut map = self.inner.lock().unwrap();
+        map.retain(|_, values| {
+            values.retain(|&timestamp| now.duration_since(timestamp) < window);
+            !values.is_empty()
+        });
         let timestamps = map.entry(key.to_string()).or_default();
-
-        // Drop timestamps that have fallen out of the sliding window.
-        timestamps.retain(|&t| now.duration_since(t) < window);
 
         if timestamps.len() >= limit {
             let retry_after = timestamps
@@ -106,24 +125,17 @@ impl RateLimiter {
     }
 }
 
-/// Extract the best-effort client IP from request headers.
-///
-/// Checks `X-Forwarded-For` (taking the first entry when comma-separated) and
-/// falls back to `"unknown"` for requests without a forwarded-for header.
-fn client_ip_from_headers(req: &Request) -> String {
-    req.headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+fn client_ip_from_peer(req: &Request) -> String {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip().to_string())
+        .unwrap_or_else(|| "unknown-peer".to_string())
 }
 
 /// Rate-limit middleware.
 ///
 /// * `/health` is exempt (no rate limiting).
-/// * `/chat*` endpoints: 30 requests per minute per IP, plus per-session
-///   limiting for `POST /chat` (session ID extracted from the JSON body).
+/// * `/chat*` endpoints: 30 requests per minute per transport peer.
 /// * All other endpoints: 60 requests per minute per IP.
 ///
 /// Returns `429 Too Many Requests` with a `Retry-After` header when a limit
@@ -140,13 +152,18 @@ async fn rate_limit_middleware(
         return next.run(req).await;
     }
 
-    let client_ip = client_ip_from_headers(&req);
+    let client_ip = client_ip_from_peer(&req);
 
     // Per-endpoint limit selection.
-    let limit = if path.starts_with("/chat") { 30 } else { 60 };
+    let is_chat = path.starts_with("/chat");
+    let limit = if is_chat { 30 } else { 60 };
 
     // --- Per-IP check (applies to every non-health endpoint) ---
-    let ip_key = format!("ip:{}", client_ip);
+    let ip_key = format!(
+        "{}:ip:{}",
+        if is_chat { "chat" } else { "other" },
+        client_ip
+    );
     if let Err(retry_after) = limiter.check(&ip_key, limit) {
         tracing::warn!(
             client = %client_ip,
@@ -163,68 +180,47 @@ async fn rate_limit_middleware(
             .into_response();
     }
 
-    // --- Per-session check for POST /chat ---
-    if path == "/chat" {
-        let (parts, body) = req.into_parts();
-        let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!("failed to read /chat body for session rate-limit check: {e}");
-                return (StatusCode::BAD_REQUEST, "Failed to read request body").into_response();
-            }
-        };
-
-        let session_id: String = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| {
-                v.get("sessionId")
-                    .and_then(|s| s.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| "unknown".to_string());
-
-        let session_key = format!("session:{}", session_id);
-        if let Err(retry_after) = limiter.check(&session_key, 30) {
-            tracing::warn!(
-                session_id = %session_id,
-                client = %client_ip,
-                path = %path,
-                limit = 30,
-                window_secs = limiter.window_secs,
-                "rate limit exceeded (per-session)"
-            );
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [("Retry-After", retry_after.to_string())],
-                "Too Many Requests",
-            )
-                .into_response();
-        }
-
-        // Reconstruct the request so downstream handlers see the full body.
-        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-        return next.run(req).await;
-    }
-
     next.run(req).await
 }
 
-/// Auth middleware: when a token is configured, require `Authorization: Bearer <token>`.
+#[derive(Clone)]
+struct AuthState {
+    general_token: Option<String>,
+    memory_operator_capability: String,
+}
+
+fn requires_memory_operator_capability(path: &str) -> bool {
+    path.starts_with("/memory/")
+}
+
+/// Require the per-install capability for privileged memory routes, then apply
+/// the optional general bearer token to every non-health endpoint.
 async fn auth_middleware(
-    State(token): State<Option<String>>,
+    State(auth): State<AuthState>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let Some(expected) = token.as_ref() else {
-        // No auth configured — allow all requests.
-        return Ok(next.run(req).await);
-    };
-
     // The /health endpoint is always accessible so monitoring tools can check
     // liveness without credentials.
     if req.uri().path() == "/health" {
         return Ok(next.run(req).await);
     }
+
+    if requires_memory_operator_capability(req.uri().path()) {
+        let presented = req
+            .headers()
+            .get(MEMORY_OPERATOR_CAPABILITY_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !capability_matches(&auth.memory_operator_capability, presented) {
+            tracing::warn!(path = %req.uri().path(), "memory operator capability rejected");
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    let Some(expected) = auth.general_token.as_ref() else {
+        return Ok(next.run(req).await);
+    };
 
     let authorized = req
         .headers()
@@ -237,11 +233,7 @@ async fn auth_middleware(
     if authorized {
         Ok(next.run(req).await)
     } else {
-        let client_ip = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown");
+        let client_ip = client_ip_from_peer(&req);
         tracing::warn!(
             client = %client_ip,
             path = %req.uri().path(),
@@ -742,6 +734,12 @@ struct MemorySearchQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryRetractRequest {
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
 struct RunsQuery {
     limit: Option<usize>,
 }
@@ -950,6 +948,7 @@ async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> 
         "status": "ok",
         "uptimeSecs": runtime.metrics.uptime_secs(),
         "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
         "sessions": {
             "total": session_count + 1, // +1 for default session
             "named": session_count,
@@ -994,51 +993,64 @@ async fn memory_search_handler(
     State(runtime): State<Arc<ChatRuntime>>,
     Query(query): Query<MemorySearchQuery>,
 ) -> Json<Value> {
-    let limit = query.limit.unwrap_or(10);
-    let results = match retrieve_memories(runtime.store.as_ref(), &query.q, Some(limit), None).await
-    {
-        Ok(records) => records
-            .iter()
-            .map(memory_search_result_json)
-            .collect::<Vec<_>>(),
+    let limit = memory_recall_limit(query.limit);
+    let response = runtime
+        .runtime_memory
+        .execute(RuntimeMemoryCommand::Recall {
+            query: query.q.clone(),
+            limit,
+        })
+        .await;
+    match response {
+        Ok(MemoryResponse::Recall { batch }) => Json(json!({
+            "query": query.q,
+            "caseId": batch.case_id,
+            "caseRevision": batch.case_revision,
+            "results": batch
+                .citations
+                .iter()
+                .map(memory_search_result_json)
+                .collect::<Vec<_>>(),
+        })),
+        Ok(_) => Json(json!({
+            "query": query.q,
+            "results": [],
+            "error": "native memory returned an unexpected response",
+        })),
         Err(error) => {
             tracing::error!("/memory/search failed: {error}");
-            return Json(json!({
+            Json(json!({
                 "query": query.q,
                 "results": [],
                 "error": sanitize_error(&error),
-            }));
+            }))
         }
-    };
-
-    Json(json!({
-        "query": query.q,
-        "results": results,
-    }))
+    }
 }
 
-fn memory_search_result_json(record: &crate::memory::semantic::RecalledMemory) -> Value {
+fn memory_recall_limit(requested: Option<usize>) -> usize {
+    requested.unwrap_or(10).clamp(1, 25)
+}
+
+fn memory_search_result_json(citation: &MemoryCitation) -> Value {
     json!({
-        "id": record.memory_id,
-        "nodeId": record.node_id,
-        "content": record.content,
-        "summary": record.summary,
-        // `kind` predates native mmdb node kinds and remains a compatibility
-        // discriminator for user memory. Expose the native kind separately.
-        "kind": "user",
-        "nodeKind": record.node_kind,
-        "tier": record.tier.to_string(),
-        "source": record.source,
-        "score": record.score,
-        "verified": record.verified,
-        "provenance": record.provenance,
-        "conflicts": record.conflicts,
+        "id": record_ref_label(citation.record),
+        "record": citation.record,
+        "revision": citation.revision,
+        "text": citation.text,
+        "scope": citation.scope,
+        "temporal": citation.temporal,
+        "evidenceIds": citation.evidence_ids,
+        "evidence": citation.evidence,
+        "exactMatch": citation.exact_match,
+        "matchedTermCount": citation.matched_term_count,
     })
 }
 
-async fn memory_forget_handler(
+async fn memory_retract_handler(
     State(runtime): State<Arc<ChatRuntime>>,
     Path(id): Path<String>,
+    Json(request): Json<MemoryRetractRequest>,
 ) -> Response {
     if id.trim().is_empty() || id.len() > MAX_GRAPH_ID_BYTES {
         return (
@@ -1047,38 +1059,324 @@ async fn memory_forget_handler(
         )
             .into_response();
     }
-    match runtime
-        .store
-        .forget_memory(
-            &id,
-            &crate::memory::semantic::MemoryOperationContext {
-                actor: Some("miumiu-http".to_string()),
-                reason: Some("user_forget".to_string()),
-                ..Default::default()
-            },
+    let record = match parse_record_ref(&id) {
+        Ok(record) => record,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    if request.expected_revision == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "expectedRevision must be positive"})),
         )
+            .into_response();
+    }
+    match runtime
+        .execute_operator_memory(OperatorMemoryCommand::Retract {
+            record,
+            expected_revision: request.expected_revision,
+        })
         .await
     {
-        Ok(outcome) => Json(json!({
+        Ok(MemoryResponse::Retraction { record, revision }) => Json(json!({
             "ok": true,
-            "requestedId": outcome.requested_id,
-            "affectedIds": outcome.affected_ids,
-            "alreadyInactiveIds": outcome.already_inactive_ids,
-            "retention": "historical audit evidence retained",
+            "record": record,
+            "id": record_ref_label(record),
+            "revision": revision,
+            "operation": "retract",
+            "retention": "immutable evidence and audit history retained",
         }))
         .into_response(),
-        Err(error) => {
-            let message = sanitize_error(&error);
-            let status = if message.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else if message.contains("ambiguous") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            (status, Json(json!({"ok": false, "error": message}))).into_response()
-        }
+        Ok(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "unexpected native memory response"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "error": sanitize_error(&error)})),
+        )
+            .into_response(),
     }
+}
+
+async fn memory_operator_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(wire): Json<MemoryOperatorRequestV1>,
+) -> Response {
+    let request_id = wire.request_id.clone();
+    let (_, command) = match wire.into_application() {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            return memory_wire_error(StatusCode::BAD_REQUEST, request_id, &error);
+        }
+    };
+    match runtime.execute_operator_memory(command).await {
+        Ok(response) => match MemoryOperatorResponseV1::success(request_id.clone(), &response) {
+            Ok(response) => Json(response).into_response(),
+            Err(error) => memory_wire_error(StatusCode::INTERNAL_SERVER_ERROR, request_id, &error),
+        },
+        Err(error) => memory_wire_error(StatusCode::CONFLICT, request_id, &error),
+    }
+}
+
+async fn artifact_snapshot_upload_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let request_id = match required_header(&headers, MEMORY_REQUEST_ID_HEADER) {
+        Ok(value) => {
+            if let Err(error) = validate_request_id(&value) {
+                return memory_wire_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-request".to_string(),
+                    &error,
+                );
+            }
+            value
+        }
+        Err(error) => {
+            return memory_wire_error(
+                StatusCode::BAD_REQUEST,
+                "invalid-request".to_string(),
+                &error,
+            );
+        }
+    };
+    let parsed = (|| -> anyhow::Result<_> {
+        anyhow::ensure!(
+            required_header(&headers, MEMORY_API_VERSION_HEADER)? == MEMORY_OPERATOR_API_VERSION,
+            "unsupported memory upload API version"
+        );
+        let operation_id = OperationId(parse_header_ulid(&headers, MEMORY_OPERATION_ID_HEADER)?);
+        let collection_id =
+            match parse_record_ref(&required_header(&headers, MEMORY_COLLECTION_ID_HEADER)?)? {
+                mmdb::native_memory::RecordRef::ArtifactCollection(id) => id,
+                _ => anyhow::bail!("collection header must identify an artifact collection"),
+            };
+        let expected_collection_revision =
+            required_header(&headers, MEMORY_EXPECTED_REVISION_HEADER)?
+                .parse::<u64>()
+                .context("invalid expected collection revision")?;
+        let observed_at_ms = required_header(&headers, MEMORY_OBSERVED_AT_HEADER)?
+            .parse::<i64>()
+            .context("invalid observed-at timestamp")?;
+        let media_type = required_header(&headers, header::CONTENT_TYPE.as_str())?;
+        Ok((
+            operation_id,
+            collection_id,
+            expected_collection_revision,
+            observed_at_ms,
+            media_type,
+        ))
+    })();
+    let (operation_id, collection_id, expected_collection_revision, observed_at_ms, media_type) =
+        match parsed {
+            Ok(value) => value,
+            Err(error) => return memory_wire_error(StatusCode::BAD_REQUEST, request_id, &error),
+        };
+
+    let bytes = match collect_bounded_body(body, MAX_ARTIFACT_UPLOAD_BYTES).await {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            return memory_wire_error(
+                StatusCode::BAD_REQUEST,
+                request_id,
+                &anyhow::anyhow!("artifact snapshot body must not be empty"),
+            );
+        }
+        Err(error) => {
+            return memory_wire_error(StatusCode::PAYLOAD_TOO_LARGE, request_id, &error);
+        }
+    };
+    let response = runtime
+        .execute_operator_memory(OperatorMemoryCommand::ImportArtifactSnapshot {
+            operation_id,
+            collection_id,
+            expected_collection_revision,
+            observed_at_ms,
+            media_type,
+            bytes,
+        })
+        .await;
+    match response {
+        Ok(response) => match MemoryOperatorResponseV1::success(request_id.clone(), &response) {
+            Ok(response) => Json(response).into_response(),
+            Err(error) => memory_wire_error(StatusCode::INTERNAL_SERVER_ERROR, request_id, &error),
+        },
+        Err(error) => memory_wire_error(StatusCode::CONFLICT, request_id, &error),
+    }
+}
+
+async fn artifact_snapshot_download_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Path(snapshot_id): Path<String>,
+) -> Response {
+    let snapshot_id = match parse_record_ref(&format!("artifact-snapshot:{snapshot_id}")) {
+        Ok(mmdb::native_memory::RecordRef::ArtifactSnapshot(id)) => id,
+        _ => return (StatusCode::BAD_REQUEST, "invalid artifact snapshot id").into_response(),
+    };
+    match runtime
+        .execute_operator_memory(OperatorMemoryCommand::MaterializeArtifactSnapshot { snapshot_id })
+        .await
+    {
+        Ok(MemoryResponse::ArtifactSnapshotMaterialized { blob: Some(blob) }) => {
+            let byte_len = blob.bytes.len().to_string();
+            let mut response = Response::new(Body::from(blob.bytes));
+            *response.status_mut() = StatusCode::OK;
+            let headers = response.headers_mut();
+            if insert_header(headers, header::CONTENT_TYPE.as_str(), &blob.media_type).is_err()
+                || insert_header(
+                    headers,
+                    MEMORY_CONTENT_DIGEST_HEADER,
+                    &digest_hex(&blob.content_digest),
+                )
+                .is_err()
+                || insert_header(
+                    headers,
+                    MEMORY_API_VERSION_HEADER,
+                    MEMORY_OPERATOR_API_VERSION,
+                )
+                .is_err()
+                || insert_header(headers, header::CONTENT_LENGTH.as_str(), &byte_len).is_err()
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "artifact metadata is not HTTP-safe",
+                )
+                    .into_response();
+            }
+            response
+        }
+        Ok(MemoryResponse::ArtifactSnapshotMaterialized { blob: None }) => (
+            StatusCode::NOT_FOUND,
+            "artifact snapshot payload unavailable",
+        )
+            .into_response(),
+        Ok(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected native memory response",
+        )
+            .into_response(),
+        Err(error) => (StatusCode::CONFLICT, sanitize_error(&error)).into_response(),
+    }
+}
+
+async fn evidence_source_download_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Path(evidence_id): Path<String>,
+) -> Response {
+    let evidence_id = match parse_record_ref(&format!("evidence:{evidence_id}")) {
+        Ok(mmdb::native_memory::RecordRef::Evidence(id)) => id,
+        _ => return (StatusCode::BAD_REQUEST, "invalid evidence id").into_response(),
+    };
+    match runtime
+        .execute_operator_memory(OperatorMemoryCommand::ResolveEvidenceSource { evidence_id })
+        .await
+    {
+        Ok(MemoryResponse::EvidenceSourceResolved { pin, bytes }) => {
+            if bytes.len() as u64 != pin.byte_len {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "resolved source length does not match its canonical pin",
+                )
+                    .into_response();
+            }
+            let mut response = Response::new(Body::from(bytes));
+            *response.status_mut() = StatusCode::OK;
+            let headers = response.headers_mut();
+            let content_digest = digest_hex(&pin.content_digest);
+            let state_revision = pin.observed_state_revision.to_string();
+            let byte_len = pin.byte_len.to_string();
+            let metadata = [
+                (header::CONTENT_TYPE.as_str(), "application/octet-stream"),
+                (MEMORY_CONTENT_DIGEST_HEADER, content_digest.as_str()),
+                (MEMORY_SOURCE_SESSION_HEADER, pin.session_id.as_str()),
+                (MEMORY_SOURCE_RUN_HEADER, pin.run_id.as_str()),
+                (MEMORY_SOURCE_STATE_REVISION_HEADER, state_revision.as_str()),
+                (MEMORY_API_VERSION_HEADER, MEMORY_OPERATOR_API_VERSION),
+                (header::CONTENT_LENGTH.as_str(), byte_len.as_str()),
+            ];
+            if metadata
+                .iter()
+                .any(|(name, value)| insert_header(headers, name, value).is_err())
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "source metadata is not HTTP-safe",
+                )
+                    .into_response();
+            }
+            response
+        }
+        Ok(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected native memory response",
+        )
+            .into_response(),
+        Err(error) => (StatusCode::CONFLICT, sanitize_error(&error)).into_response(),
+    }
+}
+
+async fn collect_bounded_body(body: Body, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("cannot read artifact upload body")?;
+        anyhow::ensure!(
+            bytes.len().saturating_add(chunk.len()) <= limit,
+            "artifact upload exceeds {limit} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn memory_wire_error(
+    status: StatusCode,
+    request_id: String,
+    error: &impl std::fmt::Display,
+) -> Response {
+    (
+        status,
+        Json(MemoryOperatorResponseV1::failure(
+            request_id,
+            sanitize_error(error),
+        )),
+    )
+        .into_response()
+}
+
+fn required_header(headers: &HeaderMap, name: &str) -> anyhow::Result<String> {
+    let value = headers
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("missing required header `{name}`"))?
+        .to_str()
+        .with_context(|| format!("header `{name}` is not valid ASCII"))?;
+    anyhow::ensure!(
+        !value.is_empty() && value.len() <= 512,
+        "invalid header `{name}`"
+    );
+    Ok(value.to_string())
+}
+
+fn parse_header_ulid(headers: &HeaderMap, name: &str) -> anyhow::Result<ulid::Ulid> {
+    required_header(headers, name)?
+        .parse()
+        .with_context(|| format!("header `{name}` is not a ULID"))
+}
+
+fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> anyhow::Result<()> {
+    let name = axum::http::HeaderName::from_bytes(name.as_bytes())?;
+    let value = HeaderValue::from_str(value)?;
+    headers.insert(name, value);
+    Ok(())
 }
 
 async fn workflows_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
@@ -2126,12 +2424,15 @@ async fn chat_handler(
                                     tool_name,
                                     tool_call_id,
                                     arguments,
+                                    effect_contract,
+                                    ..
                                 } => json_event(
                                     "tool_start",
                                     json!({
                                         "tool_name": tool_name,
                                         "tool_call_id": tool_call_id,
                                         "arguments": arguments,
+                                        "effect_contract": effect_contract,
                                     }),
                                 ),
                                 AgentEvent::ToolEnd {
@@ -2139,6 +2440,7 @@ async fn chat_handler(
                                     tool_call_id,
                                     result,
                                     success,
+                                    outcome,
                                     error,
                                 } => {
                                     let sanitized_error = error
@@ -2151,6 +2453,7 @@ async fn chat_handler(
                                             "tool_call_id": tool_call_id,
                                             "result": result,
                                             "success": success,
+                                            "outcome": outcome,
                                             "error": sanitized_error,
                                         }),
                                     )
@@ -2234,8 +2537,16 @@ impl ChatServer {
         runtime: Arc<ChatRuntime>,
         port: u16,
         auth_token: Option<String>,
+        memory_operator_capability: String,
         mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (32..=128).contains(&memory_operator_capability.len())
+                && memory_operator_capability
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')),
+            "memory operator capability has an invalid format"
+        );
         let rate_limiter = RateLimiter::new(60); // 60-second sliding window
 
         let app = Router::new()
@@ -2243,9 +2554,31 @@ impl ChatServer {
             .route("/metrics", get(metrics_handler))
             .route("/reload", post(reload_handler))
             .route("/chat/new", post(chat_new_handler))
-            .route("/chat", post(chat_handler))
+            .route(
+                "/chat",
+                post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
+            )
             .route("/memory/search", get(memory_search_handler))
-            .route("/memory/{id}", delete(memory_forget_handler))
+            .route("/memory/{id}/retract", post(memory_retract_handler))
+            .route(
+                "/memory/operator",
+                post(memory_operator_handler)
+                    .layer(DefaultBodyLimit::max(MAX_MEMORY_OPERATOR_JSON_BYTES)),
+            )
+            .route(
+                "/memory/artifacts/snapshots",
+                post(artifact_snapshot_upload_handler).layer(
+                    tower_http::limit::RequestBodyLimitLayer::new(MAX_ARTIFACT_UPLOAD_BYTES),
+                ),
+            )
+            .route(
+                "/memory/artifacts/snapshots/{snapshot_id}/content",
+                get(artifact_snapshot_download_handler),
+            )
+            .route(
+                "/memory/evidence/{evidence_id}/source",
+                get(evidence_source_download_handler),
+            )
             .route("/workflows", get(workflows_handler))
             .route("/workflows/{id}/run", post(workflow_run_handler))
             .route("/workflows/{id}/runs", get(workflow_runs_handler))
@@ -2311,34 +2644,43 @@ impl ChatServer {
                 "/graph/templates/{template_id}/runs",
                 post(graph_template_run_handler),
             )
-            // Middleware stack (applied bottom-up):
-            //   1. RequestBodyLimitLayer  (outermost — enforces body size cap)
-            //   2. rate_limit_middleware   (per-IP + per-session rate limiting)
-            //   3. auth_middleware         (bearer-token auth)
-            //   4. route handlers          (innermost)
-            .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
+            // Middleware stack is applied bottom-up. Authentication is outer
+            // to rate limiting and all body extractors, so rejected requests
+            // are never buffered. Body limits are route-specific above.
             .layer(middleware::from_fn_with_state(
                 rate_limiter,
                 rate_limit_middleware,
             ))
-            .layer(tower_http::limit::RequestBodyLimitLayer::new(
-                MAX_BODY_BYTES,
+            .layer(DefaultBodyLimit::max(MAX_DEFAULT_JSON_BODY_BYTES))
+            .layer(middleware::from_fn_with_state(
+                AuthState {
+                    general_token: auth_token,
+                    memory_operator_capability,
+                },
+                auth_middleware,
             ))
             .with_state(runtime);
 
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
-        tracing::info!("miumiu daemon listening on 127.0.0.1:{port}");
+        let bound_port = listener.local_addr()?.port();
+        tracing::info!("miumiu daemon listening on 127.0.0.1:{bound_port}");
 
         let task = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown.changed().await;
-                })
-                .await
-                .map_err(anyhow::Error::from)
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+            .map_err(anyhow::Error::from)
         });
 
-        Ok(Self { port, task })
+        Ok(Self {
+            port: bound_port,
+            task,
+        })
     }
 
     /// Wait for Axum to finish draining after its shutdown signal.
@@ -2367,37 +2709,340 @@ impl ChatServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::semantic::{MemorySource, RecalledMemory};
-    use crate::memory::types::MemoryTier;
+    use crate::memory::system::MemoryEvidenceCitation;
+    use mmdb::native_memory::{
+        ClaimId, EvidenceClass, EvidenceId, EvidenceLifecycleTruth, RecallEvidenceCitation,
+        RecordRef, Scope, TemporalFacts,
+    };
 
     #[test]
-    fn memory_search_json_preserves_kind_and_exposes_native_node_kind() {
-        let record = RecalledMemory {
-            memory_id: "memory-1".to_string(),
-            node_id: "node-1".to_string(),
-            node_kind: "fact".to_string(),
-            content: "prefers oolong tea".to_string(),
-            summary: Some("tea preference".to_string()),
-            tier: MemoryTier::Long,
-            source_type: "conversation".to_string(),
-            source: MemorySource::Miumiu,
-            score: 0.9,
-            lexical_score: Some(0.8),
-            vector_score: Some(0.7),
-            provenance: vec!["episode-1".to_string()],
-            conflicts: vec!["memory-2".to_string()],
-            verified: true,
-            reuse_count: 3,
-            last_used_at_ts: Some(1),
-            stability_score: 0.9,
+    fn memory_search_json_exposes_typed_native_record_and_revision() {
+        let claim_id = ClaimId::new();
+        let evidence_id = EvidenceId::new();
+        let citation = MemoryCitation {
+            record: RecordRef::Claim(claim_id),
+            revision: 3,
+            scope: Scope::Personal,
+            temporal: TemporalFacts::observed_at(1),
+            evidence_ids: vec![evidence_id],
+            evidence: vec![MemoryEvidenceCitation {
+                citation: RecallEvidenceCitation {
+                    id: evidence_id,
+                    revision: 1,
+                    class: EvidenceClass::UserAssertion,
+                    lifecycle: EvidenceLifecycleTruth::Direct,
+                    artifact: None,
+                },
+                canonical_source: None,
+            }],
+            text: "prefers oolong tea".to_string(),
+            exact_match: true,
+            matched_term_count: 2,
         };
 
-        let result = memory_search_result_json(&record);
+        let result = memory_search_result_json(&citation);
 
-        assert_eq!(result["kind"], "user");
-        assert_eq!(result["nodeKind"], "fact");
-        assert_eq!(result["id"], "memory-1");
-        assert_eq!(result["nodeId"], "node-1");
+        assert_eq!(result["id"], format!("claim:{claim_id}"));
+        assert_eq!(result["revision"], 3);
+        assert_eq!(result["text"], "prefers oolong tea");
+        assert_eq!(result["evidenceIds"][0], evidence_id.to_string());
+        assert_eq!(result["evidence"][0]["class"], "UserAssertion");
+        assert_eq!(result["evidence"][0]["lifecycle"], "Direct");
+    }
+
+    #[test]
+    fn memory_http_contract_clamps_recall_and_requires_retract_revision() {
+        assert_eq!(memory_recall_limit(None), 10);
+        assert_eq!(memory_recall_limit(Some(0)), 1);
+        assert_eq!(memory_recall_limit(Some(500)), 25);
+
+        let request: MemoryRetractRequest =
+            serde_json::from_value(json!({"expectedRevision": 7})).unwrap();
+        assert_eq!(request.expected_revision, 7);
+        assert!(serde_json::from_value::<MemoryRetractRequest>(json!({})).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn operator_handler_executes_without_reopening_owned_stores() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            crate::memory::paths::RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1"
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_dream": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let operation_id = mmdb::native_memory::OperationId::new();
+        let request =
+            MemoryOperatorRequestV1::from_application(&OperatorMemoryCommand::RememberUserClaim {
+                operation_id,
+                domain: crate::memory::system::UserClaimDomain::Preference,
+                evidence_text: "I prefer oolong".to_string(),
+                proposition: "The owner prefers oolong".to_string(),
+                observed_at_ms: operation_id.0.timestamp_ms() as i64,
+            })
+            .unwrap();
+        let response = memory_operator_handler(State(runtime.clone()), Json(request)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), MAX_MEMORY_OPERATOR_JSON_BYTES)
+            .await
+            .unwrap();
+        let response: MemoryOperatorResponseV1 = serde_json::from_slice(&body).unwrap();
+        let response = response.into_application().unwrap();
+        assert!(matches!(response, MemoryResponse::Remembered { .. }));
+        runtime
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn privileged_memory_http_requires_capability_before_limits_and_ignores_forwarded_ip() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            crate::memory::paths::RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1"
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_dream": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let capability = "a".repeat(64);
+        let server = ChatServer::start(runtime.clone(), 0, None, capability.clone(), shutdown_rx)
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+        let operator_url = format!("http://127.0.0.1:{}/memory/operator", server.port);
+
+        // Send only the headers for a declared-oversized body. Authentication
+        // must answer before waiting for or buffering any of those bytes.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut unauthenticated = tokio::net::TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .unwrap();
+        unauthenticated
+            .write_all(
+                format!(
+                    "POST /memory/operator HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_MEMORY_OPERATOR_JSON_BYTES + 1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut unauthorized_response = [0_u8; 1024];
+        let response_len = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            unauthenticated.read(&mut unauthorized_response),
+        )
+        .await
+        .expect("authentication waited for the oversized request body")
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&unauthorized_response[..response_len])
+                .starts_with("HTTP/1.1 401")
+        );
+
+        let unauthenticated_search = client
+            .get(format!(
+                "http://127.0.0.1:{}/memory/search?query=private",
+                server.port
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauthenticated_search.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let unauthenticated_retract = client
+            .post(format!(
+                "http://127.0.0.1:{}/memory/not-a-record/retract?expectedRevision=1",
+                server.port
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauthenticated_retract.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        let command =
+            MemoryOperatorRequestV1::from_application(&OperatorMemoryCommand::ListProposals {
+                queue: crate::memory::system::ProposalQueue::All,
+                limit: 1,
+            })
+            .unwrap();
+        let wrong = client
+            .post(&operator_url)
+            .header(MEMORY_OPERATOR_CAPABILITY_HEADER, "wrong-capability")
+            .json(&command)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let accepted = client
+            .post(&operator_url)
+            .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
+            .json(&command)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), reqwest::StatusCode::OK);
+
+        let create_operation = mmdb::native_memory::OperationId::new();
+        let created = crate::daemon::client::post_memory_operator(
+            server.port,
+            None,
+            &capability,
+            &OperatorMemoryCommand::CreateArtifactCollection {
+                operation_id: create_operation,
+                label: "stream test".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let MemoryResponse::ArtifactCollectionCreated {
+            receipt: collection,
+        } = created
+        else {
+            panic!("expected artifact collection response")
+        };
+        let input = temp.path().join("snapshot.input");
+        let exact = b"streamed exact artifact bytes";
+        std::fs::write(&input, exact).unwrap();
+        let incompatible_operation = mmdb::native_memory::OperationId::new();
+        let incompatible_upload = client
+            .post(format!(
+                "http://127.0.0.1:{}/memory/artifacts/snapshots",
+                server.port
+            ))
+            .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
+            .header(MEMORY_API_VERSION_HEADER, "miumiu.memory-operator.v2")
+            .header(MEMORY_REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
+            .header(
+                MEMORY_OPERATION_ID_HEADER,
+                incompatible_operation.to_string(),
+            )
+            .header(
+                MEMORY_COLLECTION_ID_HEADER,
+                crate::runtime::memory_record::record_ref_label(
+                    mmdb::native_memory::RecordRef::ArtifactCollection(collection.id),
+                ),
+            )
+            .header(
+                MEMORY_EXPECTED_REVISION_HEADER,
+                collection.availability_revision,
+            )
+            .header(
+                MEMORY_OBSERVED_AT_HEADER,
+                incompatible_operation.0.timestamp_ms(),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(exact.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            incompatible_upload.status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        let import_operation = mmdb::native_memory::OperationId::new();
+        let imported = crate::daemon::client::post_artifact_snapshot(
+            server.port,
+            None,
+            &capability,
+            import_operation,
+            collection.id,
+            collection.availability_revision,
+            import_operation.0.timestamp_ms() as i64,
+            "application/octet-stream",
+            &input,
+        )
+        .await
+        .unwrap();
+        let MemoryResponse::ArtifactSnapshotImported { receipt: snapshot } = imported else {
+            panic!("expected artifact snapshot response")
+        };
+        let output = temp.path().join("snapshot.output");
+        let downloaded = crate::daemon::client::download_artifact_snapshot(
+            server.port,
+            None,
+            &capability,
+            snapshot.id,
+            &output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(downloaded.byte_len, exact.len() as u64);
+        assert_eq!(std::fs::read(&output).unwrap(), exact);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let chat_bucket_url = format!("http://127.0.0.1:{}/chat/not-a-route", server.port);
+        for index in 0..30 {
+            let response = client
+                .get(&chat_bucket_url)
+                .header("x-forwarded-for", format!("198.51.100.{index}"))
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        }
+        let limited = client
+            .get(&chat_bucket_url)
+            .header("x-forwarded-for", "203.0.113.250")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        shutdown_tx.send(true).unwrap();
+        server
+            .wait_for_shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test]

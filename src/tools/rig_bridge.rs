@@ -27,7 +27,8 @@ use crate::runtime::run::RunContext;
 const MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{
-    AgentKind, GraphToolInvocationContext, Tool, ToolEffectContract, ToolInvocationContext,
+    AgentKind, GraphToolInvocationContext, MemoryExposureContract, Tool, ToolEffectContract,
+    ToolInvocationContext, ToolOutcome,
 };
 
 /// Maximum number of retry attempts for transient tool failures.
@@ -82,6 +83,8 @@ pub struct MiumiuTool {
     parameters: serde_json::Value,
     agent_kind: AgentKind,
     effect: ToolEffectContract,
+    memory_exposure: MemoryExposureContract,
+    registered_tool: Tool,
     run_context: Option<RunContext>,
     graph_context: Option<GraphToolInvocationContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
@@ -96,6 +99,8 @@ impl MiumiuTool {
             parameters: tool.input_schema.clone(),
             agent_kind,
             effect: tool.effect,
+            memory_exposure: tool.memory_exposure.clone(),
+            registered_tool: tool.clone(),
             run_context: None,
             graph_context: None,
             events: None,
@@ -175,6 +180,8 @@ impl ToolDyn for MiumiuTool {
                     tool_name: name.clone(),
                     tool_call_id: id.clone(),
                     arguments: start_args,
+                    effect_contract: self.effect,
+                    memory_exposure: self.memory_exposure.clone(),
                 });
             }
 
@@ -189,6 +196,7 @@ impl ToolDyn for MiumiuTool {
                             tool_call_id: id,
                             result: result.clone(),
                             success: false,
+                            outcome: ToolOutcome::RejectedBeforeDispatch,
                             error: Some(message),
                         });
                     }
@@ -205,6 +213,7 @@ impl ToolDyn for MiumiuTool {
                         tool_call_id: id,
                         result: result.clone(),
                         success: false,
+                        outcome: ToolOutcome::RejectedBeforeDispatch,
                         error: Some(error),
                     });
                 }
@@ -233,7 +242,11 @@ impl ToolDyn for MiumiuTool {
                     tokio::time::sleep(delay).await;
                 }
 
-                match self.registry.execute(&name, &value, &ctx).await {
+                match self
+                    .registry
+                    .execute_snapshot(&self.registered_tool, &value, &ctx)
+                    .await
+                {
                     Ok(tool_result) if tool_result.success => {
                         let raw_result = match &tool_result.output {
                             serde_json::Value::String(s) => s.clone(),
@@ -274,6 +287,7 @@ impl ToolDyn for MiumiuTool {
                                 tool_call_id: id,
                                 result: result.clone(),
                                 success: true,
+                                outcome: tool_result.outcome,
                                 error: None,
                             });
                         }
@@ -288,6 +302,7 @@ impl ToolDyn for MiumiuTool {
                                 tool_call_id: id,
                                 result: result.clone(),
                                 success: false,
+                                outcome: tool_result.outcome,
                                 error: Some(message),
                             });
                         }
@@ -313,6 +328,7 @@ impl ToolDyn for MiumiuTool {
                                     tool_call_id: id,
                                     result: result.clone(),
                                     success: false,
+                                    outcome: ToolOutcome::dispatched_failure(self.effect),
                                     error: Some(message),
                                 });
                             }
@@ -483,6 +499,13 @@ mod tests {
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
             effect: ToolEffectContract::pure(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::json_pointers(
+                vec!["/x".into()],
+                vec!["/echoed/x".into()],
+                vec![],
+                256,
+            )
+            .unwrap(),
             handler: Arc::new(EchoHandler),
         });
         Arc::new(registry)
@@ -506,15 +529,27 @@ mod tests {
         assert_eq!(parsed["echoed"]["x"], 1);
 
         let mut saw_start = false;
+        let mut saw_exposure = false;
         let mut saw_end = false;
         while let Ok(e) = rx.try_recv() {
             match e {
-                AgentEvent::ToolStart { tool_name, .. } if tool_name == "echo" => saw_start = true,
-                AgentEvent::ToolEnd { success, .. } => saw_end = success,
+                AgentEvent::ToolStart {
+                    tool_name,
+                    effect_contract,
+                    memory_exposure,
+                    ..
+                } if tool_name == "echo" => {
+                    saw_start = effect_contract == ToolEffectContract::pure();
+                    saw_exposure = memory_exposure.argument_fields() == ["/x"];
+                }
+                AgentEvent::ToolEnd {
+                    success, outcome, ..
+                } => saw_end = success && outcome == crate::tools::types::ToolOutcome::Succeeded,
                 _ => {}
             }
         }
         assert!(saw_start);
+        assert!(saw_exposure);
         assert!(saw_end);
     }
 
@@ -547,6 +582,7 @@ mod tests {
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main],
             effect: ToolEffectContract::pure(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(CapturingHandler {
                 observed: observed.clone(),
             }),
@@ -595,6 +631,7 @@ mod tests {
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main],
             effect: ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(CapturingHandler {
                 observed: observed.clone(),
             }),
@@ -650,6 +687,7 @@ mod tests {
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main],
             effect: ToolEffectContract::pure(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(EchoHandler),
         });
         let registry = Arc::new(registry);
@@ -689,6 +727,7 @@ mod tests {
             required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main],
             effect: ToolEffectContract::pure(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(EchoHandler),
         });
         let registry = Arc::new(registry);
@@ -700,6 +739,102 @@ mod tests {
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["echoed"]["name"], "World");
+    }
+
+    #[tokio::test]
+    async fn denied_write_is_rejected_before_dispatch() {
+        struct MustNotRun;
+
+        #[async_trait::async_trait]
+        impl ToolHandler for MustNotRun {
+            async fn execute(
+                &self,
+                _input: &serde_json::Value,
+                _context: &ToolInvocationContext,
+            ) -> anyhow::Result<serde_json::Value> {
+                panic!("permission rejection must happen before handler dispatch")
+            }
+        }
+
+        let house = Arc::new(House::new(vec![]));
+        let mut registry = ToolRegistry::new(house);
+        registry.register(Tool {
+            name: "write".into(),
+            description: "writes".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: serde_json::json!({"type": "object"}),
+            required_tickets: vec!["write".into()],
+            allowed_agent_types: vec![AgentKind::Main],
+            effect: ToolEffectContract::non_idempotent_write(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+            handler: Arc::new(MustNotRun),
+        });
+        let (tx, mut rx) = broadcast::channel(8);
+        let tools = build_tool_set(Arc::new(registry), AgentKind::Main, None, Some(tx));
+
+        tools[0].call("{}".into()).await.unwrap();
+        let _start = rx.try_recv().unwrap();
+        let end = rx.try_recv().unwrap();
+        assert!(matches!(
+            end,
+            AgentEvent::ToolEnd {
+                success: false,
+                outcome: ToolOutcome::RejectedBeforeDispatch,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn dispatched_failures_preserve_effect_uncertainty() {
+        struct Fails;
+
+        #[async_trait::async_trait]
+        impl ToolHandler for Fails {
+            async fn execute(
+                &self,
+                _input: &serde_json::Value,
+                _context: &ToolInvocationContext,
+            ) -> anyhow::Result<serde_json::Value> {
+                anyhow::bail!("handler failed after dispatch")
+            }
+        }
+
+        let house = Arc::new(House::new(vec![]));
+        let mut registry = ToolRegistry::new(house);
+        for (name, effect) in [
+            ("read", ToolEffectContract::read_only()),
+            ("write", ToolEffectContract::idempotent_write()),
+        ] {
+            registry.register(Tool {
+                name: name.into(),
+                description: name.into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: serde_json::json!({"type": "object"}),
+                required_tickets: vec![],
+                allowed_agent_types: vec![AgentKind::Main],
+                effect,
+                memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                handler: Arc::new(Fails),
+            });
+        }
+        let (tx, mut rx) = broadcast::channel(8);
+        let mut tools = build_tool_set(Arc::new(registry), AgentKind::Main, None, Some(tx));
+        tools.sort_by_key(|tool| tool.name());
+
+        tools[0].call("{}".into()).await.unwrap();
+        tools[1].call("{}".into()).await.unwrap();
+
+        let outcomes = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::ToolEnd {
+                    tool_name, outcome, ..
+                } => Some((tool_name, outcome)),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(outcomes["read"], ToolOutcome::FailedNoEffect);
+        assert_eq!(outcomes["write"], ToolOutcome::EffectUnknown);
     }
 
     #[test]

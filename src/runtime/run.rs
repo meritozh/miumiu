@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::house::broker::House;
-use crate::memory::store::MemoryStore;
+use crate::runtime::store::RuntimeStore;
 use crate::tools::types::AgentKind;
 
 const NS_RUNS: &str = "runtime.runs";
@@ -168,12 +168,12 @@ pub struct RecoveryReport {
 
 #[derive(Clone)]
 pub struct RunEngine {
-    store: Arc<MemoryStore>,
+    store: Arc<RuntimeStore>,
     house: Arc<House>,
 }
 
 impl RunEngine {
-    pub fn new(store: Arc<MemoryStore>, house: Arc<House>) -> Self {
+    pub fn new(store: Arc<RuntimeStore>, house: Arc<House>) -> Self {
         Self { store, house }
     }
 
@@ -357,7 +357,12 @@ impl RunGuard {
     }
 
     pub fn fail_step(&mut self, error: &str) -> anyhow::Result<()> {
-        self.finish_active_step(StepStatus::Failed, error)
+        let status = if is_cancellation_error(error) {
+            StepStatus::Cancelled
+        } else {
+            StepStatus::Failed
+        };
+        self.finish_active_step(status, error)
     }
 
     pub async fn complete(&mut self) -> anyhow::Result<()> {
@@ -368,7 +373,7 @@ impl RunGuard {
     }
 
     pub async fn fail(&mut self, error: &str) -> anyhow::Result<()> {
-        let status = if error.contains("aborted") || error.contains("cancelled") {
+        let status = if is_cancellation_error(error) {
             RunStatus::Cancelled
         } else {
             RunStatus::Failed
@@ -473,6 +478,10 @@ impl Drop for RunGuard {
     }
 }
 
+fn is_cancellation_error(error: &str) -> bool {
+    error.contains("aborted") || error.contains("cancelled")
+}
+
 fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -481,12 +490,10 @@ fn now_u64() -> u64 {
 mod tests {
     use super::*;
     use crate::house::types::{HousePolicy, TicketRequest, TicketResult};
-    use mmdb::Database;
 
-    fn setup() -> (tempfile::TempDir, Arc<MemoryStore>, Arc<RunEngine>) {
+    fn setup() -> (tempfile::TempDir, Arc<RuntimeStore>, Arc<RunEngine>) {
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::open(tmp.path().join("store")).unwrap();
-        let store = Arc::new(MemoryStore::new(Arc::new(db)));
+        let store = Arc::new(RuntimeStore::open(tmp.path().join("store")).unwrap());
         let house = Arc::new(House::new(vec![]));
         let engine = Arc::new(RunEngine::new(store.clone(), house));
         (tmp, store, engine)
@@ -606,8 +613,7 @@ mod tests {
     #[tokio::test]
     async fn finalization_releases_house_counter_for_canonical_run_id() {
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::open(tmp.path().join("store")).unwrap();
-        let store = Arc::new(MemoryStore::new(Arc::new(db)));
+        let store = Arc::new(RuntimeStore::open(tmp.path().join("store")).unwrap());
         let house = Arc::new(House::new(vec![HousePolicy {
             agent_type: "main".to_string(),
             allowed_domains: vec!["read".to_string()],

@@ -7,14 +7,14 @@ use crate::agent::core::Agent;
 use crate::agent::types::AgentConfig;
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
-use crate::memory::store::MemoryStore;
+use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{
     AgentKind, GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext,
 };
 use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
-use crate::workflow::WorkflowStep;
+use crate::workflow::{WorkflowStep, MAX_MEMORY_RECALL_LIMIT};
 
 use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
@@ -30,7 +30,7 @@ pub(crate) const MAX_NODE_INPUT_BYTES: usize = 256 * 1024;
 pub struct RuntimeGraphExecutor {
     registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
-    store: Arc<MemoryStore>,
+    memory: RuntimeMemoryHandle,
     rhai: RhaiWorkflowEngine,
 }
 
@@ -38,13 +38,13 @@ impl RuntimeGraphExecutor {
     pub fn new(
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
-        store: Arc<MemoryStore>,
+        memory: RuntimeMemoryHandle,
     ) -> Self {
-        let rhai = RhaiWorkflowEngine::new(store.clone(), registry.clone(), router.clone());
+        let rhai = RhaiWorkflowEngine::new(memory.clone(), registry.clone(), router.clone());
         Self {
             registry,
             router,
-            store,
+            memory,
             rhai,
         }
     }
@@ -292,48 +292,28 @@ impl RuntimeGraphExecutor {
             }
             ("memorySearch", WorkflowStep::MemorySearch { query, limit, .. }) => {
                 ensure_declared_permission(&request.node.required_permissions, "query")?;
-                let records = self
-                    .store
-                    .recall_memories(
-                        &query,
-                        limit.unwrap_or(10),
-                        Some(&crate::memory::semantic::MemoryOperationContext {
-                            actor: Some("miumiu-graph".to_string()),
-                            session_id: Some(request.thread_id.clone()),
-                            request_id: Some(request.run_id.clone()),
-                            reason: Some("graph_memory_search".to_string()),
-                        }),
-                    )
+                let limit = validate_memory_recall_limit(limit)?;
+                let response = self
+                    .memory
+                    .execute(RuntimeMemoryCommand::Recall { query, limit })
                     .await
                     .map_err(|error| {
-                        NodeExecutionFailure::transient("memory_search", error.to_string())
-                    })?
-                    .memories;
-                bounded_output(
-                    json!(records
-                        .into_iter()
-                        .map(graph_memory_search_result_json)
-                        .collect::<Vec<_>>()),
-                    request.node.effect_class,
-                )
-            }
-            (
-                "writeMemory",
-                WorkflowStep::WriteMemory {
-                    content,
-                    memory_kind,
-                    ..
-                },
-            ) => {
-                ensure_declared_permission(&request.node.required_permissions, "write")?;
-                let event_id = self
-                    .store
-                    .write_memory(&content, format!("workflow:{memory_kind}"))
-                    .await
-                    .map_err(|error| {
-                        classify_failure(request.node.effect_class, error.to_string())
+                        NodeExecutionFailure::transient("memory_recall", error.to_string())
                     })?;
-                bounded_output(json!({ "eventId": event_id }), request.node.effect_class)
+                match response {
+                    MemoryResponse::Recall { batch } => bounded_output(
+                        json!(batch
+                            .citations
+                            .into_iter()
+                            .map(graph_memory_search_result_json)
+                            .collect::<Vec<_>>()),
+                        request.node.effect_class,
+                    ),
+                    _ => Err(NodeExecutionFailure::permanent(
+                        "unexpected_memory_response",
+                        "native memory recall returned an unexpected response",
+                    )),
+                }
             }
             (expected, actual) => Err(NodeExecutionFailure::permanent(
                 "legacy_adapter_mismatch",
@@ -344,6 +324,23 @@ impl RuntimeGraphExecutor {
             )),
         }
     }
+}
+
+fn validate_memory_recall_limit(limit: Option<usize>) -> Result<usize, NodeExecutionFailure> {
+    let limit = limit.unwrap_or(10);
+    if limit == 0 {
+        return Err(NodeExecutionFailure::permanent(
+            "invalid_memory_recall_limit",
+            "memorySearch limit must be positive",
+        ));
+    }
+    if limit > MAX_MEMORY_RECALL_LIMIT {
+        return Err(NodeExecutionFailure::permanent(
+            "invalid_memory_recall_limit",
+            format!("memorySearch limit must not exceed {MAX_MEMORY_RECALL_LIMIT}"),
+        ));
+    }
+    Ok(limit)
 }
 
 #[async_trait]
@@ -567,23 +564,21 @@ fn workflow_step_kind(step: &WorkflowStep) -> &'static str {
         WorkflowStep::McpTool { .. } => "mcpTool",
         WorkflowStep::HttpFetch { .. } => "httpFetch",
         WorkflowStep::MemorySearch { .. } => "memorySearch",
-        WorkflowStep::WriteMemory { .. } => "writeMemory",
     }
 }
 
-fn graph_memory_search_result_json(record: crate::memory::semantic::RecalledMemory) -> Value {
+fn graph_memory_search_result_json(record: crate::memory::system::MemoryCitation) -> Value {
     json!({
-        "memoryId": record.memory_id,
-        "nodeId": record.node_id,
-        "nodeKind": record.node_kind,
-        "content": record.content,
-        "summary": record.summary,
-        "tier": record.tier.to_string(),
-        "source": record.source,
-        "score": record.score,
-        "verified": record.verified,
-        "provenance": record.provenance,
-        "conflicts": record.conflicts,
+        "id": crate::runtime::memory_record::record_ref_label(record.record),
+        "record": record.record,
+        "revision": record.revision,
+        "text": record.text,
+        "scope": record.scope,
+        "temporal": record.temporal,
+        "evidenceIds": record.evidence_ids,
+        "evidence": record.evidence,
+        "exactMatch": record.exact_match,
+        "matchedTermCount": record.matched_term_count,
     })
 }
 
@@ -604,35 +599,47 @@ fn ensure_declared_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::semantic::{MemorySource, RecalledMemory};
-    use crate::memory::types::MemoryTier;
+    use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
 
     #[test]
-    fn memory_search_output_preserves_first_class_reliability_fields() {
-        let result = graph_memory_search_result_json(RecalledMemory {
-            memory_id: "memory-1".to_string(),
-            node_id: "node-1".to_string(),
-            node_kind: "fact".to_string(),
-            content: "prefers oolong tea".to_string(),
-            summary: Some("tea preference".to_string()),
-            tier: MemoryTier::Middle,
-            source_type: "dream".to_string(),
-            source: MemorySource::Dream,
-            score: 0.75,
-            lexical_score: Some(0.5),
-            vector_score: Some(0.7),
-            provenance: vec!["episode-1".to_string()],
-            conflicts: vec!["memory-2".to_string()],
-            verified: false,
-            reuse_count: 2,
-            last_used_at_ts: Some(10),
-            stability_score: 0.8,
+    fn memory_search_output_preserves_native_identity_and_evidence() {
+        let claim_id = ClaimId::new();
+        let evidence_id = EvidenceId::new();
+        let result = graph_memory_search_result_json(crate::memory::system::MemoryCitation {
+            record: RecordRef::Claim(claim_id),
+            revision: 4,
+            scope: Scope::Personal,
+            temporal: TemporalFacts::observed_at(10),
+            evidence_ids: vec![evidence_id],
+            evidence: Vec::new(),
+            text: "prefers oolong tea".to_string(),
+            exact_match: true,
+            matched_term_count: 3,
         });
 
-        assert_eq!(result["nodeKind"], "fact");
-        assert_eq!(result["verified"], false);
-        assert_eq!(result["provenance"], json!(["episode-1"]));
-        assert_eq!(result["conflicts"], json!(["memory-2"]));
+        assert_eq!(result["id"], format!("claim:{claim_id}"));
+        assert_eq!(result["revision"], 4);
+        assert_eq!(result["evidenceIds"], json!([evidence_id]));
+        assert_eq!(result["text"], "prefers oolong tea");
+    }
+
+    #[test]
+    fn oversized_memory_recall_limit_is_a_permanent_pre_dispatch_failure() {
+        assert_eq!(validate_memory_recall_limit(None).unwrap(), 10);
+        assert_eq!(
+            validate_memory_recall_limit(Some(MAX_MEMORY_RECALL_LIMIT)).unwrap(),
+            MAX_MEMORY_RECALL_LIMIT
+        );
+
+        let failure = validate_memory_recall_limit(Some(0)).unwrap_err();
+        assert_eq!(failure.code, "invalid_memory_recall_limit");
+        assert!(!failure.retryable);
+        assert!(!failure.effect_unknown);
+
+        let failure = validate_memory_recall_limit(Some(MAX_MEMORY_RECALL_LIMIT + 1)).unwrap_err();
+        assert_eq!(failure.code, "invalid_memory_recall_limit");
+        assert!(!failure.retryable);
+        assert!(!failure.effect_unknown);
     }
 
     #[test]

@@ -1131,7 +1131,7 @@ impl Launchboard {
                 .pointer_mut("/llm/routing")
                 .and_then(|v| v.as_object_mut());
             if let Some(routing) = routing {
-                for task in ["chat", "memory_judge", "memory_extract", "general"] {
+                for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
                     let entry = routing.entry(task).or_insert_with(|| serde_json::json!({}));
                     if let Some(obj) = entry.as_object_mut() {
                         obj.insert(
@@ -1203,11 +1203,11 @@ fn stub_config_json() -> serde_json::Value {
                     "provider": "openrouter",
                     "model": "nvidia/nemotron-3-super-120b-a12b:free"
                 },
-                "memory_judge": {
+                "memory_dream": {
                     "provider": "openrouter",
                     "model": "meta-llama/llama-3.1-8b-instruct:free"
                 },
-                "memory_extract": {
+                "memory_lawyer": {
                     "provider": "openrouter",
                     "model": "meta-llama/llama-3.1-8b-instruct:free"
                 },
@@ -1217,13 +1217,11 @@ fn stub_config_json() -> serde_json::Value {
                 }
             }
         },
-        "database": { "path": serde_json::Value::Null },
         "mcp": { "servers": {} },
         "skills": { "roots": [] },
         "plugins": { "paths": [] },
         "workflows": { "paths": [], "tickIntervalSecs": 60 },
         "standingOrders": [],
-        "embeddings": { "provider": "", "model": "", "topK": 5 },
         "daemon": {
             "port": 3141,
             "maxSessions": 50,
@@ -1450,6 +1448,7 @@ mod tests {
         );
         assert!(cfg.pointer("/mcp/servers").is_some());
         assert!(cfg.pointer("/plugins/paths").is_some());
+        assert!(cfg.get("database").is_none());
     }
 
     #[test]
@@ -1487,39 +1486,23 @@ mod tests {
             root: tmp.path().to_string_lossy().to_string(),
             config: config_path.to_string_lossy().to_string(),
             state_dir: tmp.path().join("state").to_string_lossy().to_string(),
-            store_dir: tmp.path().join("state/mmdb").to_string_lossy().to_string(),
+            runtime_store_dir: tmp
+                .path()
+                .join("state/runtime")
+                .to_string_lossy()
+                .to_string(),
+            memory_store_dir: tmp
+                .path()
+                .join("state/memory")
+                .to_string_lossy()
+                .to_string(),
             data_dir: tmp.path().join("data").to_string_lossy().to_string(),
             plugins_data_dir: tmp
                 .path()
                 .join("data/plugins")
                 .to_string_lossy()
                 .to_string(),
-            memory_dir: tmp.path().join("data/memory").to_string_lossy().to_string(),
-            knowledge_dir: tmp
-                .path()
-                .join("data/memory/knowledge")
-                .to_string_lossy()
-                .to_string(),
-            agents_dir: tmp
-                .path()
-                .join("data/memory/agents")
-                .to_string_lossy()
-                .to_string(),
-            conversations_dir: tmp
-                .path()
-                .join("data/memory/conversations")
-                .to_string_lossy()
-                .to_string(),
-            profile_md: tmp
-                .path()
-                .join("data/memory/profile.md")
-                .to_string_lossy()
-                .to_string(),
-            index_md: tmp
-                .path()
-                .join("data/memory/index.md")
-                .to_string_lossy()
-                .to_string(),
+            agents_dir: tmp.path().join("agents").to_string_lossy().to_string(),
             run_dir: tmp.path().join("run").to_string_lossy().to_string(),
             pid_file: tmp
                 .path()
@@ -1576,7 +1559,7 @@ mod tests {
             Some("openai/gpt-4o")
         );
         // All four task routes were updated.
-        for task in ["chat", "memory_judge", "memory_extract", "general"] {
+        for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
             assert_eq!(
                 written
                     .pointer(&format!("/llm/routing/{task}/provider"))
@@ -1619,39 +1602,23 @@ mod tests {
             root: tmp.path().to_string_lossy().to_string(),
             config: config_path.to_string_lossy().to_string(),
             state_dir: tmp.path().join("state").to_string_lossy().to_string(),
-            store_dir: tmp.path().join("state/mmdb").to_string_lossy().to_string(),
+            runtime_store_dir: tmp
+                .path()
+                .join("state/runtime")
+                .to_string_lossy()
+                .to_string(),
+            memory_store_dir: tmp
+                .path()
+                .join("state/memory")
+                .to_string_lossy()
+                .to_string(),
             data_dir: tmp.path().join("data").to_string_lossy().to_string(),
             plugins_data_dir: tmp
                 .path()
                 .join("data/plugins")
                 .to_string_lossy()
                 .to_string(),
-            memory_dir: tmp.path().join("data/memory").to_string_lossy().to_string(),
-            knowledge_dir: tmp
-                .path()
-                .join("data/memory/knowledge")
-                .to_string_lossy()
-                .to_string(),
-            agents_dir: tmp
-                .path()
-                .join("data/memory/agents")
-                .to_string_lossy()
-                .to_string(),
-            conversations_dir: tmp
-                .path()
-                .join("data/memory/conversations")
-                .to_string_lossy()
-                .to_string(),
-            profile_md: tmp
-                .path()
-                .join("data/memory/profile.md")
-                .to_string_lossy()
-                .to_string(),
-            index_md: tmp
-                .path()
-                .join("data/memory/index.md")
-                .to_string_lossy()
-                .to_string(),
+            agents_dir: tmp.path().join("agents").to_string_lossy().to_string(),
             run_dir: tmp.path().join("run").to_string_lossy().to_string(),
             pid_file: tmp
                 .path()

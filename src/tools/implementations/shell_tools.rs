@@ -110,6 +110,7 @@ pub fn register_shell_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) 
         required_tickets: vec!["shell".into()],
         allowed_agent_types: vec![AgentKind::Main],
         effect: ToolEffectContract::non_idempotent_write(),
+        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         handler: Arc::new(ShellHandler { sandbox }),
     });
 }

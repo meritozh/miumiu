@@ -121,9 +121,27 @@ impl Agent {
         ephemeral_prefix_parts: Vec<ChatContentPart>,
         run_context: RunContext,
     ) -> anyhow::Result<()> {
-        let canonical_user_message = ChatMessage::UserParts(user_parts.clone());
+        self.prompt_parts_with_separate_model_input(
+            user_parts.clone(),
+            user_parts,
+            ephemeral_prefix_parts,
+            run_context,
+        )
+        .await
+    }
+
+    /// Run a turn where the provider receives augmented input but durable
+    /// conversation history retains only the exact user-authored parts.
+    pub async fn prompt_parts_with_separate_model_input(
+        &self,
+        canonical_user_parts: Vec<ChatContentPart>,
+        model_user_parts: Vec<ChatContentPart>,
+        ephemeral_prefix_parts: Vec<ChatContentPart>,
+        run_context: RunContext,
+    ) -> anyhow::Result<()> {
+        let canonical_user_message = ChatMessage::UserParts(canonical_user_parts);
         let mut model_parts = ephemeral_prefix_parts;
-        model_parts.extend(user_parts);
+        model_parts.extend(model_user_parts);
         self.prompt_message(
             ChatMessage::UserParts(model_parts),
             canonical_user_message,
@@ -840,12 +858,15 @@ mod tests {
                     tool_name: "echo".into(),
                     tool_call_id: "tc_1".into(),
                     arguments: serde_json::json!({"text": "ping"}),
+                    effect_contract: crate::tools::types::ToolEffectContract::pure(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                 },
                 AgentEvent::ToolEnd {
                     tool_name: "echo".into(),
                     tool_call_id: "tc_1".into(),
                     result: "ping".into(),
                     success: true,
+                    outcome: crate::tools::types::ToolOutcome::Succeeded,
                     error: None,
                 },
             ],

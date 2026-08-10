@@ -7,7 +7,7 @@
 //! API — goes through the same enforcement path.
 
 use crate::house::broker::House;
-use crate::tools::types::{Tool, ToolInvocationContext, ToolResult};
+use crate::tools::types::{Tool, ToolInvocationContext, ToolOutcome, ToolResult};
 use futures::FutureExt;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -95,17 +95,32 @@ impl ToolRegistry {
                 return Ok(ToolResult {
                     success: false,
                     output: serde_json::Value::Null,
+                    outcome: ToolOutcome::RejectedBeforeDispatch,
                     error: Some(format!("unknown tool: {tool_name}")),
                 });
             }
         };
 
+        self.execute_snapshot(&tool, input, context).await
+    }
+
+    /// Execute the exact registered tool snapshot exposed to a model turn.
+    /// This keeps the effect contract, permission metadata, and handler bound
+    /// to one dispatch even if a dynamic provider is reconciled concurrently.
+    pub(crate) async fn execute_snapshot(
+        &self,
+        tool: &Tool,
+        input: &serde_json::Value,
+        context: &ToolInvocationContext,
+    ) -> anyhow::Result<ToolResult> {
+        let tool_name = tool.name.as_str();
         let agent_kind = context.agent_type;
 
         if !tool.allowed_agent_types.is_empty() && !tool.allowed_agent_types.contains(&agent_kind) {
             return Ok(ToolResult {
                 success: false,
                 output: serde_json::Value::Null,
+                outcome: ToolOutcome::RejectedBeforeDispatch,
                 error: Some(format!(
                     "agent type '{agent_kind}' not allowed for tool '{tool_name}'"
                 )),
@@ -132,6 +147,7 @@ impl ToolRegistry {
                     return Ok(ToolResult {
                         success: false,
                         output: serde_json::Value::Null,
+                        outcome: ToolOutcome::RejectedBeforeDispatch,
                         error: Some(format!("permission denied: {reason}")),
                     });
                 }
@@ -148,11 +164,13 @@ impl ToolRegistry {
             Ok(Ok(output)) => Ok(ToolResult {
                 success: true,
                 output,
+                outcome: ToolOutcome::Succeeded,
                 error: None,
             }),
             Ok(Err(err)) => Ok(ToolResult {
                 success: false,
                 output: serde_json::Value::Null,
+                outcome: ToolOutcome::dispatched_failure(tool.effect),
                 error: Some(err.to_string()),
             }),
             Err(panic_payload) => {
@@ -168,6 +186,7 @@ impl ToolRegistry {
                 Ok(ToolResult {
                     success: false,
                     output: serde_json::Value::Null,
+                    outcome: ToolOutcome::dispatched_failure(tool.effect),
                     error: Some(format!("tool handler panicked: {panic_msg}")),
                 })
             }

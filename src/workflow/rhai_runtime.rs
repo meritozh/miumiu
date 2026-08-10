@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use crate::agent::core::Agent;
 use crate::agent::types::{AgentConfig, AgentEvent};
 use crate::llm::router::LlmRouter;
-use crate::memory::store::MemoryStore;
+use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{AgentKind, ToolInvocationContext};
 
@@ -58,7 +58,7 @@ pub struct ParallelTasks {
 pub struct RhaiWorkflowEngine {
     engine: Arc<Engine>,
     #[allow(dead_code)]
-    store: Arc<MemoryStore>,
+    memory: RuntimeMemoryHandle,
     #[allow(dead_code)]
     registry: Arc<ToolRegistry>,
     #[allow(dead_code)]
@@ -74,7 +74,7 @@ impl RhaiWorkflowEngine {
     const MAX_AGENT_RECURSION: u32 = 3;
 
     pub fn new(
-        store: Arc<MemoryStore>,
+        memory: RuntimeMemoryHandle,
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
     ) -> Self {
@@ -112,7 +112,6 @@ impl RhaiWorkflowEngine {
         // ── agent(prompt) ────────────────────────────────────────────
         // Enforces MAX_AGENT_RECURSION to prevent unbounded agent nesting.
         {
-            let store = store.clone();
             let registry = registry.clone();
             let router = router.clone();
             let max_depth = Self::MAX_AGENT_RECURSION;
@@ -133,12 +132,10 @@ impl RhaiWorkflowEngine {
                     AGENT_DEPTH.with(|c| c.set(current_depth + 1));
 
                     let rt = tokio::runtime::Handle::current();
-                    let store = store.clone();
                     let registry = registry.clone();
                     let router = router.clone();
-                    let result = rt.block_on(async move {
-                        run_agent_turn(router, registry, store, &prompt).await
-                    });
+                    let result =
+                        rt.block_on(async move { run_agent_turn(router, registry, &prompt).await });
 
                     // Restore depth on return.
                     AGENT_DEPTH.with(|c| c.set(current_depth));
@@ -166,14 +163,14 @@ impl RhaiWorkflowEngine {
 
         // ── memory_search(query, limit) ──────────────────────────────
         {
-            let store = store.clone();
+            let memory = memory.clone();
             engine.register_fn(
                 "memory_search",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
-                    let store = store.clone();
+                    let memory = memory.clone();
                     rt.block_on(
-                        async move { run_memory_search(store, &query, limit as usize).await },
+                        async move { run_memory_search(memory, &query, limit as usize).await },
                     )
                     .map_err(|e| format!("memory_search() failed: {e}").into())
                 },
@@ -182,14 +179,14 @@ impl RhaiWorkflowEngine {
 
         // memory_query as alias
         {
-            let store = store.clone();
+            let memory = memory.clone();
             engine.register_fn(
                 "memory_query",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
-                    let store = store.clone();
+                    let memory = memory.clone();
                     rt.block_on(
-                        async move { run_memory_search(store, &query, limit as usize).await },
+                        async move { run_memory_search(memory, &query, limit as usize).await },
                     )
                     .map_err(|e| format!("memory_query() failed: {e}").into())
                 },
@@ -198,13 +195,13 @@ impl RhaiWorkflowEngine {
 
         // ── memory_write(content, kind) ──────────────────────────────
         {
-            let store = store.clone();
+            let memory = memory.clone();
             engine.register_fn(
                 "memory_write",
                 move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
-                    let store = store.clone();
-                    rt.block_on(async move { run_memory_put(store, &content, &kind).await })
+                    let memory = memory.clone();
+                    rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
                         .map_err(|e| format!("memory_write() failed: {e}").into())
                 },
             );
@@ -212,13 +209,13 @@ impl RhaiWorkflowEngine {
 
         // memory_put as backward-compatible alias
         {
-            let store = store.clone();
+            let memory = memory.clone();
             engine.register_fn(
                 "memory_put",
                 move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
-                    let store = store.clone();
-                    rt.block_on(async move { run_memory_put(store, &content, &kind).await })
+                    let memory = memory.clone();
+                    rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
                         .map_err(|e| format!("memory_put() failed: {e}").into())
                 },
             );
@@ -413,7 +410,7 @@ impl RhaiWorkflowEngine {
 
         Self {
             engine: Arc::new(engine),
-            store,
+            memory,
             registry,
             router,
         }
@@ -519,7 +516,6 @@ pub struct RhaiScriptInfo {
 async fn run_agent_turn(
     router: Arc<LlmRouter>,
     registry: Arc<ToolRegistry>,
-    _store: Arc<MemoryStore>,
     prompt: &str,
 ) -> anyhow::Result<Dynamic> {
     let agent = Agent::new(router, registry, AgentConfig::default());
@@ -576,54 +572,59 @@ async fn run_tool_call(
 }
 
 async fn run_memory_search(
-    store: Arc<MemoryStore>,
+    memory: RuntimeMemoryHandle,
     query: &str,
     limit: usize,
 ) -> anyhow::Result<Dynamic> {
-    let records = store
-        .recall_memories(
-            query,
+    match memory
+        .execute(RuntimeMemoryCommand::Recall {
+            query: query.to_string(),
             limit,
-            Some(&crate::memory::semantic::MemoryOperationContext {
-                actor: Some("miumiu-rhai".to_string()),
-                reason: Some("workflow_memory_search".to_string()),
-                ..Default::default()
-            }),
-        )
+        })
         .await?
-        .memories;
-    let results: Vec<Value> = records
-        .into_iter()
-        .map(rhai_memory_search_result_json)
-        .collect();
-    Ok(json_to_dynamic(&json!(results)))
+    {
+        MemoryResponse::Recall { batch } => Ok(json_to_dynamic(&json!(batch
+            .citations
+            .into_iter()
+            .map(rhai_memory_search_result_json)
+            .collect::<Vec<_>>()))),
+        _ => anyhow::bail!("native memory recall returned an unexpected response"),
+    }
 }
 
-fn rhai_memory_search_result_json(record: crate::memory::semantic::RecalledMemory) -> Value {
+fn rhai_memory_search_result_json(record: crate::memory::system::MemoryCitation) -> Value {
     json!({
-        "memoryId": record.memory_id,
-        "nodeId": record.node_id,
-        "nodeKind": record.node_kind,
-        "content": record.content,
-        "summary": record.summary,
-        "tier": record.tier.to_string(),
-        "source": record.source,
-        "score": record.score,
-        "verified": record.verified,
-        "provenance": record.provenance,
-        "conflicts": record.conflicts,
+        "id": crate::runtime::memory_record::record_ref_label(record.record),
+        "record": record.record,
+        "revision": record.revision,
+        "text": record.text,
+        "scope": record.scope,
+        "temporal": record.temporal,
+        "evidenceIds": record.evidence_ids,
+        "evidence": record.evidence,
+        "exactMatch": record.exact_match,
+        "matchedTermCount": record.matched_term_count,
     })
 }
 
 async fn run_memory_put(
-    store: Arc<MemoryStore>,
+    memory: RuntimeMemoryHandle,
     content: &str,
     kind: &str,
 ) -> anyhow::Result<Dynamic> {
-    let event_id = store
-        .write_memory(content, format!("workflow:rhai:{kind}"))
-        .await?;
-    Ok(json_to_dynamic(&json!({ "eventId": event_id })))
+    match memory
+        .execute(RuntimeMemoryCommand::RecordExternalEvidence {
+            source_id: format!("workflow:rhai:{kind}"),
+            content: content.to_string(),
+            observed_at_ms: mmdb::now_ms(),
+        })
+        .await?
+    {
+        MemoryResponse::Unsupported { operation, reason } => {
+            anyhow::bail!("{operation} is not available: {reason}")
+        }
+        _ => anyhow::bail!("native memory write returned an unexpected response"),
+    }
 }
 
 // ── Conversion helpers ──────────────────────────────────────────────────
@@ -693,37 +694,30 @@ fn dynamic_to_json(d: Dynamic) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::semantic::{MemorySource, RecalledMemory};
-    use crate::memory::types::MemoryTier;
+    use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
 
     #[test]
-    fn memory_search_output_preserves_first_class_reliability_fields() {
+    fn memory_search_output_preserves_native_identity_and_evidence() {
+        let claim_id = ClaimId::new();
+        let evidence_id = EvidenceId::new();
         let result = dynamic_to_json(json_to_dynamic(&rhai_memory_search_result_json(
-            RecalledMemory {
-                memory_id: "memory-1".to_string(),
-                node_id: "node-1".to_string(),
-                node_kind: "entity".to_string(),
-                content: "Alice".to_string(),
-                summary: None,
-                tier: MemoryTier::Long,
-                source_type: "mmdb".to_string(),
-                source: MemorySource::Native,
-                score: 0.9,
-                lexical_score: Some(0.8),
-                vector_score: None,
-                provenance: vec!["episode-1".to_string()],
-                conflicts: vec!["entity-2".to_string()],
-                verified: false,
-                reuse_count: 1,
-                last_used_at_ts: Some(20),
-                stability_score: 0.7,
+            crate::memory::system::MemoryCitation {
+                record: RecordRef::Claim(claim_id),
+                revision: 4,
+                scope: Scope::Personal,
+                temporal: TemporalFacts::observed_at(20),
+                evidence_ids: vec![evidence_id],
+                evidence: Vec::new(),
+                text: "Alice".to_string(),
+                exact_match: false,
+                matched_term_count: 1,
             },
         )));
 
-        assert_eq!(result["nodeKind"], "entity");
-        assert_eq!(result["verified"], false);
-        assert_eq!(result["provenance"], json!(["episode-1"]));
-        assert_eq!(result["conflicts"], json!(["entity-2"]));
+        assert_eq!(result["id"], format!("claim:{claim_id}"));
+        assert_eq!(result["revision"], 4);
+        assert_eq!(result["evidenceIds"], json!([evidence_id]));
+        assert_eq!(result["text"], "Alice");
     }
 
     #[test]

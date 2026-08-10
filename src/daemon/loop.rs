@@ -1,12 +1,10 @@
 use crate::memory::paths::RuntimePaths;
 use crate::runtime::config::load_config;
-use mmdb::{AuditContext, MaintenanceTrigger};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const DREAM_CYCLE_INTERVAL_SECS: u64 = 1800; // 30 minutes
 const SERVER_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 
 pub async fn run_daemon_loop(
@@ -48,7 +46,6 @@ pub async fn run_daemon_loop(
     };
 
     let runtime = Arc::new(crate::runtime::chat_runtime::ChatRuntime::start(&paths).await?);
-    let store = runtime.store.clone();
     let workflow_runner = runtime.workflow_runner.clone();
     let workflow_interval_secs = 60;
 
@@ -85,22 +82,19 @@ pub async fn run_daemon_loop(
             });
 
     let (tx, rx) = watch::channel(false);
+    let memory_operator_capability =
+        crate::daemon::memory_wire::load_or_create_capability(&paths.memory_operator_capability())?;
     let server = crate::daemon::server::ChatServer::start(
         runtime.clone(),
         daemon_config.port,
         auth_token,
+        memory_operator_capability,
         rx,
     )
     .await?;
 
     tracing::info!("miumiu daemon started on port {}", server.port);
 
-    // Dream cycle: consolidate and evolve memories. The ChatRuntime already
-    // spawns its own background dream cycle in start(), so this is the daemon's
-    // explicit cycle with a longer interval to avoid double-processing.
-    let mut dream_interval =
-        tokio::time::interval(std::time::Duration::from_secs(DREAM_CYCLE_INTERVAL_SECS));
-    dream_interval.tick().await; // skip first immediate tick
     let mut workflow_interval =
         tokio::time::interval(std::time::Duration::from_secs(workflow_interval_secs));
     workflow_interval.tick().await; // skip first immediate tick
@@ -146,41 +140,6 @@ pub async fn run_daemon_loop(
                 match runtime.reload_config().await {
                     Ok(result) => tracing::info!("config reload: {result}"),
                     Err(e) => tracing::warn!("config reload failed: {e}"),
-                }
-            }
-            _ = dream_interval.tick() => {
-                match store.maintain(
-                    MaintenanceTrigger::ContextCompaction,
-                    AuditContext {
-                        actor: Some("miumiu-daemon".to_string()),
-                        ..Default::default()
-                    },
-                ).await {
-                    Ok(Some(run)) => tracing::info!(
-                        "dream cycle completed: selected={} created={}",
-                        run.source_ids.len(),
-                        run.created_ids.len(),
-                    ),
-                    Ok(None) => tracing::debug!("dream cycle skipped: no pending memories"),
-                    Err(e) => {
-                        tracing::warn!("dream cycle failed: {e}");
-                    }
-                }
-                match store.apply_retention(
-                    chrono::Utc::now().timestamp_millis(),
-                    &crate::memory::semantic::RetentionPolicy::default(),
-                    &crate::memory::semantic::MemoryOperationContext {
-                        actor: Some("miumiu-daemon".to_string()),
-                        reason: Some("scheduled_retention".to_string()),
-                        ..Default::default()
-                    },
-                ).await {
-                    Ok(report) if !report.retracted_ids.is_empty() => tracing::info!(
-                        retracted = report.retracted_ids.len(),
-                        "memory retention completed"
-                    ),
-                    Ok(_) => tracing::debug!("memory retention found nothing to retract"),
-                    Err(error) => tracing::warn!("memory retention failed: {error}"),
                 }
             }
             _ = workflow_interval.tick() => {

@@ -85,6 +85,7 @@ impl TimelineBlock {
                     self.status,
                     ConversationStatus::Running
                         | ConversationStatus::Failed
+                        | ConversationStatus::Cancelled
                         | ConversationStatus::Interrupted
                 )
             }
@@ -127,6 +128,7 @@ impl TimelineBlock {
                 ConversationStatus::Running => format!("Running workflow `{name}`"),
                 ConversationStatus::Completed => format!("Ran workflow `{name}`"),
                 ConversationStatus::Failed => format!("Workflow `{name}` failed"),
+                ConversationStatus::Cancelled => format!("Workflow `{name}` cancelled"),
                 ConversationStatus::Interrupted => format!("Workflow `{name}` interrupted"),
             },
             TimelineBlockKind::Notice { text, .. } => {
@@ -163,7 +165,9 @@ pub(super) fn build_timeline(turns: &[ConversationTurnRecord]) -> Vec<TimelineBl
             flush_activity_group(turn, &mut activity_group, &mut blocks);
             has_failed_item |= matches!(
                 item.status,
-                ConversationStatus::Failed | ConversationStatus::Interrupted
+                ConversationStatus::Failed
+                    | ConversationStatus::Cancelled
+                    | ConversationStatus::Interrupted
             );
             if let Some(block) = item_block(turn, item) {
                 blocks.push(block);

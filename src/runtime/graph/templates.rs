@@ -1541,21 +1541,19 @@ fn empty_object_schema() -> Value {
 mod tests {
     use std::sync::Arc;
 
-    use mmdb::Database;
     use serde_json::json;
 
     use super::*;
-    use crate::memory::store::MemoryStore;
     use crate::runtime::graph::model::{
         EffectClass, GraphLimits, GraphNode, GraphRun, NodeInputBinding, PlanRevision,
         PlanRevisionReason, RetryPolicy, RunEvent, RunEventKind,
     };
+    use crate::runtime::store::RuntimeStore;
 
     fn setup() -> (tempfile::TempDir, GraphStore, TemplateManager) {
         let temp = tempfile::tempdir().unwrap();
-        let database = Database::open(temp.path().join("store")).unwrap();
-        let memory = Arc::new(MemoryStore::new(Arc::new(database)));
-        let store = GraphStore::new(memory);
+        let runtime = Arc::new(RuntimeStore::open(temp.path().join("store")).unwrap());
+        let store = GraphStore::new(runtime);
         let manager = TemplateManager::new(store.clone());
         (temp, store, manager)
     }

@@ -20,7 +20,7 @@ fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<anthropic::Cl
         .map_err(|e| anyhow::anyhow!("failed to build Anthropic client: {e}"))
 }
 
-/// Single-shot completion (no tool loop). Used by memory judge/extract via
+/// Single-shot completion (no tool loop). Used by MemoryDream/MemoryLawyer via
 /// `LlmRouterTrait::chat`.
 pub async fn chat(
     routed: &RoutedModel<'_>,

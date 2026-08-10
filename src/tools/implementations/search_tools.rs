@@ -186,6 +186,7 @@ pub fn register_search_tools(registry: &mut ToolRegistry) {
         required_tickets: vec!["carrier".into()],
         allowed_agent_types: main_only.clone(),
         effect: ToolEffectContract::read_only(),
+        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         handler: Arc::new(WebSearchHandler { http: http.clone() }),
     });
 
@@ -218,6 +219,7 @@ pub fn register_search_tools(registry: &mut ToolRegistry) {
         required_tickets: vec!["carrier".into()],
         allowed_agent_types: main_only,
         effect: ToolEffectContract::read_only(),
+        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         handler: Arc::new(WebFetchHandler { http }),
     });
 }

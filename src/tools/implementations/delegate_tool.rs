@@ -18,11 +18,11 @@ use crate::tools::types::{
 };
 use crate::workflow::WorkflowStep;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
 pub struct DelegateToolHandler {
-    pub graph_engine: Arc<GraphEngine>,
+    pub graph_engine: Weak<GraphEngine>,
     pub sub_agents: Arc<SubAgentRegistry>,
     pub system_prompt: String,
 }
@@ -42,6 +42,10 @@ impl ToolHandler for DelegateToolHandler {
         if task.is_empty() {
             anyhow::bail!("delegate requires a 'task' field");
         }
+        let graph_engine = self
+            .graph_engine
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("assistant runtime is shutting down"))?;
 
         let label = input
             .get("label")
@@ -83,7 +87,7 @@ impl ToolHandler for DelegateToolHandler {
             inputs: json!({"task": task, "label": label}),
         };
 
-        let child = match self.graph_engine.create_run(request).await {
+        let child = match graph_engine.create_run(request).await {
             Ok(child) => child,
             Err(error) => {
                 self.sub_agents.record_finish(
@@ -101,9 +105,9 @@ impl ToolHandler for DelegateToolHandler {
             .register_graph_cancellation(&agent_id, cancellation.clone());
         let result = tokio::select! {
             biased;
-            result = self.graph_engine.run_to_completion(&child_run_id) => result,
+            result = graph_engine.run_to_completion(&child_run_id) => result,
             _ = cancellation.cancelled() => {
-                self.graph_engine.cancel(&child_run_id).await
+                graph_engine.cancel(&child_run_id).await
             }
         };
         let response = match result {
@@ -200,7 +204,7 @@ pub fn build_delegate_tool(
     system_prompt: String,
 ) -> Tool {
     let handler = DelegateToolHandler {
-        graph_engine,
+        graph_engine: Arc::downgrade(&graph_engine),
         sub_agents,
         system_prompt,
     };
@@ -237,6 +241,7 @@ pub fn build_delegate_tool(
         required_tickets: vec!["carrier".into()],
         allowed_agent_types: vec![AgentKind::Main],
         effect: ToolEffectContract::non_idempotent_write(),
+        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         handler: Arc::new(handler),
     }
 }

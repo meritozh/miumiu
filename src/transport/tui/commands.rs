@@ -6,7 +6,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::llm::types::{ChatContentPart, ChatMessage};
-use crate::memory::retriever::retrieve_memories;
+use crate::memory::system::{
+    MemoryCitation, MemoryResponse, OperatorMemoryCommand, RuntimeMemoryCommand,
+};
 use crate::runtime::chat_runtime::ChatRuntime;
 use crate::runtime::conversation::{
     ConversationDisposition, ConversationEvent, ConversationItemContent, ConversationItemRecord,
@@ -18,6 +20,9 @@ use crate::runtime::graph::model::{
 use crate::runtime::graph::store::Stored;
 use crate::runtime::graph::templates::{TemplateManager, TemplateSelector};
 use crate::runtime::graph::{EffectResolution, GraphEngine, GraphRunRequest};
+use crate::runtime::memory_record::{
+    inspected_record_revision, parse_record_ref, record_ref_label,
+};
 use crate::runtime::run::{RunContext, RunKind, RunPhase};
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
 use crate::tools::types::{AgentKind, ToolInvocationContext};
@@ -173,8 +178,8 @@ impl ChatTuiApp {
                 let session_id = self.active_session.session_id().to_string();
                 if let Err(error) = self
                     .runtime
-                    .store
-                    .clear_chat_session_data(&session_id)
+                    .runtime_memory
+                    .clear_chat_session_data(&self.runtime.store, &session_id)
                     .await
                 {
                     self.push_system_message(&format!("Could not clear the conversation: {error}"));
@@ -794,56 +799,87 @@ impl ChatTuiApp {
 
     async fn handle_memory_command(&mut self, query: &str) {
         if query.is_empty() {
-            self.push_system_message("Usage: /memory <query> | /memory forget <id>");
+            self.push_system_message("Usage: /memory <query> | /memory retract <typed-id>");
             return;
         }
 
-        if query == "forget" {
-            self.push_system_message("Usage: /memory forget <id>");
+        if query == "retract" {
+            self.push_system_message("Usage: /memory retract <typed-id>");
             return;
         }
-        if let Some(id) = query.strip_prefix("forget ").map(str::trim) {
-            let session_id = self.active_session.session_id().to_string();
-            match self
+        if let Some(id) = query.strip_prefix("retract ").map(str::trim) {
+            let record = match parse_record_ref(id) {
+                Ok(record) => record,
+                Err(error) => {
+                    self.push_system_message(&format!("Memory id is invalid: {error}"));
+                    return;
+                }
+            };
+            let inspected = match self
                 .runtime
-                .store
-                .forget_memory(
-                    id,
-                    &crate::memory::semantic::MemoryOperationContext {
-                        actor: Some("miumiu-tui".to_string()),
-                        session_id: Some(session_id),
-                        reason: Some("user_forget".to_string()),
-                        ..Default::default()
-                    },
-                )
+                .execute_operator_memory(OperatorMemoryCommand::Inspect {
+                    record,
+                    revision: None,
+                })
                 .await
             {
-                Ok(outcome) => self.push_system_message(&format!(
-                    "Forgot {} memory node(s) from current recall. Historical audit evidence is retained.",
-                    outcome.affected_ids.len()
-                )),
+                Ok(MemoryResponse::Inspected { record }) => record,
+                Ok(_) => {
+                    self.push_system_message("Memory inspect returned an unexpected response.");
+                    return;
+                }
                 Err(error) => {
-                    self.push_system_message(&format!("Could not forget memory: {error}"))
+                    self.push_system_message(&format!("Memory inspect failed: {error}"));
+                    return;
+                }
+            };
+            match self
+                .runtime
+                .execute_operator_memory(OperatorMemoryCommand::Retract {
+                    record,
+                    expected_revision: inspected_record_revision(&inspected),
+                })
+                .await
+            {
+                Ok(MemoryResponse::Retraction { record, revision }) => {
+                    self.push_system_message(&format!(
+                        "Retracted {} at revision {revision}. This is not erasure: immutable evidence and audit history remain available; use purge preview/confirm for privacy removal.",
+                        record_ref_label(record)
+                    ));
+                }
+                Ok(_) => {
+                    self.push_system_message("Memory retract returned an unexpected response.")
+                }
+                Err(error) => {
+                    self.push_system_message(&format!("Memory retract failed: {error}"));
                 }
             }
             return;
         }
 
-        match retrieve_memories(&self.runtime.store, query, Some(8), None).await {
-            Ok(memories) if memories.is_empty() => {
+        match self
+            .runtime
+            .runtime_memory
+            .execute(RuntimeMemoryCommand::Recall {
+                query: query.to_string(),
+                limit: 10,
+            })
+            .await
+        {
+            Ok(MemoryResponse::Recall { batch }) if batch.citations.is_empty() => {
                 self.push_system_message("No matching memories found.");
             }
-            Ok(memories) => {
-                let body = memories
+            Ok(MemoryResponse::Recall { batch }) => {
+                let body = batch
+                    .citations
                     .iter()
                     .map(format_memory_search_result)
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.push_system_message(&format!("Memory results for '{query}':\n{body}"));
+                self.push_system_message(&format!("Memory recall case {}:\n{body}", batch.case_id));
             }
-            Err(error) => {
-                self.push_system_message(&format!("Memory search failed: {error}"));
-            }
+            Ok(_) => self.push_system_message("Memory recall returned an unexpected response."),
+            Err(error) => self.push_system_message(&format!("Memory recall failed: {error}")),
         }
     }
 
@@ -2304,18 +2340,13 @@ impl ChatTuiApp {
     }
 }
 
-fn format_memory_search_result(memory: &crate::memory::semantic::RecalledMemory) -> String {
-    let text = memory
-        .summary
-        .as_deref()
-        .filter(|summary| !summary.trim().is_empty())
-        .unwrap_or(&memory.content)
-        .replace('\n', " ");
+fn format_memory_search_result(memory: &MemoryCitation) -> String {
+    let text = memory.text.replace('\n', " ");
     format!(
-        "- {} [{} · {}] {}",
-        memory.memory_id,
-        memory.tier,
-        memory.source,
+        "- {} [r{} · {:?}] {}",
+        record_ref_label(memory.record),
+        memory.revision,
+        memory.scope,
         truncate_str(&text, 150)
     )
 }
@@ -3379,7 +3410,7 @@ fn validate_graph_template_inputs(schema: &Value, inputs: &Value) -> Result<()> 
 fn conversation_status_for_graph(status: GraphRunStatus) -> ConversationStatus {
     match status {
         GraphRunStatus::Failed => ConversationStatus::Failed,
-        GraphRunStatus::Cancelled => ConversationStatus::Interrupted,
+        GraphRunStatus::Cancelled => ConversationStatus::Cancelled,
         _ => ConversationStatus::Completed,
     }
 }
@@ -3642,38 +3673,38 @@ pub(super) async fn build_prompt(
 mod tests {
     use super::*;
     use crate::memory::paths::RuntimePaths;
-    use crate::memory::semantic::{MemorySource, RecalledMemory};
-    use crate::memory::types::MemoryTier;
     use crate::runtime::graph::model::{
         EffectClass, GraphDefinition, GraphLimits, GraphNode, NodeKind, Predicate, RetryPolicy,
         ValueBinding, GRAPH_SCHEMA_VERSION,
     };
+    use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
+
+    #[test]
+    fn cancelled_graph_projects_as_cancelled_conversation() {
+        assert_eq!(
+            conversation_status_for_graph(GraphRunStatus::Cancelled),
+            ConversationStatus::Cancelled
+        );
+    }
 
     #[test]
     fn memory_search_result_displays_the_full_operator_id() {
-        let memory = RecalledMemory {
-            memory_id: "01JFULLMEMORYIDENTIFIER00001".to_string(),
-            node_id: "01JFULLMEMORYIDENTIFIER00001".to_string(),
-            node_kind: "fact".to_string(),
-            content: "prefers oolong tea".to_string(),
-            summary: None,
-            tier: MemoryTier::Middle,
-            source_type: "conversation".to_string(),
-            source: MemorySource::Miumiu,
-            score: 0.9,
-            lexical_score: Some(0.8),
-            vector_score: Some(0.7),
-            provenance: Vec::new(),
-            conflicts: Vec::new(),
-            verified: true,
-            reuse_count: 2,
-            last_used_at_ts: Some(1),
-            stability_score: 0.8,
+        let claim_id = ClaimId::new();
+        let memory = MemoryCitation {
+            record: RecordRef::Claim(claim_id),
+            revision: 2,
+            scope: Scope::Personal,
+            temporal: TemporalFacts::observed_at(1),
+            evidence_ids: vec![EvidenceId::new()],
+            evidence: Vec::new(),
+            text: "prefers oolong tea".to_string(),
+            exact_match: false,
+            matched_term_count: 2,
         };
 
         assert_eq!(
             format_memory_search_result(&memory),
-            "- 01JFULLMEMORYIDENTIFIER00001 [middle · miumiu] prefers oolong tea"
+            format!("- claim:{claim_id} [r2 · Personal] prefers oolong tea")
         );
     }
 
@@ -4027,8 +4058,8 @@ mod tests {
                     },
                     "routing": {
                         "chat": { "provider": "openrouter", "model": "stub-model" },
-                        "memory_judge": { "provider": "openrouter", "model": "stub-model" },
-                        "memory_extract": { "provider": "openrouter", "model": "stub-model" },
+                        "memory_dream": { "provider": "openrouter", "model": "stub-model" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "stub-model" },
                         "general": { "provider": "openrouter", "model": "stub-model" }
                     }
                 }
@@ -4080,8 +4111,8 @@ mod tests {
                     },
                     "routing": {
                         "chat": { "provider": "openrouter", "model": "vendor/model-one" },
-                        "memory_judge": { "provider": "openrouter", "model": "vendor/model-one" },
-                        "memory_extract": { "provider": "openrouter", "model": "vendor/model-one" },
+                        "memory_dream": { "provider": "openrouter", "model": "vendor/model-one" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "vendor/model-one" },
                         "general": { "provider": "openrouter", "model": "vendor/model-one" }
                     }
                 }
@@ -4315,8 +4346,8 @@ mod tests {
                     },
                     "routing": {
                         "chat": { "provider": "openrouter", "model": "vendor/model" },
-                        "memory_judge": { "provider": "openrouter", "model": "vendor/model" },
-                        "memory_extract": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_dream": { "provider": "openrouter", "model": "vendor/model" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "vendor/model" },
                         "general": { "provider": "openrouter", "model": "vendor/model" }
                     }
                 }

@@ -1,10 +1,11 @@
 use crate::llm::router::LlmRouter;
-use crate::memory::store::MemoryStore;
+use crate::memory::system::RuntimeMemoryHandle;
 use crate::runtime::graph::engine::{GraphEngine, GraphRunRequest};
 use crate::runtime::graph::model::{
     EffectClass, GraphDefinition, GraphLimits, GraphNode, GraphRun, GraphRunStatus, NodeExecution,
     NodeExecutionStatus, NodeKind, RetryPolicy as GraphRetryPolicy, GRAPH_SCHEMA_VERSION,
 };
+use crate::runtime::store::RuntimeStore;
 use crate::tools::registry::ToolRegistry;
 use crate::workflow::compile::compile_workflow_definition;
 use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
@@ -28,6 +29,7 @@ const NS_WORKFLOW_STEPS: &str = "runtime.workflow_steps";
 const NS_DATASOURCE_CURSORS: &str = "runtime.datasource_cursors";
 const NS_WORKFLOW_RUN_INDEXES: &str = "runtime.workflow_run_indexes";
 const WORKFLOW_RUN_INDEX_SCHEMA_VERSION: u32 = 1;
+pub(crate) const MAX_MEMORY_RECALL_LIMIT: usize = 25;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,20 +122,27 @@ pub enum WorkflowStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         query: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_memory_recall_limit")]
         limit: Option<usize>,
     },
-    WriteMemory {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        content: String,
-        #[serde(
-            default = "default_memory_kind",
-            rename = "memoryKind",
-            alias = "recordKind"
-        )]
-        memory_kind: String,
-    },
+}
+
+fn deserialize_memory_recall_limit<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limit = Option::<usize>::deserialize(deserializer)?;
+    if limit == Some(0) {
+        return Err(serde::de::Error::custom(
+            "memorySearch limit must be positive",
+        ));
+    }
+    if limit.is_some_and(|limit| limit > MAX_MEMORY_RECALL_LIMIT) {
+        return Err(serde::de::Error::custom(format!(
+            "memorySearch limit must not exceed {MAX_MEMORY_RECALL_LIMIT}"
+        )));
+    }
+    Ok(limit)
 }
 
 impl WorkflowStep {
@@ -143,8 +152,7 @@ impl WorkflowStep {
             | WorkflowStep::Agent { id, .. }
             | WorkflowStep::McpTool { id, .. }
             | WorkflowStep::HttpFetch { id, .. }
-            | WorkflowStep::MemorySearch { id, .. }
-            | WorkflowStep::WriteMemory { id, .. } => id,
+            | WorkflowStep::MemorySearch { id, .. } => id,
         };
         explicit.clone().unwrap_or_else(|| format!("step-{idx}"))
     }
@@ -156,7 +164,6 @@ impl WorkflowStep {
             WorkflowStep::McpTool { .. } => "mcpTool",
             WorkflowStep::HttpFetch { .. } => "httpFetch",
             WorkflowStep::MemorySearch { .. } => "memorySearch",
-            WorkflowStep::WriteMemory { .. } => "writeMemory",
         }
     }
 }
@@ -228,7 +235,7 @@ pub struct WorkflowStartupReconciliationReport {
 pub struct WorkflowRunner {
     definitions: Arc<Vec<WorkflowDefinition>>,
     diagnostics: Arc<Vec<String>>,
-    store: Arc<MemoryStore>,
+    store: Arc<RuntimeStore>,
     graph_engine: Arc<GraphEngine>,
     locks: Arc<std::sync::Mutex<HashSet<String>>>,
     active_drivers: Arc<AtomicUsize>,
@@ -241,10 +248,11 @@ pub struct WorkflowRunner {
 impl WorkflowRunner {
     pub async fn load(
         paths: &[String],
-        store: Arc<MemoryStore>,
+        store: Arc<RuntimeStore>,
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
         graph_engine: Arc<GraphEngine>,
+        memory: RuntimeMemoryHandle,
     ) -> anyhow::Result<Self> {
         let report = load_workflows(paths);
         for definition in &report.definitions {
@@ -257,7 +265,7 @@ impl WorkflowRunner {
         repair_workflow_run_indexes(store.as_ref(), graph_engine.store())?;
 
         let rhai = Arc::new(RhaiWorkflowEngine::new(
-            store.clone(),
+            memory,
             registry.clone(),
             router.clone(),
         ));
@@ -1092,14 +1100,14 @@ fn load_workflow_file(path: &Path, report: &mut WorkflowLoadReport) {
 }
 
 async fn persist_workflow_definition(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     definition: &WorkflowDefinition,
 ) -> anyhow::Result<()> {
     store.put_state(NS_WORKFLOWS, definition.id.as_bytes(), definition)
 }
 
 async fn insert_workflow_run(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     run_id: &str,
     definition: &WorkflowDefinition,
     started_at_ts: i64,
@@ -1125,7 +1133,7 @@ async fn insert_workflow_run(
 }
 
 async fn persist_workflow_run_summary(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     graph_store: &crate::runtime::graph::GraphStore,
     summary: &WorkflowRunSummary,
 ) -> anyhow::Result<()> {
@@ -1136,7 +1144,7 @@ async fn persist_workflow_run_summary(
 }
 
 struct WorkflowStepRunRecord<'a> {
-    store: &'a MemoryStore,
+    store: &'a RuntimeStore,
     run_id: &'a str,
     definition: &'a WorkflowDefinition,
     step: &'a WorkflowStep,
@@ -1170,7 +1178,7 @@ async fn persist_workflow_step(record: WorkflowStepRunRecord<'_>) -> anyhow::Res
 }
 
 async fn persist_datasource_cursors(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     definition: &WorkflowDefinition,
     run_id: &str,
 ) -> anyhow::Result<()> {
@@ -1187,7 +1195,7 @@ async fn persist_datasource_cursors(
 }
 
 fn repair_workflow_run_indexes(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     graph_store: &crate::runtime::graph::GraphStore,
 ) -> anyhow::Result<()> {
     let summaries = store.scan_state::<WorkflowRunSummary>(NS_WORKFLOW_RUNS)?;
@@ -1234,14 +1242,13 @@ fn repair_workflow_run_indexes(
         ));
     }
     store
-        .db()
         .state()
         .replace_prefix(NS_WORKFLOW_RUN_INDEXES, [], replacements)?;
     Ok(())
 }
 
 fn index_workflow_run_start(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     run_id: &str,
     workflow_id: &str,
     started_at_ts: i64,
@@ -1267,7 +1274,7 @@ fn index_workflow_run_start(
         run_id: run_id.to_string(),
         started_at_ts,
     };
-    store.db().state().apply(
+    store.state().apply(
         NS_WORKFLOW_RUN_INDEXES,
         vec![
             StateMutation::Put {
@@ -1286,7 +1293,7 @@ fn index_workflow_run_start(
 }
 
 fn sync_workflow_activity_index(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     graph_store: &crate::runtime::graph::GraphStore,
     summary: &WorkflowRunSummary,
 ) -> anyhow::Result<()> {
@@ -1325,7 +1332,7 @@ fn sync_workflow_activity_index(
 }
 
 fn workflow_activity_index(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     workflow_id: &str,
 ) -> anyhow::Result<Option<WorkflowActivityIndex>> {
     let index = store.get_state::<WorkflowActivityIndex>(
@@ -1404,14 +1411,14 @@ fn encode_workflow_id(workflow_id: &str) -> String {
 }
 
 async fn last_workflow_run_started(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     workflow_id: &str,
 ) -> anyhow::Result<Option<i64>> {
     Ok(workflow_activity_index(store, workflow_id)?.and_then(|index| index.latest_started_at_ts))
 }
 
 fn unresolved_workflow_ids(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     graph_store: &crate::runtime::graph::GraphStore,
 ) -> anyhow::Result<HashSet<String>> {
     let mut unresolved = HashSet::new();
@@ -1427,7 +1434,7 @@ fn unresolved_workflow_ids(
 }
 
 fn workflow_has_unresolved_run(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     graph_store: &crate::runtime::graph::GraphStore,
     workflow_id: &str,
 ) -> anyhow::Result<bool> {
@@ -1438,7 +1445,7 @@ fn workflow_has_unresolved_run(
 }
 
 fn workflow_activity_has_unresolved_run(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     graph_store: &crate::runtime::graph::GraphStore,
     index: &WorkflowActivityIndex,
 ) -> anyhow::Result<bool> {
@@ -1478,7 +1485,7 @@ fn graph_workflow_status_is_unresolved(status: GraphRunStatus) -> bool {
 }
 
 async fn list_workflow_runs(
-    store: &MemoryStore,
+    store: &RuntimeStore,
     workflow_id: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<WorkflowRunSummary>> {
@@ -1518,10 +1525,6 @@ fn default_max_attempts() -> u32 {
 
 fn default_http_method() -> String {
     "GET".to_string()
-}
-
-fn default_memory_kind() -> String {
-    "workflow".to_string()
 }
 
 /// RAII guard for workflow execution locks. Acquires the lock in `acquire`
@@ -1574,7 +1577,6 @@ impl Drop for WorkflowLockGuard {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use mmdb::Database;
     use std::collections::HashMap;
 
     use crate::house::broker::House;
@@ -1585,6 +1587,7 @@ mod tests {
     };
     use crate::runtime::graph::model::{EffectClass, GRAPH_SCHEMA_VERSION};
     use crate::runtime::graph::store::GraphStore;
+    use mmdb::native_memory::MemoryDatabase;
 
     #[test]
     fn parses_json_workflow_definition() {
@@ -1601,6 +1604,41 @@ mod tests {
         assert_eq!(definition.id, "daily");
         assert_eq!(definition.steps[0].kind(), "memorySearch");
         assert_eq!(definition.permissions, vec!["query"]);
+    }
+
+    #[test]
+    fn declarative_memory_recall_rejects_limits_above_runtime_capability() {
+        let error = serde_json::from_str::<WorkflowDefinition>(
+            r#"{
+                "id": "unbounded-recall",
+                "steps": [{"kind": "memorySearch", "query": "rust", "limit": 26}]
+            }"#,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("must not exceed 25"));
+
+        let error = serde_json::from_str::<WorkflowDefinition>(
+            r#"{
+                "id": "empty-recall",
+                "steps": [{"kind": "memorySearch", "query": "rust", "limit": 0}]
+            }"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("must be positive"));
+    }
+
+    #[test]
+    fn declarative_write_memory_is_not_admitted() {
+        let error = serde_json::from_str::<WorkflowDefinition>(
+            r#"{
+                "id": "retired-write",
+                "steps": [{"kind": "writeMemory", "content": "remember this"}]
+            }"#,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("unknown variant `writeMemory`"));
     }
 
     #[test]
@@ -1655,7 +1693,7 @@ mod tests {
                 "id": "projected",
                 "steps": [
                     {"kind": "memorySearch", "id": "search", "query": "rust"},
-                    {"kind": "writeMemory", "id": "write", "content": "x"}
+                    {"kind": "httpFetch", "id": "fetch", "url": "https://example.com", "method": "POST"}
                 ]
             }"#,
         )
@@ -1671,7 +1709,7 @@ mod tests {
             ),
             node_execution(
                 "run-1",
-                "write",
+                "fetch",
                 1,
                 NodeExecutionStatus::EffectUnknown,
                 None,
@@ -1732,8 +1770,7 @@ mod tests {
     #[tokio::test]
     async fn repaired_indexes_bound_steady_state_lookups_after_thousands_of_runs() {
         let temp = tempfile::tempdir().unwrap();
-        let database = Database::open(temp.path().join("store")).unwrap();
-        let store = Arc::new(MemoryStore::new(Arc::new(database)));
+        let store = Arc::new(RuntimeStore::open(temp.path().join("store")).unwrap());
         let graph_store = GraphStore::new(store.clone());
         let mut mutations = Vec::new();
         for index in 0..2_000_i64 {
@@ -1766,11 +1803,7 @@ mod tests {
             value: serde_json::to_value(blocked).unwrap(),
             expected_revision: None,
         });
-        store
-            .db()
-            .state()
-            .apply(NS_WORKFLOW_RUNS, mutations)
-            .unwrap();
+        store.state().apply(NS_WORKFLOW_RUNS, mutations).unwrap();
 
         repair_workflow_run_indexes(store.as_ref(), &graph_store).unwrap();
 
@@ -1856,10 +1889,11 @@ mod tests {
     #[tokio::test]
     async fn effect_unknown_is_durable_and_does_not_advance_cursor() {
         let (_temp, store, runner) = test_runner(FakeExecutorMode::EffectUnknown).await;
-        let definition = workflow_with_datasource(WorkflowStep::WriteMemory {
+        let definition = workflow_with_datasource(WorkflowStep::HttpFetch {
             id: Some("write".to_string()),
-            content: "remember".to_string(),
-            memory_kind: "fact".to_string(),
+            url: "https://example.com".to_string(),
+            method: "POST".to_string(),
+            body: Some(json!({"remember": true})),
         });
 
         let summary = runner.run_workflow_locked(&definition).await.unwrap();
@@ -2325,16 +2359,15 @@ mod tests {
 
     async fn test_runner(
         mode: FakeExecutorMode,
-    ) -> (tempfile::TempDir, Arc<MemoryStore>, WorkflowRunner) {
+    ) -> (tempfile::TempDir, Arc<RuntimeStore>, WorkflowRunner) {
         test_runner_with_executor(Arc::new(FakeGraphExecutor { mode })).await
     }
 
     async fn test_runner_with_executor(
         executor: Arc<dyn GraphNodeExecutor>,
-    ) -> (tempfile::TempDir, Arc<MemoryStore>, WorkflowRunner) {
+    ) -> (tempfile::TempDir, Arc<RuntimeStore>, WorkflowRunner) {
         let temp = tempfile::tempdir().unwrap();
-        let database = Database::open(temp.path().join("store")).unwrap();
-        let store = Arc::new(MemoryStore::new(Arc::new(database)));
+        let store = Arc::new(RuntimeStore::open(temp.path().join("store")).unwrap());
         let graph_engine = Arc::new(GraphEngine::new(GraphStore::new(store.clone()), executor));
         let registry = Arc::new(ToolRegistry::new(Arc::new(House::new(Vec::new()))));
         let llm_config = LlmConfig {
@@ -2342,12 +2375,19 @@ mod tests {
             routing: HashMap::new(),
             enabled_providers: None,
             disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
         };
         let llm_registry = Arc::new(Registry::build(Vec::new(), &llm_config).unwrap());
         let router = Arc::new(LlmRouter::new(llm_registry));
-        let runner = WorkflowRunner::load(&[], store.clone(), registry, router, graph_engine)
-            .await
-            .unwrap();
+        let memory = crate::memory::system::AssistantMemory::bootstrap(
+            Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap()),
+            store.shared_state(),
+        )
+        .runtime;
+        let runner =
+            WorkflowRunner::load(&[], store.clone(), registry, router, graph_engine, memory)
+                .await
+                .unwrap();
         (temp, store, runner)
     }
 

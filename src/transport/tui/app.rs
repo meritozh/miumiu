@@ -1172,12 +1172,12 @@ impl ChatTuiApp {
             .rev()
             .find(|turn| turn.status == ConversationStatus::Running)
         {
-            turn.status = ConversationStatus::Interrupted;
+            turn.status = ConversationStatus::Cancelled;
             turn.completed_at_ts = Some(now);
             turn.error = Some("abort requested".to_string());
             for item in &mut turn.items {
                 if item.status == ConversationStatus::Running {
-                    item.status = ConversationStatus::Interrupted;
+                    item.status = ConversationStatus::Cancelled;
                     item.completed_at_ts = Some(now);
                 }
             }
@@ -1391,6 +1391,7 @@ fn status_label(status: ConversationStatus) -> &'static str {
         ConversationStatus::Running => "running",
         ConversationStatus::Completed => "completed",
         ConversationStatus::Failed => "failed",
+        ConversationStatus::Cancelled => "cancelled",
         ConversationStatus::Interrupted => "interrupted",
     }
 }

@@ -6,11 +6,11 @@ use mmdb::StateMutation;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::memory::store::MemoryStore;
 use crate::runtime::graph::model::{
     EffectReceipt, GraphRun, NodeExecution, NodeExecutionStatus, PlanRevision, RunEvent,
     TemplateAlias, TemplateCandidate, TemplateCandidateStatus, WorkflowTemplateVersion,
 };
+use crate::runtime::store::RuntimeStore;
 
 pub const GRAPH_STATE_NAMESPACE: &str = "runtime.graph_v1";
 const KEY_WIDTH_U32: usize = 10;
@@ -70,11 +70,11 @@ impl<T> CasWrite<T> {
 /// synchronous batch.
 #[derive(Clone)]
 pub struct GraphStore {
-    store: Arc<MemoryStore>,
+    store: Arc<RuntimeStore>,
 }
 
 impl GraphStore {
-    pub fn new(store: Arc<MemoryStore>) -> Self {
+    pub fn new(store: Arc<RuntimeStore>) -> Self {
         Self { store }
     }
 
@@ -324,7 +324,7 @@ impl GraphStore {
             return Ok(false);
         }
 
-        let state = self.store.db().state();
+        let state = self.store.state();
         let has_runs = !state
             .scan_prefix(GRAPH_STATE_NAMESPACE, b"run/", 1)
             .context("inspect graph runs before initializing updated index")?
@@ -347,7 +347,7 @@ impl GraphStore {
             return Ok(());
         }
 
-        let state = self.store.db().state();
+        let state = self.store.state();
         let mut repairs = state
             .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, usize::MAX)
             .context("scan graph run updated index for initialization")?
@@ -377,7 +377,6 @@ impl GraphStore {
 
     fn scan_run_updated_index(&self, limit: usize) -> Result<Vec<ScannedRunUpdatedIndexEntry>> {
         self.store
-            .db()
             .state()
             .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, limit)
             .context("scan graph run updated index")?
@@ -813,7 +812,6 @@ impl GraphStore {
 
     fn get<T: DeserializeOwned>(&self, key: &[u8], operation: &str) -> Result<Option<Stored<T>>> {
         self.store
-            .db()
             .state()
             .get(GRAPH_STATE_NAMESPACE, key)
             .with_context(|| operation.to_string())?
@@ -834,7 +832,6 @@ impl GraphStore {
         operation: &str,
     ) -> Result<Vec<Stored<T>>> {
         self.store
-            .db()
             .state()
             .scan_prefix(GRAPH_STATE_NAMESPACE, prefix, limit)
             .with_context(|| operation.to_string())?
@@ -851,7 +848,6 @@ impl GraphStore {
 
     fn apply(&self, mutations: Vec<StateMutation>, operation: &str) -> Result<()> {
         self.store
-            .db()
             .state()
             .apply(GRAPH_STATE_NAMESPACE, mutations)
             .map_err(|error| anyhow::anyhow!("{operation}: {error}"))
@@ -1262,7 +1258,6 @@ fn encode_segment(value: &str) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use mmdb::Database;
     use serde_json::json;
 
     use super::*;
@@ -1274,9 +1269,8 @@ mod tests {
 
     fn setup() -> (tempfile::TempDir, GraphStore) {
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::open(tmp.path().join("store")).unwrap();
-        let memory = Arc::new(MemoryStore::new(Arc::new(db)));
-        (tmp, GraphStore::new(memory))
+        let runtime = Arc::new(RuntimeStore::open(tmp.path().join("store")).unwrap());
+        (tmp, GraphStore::new(runtime))
     }
 
     fn graph(graph_id: &str) -> GraphDefinition {
@@ -1470,7 +1464,6 @@ mod tests {
         assert_eq!(
             store
                 .store
-                .db()
                 .state()
                 .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, usize::MAX,)
                 .unwrap()
@@ -1485,7 +1478,6 @@ mod tests {
         let (run, _, _) = initial_records("legacy");
         store
             .store
-            .db()
             .state()
             .put(
                 GRAPH_STATE_NAMESPACE,
@@ -1496,7 +1488,6 @@ mod tests {
 
         assert!(store
             .store
-            .db()
             .state()
             .get(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_READY_KEY)
             .unwrap()
@@ -1505,7 +1496,6 @@ mod tests {
         assert_eq!(
             store
                 .store
-                .db()
                 .state()
                 .scan_prefix(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_PREFIX, usize::MAX,)
                 .unwrap()
@@ -1515,7 +1505,6 @@ mod tests {
         assert_eq!(
             store
                 .store
-                .db()
                 .state()
                 .get(GRAPH_STATE_NAMESPACE, RUN_UPDATED_INDEX_READY_KEY)
                 .unwrap()

@@ -549,8 +549,8 @@ mod tests {
         let mut routing = HashMap::new();
         for task in [
             TaskType::Chat,
-            TaskType::MemoryJudge,
-            TaskType::MemoryExtract,
+            TaskType::MemoryDream,
+            TaskType::MemoryLawyer,
             TaskType::General,
         ] {
             routing.insert(
@@ -567,6 +567,7 @@ mod tests {
             routing,
             enabled_providers: None,
             disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
         }
     }
 

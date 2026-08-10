@@ -14,6 +14,7 @@ pub enum ConversationStatus {
     Running,
     Completed,
     Failed,
+    Cancelled,
     Interrupted,
 }
 
@@ -363,6 +364,7 @@ impl ConversationProjector {
                 tool_name,
                 tool_call_id,
                 arguments,
+                ..
             } => {
                 self.finish_assistant(ConversationStatus::Completed, &mut events);
                 self.finish_reasoning(ConversationStatus::Completed, &mut events);
@@ -392,9 +394,11 @@ impl ConversationProjector {
                 tool_name,
                 tool_call_id,
                 result,
-                success,
+                outcome,
                 error,
+                ..
             } => {
+                let success = outcome.is_success();
                 let active = self.active_tools.remove(&tool_call_id);
                 let arguments = active
                     .as_ref()
@@ -865,12 +869,15 @@ mod tests {
             tool_name: "read".into(),
             tool_call_id: "call-1".into(),
             arguments: serde_json::json!({"path": "src/lib.rs"}),
+            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         });
         projector.apply_agent_event(AgentEvent::ToolEnd {
             tool_name: "read".into(),
             tool_call_id: "call-1".into(),
             result: serde_json::json!({"file_size_bytes": 42}).to_string(),
             success: true,
+            outcome: crate::tools::types::ToolOutcome::Succeeded,
             error: None,
         });
         projector.apply_agent_event(AgentEvent::TextDelta {
@@ -908,6 +915,7 @@ mod tests {
             tool_call_id: "orphan".into(),
             result: "{}".into(),
             success: false,
+            outcome: crate::tools::types::ToolOutcome::FailedNoEffect,
             error: Some("offline".into()),
         });
 
@@ -930,17 +938,22 @@ mod tests {
             tool_name: "read".into(),
             tool_call_id: "call-1".into(),
             arguments: serde_json::json!({"path":"one"}),
+            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         });
         projector.apply_agent_event(AgentEvent::ToolStart {
             tool_name: "grep".into(),
             tool_call_id: "call-2".into(),
             arguments: serde_json::json!({"pattern":"two"}),
+            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         });
         projector.apply_agent_event(AgentEvent::ToolEnd {
             tool_name: "grep".into(),
             tool_call_id: "call-2".into(),
             result: serde_json::json!({"matches":[]}).to_string(),
             success: true,
+            outcome: crate::tools::types::ToolOutcome::Succeeded,
             error: None,
         });
         projector.apply_agent_event(AgentEvent::ToolEnd {
@@ -948,6 +961,7 @@ mod tests {
             tool_call_id: "call-1".into(),
             result: serde_json::json!({"file_size_bytes":1}).to_string(),
             success: true,
+            outcome: crate::tools::types::ToolOutcome::Succeeded,
             error: None,
         });
         projector.apply_agent_event(AgentEvent::TurnStart { turn: 3 });
@@ -993,6 +1007,8 @@ mod tests {
             tool_name: "shell".into(),
             tool_call_id: "call".into(),
             arguments: serde_json::json!({"command":"false"}),
+            effect_contract: crate::tools::types::ToolEffectContract::non_idempotent_write(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         });
         failed.apply_agent_event(AgentEvent::Error {
             message: "provider failed".into(),
@@ -1043,5 +1059,13 @@ mod tests {
         };
         assert!(projection.apply(&completed));
         assert!(!projection.apply(&completed));
+    }
+
+    #[test]
+    fn cancelled_is_a_first_class_terminal_conversation_status() {
+        assert_eq!(
+            serde_json::to_value(ConversationStatus::Cancelled).unwrap(),
+            serde_json::json!("cancelled")
+        );
     }
 }

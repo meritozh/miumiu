@@ -4161,7 +4161,6 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use async_trait::async_trait;
-    use mmdb::Database;
     use tokio::sync::Notify;
 
     use super::*;
@@ -4252,9 +4251,8 @@ mod tests {
     }
 
     fn engine_at(path: impl AsRef<Path>, executor: Arc<dyn GraphNodeExecutor>) -> GraphEngine {
-        let db = Database::open(path).unwrap();
-        let memory = Arc::new(crate::memory::store::MemoryStore::new(Arc::new(db)));
-        let store = GraphStore::new(memory);
+        let runtime = Arc::new(crate::runtime::store::RuntimeStore::open(path).unwrap());
+        let store = GraphStore::new(runtime);
         GraphEngine::new(store, executor)
     }
 

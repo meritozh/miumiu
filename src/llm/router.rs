@@ -1,7 +1,7 @@
 //! LLM router with retry, circuit breaker, and fallback support.
 //!
 //! Two entry points:
-//! - [`LlmRouterTrait::chat`] — single-shot completion (memory judge/extract).
+//! - [`LlmRouterTrait::chat`] — single-shot completion (memory Dream/Lawyer).
 //! - [`LlmRouterTrait::run_agent`] — the multi-turn agent loop (chat), driven
 //!   by rig::Agent inside the per-provider wrapper.
 //!
@@ -108,8 +108,8 @@ impl LlmRouter {
         let mut circuits = HashMap::new();
         for task in [
             TaskType::Chat,
-            TaskType::MemoryJudge,
-            TaskType::MemoryExtract,
+            TaskType::MemoryDream,
+            TaskType::MemoryLawyer,
             TaskType::General,
         ] {
             if let Ok(route) = registry.resolve_route(task) {

@@ -19,12 +19,15 @@ pub enum AgentEvent {
         tool_name: String,
         tool_call_id: String,
         arguments: serde_json::Value,
+        effect_contract: crate::tools::types::ToolEffectContract,
+        memory_exposure: crate::tools::types::MemoryExposureContract,
     },
     ToolEnd {
         tool_name: String,
         tool_call_id: String,
         result: String,
         success: bool,
+        outcome: crate::tools::types::ToolOutcome,
         error: Option<String>,
     },
     Done {
