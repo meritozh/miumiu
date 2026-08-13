@@ -1,8 +1,9 @@
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::support::display_width;
+use super::theme::THEME;
 
 pub(super) fn markdown_lines(
     markdown: &str,
@@ -65,35 +66,32 @@ impl MarkdownRenderer {
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.push_text(&sanitize(&text), self.style()),
             Event::Code(code) => {
-                let style = self
-                    .style()
-                    .fg(Color::LightCyan)
-                    .add_modifier(Modifier::DIM);
+                let style = self.style().fg(THEME.code).add_modifier(Modifier::DIM);
                 self.push_text(&sanitize(&code), style);
             }
             Event::InlineMath(math) => {
-                let style = self.style().fg(Color::LightCyan);
+                let style = self.style().fg(THEME.code);
                 self.push_text(&format!("${}$", sanitize(&math)), style);
             }
             Event::DisplayMath(math) => {
                 self.block_start();
-                let style = self.style().fg(Color::LightCyan);
+                let style = self.style().fg(THEME.code);
                 self.push_text(&format!("$${}$$", sanitize(&math)), style);
                 self.newline();
             }
             Event::Html(html) | Event::InlineHtml(html) => {
-                let style = self.style().fg(Color::DarkGray);
+                let style = self.style().fg(THEME.text_muted);
                 self.push_text(&sanitize(&html), style);
             }
             Event::FootnoteReference(label) => {
-                let style = self.style().fg(Color::LightBlue);
+                let style = self.style().fg(THEME.info);
                 self.push_text(&format!("[^{}]", sanitize(&label)), style);
             }
             Event::SoftBreak => self.push_text(" ", self.style()),
             Event::HardBreak => self.newline(),
             Event::Rule => {
                 self.block_start();
-                self.push_text(&"-".repeat(self.width), self.style().fg(Color::DarkGray));
+                self.push_text(&"─".repeat(self.width), self.style().fg(THEME.border));
                 self.newline();
             }
             Event::TaskListMarker(checked) => {
@@ -124,7 +122,7 @@ impl MarkdownRenderer {
                     CodeBlockKind::Indented => String::new(),
                     CodeBlockKind::Fenced(language) => sanitize(&language),
                 };
-                self.push_text(&format!("```{language}"), self.style().fg(Color::DarkGray));
+                self.push_text(&format!("```{language}"), self.style().fg(THEME.text_muted));
                 self.newline();
                 self.code_depth += 1;
             }
@@ -156,11 +154,11 @@ impl MarkdownRenderer {
                     self.newline();
                 }
                 self.table_cell = 0;
-                self.push_text("| ", self.style().fg(Color::DarkGray));
+                self.push_text("| ", self.style().fg(THEME.border));
             }
             Tag::TableCell => {
                 if self.table_cell > 0 {
-                    self.push_text(" | ", self.style().fg(Color::DarkGray));
+                    self.push_text(" | ", self.style().fg(THEME.border));
                 }
                 self.table_cell += 1;
             }
@@ -172,7 +170,7 @@ impl MarkdownRenderer {
             }
             Tag::Image { dest_url, .. } => {
                 self.image_destinations.push(sanitize(&dest_url));
-                self.push_text("[image: ", self.style().fg(Color::LightBlue));
+                self.push_text("[image: ", self.style().fg(THEME.info));
             }
             Tag::HtmlBlock => self.block_start(),
             _ => {}
@@ -195,7 +193,7 @@ impl MarkdownRenderer {
                 if !self.current.is_empty() {
                     self.newline();
                 }
-                self.push_text("```", self.style().fg(Color::DarkGray));
+                self.push_text("```", self.style().fg(THEME.text_muted));
                 self.newline();
             }
             TagEnd::List(_) => {
@@ -208,7 +206,7 @@ impl MarkdownRenderer {
                 }
             }
             TagEnd::TableHead | TagEnd::TableRow => {
-                self.push_text(" |", self.style().fg(Color::DarkGray));
+                self.push_text(" |", self.style().fg(THEME.border));
                 self.newline();
             }
             TagEnd::Table => self.paragraph_end(),
@@ -220,17 +218,14 @@ impl MarkdownRenderer {
                     self.push_text(
                         &format!(" <{destination}>"),
                         self.style()
-                            .fg(Color::LightBlue)
+                            .fg(THEME.info)
                             .add_modifier(Modifier::UNDERLINED),
                     );
                 }
             }
             TagEnd::Image => {
                 if let Some(destination) = self.image_destinations.pop() {
-                    self.push_text(
-                        &format!("] <{destination}>"),
-                        self.style().fg(Color::LightBlue),
-                    );
+                    self.push_text(&format!("] <{destination}>"), self.style().fg(THEME.info));
                 }
             }
             TagEnd::HtmlBlock => self.paragraph_end(),
@@ -250,10 +245,10 @@ impl MarkdownRenderer {
             style = style.add_modifier(Modifier::CROSSED_OUT);
         }
         if self.code_depth > 0 {
-            style = style.fg(Color::LightCyan);
+            style = style.fg(THEME.code);
         }
         if self.heading.is_some() {
-            style = style.fg(Color::LightCyan);
+            style = style.fg(THEME.info);
         }
         style
     }
@@ -274,7 +269,7 @@ impl MarkdownRenderer {
         if self.quote_depth > 0 {
             self.push_text(
                 &format!("{} ", "|".repeat(self.quote_depth)),
-                self.style().fg(Color::DarkGray),
+                self.style().fg(THEME.text_muted),
             );
         }
     }

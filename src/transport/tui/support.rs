@@ -51,11 +51,9 @@ pub(super) fn truncate(text: &str, width: usize) -> String {
     }
 }
 
-/// Approximate terminal display width: ASCII chars occupy one column, while
-/// CJK and other wide characters occupy two. Used for cursor positioning in
-/// the input line so the cursor lands under the right visual column.
+/// Terminal-cell width used by wrapping, truncation, and cursor placement.
 pub(super) fn display_width(text: &str) -> usize {
-    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+    unicode_width::UnicodeWidthStr::width(text)
 }
 
 /// Word-aware text wrapping: break at spaces when possible so words aren't
@@ -245,6 +243,8 @@ mod tests {
         assert_eq!(display_width("hello"), 5);
         assert_eq!(display_width("你好"), 4);
         assert_eq!(display_width("hi你"), 4);
+        assert_eq!(display_width("─"), 1);
+        assert_eq!(display_width("e\u{301}"), 1);
         assert_eq!(display_width(""), 0);
     }
 

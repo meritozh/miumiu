@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::backend::CrosstermBackend;
@@ -20,6 +20,7 @@ use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 
 pub(super) const RIGHT_PANEL_WIDTH: u16 = 42;
 pub(super) const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
+pub(super) const CONFIRMATION_WINDOW: Duration = Duration::from_secs(5);
 pub(super) const MAX_ACTIVITY_ENTRIES: usize = 64;
 pub(super) const MAX_TASKS_ENTRIES: usize = 32;
 pub(super) const MAX_SUB_AGENTS_ENTRIES: usize = 32;
@@ -118,8 +119,8 @@ pub(super) struct ChatTuiApp {
     pub(super) activity: Vec<String>,
     pub(super) tasks: Vec<TaskInfo>,
     pub(super) sub_agents: Vec<SubAgentInfo>,
-    /// Provider snapshot built once from the registry at startup. Phase 2 has
-    /// no hot reload — config changes still require restart.
+    /// Provider snapshot built from the registry at startup and refreshed by
+    /// `/reload` for the runtime settings that command supports.
     pub(super) providers: Vec<ProviderSummary>,
     pub(super) input: String,
     pub(super) cursor: usize,
@@ -164,6 +165,8 @@ pub(super) struct ChatTuiApp {
     pub(super) conversation_block_layouts: Vec<ConversationBlockLayout>,
     pub(super) detail_overlay: Option<DetailOverlay>,
     pub(super) pending: bool,
+    pub(super) clear_armed_until: Option<Instant>,
+    pub(super) quit_armed_until: Option<Instant>,
     pub(super) should_quit: bool,
     pub(super) skills: Vec<SkillEntry>,
     pub(super) agents: Vec<String>,

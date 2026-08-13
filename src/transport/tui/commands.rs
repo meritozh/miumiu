@@ -357,7 +357,7 @@ impl ChatTuiApp {
         };
 
         format!(
-            "Commands:\n{}\n\nKeyboard: Ctrl+P commands, Ctrl+B details, Esc abort, Ctrl+C quit.\nEditing: Shift+Enter newline, Up/Down history, Ctrl+A/E move, Ctrl+W/U/K delete.\nInline: @agent routes, @path attaches file context, !cmd runs shell when House grants shell.\n\n{skill_hint}",
+            "Commands:\n{}\n\nKeyboard: Ctrl+P actions, Ctrl+B runtime details, Ctrl+O fold operations, Ctrl+T thinking. Esc closes the innermost surface, aborts active work, or asks for unmodified Enter confirmation before clearing a draft. Ctrl+C aborts without quitting, asks for unmodified Enter confirmation before clearing an idle draft, or asks for one before quitting from an idle empty composer.\nEditing: Shift+Enter newline where supported, Up/Down history, Ctrl+A/E move, Ctrl+W/U/K delete.\nInline: @agent routes, @path attaches file context, !cmd runs shell when House grants shell.\n\n{skill_hint}",
             commands.join("\n")
         )
     }

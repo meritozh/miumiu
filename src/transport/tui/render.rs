@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
 use crate::agent::subagent::{SubAgentInfo, SubAgentStatus};
 use crate::llm::registry::KeySource;
@@ -15,10 +15,12 @@ use super::state::{
     SLASH_MAX_VISIBLE,
 };
 use super::support::{display_width, truncate};
+use super::theme::THEME;
 use super::timeline::{build_timeline, MessageRole, TimelineBlock, TimelineBlockKind};
 
-const INPUT_PROMPT: &str = "> ";
+const INPUT_PROMPT: &str = "❯ ";
 const MIN_SPLIT_DETAILS_WIDTH: u16 = RIGHT_PANEL_WIDTH + 32;
+const TRANSCRIPT_HORIZONTAL_PADDING: u16 = 2;
 
 struct ComposerLayout {
     lines: Vec<String>,
@@ -28,7 +30,18 @@ struct ComposerLayout {
 
 impl ChatTuiApp {
     pub(super) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
-        let composer_width = frame.area().width.saturating_sub(4).max(1) as usize;
+        let viewport = frame.area();
+        frame.render_widget(Block::default().style(THEME.canvas()), viewport);
+        if viewport.width < 4 || viewport.height < 4 {
+            self.layout = Default::default();
+            frame.render_widget(
+                Paragraph::new(fit_width(" miumiu", viewport.width as usize)).style(THEME.canvas()),
+                viewport,
+            );
+            return;
+        }
+
+        let composer_width = viewport.width.saturating_sub(6).max(1) as usize;
         let (composer_text, composer_cursor) = if self.session_picker_open {
             (
                 self.session_picker_query.as_str(),
@@ -39,22 +52,22 @@ impl ChatTuiApp {
         };
         let composer = composer_layout(composer_text, composer_cursor, composer_width);
         let desired_composer_height =
-            composer.lines.len().clamp(1, MAX_COMPOSER_INPUT_ROWS) as u16 + 3;
+            composer.lines.len().clamp(1, MAX_COMPOSER_INPUT_ROWS) as u16 + 2;
         let composer_height = desired_composer_height
-            .max(4)
-            .min(frame.area().height.saturating_sub(4).max(3));
+            .max(3)
+            .min(viewport.height.saturating_sub(4).max(3));
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // status bar
+                Constraint::Length(2), // identity + context dock
                 Constraint::Min(3),    // conversation (+ optional right panel)
                 Constraint::Length(composer_height),
             ])
-            .split(frame.area());
+            .split(viewport);
 
         // Middle row: conversation fills the full width when the right panel
         // is collapsed; otherwise it shares the space with the panel.
-        let narrow_details = self.panel_visible && frame.area().width < MIN_SPLIT_DETAILS_WIDTH;
+        let narrow_details = self.panel_visible && viewport.width < MIN_SPLIT_DETAILS_WIDTH;
         let middle = if self.panel_visible && !narrow_details {
             Layout::default()
                 .direction(Direction::Horizontal)
@@ -92,79 +105,177 @@ impl ChatTuiApp {
         }
         self.draw_input(frame, chunks[2]);
         if self.detail_overlay.is_some() {
-            self.draw_detail_overlay(frame, frame.area());
+            self.draw_detail_overlay(frame, viewport);
         } else {
             self.layout.detail_overlay = Rect::default();
         }
     }
 
-    /// Single-line status bar with a compact fallback for narrow terminals.
+    /// Two-line identity and action dock with compact fallbacks.
     fn draw_status(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let skill = self.active_skill.as_deref().unwrap_or("none");
         let agent = self.active_agent.as_deref().unwrap_or("main");
         let model = self
             .active_chat_model()
             .unwrap_or_else(|| "none".to_string());
-        let status = if self.pending { "streaming" } else { "idle" };
-
+        let status = if self.pending { "working" } else { "ready" };
+        let marker = if self.pending { "◆" } else { "◇" };
+        let status_color = if self.pending {
+            THEME.live
+        } else {
+            THEME.text_muted
+        };
+        let work = self
+            .work_summary()
+            .map(|summary| format!("  ·  {summary}"))
+            .unwrap_or_default();
         let full_context = format!(
-            "miumiu  session {}  {}  model {}  agent {}  skill {}",
-            short_id(self.active_session.session_id()),
-            status,
-            model,
-            agent,
-            skill,
+            "{marker} {status}{work}  ·  {model}  ·  {agent}  ·  {skill}  ·  {}",
+            short_id(self.active_session.session_id())
         );
         let model_context = format!(
-            "miumiu  {}  {}  {}",
-            short_id(self.active_session.session_id()),
-            status,
-            model
+            "{marker} {status}{work}  ·  {model}  ·  {}",
+            short_id(self.active_session.session_id())
         );
-        let compact_context = format!(
-            "miumiu  {}  {}",
-            short_id(self.active_session.session_id()),
-            status
-        );
-        let shortcuts = if self.pending {
-            "Esc abort  ^P commands  ^B details  ^C quit"
-        } else {
-            "^P commands  ^B details  ^C quit"
-        };
+        let compact_context = format!("{marker} {status}{work}  ·  {model}");
         let width = area.width as usize;
+        let shortcuts = self.action_dock(width.saturating_sub(2));
+        let brand = " miumiu";
         let context = [full_context, model_context, compact_context]
             .into_iter()
-            .find(|context| display_width(context) + display_width(shortcuts) + 2 <= width)
-            .unwrap_or_else(|| format!("miumiu  {status}"));
+            .find(|context| display_width(brand) + display_width(context) + 2 <= width)
+            .unwrap_or_else(|| format!("{marker} {status}"));
 
-        let show_shortcuts = display_width(&context) + display_width(shortcuts) + 2 <= width;
-        let context_width = if show_shortcuts {
-            width.saturating_sub(display_width(shortcuts) + 2)
-        } else {
-            width
-        };
+        let context_width = width.saturating_sub(display_width(brand) + 1);
         let context = fit_width(&context, context_width);
-        let context_display_width = display_width(&context);
-        let mut spans = vec![Span::styled(
-            context,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if show_shortcuts {
-            let padding = width.saturating_sub(context_display_width + display_width(shortcuts));
-            spans.push(Span::raw(" ".repeat(padding)));
-            spans.push(Span::styled(
-                shortcuts,
-                Style::default().fg(Color::DarkGray),
+        let top = Line::from(vec![
+            Span::styled(
+                brand,
+                Style::default().fg(THEME.user).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(context, Style::default().fg(status_color)),
+        ]);
+        let bottom = Line::from(Span::styled(
+            fit_width(&shortcuts, width.saturating_sub(2)),
+            THEME.muted(),
+        ));
+        frame.render_widget(Paragraph::new(vec![top, bottom]), area);
+    }
+
+    fn action_dock(&self, width: usize) -> String {
+        let now = std::time::Instant::now();
+        if self
+            .quit_armed_until
+            .is_some_and(|deadline| deadline >= now)
+        {
+            return fit_choice(
+                &[
+                    " Enter confirm quit  ·  any other key cancels",
+                    " Enter confirm quit",
+                ],
+                width,
+            );
+        }
+        if self
+            .clear_armed_until
+            .is_some_and(|deadline| deadline >= now)
+        {
+            return fit_choice(
+                &[
+                    " Enter confirm clear  ·  any other key cancels",
+                    " Enter confirm clear",
+                ],
+                width,
+            );
+        }
+        if self.session_picker_open {
+            return fit_choice(
+                &[
+                    " ↑↓ choose  Enter open  Esc close",
+                    " Enter open  Esc close",
+                ],
+                width,
+            );
+        }
+        if self.detail_overlay.is_some() {
+            return fit_choice(
+                &[
+                    " ↑↓ scroll  PgUp/PgDn jump  Esc close",
+                    " ↑↓ scroll  Esc close",
+                ],
+                width,
+            );
+        }
+        if self.slash_popup_visible() || self.file_popup_visible() {
+            return fit_choice(
+                &[
+                    " ↑↓ choose  Tab complete  Enter apply  Esc close",
+                    " ↑↓ choose  Enter apply  Esc close",
+                    " Enter apply  Esc close",
+                ],
+                width,
+            );
+        }
+        let choices: &[&str] = match self.focus {
+            FocusPane::Conversation => &[
+                " ↑↓ navigate  Enter expand  d inspect  End latest  Tab input",
+                " ↑↓ navigate  Enter expand  Tab input",
+                " Enter expand  Tab input",
+            ],
+            FocusPane::RightPanel => &[
+                " ↑↓ scroll  Tab conversation  ^B close",
+                " ↑↓ scroll  Tab conversation",
+            ],
+            FocusPane::Input if self.pending => &[
+                " Esc abort  Shift+Enter newline  ^P actions  ^B runtime",
+                " Esc abort  ^P actions  ^B runtime",
+                " Esc abort  ^P actions",
+            ],
+            FocusPane::Input => &[
+                " Enter send  Shift+Enter newline  ^P actions  ^B runtime",
+                " Enter send  ^P actions  ^B runtime",
+                " Enter send  ^P actions",
+            ],
+        };
+        fit_choice(choices, width)
+    }
+
+    fn work_summary(&self) -> Option<String> {
+        let task_count = self
+            .tasks
+            .iter()
+            .filter(|task| matches!(task.status, TaskStatus::Pending | TaskStatus::Running))
+            .count();
+        let agent_count = self
+            .sub_agents
+            .iter()
+            .filter(|agent| {
+                matches!(
+                    agent.status,
+                    SubAgentStatus::Spawning | SubAgentStatus::Running
+                )
+            })
+            .count();
+        let mut parts = Vec::new();
+        if task_count > 0 {
+            parts.push(format!(
+                "{task_count} task{}",
+                if task_count == 1 { "" } else { "s" }
             ));
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        if agent_count > 0 {
+            parts.push(format!(
+                "{agent_count} agent{}",
+                if agent_count == 1 { "" } else { "s" }
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     fn draw_conversation(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let content_width = (area.width.saturating_sub(2)) as usize; // left + right border
-        let content_height = (area.height.saturating_sub(2)) as usize; // top + bottom border
+        let content_width = area.width.saturating_sub(TRANSCRIPT_HORIZONTAL_PADDING * 2) as usize;
+        let content_height = area.height as usize;
         let blocks = build_timeline(&self.conversation);
         if self
             .selected_block
@@ -231,7 +342,7 @@ impl ChatTuiApp {
                     return None;
                 }
                 Some(ConversationHit {
-                    row: area.y.saturating_add(1 + relative as u16),
+                    row: area.y.saturating_add(relative as u16),
                     key: layout.key.clone(),
                 })
             })
@@ -243,88 +354,46 @@ impl ChatTuiApp {
             .take(content_height)
             .collect::<Vec<_>>();
 
-        let title = if self.focus == FocusPane::Conversation {
-            "Conversation *  Enter toggle  d detail  ^O operations"
-        } else {
-            "Conversation"
-        };
         let visible = if visible.is_empty() {
             vec![Line::from(Span::styled(
-                "No messages yet. Type a message or /help for commands.",
-                Style::default().fg(Color::DarkGray),
+                "Start with a message, / for actions, or @ to add context.",
+                THEME.muted(),
             ))]
         } else {
             visible
         };
         let widget = Paragraph::new(Text::from(visible))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .style(THEME.canvas())
+            .block(
+                Block::default()
+                    .style(THEME.canvas())
+                    .padding(Padding::horizontal(TRANSCRIPT_HORIZONTAL_PADDING)),
+            );
         frame.render_widget(widget, area);
     }
 
     fn draw_right_panel(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let sections = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Min(4),
-            ])
-            .split(area);
-
-        let focused = self.focus == FocusPane::RightPanel;
-        let scroll = self.right_panel_scroll;
-
-        self.draw_panel_section(
-            frame,
-            sections[0],
-            "Sub-agents",
-            focused,
-            sub_agents_lines(&self.sub_agents),
-            scroll,
-        );
-        self.draw_panel_section(
-            frame,
-            sections[1],
-            "Background Tasks",
-            focused,
-            tasks_lines(&self.tasks),
-            scroll,
-        );
-        self.draw_panel_section(
-            frame,
-            sections[2],
-            "Providers",
-            focused,
-            providers_lines(&self.providers),
-            scroll,
-        );
-        self.draw_panel_section(
-            frame,
-            sections[3],
-            "Activity",
-            focused,
-            activity_lines(&self.activity),
-            scroll,
-        );
+        self.draw_runtime_outline(frame, area);
     }
 
     fn draw_compact_details(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        self.draw_runtime_outline(frame, area);
+    }
+
+    fn draw_runtime_outline(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let mut lines = Vec::new();
         for (title, section) in [
-            ("Sub-agents", sub_agents_lines(&self.sub_agents)),
-            ("Background Tasks", tasks_lines(&self.tasks)),
-            ("Providers", providers_lines(&self.providers)),
-            ("Activity", activity_lines(&self.activity)),
+            ("agents", sub_agents_lines(&self.sub_agents)),
+            ("tasks", tasks_lines(&self.tasks)),
+            ("providers", providers_lines(&self.providers)),
+            ("recent", activity_lines(&self.activity)),
         ] {
             if !lines.is_empty() {
                 lines.push(Line::from(""));
             }
             lines.push(Line::from(Span::styled(
                 title,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(THEME.user).add_modifier(Modifier::BOLD),
             )));
             lines.extend(section);
         }
@@ -336,76 +405,59 @@ impl ChatTuiApp {
             .skip(self.right_panel_scroll.min(max_scroll))
             .take(content_height)
             .collect::<Vec<_>>();
-        let title = if self.focus == FocusPane::RightPanel {
-            "Runtime Details *"
-        } else {
-            "Runtime Details"
-        };
-        let widget = Paragraph::new(Text::from(visible))
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .wrap(Wrap { trim: false });
-        frame.render_widget(widget, area);
-    }
-
-    fn draw_panel_section(
-        &self,
-        frame: &mut ratatui::Frame<'_>,
-        area: Rect,
-        title: &str,
-        focused: bool,
-        lines: Vec<Line<'static>>,
-        scroll: usize,
-    ) {
+        let focused = self.focus == FocusPane::RightPanel;
         let title = if focused {
-            format!("{title} *")
+            " runtime • "
         } else {
-            title.to_string()
+            " runtime "
         };
-        let content_height = (area.height.saturating_sub(2)) as usize;
-        let max_scroll = lines.len().saturating_sub(content_height);
-        let scroll = scroll.min(max_scroll);
-        let visible: Vec<Line<'static>> = lines
-            .into_iter()
-            .skip(scroll)
-            .take(content_height)
-            .collect();
         let widget = Paragraph::new(Text::from(visible))
-            .block(Block::default().borders(Borders::ALL).title(title))
+            .style(Style::default().fg(THEME.text).bg(THEME.surface))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(THEME.composer(focused))
+                    .style(Style::default().bg(THEME.surface))
+                    .title(title)
+                    .padding(Padding::horizontal(1)),
+            )
             .wrap(Wrap { trim: false });
         frame.render_widget(widget, area);
     }
 
-    /// Input composer: prompt glyph + text on the first line, a contextual
-    /// hint on the second, and the hardware cursor positioned under the
-    /// actual insertion point so the user sees where they type.
+    /// Input composer with a prompt glyph, contextual border hint, and the
+    /// hardware cursor positioned under the actual insertion point.
     fn draw_input(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let title = if self.session_picker_open {
-            "Find conversation *"
-        } else if self.focus == FocusPane::Input {
-            "Composer *"
+            " conversations "
+        } else if self.model_popup_visible() {
+            " model "
+        } else if self.input.trim_start().starts_with('!') {
+            " shell "
         } else {
-            "Composer"
+            " prompt "
         };
 
         let hint = if self.session_picker_open {
-            "Conversations | Type to filter | Up/Down select | Enter open | Esc close"
-        } else if self.pending {
-            "Assistant is responding... Esc aborts"
+            "type to filter · ↑↓ choose · Enter open · Esc close"
         } else if self.model_popup_visible() {
-            "Models | Type to filter | Up/Down select | Enter switch | Esc close"
+            "type to filter · ↑↓ choose · Enter switch · Esc close"
         } else if self.file_popup_visible() {
-            "Files | Up/Down select | Tab complete | Enter choose"
+            "↑↓ choose · Tab complete · Enter attach"
         } else if self.input.trim_start().starts_with('/') {
-            "Commands | Up/Down select | Tab complete | Enter run"
+            "↑↓ choose · Tab complete · Enter run"
+        } else if self.pending {
+            "draft preserved · Esc abort"
         } else if self.input.trim_start().starts_with('!') {
-            "Shell | Enter runs in the workspace"
+            "Enter run in workspace"
         } else if self.input.contains('@') {
-            "References | @agent routes | @path attaches a file"
+            "@agent route · @path attach"
         } else {
-            "Shift+Enter newline | Up/Down history | ^P commands"
+            "/ actions · @ context · ! shell"
         };
 
-        let body_width = area.width.saturating_sub(4).max(1) as usize;
+        let body_width = area.width.saturating_sub(6).max(1) as usize;
         let (composer_text, composer_cursor) = if self.session_picker_open {
             (
                 self.session_picker_query.as_str(),
@@ -415,13 +467,12 @@ impl ChatTuiApp {
             (self.input.as_str(), self.cursor)
         };
         let composer = composer_layout(composer_text, composer_cursor, body_width);
-        let content_height = area.height.saturating_sub(2) as usize;
-        let input_height = content_height.saturating_sub(1).max(1);
+        let input_height = area.height.saturating_sub(2).max(1) as usize;
         let start = composer
             .cursor_row
             .saturating_sub(input_height.saturating_sub(1))
             .min(composer.lines.len().saturating_sub(input_height));
-        let mut lines = composer
+        let lines = composer
             .lines
             .iter()
             .enumerate()
@@ -432,19 +483,31 @@ impl ChatTuiApp {
                 Line::from(format!("{prompt}{line}"))
             })
             .collect::<Vec<_>>();
-        lines.push(Line::from(Span::styled(
-            fit_width(hint, area.width.saturating_sub(2) as usize),
-            Style::default().fg(Color::DarkGray),
-        )));
 
+        let focused = self.focus == FocusPane::Input;
+        let surface = if focused {
+            THEME.surface_active
+        } else {
+            THEME.surface
+        };
+        let hint = fit_width(hint, area.width.saturating_sub(6) as usize);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(THEME.composer(focused))
+            .style(Style::default().bg(surface))
+            .padding(Padding::horizontal(1))
+            .title(Span::styled(title, THEME.label()))
+            .title_bottom(Line::from(Span::styled(hint, THEME.muted())).right_aligned());
         let widget = Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title(title))
+            .style(Style::default().fg(THEME.text_soft).bg(surface))
+            .block(block)
             .wrap(Wrap { trim: false });
         frame.render_widget(widget, area);
 
         let prompt_width = display_width(INPUT_PROMPT);
-        let cursor_col = 1 + prompt_width + composer.cursor_col;
-        let max_col = (area.x + area.width).saturating_sub(2);
+        let cursor_col = 2 + prompt_width + composer.cursor_col;
+        let max_col = (area.x + area.width).saturating_sub(3);
         let cursor_x = (area.x + cursor_col as u16).min(max_col);
         let cursor_y = area.y + 1 + composer.cursor_row.saturating_sub(start) as u16;
 
@@ -478,7 +541,7 @@ impl ChatTuiApp {
         let Some(detail) = self.detail_overlay.as_mut() else {
             return;
         };
-        let content_width = overlay.width.saturating_sub(2) as usize;
+        let content_width = overlay.width.saturating_sub(4) as usize;
         let content_height = overlay.height.saturating_sub(2) as usize;
         let lines = markdown_lines(&detail.body, content_width, Style::default());
         detail.max_scroll = lines.len().saturating_sub(content_height);
@@ -493,7 +556,16 @@ impl ChatTuiApp {
             overlay.width.saturating_sub(4) as usize,
         );
         let widget = Paragraph::new(Text::from(visible))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .style(Style::default().fg(THEME.text).bg(THEME.surface))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(THEME.border_active))
+                    .style(Style::default().bg(THEME.surface))
+                    .title(title)
+                    .padding(Padding::horizontal(1)),
+            );
         frame.render_widget(Clear, overlay);
         frame.render_widget(widget, overlay);
     }
@@ -510,23 +582,14 @@ fn render_timeline_block(
     match &block.kind {
         TimelineBlockKind::Message { role, text } => {
             let (label, accent) = match role {
-                MessageRole::User => ("You", Color::Green),
-                MessageRole::Assistant => ("Assistant", Color::Yellow),
+                MessageRole::User => ("you", THEME.user),
+                MessageRole::Assistant => ("miumiu", THEME.assistant),
             };
             lines.push(header_line(
-                label,
-                accent,
-                block.status,
-                false,
-                expanded,
-                selected,
-                width,
+                label, accent, None, false, expanded, selected, width,
             ));
             let body = if text.is_empty() && block.status == ConversationStatus::Running {
-                vec![Line::from(Span::styled(
-                    "working...",
-                    Style::default().fg(Color::DarkGray),
-                ))]
+                vec![Line::from(Span::styled("Thinking…", THEME.muted()))]
             } else {
                 markdown_lines(text, body_width, Style::default())
             };
@@ -536,7 +599,7 @@ fn render_timeline_block(
             lines.push(header_line(
                 &block.summary(),
                 status_color(block.status),
-                block.status,
+                Some(block.status),
                 true,
                 expanded,
                 selected,
@@ -547,7 +610,7 @@ fn render_timeline_block(
                     match &item.content {
                         ConversationItemContent::Reasoning { text } => {
                             lines.push(Line::from(Span::styled(
-                                format!("  {} Reasoning", status_glyph(item.status)),
+                                format!("  {} thinking", status_glyph(item.status)),
                                 Style::default()
                                     .fg(status_color(item.status))
                                     .add_modifier(Modifier::ITALIC),
@@ -557,7 +620,7 @@ fn render_timeline_block(
                                 &preview,
                                 width.saturating_sub(4).max(1),
                                 Style::default()
-                                    .fg(Color::DarkGray)
+                                    .fg(THEME.text_muted)
                                     .add_modifier(Modifier::ITALIC),
                             );
                             lines.extend(indent_lines(body, "    ", Style::default()));
@@ -584,7 +647,7 @@ fn render_timeline_block(
             lines.push(header_line(
                 &block.summary(),
                 status_color(block.status),
-                block.status,
+                Some(block.status),
                 true,
                 expanded,
                 selected,
@@ -604,7 +667,7 @@ fn render_timeline_block(
             lines.push(header_line(
                 &block.summary(),
                 status_color(block.status),
-                block.status,
+                Some(block.status),
                 true,
                 expanded,
                 selected,
@@ -624,14 +687,14 @@ fn render_timeline_block(
         }
         TimelineBlockKind::Notice { level, text } => {
             let color = match level {
-                NoticeLevel::Info => Color::Blue,
-                NoticeLevel::Warning => Color::Yellow,
-                NoticeLevel::Error => Color::Red,
+                NoticeLevel::Info => THEME.info,
+                NoticeLevel::Warning => THEME.warning,
+                NoticeLevel::Error => THEME.error,
             };
             lines.push(header_line(
                 &block.summary(),
                 color,
-                block.status,
+                None,
                 block.is_collapsible(),
                 expanded,
                 selected,
@@ -645,14 +708,14 @@ fn render_timeline_block(
         TimelineBlockKind::TurnError { text } => {
             lines.push(header_line(
                 "Turn failed",
-                Color::Red,
-                block.status,
+                THEME.error,
+                Some(block.status),
                 false,
                 true,
                 selected,
                 width,
             ));
-            let body = markdown_lines(text, body_width, Style::default().fg(Color::Red));
+            let body = markdown_lines(text, body_width, Style::default().fg(THEME.error));
             lines.extend(indent_lines(body, "  ", Style::default()));
         }
     }
@@ -663,7 +726,7 @@ fn render_timeline_block(
 fn header_line(
     title: &str,
     accent: Color,
-    status: ConversationStatus,
+    status: Option<ConversationStatus>,
     collapsible: bool,
     expanded: bool,
     selected: bool,
@@ -671,22 +734,42 @@ fn header_line(
 ) -> Line<'static> {
     let disclosure = if collapsible {
         if expanded {
-            "v "
+            "▾ "
         } else {
-            "> "
+            "▸ "
         }
     } else {
         "  "
     };
-    let mut style = Style::default().fg(accent).add_modifier(Modifier::BOLD);
-    if selected {
-        style = style.add_modifier(Modifier::REVERSED);
-    }
-    let title = fit_width(&inert_inline(title), width.saturating_sub(6));
+    let status_text = status
+        .map(|status| format!("{} ", status_glyph(status)))
+        .unwrap_or_default();
+    let fixed_width = display_width(disclosure) + display_width(&status_text);
+    let title = fit_width(&inert_inline(title), width.saturating_sub(fixed_width));
+    let used = fixed_width + display_width(&title);
+    let background = selected.then_some(THEME.surface_active);
+    let selected_style = |style: Style| match background {
+        Some(background) => style.bg(background),
+        None => style,
+    };
     Line::from(vec![
-        Span::styled(disclosure.to_string(), style),
-        Span::styled(format!("{} ", status_glyph(status)), style),
-        Span::styled(title, style),
+        Span::styled(disclosure.to_string(), selected_style(THEME.muted())),
+        Span::styled(
+            status_text,
+            selected_style(Style::default().fg(status.map_or(accent, status_color))),
+        ),
+        Span::styled(
+            title,
+            selected_style(
+                Style::default()
+                    .fg(if selected { THEME.text_soft } else { accent })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ),
+        Span::styled(
+            " ".repeat(width.saturating_sub(used)),
+            selected_style(Style::default()),
+        ),
     ])
 }
 
@@ -736,22 +819,16 @@ fn inert_inline(text: &str) -> String {
 }
 
 fn status_color(status: ConversationStatus) -> Color {
-    match status {
-        ConversationStatus::Running => Color::Cyan,
-        ConversationStatus::Completed => Color::Green,
-        ConversationStatus::Failed => Color::Red,
-        ConversationStatus::Cancelled => Color::Yellow,
-        ConversationStatus::Interrupted => Color::Yellow,
-    }
+    THEME.status(status)
 }
 
 fn status_glyph(status: ConversationStatus) -> &'static str {
     match status {
-        ConversationStatus::Running => "..",
-        ConversationStatus::Completed => "ok",
-        ConversationStatus::Failed => "!!",
-        ConversationStatus::Cancelled => "--",
-        ConversationStatus::Interrupted => "--",
+        ConversationStatus::Running => "◆",
+        ConversationStatus::Completed => "✓",
+        ConversationStatus::Failed => "×",
+        ConversationStatus::Cancelled => "−",
+        ConversationStatus::Interrupted => "−",
     }
 }
 
@@ -822,10 +899,45 @@ fn fit_width(text: &str, width: usize) -> String {
     result
 }
 
+fn fit_choice(choices: &[&str], width: usize) -> String {
+    choices
+        .iter()
+        .find(|choice| display_width(choice) <= width)
+        .unwrap_or_else(|| choices.last().expect("action choices cannot be empty"))
+        .to_string()
+}
+
+fn popup_space(viewport: Rect, input_area: Rect, max_width: u16) -> Option<(u16, u16, u16, u16)> {
+    if viewport.width == 0 || viewport.height == 0 || input_area.width == 0 {
+        return None;
+    }
+    let right = viewport.right();
+    let bottom = viewport.bottom();
+    let x = input_area.x.max(viewport.x);
+    if x >= right {
+        return None;
+    }
+    let width = input_area.width.min(max_width).min(right - x);
+    let anchor_y = input_area.y.max(viewport.y).min(bottom.saturating_sub(1));
+    let max_height = anchor_y.saturating_sub(viewport.y).saturating_add(1);
+    (width > 0).then_some((x, anchor_y, width, max_height))
+}
+
 impl ChatTuiApp {
     fn draw_session_popup(&mut self, frame: &mut ratatui::Frame<'_>, input_area: Rect) {
         let total = self.session_picker_matches.len();
-        let available = usize::from(input_area.y.saturating_sub(1) / 2).max(1);
+        let Some((popup_x, anchor_y, popup_width, max_height)) =
+            popup_space(frame.area(), input_area, u16::MAX)
+        else {
+            self.layout.session_popup = Rect::default();
+            return;
+        };
+        let minimum_height = if total == 0 { 3 } else { 4 };
+        if max_height < minimum_height {
+            self.layout.session_popup = Rect::default();
+            return;
+        }
+        let available = usize::from(max_height.saturating_sub(2) / 2);
         let visible_count = total.min(SESSION_MAX_VISIBLE).min(available);
 
         if total > 0 {
@@ -850,11 +962,11 @@ impl ChatTuiApp {
             visible_count.saturating_mul(2)
         };
         let popup_height = content_rows as u16 + 2;
-        let popup_y = input_area.y.saturating_sub(popup_height.saturating_sub(1));
+        let popup_y = anchor_y + 1 - popup_height;
         let popup_area = Rect {
-            x: input_area.x,
+            x: popup_x,
             y: popup_y,
-            width: input_area.width,
+            width: popup_width,
             height: popup_height,
         };
         self.layout.session_popup = popup_area;
@@ -864,7 +976,7 @@ impl ChatTuiApp {
         if total == 0 {
             lines.push(Line::from(Span::styled(
                 fit_width("No conversations match.", content_width),
-                Style::default().fg(Color::DarkGray),
+                THEME.muted(),
             )));
         } else {
             for offset in 0..visible_count {
@@ -872,20 +984,17 @@ impl ChatTuiApp {
                 let entry = &self.session_picker_matches[index];
                 let selected = index == self.session_picker_selected;
                 let style = if selected {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    THEME.selected()
                 } else {
-                    Style::default()
+                    Style::default().fg(THEME.text).bg(THEME.surface)
                 };
                 let detail_style = if selected {
-                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                    THEME.selected()
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(THEME.text_muted).bg(THEME.surface)
                 };
                 let marker = if entry.id == self.active_session.session_id() {
-                    ">"
+                    "●"
                 } else {
                     " "
                 };
@@ -900,7 +1009,7 @@ impl ChatTuiApp {
                     entry.title.as_str()
                 };
                 let summary = format!(
-                    "{marker} {title}  {} turn{} | {} | {state}",
+                    "{marker} {title}  {} turn{} · {} · {state}",
                     entry.turn_count,
                     if entry.turn_count == 1 { "" } else { "s" },
                     relative_age(entry.updated_at_ts),
@@ -923,16 +1032,24 @@ impl ChatTuiApp {
 
         let title = if total > visible_count {
             format!(
-                "Conversations  {}-{}/{}",
+                " conversations  {}-{}/{} ",
                 self.session_picker_scroll + 1,
                 (self.session_picker_scroll + visible_count).min(total),
                 total
             )
         } else {
-            format!("Conversations  {total}")
+            format!(" conversations  {total} ")
         };
         let widget = Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .style(Style::default().fg(THEME.text).bg(THEME.surface))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(THEME.border_active))
+                    .style(Style::default().bg(THEME.surface))
+                    .title(title),
+            );
         frame.render_widget(Clear, popup_area);
         frame.render_widget(widget, popup_area);
     }
@@ -944,10 +1061,22 @@ impl ChatTuiApp {
             return;
         }
 
+        let Some((popup_x, anchor_y, popup_width, max_height)) =
+            popup_space(frame.area(), input_area, 72)
+        else {
+            self.layout.slash_popup = Rect::default();
+            return;
+        };
+        if max_height < 3 {
+            self.layout.slash_popup = Rect::default();
+            return;
+        }
+
         // The popup is a virtual list: cap the visible count and scroll a
         // window over the full match set. Keep the selected item inside the
         // visible window.
-        let visible_count = total.min(SLASH_MAX_VISIBLE);
+        let available_rows = usize::from(max_height - 2);
+        let visible_count = total.min(SLASH_MAX_VISIBLE).min(available_rows);
 
         // Adjust slash_scroll so the selected item stays visible. We do this
         // here (during draw) rather than in the selection handlers so the
@@ -960,10 +1089,9 @@ impl ChatTuiApp {
         self.slash_scroll = self.slash_scroll.min(total.saturating_sub(visible_count));
 
         let popup_height = visible_count as u16 + 2; // +2 for top/bottom border
-        let popup_width = input_area.width.min(72);
-        let popup_y = input_area.y.saturating_sub(popup_height.saturating_sub(1));
+        let popup_y = anchor_y + 1 - popup_height;
         let popup_area = Rect {
-            x: input_area.x,
+            x: popup_x,
             y: popup_y,
             width: popup_width,
             height: popup_height,
@@ -979,12 +1107,9 @@ impl ChatTuiApp {
             }
             let entry = &self.slash_matches[idx];
             let style = if idx == self.slash_selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                THEME.selected()
             } else {
-                Style::default()
+                Style::default().fg(THEME.text).bg(THEME.surface)
             };
             let label = if model_picker {
                 format!(
@@ -1006,20 +1131,28 @@ impl ChatTuiApp {
         }
 
         // Title shows scroll position when there are more items than fit.
-        let popup_name = if model_picker { "Models" } else { "Commands" };
+        let popup_name = if model_picker { "models" } else { "actions" };
         let title = if total > visible_count {
             format!(
-                "{popup_name}  {}-{}/{}",
+                " {popup_name}  {}-{}/{} ",
                 self.slash_scroll + 1,
                 (self.slash_scroll + visible_count).min(total),
                 total
             )
         } else {
-            popup_name.to_string()
+            format!(" {popup_name} ")
         };
 
         let widget = Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .style(Style::default().fg(THEME.text).bg(THEME.surface))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(THEME.border_active))
+                    .style(Style::default().bg(THEME.surface))
+                    .title(title),
+            );
         frame.render_widget(Clear, popup_area);
         frame.render_widget(widget, popup_area);
     }
@@ -1031,7 +1164,18 @@ impl ChatTuiApp {
             return;
         }
 
-        let visible_count = total.min(FILE_MAX_VISIBLE);
+        let Some((popup_x, anchor_y, popup_width, max_height)) =
+            popup_space(frame.area(), input_area, 72)
+        else {
+            self.layout.slash_popup = Rect::default();
+            return;
+        };
+        if max_height < 3 {
+            self.layout.slash_popup = Rect::default();
+            return;
+        }
+        let available_rows = usize::from(max_height - 2);
+        let visible_count = total.min(FILE_MAX_VISIBLE).min(available_rows);
         if self.file_selected < self.file_scroll {
             self.file_scroll = self.file_selected;
         } else if self.file_selected >= self.file_scroll + visible_count {
@@ -1040,10 +1184,9 @@ impl ChatTuiApp {
         self.file_scroll = self.file_scroll.min(total.saturating_sub(visible_count));
 
         let popup_height = visible_count as u16 + 2;
-        let popup_width = input_area.width.min(72);
-        let popup_y = input_area.y.saturating_sub(popup_height.saturating_sub(1));
+        let popup_y = anchor_y + 1 - popup_height;
         let popup_area = Rect {
-            x: input_area.x,
+            x: popup_x,
             y: popup_y,
             width: popup_width,
             height: popup_height,
@@ -1059,12 +1202,9 @@ impl ChatTuiApp {
             }
             let path = &self.file_matches[idx];
             let style = if idx == self.file_selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                THEME.selected()
             } else {
-                Style::default()
+                Style::default().fg(THEME.text).bg(THEME.surface)
             };
             lines.push(Line::from(Span::styled(
                 fit_width(&format!("@{path}"), max_path_width),
@@ -1074,17 +1214,25 @@ impl ChatTuiApp {
 
         let title = if total > visible_count {
             format!(
-                "Files  {}-{}/{}",
+                " files  {}-{}/{} ",
                 self.file_scroll + 1,
                 (self.file_scroll + visible_count).min(total),
                 total
             )
         } else {
-            "Files".to_string()
+            " files ".to_string()
         };
 
         let widget = Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .style(Style::default().fg(THEME.text).bg(THEME.surface))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(THEME.border_active))
+                    .style(Style::default().bg(THEME.surface))
+                    .title(title),
+            );
         frame.render_widget(Clear, popup_area);
         frame.render_widget(widget, popup_area);
     }
@@ -1106,10 +1254,7 @@ fn relative_age(updated_at_ts: u64) -> String {
 
 fn sub_agents_lines(entries: &[SubAgentInfo]) -> Vec<Line<'static>> {
     if entries.is_empty() {
-        return vec![Line::from(Span::styled(
-            "No sub-agents.",
-            Style::default().fg(Color::DarkGray),
-        ))];
+        return vec![Line::from(Span::styled("No sub-agents.", THEME.muted()))];
     }
     let mut lines = Vec::with_capacity(entries.len() * 2);
     for entry in entries {
@@ -1117,11 +1262,11 @@ fn sub_agents_lines(entries: &[SubAgentInfo]) -> Vec<Line<'static>> {
         let id_tail = short_id(&entry.id);
         lines.push(Line::from(vec![
             Span::styled(
-                format!("[{badge}] "),
+                format!("{badge} "),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
             Span::raw(truncate(&entry.label, 28)),
-            Span::styled(format!("  {id_tail}"), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("  {id_tail}"), THEME.muted()),
         ]));
         if let Some(text) = entry.last_text.as_deref() {
             let snippet = truncate(text, 32);
@@ -1130,7 +1275,7 @@ fn sub_agents_lines(entries: &[SubAgentInfo]) -> Vec<Line<'static>> {
         if let Some(error) = entry.error.as_deref() {
             lines.push(Line::from(vec![Span::styled(
                 format!("  ! {}", truncate(error, 30)),
-                Style::default().fg(Color::Red),
+                Style::default().fg(THEME.error),
             )]));
         }
     }
@@ -1141,7 +1286,7 @@ fn tasks_lines(entries: &[TaskInfo]) -> Vec<Line<'static>> {
     if entries.is_empty() {
         return vec![Line::from(Span::styled(
             "No background tasks.",
-            Style::default().fg(Color::DarkGray),
+            THEME.muted(),
         ))];
     }
     let mut lines = Vec::with_capacity(entries.len() * 2);
@@ -1150,10 +1295,10 @@ fn tasks_lines(entries: &[TaskInfo]) -> Vec<Line<'static>> {
         let kind = task_kind_label(&entry.kind);
         lines.push(Line::from(vec![
             Span::styled(
-                format!("[{badge}] "),
+                format!("{badge} "),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{kind} "), Style::default().fg(Color::Magenta)),
+            Span::styled(format!("{kind} "), Style::default().fg(THEME.path)),
             Span::raw(truncate(&entry.label, 22)),
         ]));
         if let Some(progress) = entry.progress.as_deref() {
@@ -1162,7 +1307,7 @@ fn tasks_lines(entries: &[TaskInfo]) -> Vec<Line<'static>> {
         if let Some(error) = entry.error.as_deref() {
             lines.push(Line::from(vec![Span::styled(
                 format!("  ! {}", truncate(error, 30)),
-                Style::default().fg(Color::Red),
+                Style::default().fg(THEME.error),
             )]));
         }
     }
@@ -1173,7 +1318,7 @@ fn providers_lines(providers: &[ProviderSummary]) -> Vec<Line<'static>> {
     if providers.is_empty() {
         return vec![Line::from(Span::styled(
             "No providers in registry.",
-            Style::default().fg(Color::DarkGray),
+            THEME.muted(),
         ))];
     }
     let mut lines = Vec::with_capacity(providers.len());
@@ -1182,20 +1327,15 @@ fn providers_lines(providers: &[ProviderSummary]) -> Vec<Line<'static>> {
         let name_style = if entry.enabled {
             Style::default()
         } else {
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::CROSSED_OUT)
+            THEME.muted().add_modifier(Modifier::CROSSED_OUT)
         };
         lines.push(Line::from(vec![
             Span::styled(
-                format!("[{badge}] "),
+                format!("{badge} "),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!("{:14}", entry.id.as_route_name()), name_style),
-            Span::styled(
-                format!("  {:>3} models", entry.model_count),
-                Style::default().fg(Color::DarkGray),
-            ),
+            Span::styled(format!("  {:>3} models", entry.model_count), THEME.muted()),
         ]));
     }
     lines
@@ -1203,10 +1343,10 @@ fn providers_lines(providers: &[ProviderSummary]) -> Vec<Line<'static>> {
 
 fn key_source_badge(source: &KeySource) -> (&'static str, Color) {
     match source {
-        KeySource::None => ("---", Color::DarkGray),
-        KeySource::Env(_) => ("env", Color::Cyan),
-        KeySource::Config => ("cfg", Color::Green),
-        KeySource::Subscription => ("sub", Color::Green),
+        KeySource::None => ("○", THEME.text_muted),
+        KeySource::Env(_) => ("env", THEME.info),
+        KeySource::Config => ("cfg", THEME.success),
+        KeySource::Subscription => ("sub", THEME.success),
     }
 }
 
@@ -1214,7 +1354,7 @@ fn activity_lines(activity: &[String]) -> Vec<Line<'static>> {
     if activity.is_empty() {
         return vec![Line::from(Span::styled(
             "No tool or runtime events yet.",
-            Style::default().fg(Color::DarkGray),
+            THEME.muted(),
         ))];
     }
     activity
@@ -1228,20 +1368,20 @@ fn activity_lines(activity: &[String]) -> Vec<Line<'static>> {
 
 fn subagent_badge(status: SubAgentStatus) -> (&'static str, Color) {
     match status {
-        SubAgentStatus::Spawning => ("..", Color::DarkGray),
-        SubAgentStatus::Running => ("rn", Color::Cyan),
-        SubAgentStatus::Done => ("ok", Color::Green),
-        SubAgentStatus::Failed => ("xx", Color::Red),
-        SubAgentStatus::Aborted => ("ab", Color::Yellow),
+        SubAgentStatus::Spawning => ("◇", THEME.text_muted),
+        SubAgentStatus::Running => ("◆", THEME.live),
+        SubAgentStatus::Done => ("✓", THEME.success),
+        SubAgentStatus::Failed => ("×", THEME.error),
+        SubAgentStatus::Aborted => ("−", THEME.warning),
     }
 }
 
 fn task_badge(status: TaskStatus) -> (&'static str, Color) {
     match status {
-        TaskStatus::Pending => ("..", Color::DarkGray),
-        TaskStatus::Running => ("rn", Color::Cyan),
-        TaskStatus::Completed => ("ok", Color::Green),
-        TaskStatus::Failed => ("xx", Color::Red),
+        TaskStatus::Pending => ("◇", THEME.text_muted),
+        TaskStatus::Running => ("◆", THEME.live),
+        TaskStatus::Completed => ("✓", THEME.success),
+        TaskStatus::Failed => ("×", THEME.error),
     }
 }
 
@@ -1290,6 +1430,10 @@ mod tests {
         let wide = composer_layout("你好a", 2, 4);
         assert_eq!(wide.lines, ["你好", "a"]);
         assert_eq!((wide.cursor_row, wide.cursor_col), (1, 0));
+
+        let mixed = composer_layout("e\u{301}─你", 4, 8);
+        assert_eq!(mixed.lines, ["e\u{301}─你"]);
+        assert_eq!((mixed.cursor_row, mixed.cursor_col), (0, 4));
     }
 
     #[test]
@@ -1349,11 +1493,24 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| app.draw(frame)).unwrap();
             let rendered = buffer_text(terminal.backend().buffer());
+            if std::env::var_os("MIUMIU_TUI_DUMP").is_some() {
+                eprintln!("\n--- {width}x{height} ---\n{rendered}");
+            }
+            assert!(rendered.contains("miumiu"));
+            assert!(rendered.contains("ready"));
+            assert!(rendered.contains("prompt"));
+            assert!(rendered.contains('❯'));
+            assert!(rendered.contains('╭'));
             assert!(rendered.contains('你'));
             assert!(rendered.contains('好'));
             assert!(rendered.contains("Explored 1 file"));
             assert!(!rendered.contains("**bold**"));
             assert!(app.conversation_scroll <= app.conversation_max_scroll);
+            let dock = app.action_dock(width as usize - 2);
+            assert!(display_width(&dock) <= width as usize - 2);
+            if width == 60 {
+                assert!(dock.contains("Tab input"));
+            }
         }
 
         runtime
@@ -1389,12 +1546,16 @@ mod tests {
             .find(|hit| hit.key == activity.key)
             .cloned()
             .unwrap();
-        assert!(terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .any(|cell| cell.modifier.contains(Modifier::REVERSED)));
+        let transcript = app.layout.conversation;
+        assert!((transcript.x + TRANSCRIPT_HORIZONTAL_PADDING
+            ..transcript.right() - TRANSCRIPT_HORIZONTAL_PADDING)
+            .any(|x| {
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((x, hit.row))
+                    .is_some_and(|cell| cell.bg == THEME.surface_active)
+            }));
 
         app.expansion_overrides.insert(activity.key.clone(), true);
         app.selection_needs_reveal = true;
@@ -1413,6 +1574,126 @@ mod tests {
                 .map(|candidate| candidate.row),
             Some(hit.row)
         );
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_summary_counts_only_nonterminal_work() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.tasks = vec![
+            TaskInfo {
+                id: "pending".to_string(),
+                kind: TaskKind::Shell,
+                label: "pending".to_string(),
+                status: TaskStatus::Pending,
+                started_at_ts: 1,
+                finished_at_ts: None,
+                progress: None,
+                error: None,
+            },
+            TaskInfo {
+                id: "done".to_string(),
+                kind: TaskKind::Shell,
+                label: "done".to_string(),
+                status: TaskStatus::Completed,
+                started_at_ts: 1,
+                finished_at_ts: Some(2),
+                progress: None,
+                error: None,
+            },
+        ];
+        app.sub_agents = vec![
+            SubAgentInfo {
+                id: "running".to_string(),
+                parent_id: None,
+                label: "running".to_string(),
+                status: SubAgentStatus::Running,
+                started_at_ts: 1,
+                finished_at_ts: None,
+                last_text: None,
+                error: None,
+            },
+            SubAgentInfo {
+                id: "done".to_string(),
+                parent_id: None,
+                label: "done".to_string(),
+                status: SubAgentStatus::Done,
+                started_at_ts: 1,
+                finished_at_ts: Some(2),
+                last_text: None,
+                error: None,
+            },
+        ];
+
+        assert_eq!(app.work_summary().as_deref(), Some("1 task · 1 agent"));
+
+        app.conversation.clear();
+        app.pending = true;
+        app.panel_visible = true;
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        if std::env::var_os("MIUMIU_TUI_DUMP").is_some() {
+            eprintln!("\n--- live work + runtime ---\n{rendered}");
+        }
+        assert!(rendered.contains("working"));
+        assert!(rendered.contains("1 task"));
+        assert!(rendered.contains("1 agent"));
+        assert!(rendered.contains("runtime"));
+        assert!(rendered.contains("Esc abort"));
+
+        app.input = "/he".to_string();
+        app.cursor = app.input.chars().count();
+        app.refresh_slash_matches();
+        assert!(app.slash_popup_visible());
+        assert!(app.action_dock(60).contains("Esc close"));
+
+        app.tasks[0].status = TaskStatus::Completed;
+        app.sub_agents[0].status = SubAgentStatus::Done;
+        assert_eq!(app.work_summary(), None);
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_popups_stay_inside_short_terminals() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.input = "/".to_string();
+        app.cursor = 1;
+        app.refresh_slash_matches();
+        assert!(app.slash_matches.len() > 6);
+
+        let backend = TestBackend::new(80, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(app.layout.slash_popup.height >= 3);
+        assert!(app.layout.slash_popup.bottom() <= 10);
+
+        for height in [1, 2] {
+            let backend = TestBackend::new(80, height);
+            let mut tiny = Terminal::new(backend).unwrap();
+            tiny.draw(|frame| app.draw(frame)).unwrap();
+            assert_eq!(app.layout.slash_popup, Rect::default());
+        }
+
+        app.input = "@".to_string();
+        app.cursor = 1;
+        app.slash_matches.clear();
+        app.file_matches = (0..20)
+            .map(|index| format!("src/file-{index}.rs"))
+            .collect();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(app.file_popup_visible());
+        assert!(app.layout.slash_popup.height >= 3);
+        assert!(app.layout.slash_popup.bottom() <= 10);
 
         runtime
             .shutdown(std::time::Duration::from_secs(1))

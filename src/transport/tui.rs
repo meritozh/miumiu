@@ -10,6 +10,7 @@ mod render;
 mod slash;
 mod state;
 mod support;
+mod theme;
 mod timeline;
 
 pub use launchboard::run_setup;

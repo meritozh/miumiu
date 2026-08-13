@@ -21,8 +21,9 @@ use crate::runtime::task_broker::{TaskEvent, TaskStatus};
 use super::commands::build_prompt;
 use super::slash::SlashRegistry;
 use super::state::{
-    AppEvent, ChatTuiApp, DetailOverlay, FocusPane, TuiTerminal, EVENT_POLL_TIMEOUT,
-    MAX_ACTIVITY_ENTRIES, MAX_INPUT_HISTORY_ENTRIES, MAX_SUB_AGENTS_ENTRIES, MAX_TASKS_ENTRIES,
+    AppEvent, ChatTuiApp, DetailOverlay, FocusPane, TuiTerminal, CONFIRMATION_WINDOW,
+    EVENT_POLL_TIMEOUT, MAX_ACTIVITY_ENTRIES, MAX_INPUT_HISTORY_ENTRIES, MAX_SUB_AGENTS_ENTRIES,
+    MAX_TASKS_ENTRIES,
 };
 use super::support::{
     extract_agent_mention, load_agents, load_skill_entries, rect_contains, restore_terminal,
@@ -103,6 +104,8 @@ impl ChatTuiApp {
             conversation_block_layouts: Vec::new(),
             detail_overlay: None,
             pending: false,
+            clear_armed_until: None,
+            quit_armed_until: None,
             should_quit: false,
             skills,
             agents,
@@ -184,9 +187,19 @@ impl ChatTuiApp {
         terminal.draw(|frame| self.draw(frame))?;
 
         while !self.should_quit {
-            let Some(event) = self.events_rx.recv().await else {
-                break;
+            let event = if let Some(deadline) = self.next_confirmation_deadline() {
+                tokio::select! {
+                    event = self.events_rx.recv() => event,
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        self.expire_confirmations(std::time::Instant::now());
+                        terminal.draw(|frame| self.draw(frame))?;
+                        continue;
+                    }
+                }
+            } else {
+                self.events_rx.recv().await
             };
+            let Some(event) = event else { break };
             self.handle_app_event(event).await?;
             if !self.should_quit {
                 terminal.draw(|frame| self.draw(frame))?;
@@ -196,6 +209,28 @@ impl ChatTuiApp {
         // Channel drop will cause the crossterm thread to exit on next send.
         drop(crossterm_thread);
         Ok(())
+    }
+
+    fn next_confirmation_deadline(&self) -> Option<std::time::Instant> {
+        self.clear_armed_until
+            .into_iter()
+            .chain(self.quit_armed_until)
+            .min()
+    }
+
+    fn expire_confirmations(&mut self, now: std::time::Instant) {
+        if self
+            .clear_armed_until
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.clear_armed_until = None;
+        }
+        if self
+            .quit_armed_until
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.quit_armed_until = None;
+        }
     }
 
     pub(super) async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
@@ -212,10 +247,19 @@ impl ChatTuiApp {
             }
             AppEvent::Crossterm(ev) => match ev {
                 CrosstermEvent::Key(key) => self.handle_key_event(key).await?,
-                CrosstermEvent::Mouse(mouse) => self.handle_mouse_event(mouse).await?,
+                CrosstermEvent::Mouse(mouse) => {
+                    self.clear_armed_until = None;
+                    self.quit_armed_until = None;
+                    self.handle_mouse_event(mouse).await?;
+                }
                 CrosstermEvent::Resize(_, _) => {}
-                CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => {}
+                CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => {
+                    self.clear_armed_until = None;
+                    self.quit_armed_until = None;
+                }
                 CrosstermEvent::Paste(text) => {
+                    self.clear_armed_until = None;
+                    self.quit_armed_until = None;
                     if self.session_picker_open {
                         self.session_picker_query
                             .push_str(&text.replace(['\r', '\n'], " "));
@@ -231,19 +275,73 @@ impl ChatTuiApp {
     }
 
     async fn handle_key_event(&mut self, key: KeyEvent) -> Result<()> {
+        let ctrl_c =
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
         if key.kind == KeyEventKind::Release {
             return Ok(());
         }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            // Abort any in-flight turn before quitting so the agent stops
-            // making LLM calls and tool executions during shutdown.
+        if key.kind == KeyEventKind::Repeat {
+            return Ok(());
+        }
+        if ctrl_c && self.detail_overlay.is_some() {
+            self.detail_overlay = None;
+            return Ok(());
+        }
+        if ctrl_c && self.session_picker_open {
+            self.close_session_picker();
+            return Ok(());
+        }
+        if ctrl_c
+            && self.focus == FocusPane::Input
+            && (self.slash_popup_visible() || self.file_popup_visible())
+        {
+            self.slash_matches.clear();
+            self.clear_file_matches();
+            return Ok(());
+        }
+        if ctrl_c {
             if self.pending {
-                self.active_session.agent.abort();
-                self.push_system_message("Aborting current turn…");
+                self.handle_abort_command();
+                self.quit_armed_until = None;
+                return Ok(());
             }
+            if !self.input.is_empty() {
+                self.clear_armed_until = Some(std::time::Instant::now() + CONFIRMATION_WINDOW);
+                self.quit_armed_until = None;
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            self.quit_armed_until = Some(now + CONFIRMATION_WINDOW);
+            return Ok(());
+        }
+
+        let now = std::time::Instant::now();
+        if key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && self
+                .quit_armed_until
+                .is_some_and(|deadline| deadline >= now)
+        {
+            self.quit_armed_until = None;
             self.should_quit = true;
             return Ok(());
+        }
+        if key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && self
+                .clear_armed_until
+                .is_some_and(|deadline| deadline >= now)
+        {
+            self.clear_input_draft();
+            self.clear_armed_until = None;
+            return Ok(());
+        }
+
+        self.quit_armed_until = None;
+        if key.code != KeyCode::Esc {
+            self.clear_armed_until = None;
         }
 
         if self.detail_overlay.is_some() {
@@ -315,14 +413,23 @@ impl ChatTuiApp {
                 }
             }
             KeyCode::Esc => {
-                if self.pending {
-                    self.handle_abort_command();
-                } else {
-                    self.input.clear();
-                    self.cursor = 0;
-                    self.reset_history_navigation();
-                    self.refresh_slash_matches();
+                if self.focus == FocusPane::Input
+                    && (self.slash_popup_visible() || self.file_popup_visible())
+                {
+                    self.slash_matches.clear();
                     self.clear_file_matches();
+                    self.clear_armed_until = None;
+                } else if self.pending {
+                    self.handle_abort_command();
+                    self.clear_armed_until = None;
+                } else if self.focus != FocusPane::Input {
+                    self.focus = FocusPane::Input;
+                    self.clear_armed_until = None;
+                } else if self.input.is_empty() {
+                    self.clear_armed_until = None;
+                } else {
+                    let now = std::time::Instant::now();
+                    self.clear_armed_until = Some(now + CONFIRMATION_WINDOW);
                 }
             }
             KeyCode::Up => {
@@ -377,6 +484,14 @@ impl ChatTuiApp {
         }
 
         Ok(())
+    }
+
+    fn clear_input_draft(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.reset_history_navigation();
+        self.refresh_slash_matches();
+        self.clear_file_matches();
     }
 
     async fn handle_session_picker_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -686,25 +801,35 @@ impl ChatTuiApp {
 
     async fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Result<()> {
         let position = (mouse.column, mouse.row);
+        if let Some(detail) = self.detail_overlay.as_mut() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => detail.scroll = detail.scroll.saturating_sub(1),
+                MouseEventKind::ScrollDown => {
+                    detail.scroll = (detail.scroll + 1).min(detail.max_scroll);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if self.session_picker_open => {
+                if rect_contains(self.layout.session_popup, position) {
+                    self.handle_session_picker_click(position).await;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.slash_popup_visible() => {
+                if rect_contains(self.layout.slash_popup, position) {
+                    self.focus = FocusPane::Input;
+                    self.handle_slash_popup_click(position).await?;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.file_popup_visible() => {
+                if rect_contains(self.layout.slash_popup, position) {
+                    self.focus = FocusPane::Input;
+                    self.handle_file_popup_click(position).await?;
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.session_picker_open && rect_contains(self.layout.session_popup, position) {
-                    self.handle_session_picker_click(mouse.row).await;
-                    return Ok(());
-                }
-
-                if self.slash_popup_visible() && rect_contains(self.layout.slash_popup, position) {
-                    self.focus = FocusPane::Input;
-                    self.handle_slash_popup_click(mouse.row).await?;
-                    return Ok(());
-                }
-
-                if self.file_popup_visible() && rect_contains(self.layout.slash_popup, position) {
-                    self.focus = FocusPane::Input;
-                    self.handle_file_popup_click(mouse.row).await?;
-                    return Ok(());
-                }
-
                 if rect_contains(self.layout.input, position) {
                     self.focus = FocusPane::Input;
                     return Ok(());
@@ -730,18 +855,23 @@ impl ChatTuiApp {
                     self.focus = FocusPane::RightPanel;
                 }
             }
-            MouseEventKind::ScrollUp => self.scroll_by_pointer(position, true),
-            MouseEventKind::ScrollDown => self.scroll_by_pointer(position, false),
+            MouseEventKind::ScrollUp if !self.scroll_open_popup(position, true) => {
+                self.scroll_by_pointer(position, true);
+            }
+            MouseEventKind::ScrollDown if !self.scroll_open_popup(position, false) => {
+                self.scroll_by_pointer(position, false);
+            }
             _ => {}
         }
 
         Ok(())
     }
 
-    async fn handle_session_picker_click(&mut self, row: u16) {
-        if row <= self.layout.session_popup.y {
+    async fn handle_session_picker_click(&mut self, position: (u16, u16)) {
+        if !popup_content_contains(self.layout.session_popup, position) {
             return;
         }
+        let row = position.1;
         let local_row = row.saturating_sub(self.layout.session_popup.y + 1);
         let index = self.session_picker_scroll + usize::from(local_row / 2);
         if index < self.session_picker_matches.len() {
@@ -750,11 +880,12 @@ impl ChatTuiApp {
         }
     }
 
-    async fn handle_slash_popup_click(&mut self, row: u16) -> Result<()> {
-        if row <= self.layout.slash_popup.y {
+    async fn handle_slash_popup_click(&mut self, position: (u16, u16)) -> Result<()> {
+        if !popup_content_contains(self.layout.slash_popup, position) {
             return Ok(());
         }
 
+        let row = position.1;
         let local_row = row.saturating_sub(self.layout.slash_popup.y + 1);
         // The popup is a virtual list: the clicked row maps to a global index
         // by adding the current scroll offset.
@@ -763,15 +894,50 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    async fn handle_file_popup_click(&mut self, row: u16) -> Result<()> {
-        if row <= self.layout.slash_popup.y {
+    async fn handle_file_popup_click(&mut self, position: (u16, u16)) -> Result<()> {
+        if !popup_content_contains(self.layout.slash_popup, position) {
             return Ok(());
         }
 
+        let row = position.1;
         let local_row = row.saturating_sub(self.layout.slash_popup.y + 1);
         let index = self.file_scroll + usize::from(local_row);
         let _ = self.complete_file_at_index(index);
         Ok(())
+    }
+
+    fn scroll_open_popup(&mut self, position: (u16, u16), up: bool) -> bool {
+        if self.session_picker_open {
+            if rect_contains(self.layout.session_popup, position) {
+                if up {
+                    self.select_previous_session();
+                } else {
+                    self.select_next_session();
+                }
+            }
+            return true;
+        }
+        if self.slash_popup_visible() {
+            if rect_contains(self.layout.slash_popup, position) {
+                if up {
+                    self.select_previous_slash();
+                } else {
+                    self.select_next_slash();
+                }
+            }
+            return true;
+        }
+        if self.file_popup_visible() {
+            if rect_contains(self.layout.slash_popup, position) {
+                if up {
+                    self.select_previous_file();
+                } else {
+                    self.select_next_file();
+                }
+            }
+            return true;
+        }
+        false
     }
 
     fn scroll_by_pointer(&mut self, position: (u16, u16), up: bool) {
@@ -1544,9 +1710,31 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn popup_content_contains(rect: ratatui::layout::Rect, position: (u16, u16)) -> bool {
+    let (x, y) = position;
+    rect.width > 2
+        && rect.height > 2
+        && x > rect.x
+        && x < rect.right().saturating_sub(1)
+        && y > rect.y
+        && y < rect.bottom().saturating_sub(1)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{apply_conversation_event, replace_turn, tool_result_summary};
+    use std::sync::Arc;
+
+    use crossterm::event::{
+        Event as CrosstermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+        MouseEvent, MouseEventKind,
+    };
+
+    use super::{
+        apply_conversation_event, popup_content_contains, replace_turn, tool_result_summary,
+        ChatTuiApp, DetailOverlay,
+    };
+    use crate::memory::paths::RuntimePaths;
+    use crate::runtime::chat_runtime::ChatRuntime;
     use crate::runtime::conversation::{
         ConversationEvent, ConversationItemContent, ConversationItemRecord, ConversationStatus,
         ConversationTurnRecord,
@@ -1648,5 +1836,333 @@ mod tests {
             ConversationItemContent::AssistantMessage { text }
                 if text == "complete durable answer"
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ctrl_c_never_aborts_and_quits_in_one_gesture() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.pending = true;
+        app.input = "keep this draft".to_string();
+        app.cursor = app.input.chars().count();
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+
+        assert!(!app.should_quit);
+        assert_eq!(app.input, "keep this draft");
+        assert!(app.quit_armed_until.is_none());
+
+        app.pending = false;
+        app.input.clear();
+        app.cursor = 0;
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        ))
+        .await
+        .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(!app.should_quit);
+        assert!(app.quit_armed_until.is_some());
+
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        ))
+        .await
+        .unwrap();
+        assert!(!app.should_quit);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(!app.should_quit);
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
+            .await
+            .unwrap();
+        assert!(!app.should_quit);
+        assert!(app.quit_armed_until.is_none());
+        assert_eq!(app.input, "\n");
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(app.input, "\n");
+        assert!(app.clear_armed_until.is_some());
+        assert!(app.quit_armed_until.is_none());
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.input.is_empty());
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.quit_armed_until.is_some());
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))
+        .await
+        .unwrap();
+        assert!(!app.should_quit);
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.should_quit);
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escape_and_ctrl_c_dismiss_inner_surfaces_before_work() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.pending = true;
+        app.session_picker_open = true;
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(!app.session_picker_open);
+        assert!(app.pending);
+
+        app.detail_overlay = Some(DetailOverlay {
+            title: "detail".to_string(),
+            body: "body".to_string(),
+            scroll: 1,
+            max_scroll: 3,
+        });
+        app.layout.conversation = ratatui::layout::Rect::new(0, 0, 20, 10);
+        app.conversation_scroll = 4;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            app.detail_overlay.as_ref().map(|detail| detail.scroll),
+            Some(2)
+        );
+        assert_eq!(app.conversation_scroll, 4);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.focus, super::FocusPane::Input);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.detail_overlay.is_none());
+        assert!(app.pending);
+        assert!(!app.should_quit);
+
+        app.pending = false;
+        app.input = "/".to_string();
+        app.cursor = app.input.chars().count();
+        app.refresh_slash_matches();
+        app.layout.slash_popup = ratatui::layout::Rect::new(0, 0, 24, 6);
+        app.conversation_scroll = 4;
+        let selected = app.slash_selected;
+        assert!(app.scroll_open_popup((1, 1), false));
+        assert_ne!(app.slash_selected, selected);
+        assert_eq!(app.conversation_scroll, 4);
+        let selected = app.slash_selected;
+        assert!(app.scroll_open_popup((40, 8), false));
+        assert_eq!(app.slash_selected, selected);
+        assert_eq!(app.conversation_scroll, 4);
+
+        app.input = "/he".to_string();
+        app.cursor = app.input.chars().count();
+        app.refresh_slash_matches();
+        assert!(app.slash_popup_visible());
+
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        ))
+        .await
+        .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(app.input, "/he");
+        assert!(!app.slash_popup_visible());
+        assert!(app.clear_armed_until.is_none());
+
+        app.refresh_slash_matches();
+        assert!(app.slash_popup_visible());
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.input, "/he");
+        assert!(!app.slash_popup_visible());
+        assert!(app.clear_armed_until.is_none());
+
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ))
+        .await
+        .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.input, "/he");
+        let deadline = app.clear_armed_until.expect("clear should be armed");
+
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(app.input, "/he");
+
+        app.expire_confirmations(deadline);
+        assert!(app.clear_armed_until.is_none());
+
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ))
+        .await
+        .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
+            .await
+            .unwrap();
+        assert_eq!(app.input, "/he\n");
+
+        app.input = "/he".to_string();
+        app.cursor = app.input.chars().count();
+        app.clear_armed_until = Some(std::time::Instant::now() + super::CONFIRMATION_WINDOW);
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.input.is_empty());
+        assert_eq!(app.cursor, 0);
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_press_repeat_cannot_erase_a_preserved_draft() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.pending = true;
+        app.input = "/he".to_string();
+        app.cursor = app.input.chars().count();
+        app.refresh_slash_matches();
+
+        // Legacy Unix terminals can report a held key as repeated Press
+        // events. Each repeat may peel one UI layer, but clearing still needs
+        // the distinct Enter confirmation gesture.
+        for _ in 0..6 {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+                .await
+                .unwrap();
+        }
+
+        assert!(!app.pending);
+        assert_eq!(app.input, "/he");
+        assert!(app.clear_armed_until.is_some());
+        assert!(!app.should_quit);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.input.is_empty());
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paste_cancels_stale_confirmation() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.input = "draft".to_string();
+        app.cursor = app.input.chars().count();
+        app.clear_armed_until = Some(std::time::Instant::now() + super::CONFIRMATION_WINDOW);
+        app.quit_armed_until = Some(std::time::Instant::now() + super::CONFIRMATION_WINDOW);
+
+        app.handle_app_event(super::AppEvent::Crossterm(CrosstermEvent::Paste(
+            " pasted".to_string(),
+        )))
+        .await
+        .unwrap();
+
+        assert_eq!(app.input, "draft pasted");
+        assert!(app.clear_armed_until.is_none());
+        assert!(app.quit_armed_until.is_none());
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn popup_hit_testing_excludes_every_border() {
+        let popup = ratatui::layout::Rect::new(10, 5, 12, 6);
+        assert!(popup_content_contains(popup, (11, 6)));
+        assert!(!popup_content_contains(popup, (10, 6)));
+        assert!(!popup_content_contains(popup, (21, 6)));
+        assert!(!popup_content_contains(popup, (11, 5)));
+        assert!(!popup_content_contains(popup, (11, 10)));
+    }
+
+    async fn test_app() -> (tempfile::TempDir, Arc<ChatRuntime>, ChatTuiApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1"
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "stub-model" },
+                        "memory_dream": { "provider": "openrouter", "model": "stub-model" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "stub-model" },
+                        "general": { "provider": "openrouter", "model": "stub-model" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let app = ChatTuiApp::new(runtime.clone(), paths);
+        (tmp, runtime, app)
     }
 }
