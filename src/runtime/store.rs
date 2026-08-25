@@ -26,7 +26,7 @@ const NS_RUNS: &str = "runtime.runs";
 const NS_MCP_SERVERS: &str = "runtime.mcp_servers";
 const NS_MCP_TOOLS: &str = "runtime.mcp_tools";
 const NS_SKILLS: &str = "runtime.skills";
-const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-dev-1";
+const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-v2";
 
 pub fn runtime_store_format() -> StoreFormatDescriptor {
     StoreFormatDescriptor::new(RUNTIME_STORE_FORMAT_ID)

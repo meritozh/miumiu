@@ -38,10 +38,13 @@ use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
 use crate::agent::types::{AgentConfig, AgentEvent};
+use crate::features::{
+    FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY, WORKSPACE_READ, WORKSPACE_WRITE,
+};
 use crate::llm::router::LlmRouter;
 use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, ToolInvocationContext};
+use crate::tools::types::ToolInvocationContext;
 
 // ── ParallelTasks ────────────────────────────────────────────────────
 
@@ -77,7 +80,14 @@ impl RhaiWorkflowEngine {
         memory: RuntimeMemoryHandle,
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
+        feature_scope: FeatureScopeId,
+        feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
+        let agent_feature_snapshot = Arc::new(
+            feature_snapshot
+                .attenuate("workflow-worker", &[WORKSPACE_READ, WORKSPACE_WRITE])
+                .expect("workflow worker features must attenuate the workflow profile"),
+        );
         let mut engine = Engine::new();
 
         // Enforce a wall-clock time limit on script execution. Rhai calls
@@ -114,6 +124,7 @@ impl RhaiWorkflowEngine {
         {
             let registry = registry.clone();
             let router = router.clone();
+            let feature_snapshot = agent_feature_snapshot;
             let max_depth = Self::MAX_AGENT_RECURSION;
             engine.register_fn(
                 "agent",
@@ -134,8 +145,11 @@ impl RhaiWorkflowEngine {
                     let rt = tokio::runtime::Handle::current();
                     let registry = registry.clone();
                     let router = router.clone();
-                    let result =
-                        rt.block_on(async move { run_agent_turn(router, registry, &prompt).await });
+                    let feature_snapshot = feature_snapshot.clone();
+                    let result = rt.block_on(async move {
+                        run_agent_turn(router, registry, &prompt, feature_scope, feature_snapshot)
+                            .await
+                    });
 
                     // Restore depth on return.
                     AGENT_DEPTH.with(|c| c.set(current_depth));
@@ -148,13 +162,22 @@ impl RhaiWorkflowEngine {
         // ── call(tool, args) ────────────────────────────────────────
         {
             let registry = registry.clone();
+            let feature_snapshot = feature_snapshot.clone();
             engine.register_fn(
                 "call",
                 move |tool: String, args: Map| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
                     let registry = registry.clone();
+                    let feature_snapshot = feature_snapshot.clone();
                     rt.block_on(async move {
-                        run_tool_call(registry, &tool, &rhai_map_to_json(&args)).await
+                        run_tool_call(
+                            registry,
+                            &tool,
+                            &rhai_map_to_json(&args),
+                            feature_scope,
+                            feature_snapshot,
+                        )
+                        .await
                     })
                     .map_err(|e| format!("call() failed: {e}").into())
                 },
@@ -164,9 +187,15 @@ impl RhaiWorkflowEngine {
         // ── memory_search(query, limit) ──────────────────────────────
         {
             let memory = memory.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             engine.register_fn(
                 "memory_search",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     rt.block_on(
@@ -180,9 +209,15 @@ impl RhaiWorkflowEngine {
         // memory_query as alias
         {
             let memory = memory.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             engine.register_fn(
                 "memory_query",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     rt.block_on(
@@ -196,9 +231,15 @@ impl RhaiWorkflowEngine {
         // ── memory_write(content, kind) ──────────────────────────────
         {
             let memory = memory.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             engine.register_fn(
                 "memory_write",
                 move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
@@ -210,9 +251,15 @@ impl RhaiWorkflowEngine {
         // memory_put as backward-compatible alias
         {
             let memory = memory.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             engine.register_fn(
                 "memory_put",
                 move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
@@ -517,8 +564,18 @@ async fn run_agent_turn(
     router: Arc<LlmRouter>,
     registry: Arc<ToolRegistry>,
     prompt: &str,
+    feature_scope: FeatureScopeId,
+    feature_snapshot: Arc<FeatureSnapshot>,
 ) -> anyhow::Result<Dynamic> {
-    let agent = Agent::new(router, registry, AgentConfig::default());
+    let agent = Agent::new(
+        router,
+        registry,
+        AgentConfig {
+            feature_scope,
+            feature_snapshot,
+            ..Default::default()
+        },
+    );
     let mut rx = agent.subscribe();
     agent.prompt(prompt).await?;
 
@@ -555,9 +612,16 @@ async fn run_tool_call(
     registry: Arc<ToolRegistry>,
     tool: &str,
     args: &Value,
+    feature_scope: FeatureScopeId,
+    feature_snapshot: Arc<FeatureSnapshot>,
 ) -> anyhow::Result<Dynamic> {
     let result = registry
-        .execute(tool, args, &ToolInvocationContext::new(AgentKind::Main))
+        .snapshot(feature_scope, &feature_snapshot)
+        .execute(
+            tool,
+            args,
+            &ToolInvocationContext::new(feature_scope, &feature_snapshot),
+        )
         .await?;
 
     if result.success {

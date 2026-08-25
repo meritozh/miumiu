@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const GRAPH_SCHEMA_VERSION: u32 = 1;
+pub use miumiu_core::EffectClass;
+
+pub const GRAPH_SCHEMA_VERSION: u32 = 2;
 
 fn graph_schema_version() -> u32 {
     GRAPH_SCHEMA_VERSION
@@ -88,8 +90,6 @@ pub struct GraphNode {
     pub retry_policy: RetryPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    #[serde(default)]
-    pub required_permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postcondition: Option<Predicate>,
 }
@@ -136,26 +136,6 @@ pub enum NodeKind {
         adapter: String,
         config: Value,
     },
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EffectClass {
-    #[default]
-    Pure,
-    ReadOnly,
-    IdempotentWrite,
-    NonIdempotentWrite,
-}
-
-impl EffectClass {
-    pub fn is_write(self) -> bool {
-        matches!(self, Self::IdempotentWrite | Self::NonIdempotentWrite)
-    }
-
-    pub fn is_retry_safe(self) -> bool {
-        !matches!(self, Self::NonIdempotentWrite)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +321,7 @@ pub enum GraphRunStatus {
 pub enum GraphSuspensionReason {
     Approval,
     EffectUnknown,
-    PermissionRequired,
+    FeatureUnavailable,
     IncompatibleTool,
     Manual,
 }
@@ -377,6 +357,14 @@ pub struct GraphRun {
     pub schema_version: u32,
     pub run_id: String,
     pub thread_id: String,
+    pub profile_id: String,
+    pub profile_revision: u64,
+    pub feature_digest: String,
+    /// Stable identity of the exact tool contracts used to plan, validate,
+    /// and execute this run. Empty only for legacy generation-only records,
+    /// which cannot be resumed automatically.
+    #[serde(default)]
+    pub tool_snapshot_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
     /// Exact parent node attempt that created this run. New child runs always
@@ -582,8 +570,6 @@ pub struct TemplateCandidate {
     pub state_schema: Value,
     pub output_schema: Value,
     #[serde(default)]
-    pub required_permissions: Vec<String>,
-    #[serde(default)]
     pub tool_schema_hashes: BTreeMap<String, String>,
     #[serde(default)]
     pub validation_reports: Vec<TemplateValidationReport>,
@@ -605,8 +591,6 @@ pub struct WorkflowTemplateVersion {
     pub state_schema: Value,
     pub output_schema: Value,
     pub graph: GraphDefinition,
-    #[serde(default)]
-    pub required_permissions: Vec<String>,
     #[serde(default)]
     pub tool_schema_hashes: BTreeMap<String, String>,
     pub origin_candidate_id: String,
@@ -669,7 +653,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: Some(1_000),
-            required_permissions: vec!["read".to_string()],
             postcondition: None,
         };
 
@@ -703,7 +686,6 @@ mod tests {
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: None,
-                required_permissions: Vec::new(),
                 postcondition: None,
             }],
             edges: Vec::new(),

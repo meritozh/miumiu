@@ -1,12 +1,11 @@
 //! Tool type system.
 //!
 //! A `Tool` is the unit of tool definition: name, description, input schema,
-//! permission metadata, and the handler that executes it. This replaces the
-//! old `ToolInterface` + `ToolImplementation` split — a tool carries everything
-//! it needs in one struct so `ToolRegistry` is just a `HashMap<String, Tool>`.
+//! owning feature, effect metadata, and the handler that executes it.
 
 use std::sync::Arc;
 
+use crate::features::{FeatureId, FeatureScopeId, FeatureSnapshot};
 use crate::runtime::graph::model::EffectClass;
 use crate::runtime::run::RunContext;
 
@@ -146,34 +145,14 @@ fn validate_json_pointers(pointers: &[String], label: &str) -> anyhow::Result<()
     Ok(())
 }
 
-/// Which kind of agent is allowed to invoke a tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentKind {
-    Main,
-    Subagent,
-}
-
-impl AgentKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AgentKind::Main => "main",
-            AgentKind::Subagent => "subagent",
-        }
-    }
-}
-
-impl std::fmt::Display for AgentKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Typed invocation context passed to `ToolRegistry::execute`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvocationContext {
-    pub agent_type: AgentKind,
+    #[serde(skip)]
+    pub feature_scope: FeatureScopeId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunContext>,
     /// Durable graph-execution metadata. This is absent for ordinary chat and
@@ -183,9 +162,23 @@ pub struct ToolInvocationContext {
 }
 
 impl ToolInvocationContext {
-    pub fn new(agent_type: AgentKind) -> Self {
+    pub fn new(feature_scope: FeatureScopeId, features: &FeatureSnapshot) -> Self {
         Self {
-            agent_type,
+            feature_scope,
+            feature_digest: Some(features.digest.clone()),
+            run: None,
+            graph: None,
+        }
+    }
+
+    pub fn global(features: &FeatureSnapshot) -> Self {
+        Self::new(FeatureScopeId::GLOBAL, features)
+    }
+
+    pub(crate) fn from_snapshot(scope: FeatureScopeId, feature_digest: &str) -> Self {
+        Self {
+            feature_scope: scope,
+            feature_digest: Some(feature_digest.to_string()),
             run: None,
             graph: None,
         }
@@ -370,11 +363,10 @@ pub trait ToolHandler: Send + Sync {
     ) -> anyhow::Result<serde_json::Value>;
 }
 
-/// A single tool: schema + permissions + handler, all in one struct.
+/// A single tool: schema, owning feature, effect metadata, and handler.
 ///
-/// This replaces the old `ToolInterface` + `ToolImplementation` split. Every
-/// tool has a name (unique key), human-readable description, JSON input schema,
-/// optional permission tickets, allowed agent types, and the async handler.
+/// Agent scopes determine which feature contributions are visible, so
+/// execution has no separate permission lookup.
 #[derive(Clone)]
 pub struct Tool {
     pub name: String,
@@ -384,8 +376,7 @@ pub struct Tool {
     /// combined input/output contract hash and validate this schema after
     /// dispatch.
     pub output_schema: serde_json::Value,
-    pub required_tickets: Vec<String>,
-    pub allowed_agent_types: Vec<AgentKind>,
+    pub feature: FeatureId,
     pub effect: ToolEffectContract,
     pub memory_exposure: MemoryExposureContract,
     pub handler: Arc<dyn ToolHandler>,
@@ -397,8 +388,7 @@ impl std::fmt::Debug for Tool {
             .field("name", &self.name)
             .field("description", &self.description)
             .field("output_schema", &self.output_schema)
-            .field("required_tickets", &self.required_tickets)
-            .field("allowed_agent_types", &self.allowed_agent_types)
+            .field("feature", &self.feature)
             .field("effect", &self.effect)
             .field("memory_exposure", &self.memory_exposure)
             .finish()
@@ -430,9 +420,10 @@ mod tests {
 
     #[test]
     fn graph_context_exposes_stable_effect_identity() {
-        let context = ToolInvocationContext::new(AgentKind::Main).with_graph(
-            GraphToolInvocationContext::new("execution-1", "effect-1", 2),
-        );
+        let context =
+            ToolInvocationContext::global(&crate::features::standard_snapshot()).with_graph(
+                GraphToolInvocationContext::new("execution-1", "effect-1", 2),
+            );
 
         assert_eq!(context.graph_node_execution_id(), Some("execution-1"));
         assert_eq!(context.idempotency_key(), Some("effect-1"));

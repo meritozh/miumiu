@@ -3,7 +3,7 @@
 //! (cua-driver MCP). Runs before the normal chat UI on first run, or on demand
 //! via `miumiu setup`.
 //!
-//! This is a self-contained TUI mini-app: it does not depend on `ChatRuntime`,
+//! This is a self-contained TUI mini-app: it does not depend on `Runtime`,
 //! the registry, or the agent turn machinery. It only reads/writes the config
 //! file and the model catalog.
 
@@ -1474,8 +1474,7 @@ mod tests {
                 "my-server".to_string(),
                 serde_json::json!({ "command": "my-cmd", "args": [], "env": {} }),
             );
-        // Add a house policy.
-        cfg["house"] = serde_json::json!([{ "agent": "main", "domains": ["read"] }]);
+        cfg["customExtensionConfig"] = serde_json::json!({ "preserve": true });
 
         // Simulate the wizard choosing openai + a key + model.
         let tmp = tempfile::tempdir().unwrap();
@@ -1584,8 +1583,10 @@ mod tests {
             Some("my-cmd"),
             "unrelated MCP server should be preserved"
         );
-        // The house policy survived.
-        assert!(written.pointer("/house").is_some());
+        assert_eq!(
+            written.pointer("/customExtensionConfig/preserve"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 
     #[test]

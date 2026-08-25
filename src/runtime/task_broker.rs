@@ -1,5 +1,5 @@
 //! In-memory broker for background work miumiu kicks off outside the
-//! foreground chat turn. Producers (memory dream cycle, House-permitted shell
+//! foreground chat turn. Producers (memory dream cycle, shell
 //! work, MCP calls, future workflow runs) submit tasks and report progress
 //! through a `TaskHandle`; consumers (the TUI right panel today, future HTTP
 //! endpoints) read snapshots and subscribe to a broadcast stream.

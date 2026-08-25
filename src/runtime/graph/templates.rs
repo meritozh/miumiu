@@ -58,7 +58,6 @@ pub struct DraftCandidateRequest {
     pub input_schema: Value,
     pub state_schema: Value,
     pub output_schema: Value,
-    pub required_permissions: Vec<String>,
     pub tool_schema_hashes: BTreeMap<String, String>,
     pub now_ts: u64,
 }
@@ -78,7 +77,6 @@ impl DraftCandidateRequest {
             input_schema: empty_object_schema(),
             state_schema: json!({}),
             output_schema: json!({}),
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             now_ts,
         }
@@ -94,7 +92,6 @@ pub struct CandidatePatch {
     pub input_schema: Option<Value>,
     pub state_schema: Option<Value>,
     pub output_schema: Option<Value>,
-    pub required_permissions: Option<Vec<String>>,
     pub tool_schema_hashes: Option<BTreeMap<String, String>>,
     pub additional_origin_run_ids: Vec<String>,
 }
@@ -229,7 +226,6 @@ impl TemplateManager {
         let mut output_schema = request.output_schema;
         redact_schema_secrets(&mut output_schema);
 
-        let required_permissions = merge_required_permissions(&graph, request.required_permissions);
         let tool_schema_hashes = merge_tool_schema_hashes(&graph, request.tool_schema_hashes)?;
         let candidate = TemplateCandidate {
             schema_version: GRAPH_SCHEMA_VERSION,
@@ -242,7 +238,6 @@ impl TemplateManager {
             input_schema,
             state_schema,
             output_schema,
-            required_permissions,
             tool_schema_hashes,
             validation_reports: Vec::new(),
             created_at_ts: request.now_ts,
@@ -291,9 +286,6 @@ impl TemplateManager {
             redact_schema_secrets(&mut schema);
             candidate.output_schema = schema;
         }
-        if let Some(permissions) = patch.required_permissions {
-            candidate.required_permissions = sorted_unique(permissions);
-        }
         if let Some(tool_schema_hashes) = patch.tool_schema_hashes {
             candidate.tool_schema_hashes = tool_schema_hashes;
         }
@@ -308,8 +300,6 @@ impl TemplateManager {
             }
         }
         candidate.origin_run_ids.sort();
-        candidate.required_permissions =
-            merge_required_permissions(&candidate.proposed_graph, candidate.required_permissions);
         candidate.tool_schema_hashes =
             merge_tool_schema_hashes(&candidate.proposed_graph, candidate.tool_schema_hashes)?;
         candidate.status = TemplateCandidateStatus::Draft;
@@ -435,7 +425,6 @@ impl TemplateManager {
             state_schema: stored.value.state_schema.clone(),
             output_schema: stored.value.output_schema.clone(),
             graph: stored.value.proposed_graph.clone(),
-            required_permissions: stored.value.required_permissions.clone(),
             tool_schema_hashes: stored.value.tool_schema_hashes.clone(),
             origin_candidate_id: stored.value.candidate_id.clone(),
             origin_run_ids: stored.value.origin_run_ids.clone(),
@@ -706,7 +695,6 @@ pub fn template_content_hash(template: &WorkflowTemplateVersion) -> Result<Strin
         &template.state_schema,
         &template.output_schema,
         &template.graph,
-        &template.required_permissions,
         &template.tool_schema_hashes,
     )
 }
@@ -721,7 +709,6 @@ pub fn candidate_content_hash(candidate: &TemplateCandidate) -> Result<String> {
         "stateSchema": candidate.state_schema,
         "outputSchema": candidate.output_schema,
         "graph": candidate.proposed_graph,
-        "requiredPermissions": candidate.required_permissions,
         "toolSchemaHashes": candidate.tool_schema_hashes,
     });
     let encoded = serde_json::to_vec(&canonical).context("encode candidate content for hashing")?;
@@ -1027,13 +1014,6 @@ fn candidate_diagnostics(candidate: &TemplateCandidate) -> Vec<String> {
                 .to_string(),
         );
     }
-    for permission in derive_required_permissions(&candidate.proposed_graph) {
-        if !candidate.required_permissions.contains(&permission) {
-            diagnostics.push(format!(
-                "requiredPermissions: missing node permission '{permission}'"
-            ));
-        }
-    }
     if let Err(error) =
         verify_tool_schema_hashes(&candidate.proposed_graph, &candidate.tool_schema_hashes)
     {
@@ -1105,7 +1085,6 @@ fn content_hash_for_candidate(
         &candidate.state_schema,
         &candidate.output_schema,
         &candidate.proposed_graph,
-        &candidate.required_permissions,
         &candidate.tool_schema_hashes,
     )
 }
@@ -1119,7 +1098,6 @@ fn content_hash_for_fields(
     state_schema: &Value,
     output_schema: &Value,
     graph: &GraphDefinition,
-    required_permissions: &[String],
     tool_schema_hashes: &BTreeMap<String, String>,
 ) -> Result<String> {
     let canonical = json!({
@@ -1130,7 +1108,6 @@ fn content_hash_for_fields(
         "stateSchema": state_schema,
         "outputSchema": output_schema,
         "graph": graph,
-        "requiredPermissions": required_permissions,
         "toolSchemaHashes": tool_schema_hashes,
     });
     let encoded = serde_json::to_vec(&canonical).context("encode template content for hashing")?;
@@ -1323,25 +1300,6 @@ fn validate_schema_instance(label: &str, schema: &Value, instance: &Value) -> Re
         .map_err(|_| anyhow::anyhow!("{label} does not satisfy its JSON Schema"))
 }
 
-fn derive_required_permissions(graph: &GraphDefinition) -> Vec<String> {
-    sorted_unique(
-        graph
-            .nodes
-            .iter()
-            .flat_map(|node| node.required_permissions.iter().cloned())
-            .collect(),
-    )
-}
-
-fn merge_required_permissions(graph: &GraphDefinition, supplied: Vec<String>) -> Vec<String> {
-    sorted_unique(
-        supplied
-            .into_iter()
-            .chain(derive_required_permissions(graph))
-            .collect(),
-    )
-}
-
 fn merge_tool_schema_hashes(
     graph: &GraphDefinition,
     mut supplied: BTreeMap<String, String>,
@@ -1443,15 +1401,6 @@ fn verify_tool_schema_hashes(
         );
     }
     Ok(())
-}
-
-fn sorted_unique(values: Vec<String>) -> Vec<String> {
-    values
-        .into_iter()
-        .filter(|value| !value.trim().is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
 }
 
 fn is_secret_key(key: &str) -> bool {
@@ -1589,7 +1538,6 @@ mod tests {
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: None,
-                required_permissions: vec!["network".to_string()],
                 postcondition: None,
             }],
             edges: Vec::new(),
@@ -1624,6 +1572,10 @@ mod tests {
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             thread_id: format!("thread-{run_id}"),
+            profile_id: "default".to_string(),
+            profile_revision: 1,
+            feature_digest: crate::features::FeatureSnapshot::default().digest,
+            tool_snapshot_digest: crate::runtime::graph::engine::tool_snapshot_digest(&[]),
             parent_run_id: None,
             parent_execution_id: None,
             template: None,

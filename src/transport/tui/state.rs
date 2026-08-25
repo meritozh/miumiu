@@ -14,7 +14,7 @@ use super::slash::SlashRegistry;
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::llm::registry::KeySource;
 use crate::llm::types::ProviderId;
-use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
+use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 
@@ -111,7 +111,7 @@ pub(super) enum AppEvent {
 }
 
 pub(super) struct ChatTuiApp {
-    pub(super) runtime: Arc<ChatRuntime>,
+    pub(super) runtime: Arc<Runtime>,
     pub(super) layout: LayoutState,
     pub(super) events_tx: mpsc::Sender<AppEvent>,
     pub(super) events_rx: mpsc::Receiver<AppEvent>,

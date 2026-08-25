@@ -1408,7 +1408,7 @@ mod tests {
     use ratatui::Terminal;
 
     use crate::memory::paths::RuntimePaths;
-    use crate::runtime::chat_runtime::ChatRuntime;
+    use crate::runtime::chat_runtime::Runtime;
     use crate::runtime::conversation::{
         ConversationItemRecord, ConversationTurnRecord, ToolCategory,
     };
@@ -1781,7 +1781,7 @@ mod tests {
         }
     }
 
-    async fn test_app() -> (tempfile::TempDir, Arc<ChatRuntime>, ChatTuiApp) {
+    async fn test_app() -> (tempfile::TempDir, Arc<Runtime>, ChatTuiApp) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -1813,12 +1813,17 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "vendor/model" },
                         "general": { "provider": "openrouter", "model": "vendor/model" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             }))
             .unwrap(),
         )
         .unwrap();
-        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let app = ChatTuiApp::new(runtime.clone(), paths);
         (tmp, runtime, app)
     }

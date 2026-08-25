@@ -10,6 +10,7 @@ pub struct NodeExecutionRequest {
     pub run_id: String,
     pub thread_id: String,
     pub plan_revision: u32,
+    pub tool_snapshot_digest: String,
     pub node: GraphNode,
     pub input: Value,
     pub attempt: u32,

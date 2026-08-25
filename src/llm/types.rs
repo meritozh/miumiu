@@ -461,6 +461,12 @@ pub enum StopReason {
     ToolCalls,
     /// Provider-specific filtered output.
     ContentFilter,
+    /// An explicitly configured model-iteration budget was exhausted.
+    IterationLimit,
+    /// An explicitly configured token budget was exhausted.
+    TokenBudget,
+    /// An explicitly configured wall-clock deadline was exhausted.
+    Deadline,
     /// Anything not covered above; carries the raw label so callers can log
     /// it without losing information.
     Other(String),
@@ -491,6 +497,9 @@ impl std::fmt::Display for StopReason {
             StopReason::Length => f.write_str("length"),
             StopReason::ToolCalls => f.write_str("tool_calls"),
             StopReason::ContentFilter => f.write_str("content_filter"),
+            StopReason::IterationLimit => f.write_str("iteration_limit"),
+            StopReason::TokenBudget => f.write_str("token_budget"),
+            StopReason::Deadline => f.write_str("deadline"),
             StopReason::Unknown => f.write_str("unknown"),
             StopReason::Other(s) => f.write_str(s),
         }

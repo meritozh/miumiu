@@ -13,7 +13,7 @@ use miumiu::memory::system::{
     AssistantMemory, AssistantMemoryBootstrap, MemoryResponse, OperatorMemoryCommand,
     ProposalQueue, PurgeSelector, UserClaimDomain,
 };
-use miumiu::runtime::chat_runtime::ChatRuntime;
+use miumiu::runtime::chat_runtime::Runtime;
 use miumiu::runtime::config::load_daemon_config;
 use miumiu::runtime::graph::model::{
     GraphRun, GraphRunStatus, TemplateAlias, TemplateCandidateStatus, TemplateRef,
@@ -326,7 +326,7 @@ async fn run_chat(plain: bool) -> Result<()> {
         return miumiu::transport::tui::run(paths).await;
     }
 
-    let runtime = ChatRuntime::start(&paths).await?;
+    let runtime = Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await?;
     let session_id = runtime.default_session().session_id().to_string();
 
     println!("miumiu chat — session {session_id}");
@@ -351,9 +351,8 @@ async fn run_chat(plain: bool) -> Result<()> {
             break;
         }
 
-        let mut subscriber = runtime.agent.subscribe();
-        runtime.run_turn(input).await?;
-        print_agent_output(&mut subscriber).await?;
+        let mut subscriber = runtime.default_session().agent.subscribe();
+        print_agent_output(&mut subscriber, runtime.run_turn(input)).await?;
     }
 
     runtime.shutdown(Duration::from_secs(10)).await?;
@@ -1225,7 +1224,7 @@ fn ensure_memory_cli_database_available(paths: &RuntimePaths) -> Result<()> {
 async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     let paths = resolve_paths();
     paths.bootstrap_directories()?;
-    let runtime = ChatRuntime::start(&paths).await?;
+    let runtime = Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await?;
 
     let command_result = run_workflow_command(&runtime, subcommand).await;
     let shutdown_result = runtime.shutdown(Duration::from_secs(10)).await;
@@ -1239,10 +1238,11 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     }
 }
 
-async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommands) -> Result<()> {
+async fn run_workflow_command(runtime: &Runtime, subcommand: WorkflowCommands) -> Result<()> {
     match subcommand {
         WorkflowCommands::List => {
-            let workflows = runtime.workflow_runner.definitions();
+            let runner = runtime.workflow_runner()?;
+            let workflows = runner.definitions();
             if workflows.is_empty() {
                 println!("No workflows loaded.");
             } else {
@@ -1259,12 +1259,12 @@ async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommand
                     );
                 }
             }
-            for diagnostic in runtime.workflow_runner.diagnostics() {
+            for diagnostic in runner.diagnostics() {
                 eprintln!("workflow load warning: {diagnostic}");
             }
         }
         WorkflowCommands::Run { id } => {
-            let run = runtime.workflow_runner.run_once(&id).await?;
+            let run = runtime.workflow_runner()?.run_once(&id).await?;
             println!(
                 "workflow {} run {} status {}",
                 run.workflow_id, run.run_id, run.status
@@ -1282,7 +1282,7 @@ async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommand
             let thread_id =
                 thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
             let run = runtime
-                .graph_engine
+                .graph_engine()?
                 .plan_and_run(thread_id, goal, inputs)
                 .await?;
             print_graph_run_status(&run)?;
@@ -1291,20 +1291,22 @@ async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommand
             run_graph_command(runtime, subcommand).await?;
         }
         WorkflowCommands::Candidate { subcommand } => {
-            let manager = TemplateManager::new(runtime.graph_engine.store().clone());
-            run_candidate_command(runtime.graph_engine.as_ref(), &manager, subcommand).await?;
+            let engine = runtime.graph_engine()?;
+            let manager = TemplateManager::new(engine.store().clone());
+            run_candidate_command(engine, &manager, subcommand).await?;
         }
         WorkflowCommands::Template { subcommand } => {
-            let manager = TemplateManager::new(runtime.graph_engine.store().clone());
-            run_template_command(runtime.graph_engine.as_ref(), &manager, subcommand).await?;
+            let engine = runtime.graph_engine()?;
+            let manager = TemplateManager::new(engine.store().clone());
+            run_template_command(engine, &manager, subcommand).await?;
         }
     }
 
     Ok(())
 }
 
-async fn run_graph_command(runtime: &ChatRuntime, subcommand: GraphCommands) -> Result<()> {
-    let engine = runtime.graph_engine.as_ref();
+async fn run_graph_command(runtime: &Runtime, subcommand: GraphCommands) -> Result<()> {
+    let engine = runtime.graph_engine()?;
     match subcommand {
         GraphCommands::List { limit } => {
             ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
@@ -1491,12 +1493,10 @@ async fn run_candidate_command(
             input_schema,
             state_schema,
             output_schema,
-            permissions,
             tool_schema_hashes,
         } => {
             ensure_collection("parameterization", &parameters)?;
             ensure_total_argument_bytes("parameterizations", &parameters)?;
-            ensure_collection("permission", &permissions)?;
             ensure_collection("tool schema hash", &tool_schema_hashes)?;
             let mut request =
                 DraftCandidateRequest::new(candidate_id, run, intent, current_timestamp_ms());
@@ -1514,7 +1514,6 @@ async fn run_candidate_command(
             if let Some(schema) = output_schema {
                 request.output_schema = parse_json_argument("output schema", &schema)?;
             }
-            request.required_permissions = nonempty_unique_values("permission", permissions)?;
             request.tool_schema_hashes = parse_tool_schema_hashes(tool_schema_hashes)?;
 
             let candidate = manager.create_draft_from_successful_run(request)?;
@@ -1958,11 +1957,11 @@ fn current_timestamp_ms() -> u64 {
 async fn run_mcp(subcommand: McpCommands) -> Result<()> {
     let paths = resolve_paths();
     paths.bootstrap_directories()?;
-    let runtime = ChatRuntime::start(&paths).await?;
+    let runtime = Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await?;
 
     match subcommand {
         McpCommands::Status => {
-            let statuses = runtime.mcp_manager.get_statuses().await;
+            let statuses = runtime.mcp_manager()?.get_statuses().await;
             if statuses.is_empty() {
                 println!("No MCP servers configured.");
             } else {
@@ -1993,14 +1992,14 @@ async fn run_mcp(subcommand: McpCommands) -> Result<()> {
 async fn run_skills(subcommand: SkillsCommands) -> Result<()> {
     let paths = resolve_paths();
     paths.bootstrap_directories()?;
-    let runtime = ChatRuntime::start(&paths).await?;
+    let runtime = Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await?;
 
     match subcommand {
         SkillsCommands::List => {
-            if runtime.skills.is_empty() {
+            if runtime.skills().is_empty() {
                 println!("No skills loaded.");
             } else {
-                for skill in runtime.skills.iter() {
+                for skill in runtime.skills() {
                     println!(
                         "{}\t{}\t{} script(s)\t{}",
                         skill.id,
@@ -2342,32 +2341,65 @@ fn is_exit_command(input: &str) -> bool {
     matches!(input, "/quit" | "/exit")
 }
 
-async fn print_agent_output(
+async fn print_agent_output<F>(
     subscriber: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
-) -> Result<()> {
-    loop {
-        let event = match tokio::time::timeout(Duration::from_secs(120), subscriber.recv()).await {
-            Ok(Ok(event)) => event,
-            _ => break,
-        };
+    turn: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    tokio::pin!(turn);
+    let mut turn_completed = false;
+    let mut terminal_event_seen = false;
+    let mut events_open = true;
 
-        match event {
-            AgentEvent::TextDelta { delta } => {
-                print!("{delta}");
-                io::stdout().flush()?;
+    loop {
+        tokio::select! {
+            result = &mut turn, if !turn_completed => {
+                result?;
+                turn_completed = true;
+                if terminal_event_seen || !events_open {
+                    break;
+                }
             }
-            AgentEvent::Done { .. } => {
-                println!("\n");
-                break;
+            event = subscriber.recv(), if events_open && !terminal_event_seen => {
+                match event {
+                    Ok(AgentEvent::TextDelta { delta }) => {
+                        print!("{delta}");
+                        io::stdout().flush()?;
+                    }
+                    Ok(AgentEvent::Done { .. }) => {
+                        println!("\n");
+                        terminal_event_seen = true;
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                    Ok(AgentEvent::Error { message }) => {
+                        eprintln!("error: {message}");
+                        terminal_event_seen = true;
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                    Ok(
+                        AgentEvent::ToolStart { .. }
+                        | AgentEvent::ToolEnd { .. }
+                        | AgentEvent::Reasoning { .. }
+                        | AgentEvent::TurnStart { .. }
+                        | AgentEvent::Progress { .. },
+                    ) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                        eprintln!("warning: skipped {count} agent events");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        events_open = false;
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                }
             }
-            AgentEvent::Error { message } => {
-                eprintln!("error: {message}");
-                break;
-            }
-            AgentEvent::ToolStart { .. }
-            | AgentEvent::ToolEnd { .. }
-            | AgentEvent::Reasoning { .. }
-            | AgentEvent::TurnStart { .. } => {}
         }
     }
 

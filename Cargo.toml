@@ -1,3 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/miumiu-core",
+]
+
 [package]
 name = "miumiu"
 version = "0.1.0"
@@ -12,7 +18,60 @@ path = "src/main.rs"
 name = "miumiu"
 path = "src/lib.rs"
 
+[features]
+default = ["bundle-standard"]
+bundle-standard = [
+    "provider-codex",
+    "provider-anthropic",
+    "provider-openai",
+    "provider-openrouter",
+    "provider-deepseek",
+    "provider-zai",
+    "provider-zai-anthropic",
+    "feature-workspace-read",
+    "feature-workspace-write",
+    "feature-shell",
+    "feature-web",
+    "feature-memory",
+    "feature-skills",
+    "feature-mcp",
+    "feature-delegate",
+    "feature-workflow",
+]
+bundle-minimal = [
+    "provider-openrouter",
+    "feature-workspace-read",
+    "feature-workspace-write",
+]
+bundle-research = [
+    "provider-openrouter",
+    "feature-workspace-read",
+    "feature-web",
+    "feature-memory",
+    "feature-skills",
+]
+provider-codex = []
+provider-anthropic = []
+provider-openai = []
+provider-openrouter = []
+provider-deepseek = []
+provider-zai = []
+provider-zai-anthropic = []
+feature-workspace-read = []
+feature-workspace-write = []
+feature-shell = []
+feature-web = []
+feature-memory = []
+feature-skills = []
+feature-mcp = ["feature-memory"]
+feature-delegate = ["feature-memory"]
+feature-workflow = ["feature-memory"]
+
 [dependencies]
+# Composition and domain contracts
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "crates/miumiu-core" }
+
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
@@ -25,7 +84,7 @@ tower-http = { version = "0.6", features = ["cors", "limit"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
 # Embedded state and agent memory
-mmdb = { path = "../mmdb/crates/mmdb" }
+mmdb = { git = "https://github.com/meritozh/mmdb", rev = "ee00c46b78d252bfcbebfbdbf00e282a6e230df9" }
 
 # LLM clients — rig owns the wire protocol (SSE decoding, tool-call accumulation,
 # multimodal content). We layer miumiu-specific types and routing on top.

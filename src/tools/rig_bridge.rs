@@ -1,7 +1,7 @@
 //! Bridge between `ToolRegistry` and rig's `ToolDyn` trait.
 //!
 //! `MiumiuTool` wraps one `Tool` from the registry, delegating execution to
-//! `ToolRegistry::execute` so House permission gating runs unchanged. Each
+//! an immutable feature-scoped tool snapshot. Each
 //! shim carries the definition of the single tool it represents and emits
 //! `AgentEvent::ToolStart`/`ToolEnd` around the call.
 //!
@@ -19,15 +19,16 @@ use rig_core::wasm_compat::WasmBoxedFuture;
 use tokio::sync::broadcast;
 
 use crate::agent::types::{AgentEvent, AgentTool};
+use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::runtime::run::RunContext;
 
 /// Maximum characters in a serialized tool result before it is truncated.
 /// Prevents oversized tool output (e.g. grep over a large codebase) from
 /// exhausting the model's context window on the next turn.
 const MAX_TOOL_OUTPUT_CHARS: usize = 50_000;
-use crate::tools::registry::ToolRegistry;
+use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{
-    AgentKind, GraphToolInvocationContext, MemoryExposureContract, Tool, ToolEffectContract,
+    GraphToolInvocationContext, MemoryExposureContract, Tool, ToolEffectContract,
     ToolInvocationContext, ToolOutcome,
 };
 
@@ -77,30 +78,26 @@ fn validate_tool_arguments(
 
 /// One rig tool backed by `ToolRegistry::execute`.
 pub struct MiumiuTool {
-    registry: Arc<ToolRegistry>,
+    snapshot: ToolSetSnapshot,
     name: String,
     description: String,
     parameters: serde_json::Value,
-    agent_kind: AgentKind,
     effect: ToolEffectContract,
     memory_exposure: MemoryExposureContract,
-    registered_tool: Tool,
     run_context: Option<RunContext>,
     graph_context: Option<GraphToolInvocationContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
 }
 
 impl MiumiuTool {
-    pub fn new(registry: Arc<ToolRegistry>, tool: &Tool, agent_kind: AgentKind) -> Self {
+    pub fn new(snapshot: ToolSetSnapshot, tool: &Tool) -> Self {
         Self {
-            registry,
+            snapshot,
             name: tool.name.clone(),
             description: tool.description.clone(),
             parameters: tool.input_schema.clone(),
-            agent_kind,
             effect: tool.effect,
             memory_exposure: tool.memory_exposure.clone(),
-            registered_tool: tool.clone(),
             run_context: None,
             graph_context: None,
             events: None,
@@ -113,8 +110,7 @@ impl MiumiuTool {
         self
     }
 
-    /// Associate this tool instance with a durable run for House accounting
-    /// and extension-level lineage.
+    /// Associate this tool instance with a durable run and extension lineage.
     pub fn with_run_context(mut self, run_context: RunContext) -> Self {
         self.run_context = Some(run_context);
         self
@@ -220,7 +216,10 @@ impl ToolDyn for MiumiuTool {
                 return Ok(result);
             }
 
-            let mut ctx = ToolInvocationContext::new(self.agent_kind);
+            let mut ctx = ToolInvocationContext::from_snapshot(
+                self.snapshot.scope(),
+                self.snapshot.feature_digest(),
+            );
             if let Some(run_context) = run_context {
                 ctx = ctx.with_run(run_context);
             }
@@ -242,11 +241,7 @@ impl ToolDyn for MiumiuTool {
                     tokio::time::sleep(delay).await;
                 }
 
-                match self
-                    .registry
-                    .execute_snapshot(&self.registered_tool, &value, &ctx)
-                    .await
-                {
+                match self.snapshot.execute(&name, &value, &ctx).await {
                     Ok(tool_result) if tool_result.success => {
                         let raw_result = match &tool_result.output {
                             serde_json::Value::String(s) => s.clone(),
@@ -412,35 +407,43 @@ fn format_tool_error(tool_name: &str, message: &str, retries: u32) -> String {
     serde_json::to_string(&obj).unwrap_or_else(|_| format!("Error: {message}"))
 }
 
-/// Build the full set of rig tools from a `ToolRegistry` for a given agent kind.
+/// Build the full set of rig tools from one feature scope.
 pub fn build_tool_set(
     registry: Arc<ToolRegistry>,
-    agent_kind: AgentKind,
+    feature_scope: FeatureScopeId,
+    features: &FeatureSnapshot,
     run_context: Option<RunContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
 ) -> Vec<Box<dyn ToolDyn>> {
-    build_tool_set_with_graph_context(registry, agent_kind, run_context, None, events)
+    let snapshot = registry.snapshot(feature_scope, features);
+    build_tool_set_from_snapshot(snapshot, run_context, None, events)
 }
 
 /// Build rig tools for a durable graph-node attempt.
 ///
-/// The existing `build_tool_set` remains the compatibility entry point for
-/// chat and legacy workflows; graph execution opts into this variant.
 pub fn build_tool_set_with_graph_context(
     registry: Arc<ToolRegistry>,
-    agent_kind: AgentKind,
+    feature_scope: FeatureScopeId,
+    features: &FeatureSnapshot,
     run_context: Option<RunContext>,
     graph_context: Option<GraphToolInvocationContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
 ) -> Vec<Box<dyn ToolDyn>> {
-    registry
+    let snapshot = registry.snapshot(feature_scope, features);
+    build_tool_set_from_snapshot(snapshot, run_context, graph_context, events)
+}
+
+pub fn build_tool_set_from_snapshot(
+    snapshot: ToolSetSnapshot,
+    run_context: Option<RunContext>,
+    graph_context: Option<GraphToolInvocationContext>,
+    events: Option<broadcast::Sender<AgentEvent>>,
+) -> Vec<Box<dyn ToolDyn>> {
+    snapshot
         .list_tools()
         .into_iter()
-        .filter(|tool| {
-            tool.allowed_agent_types.is_empty() || tool.allowed_agent_types.contains(&agent_kind)
-        })
         .map(|tool| {
-            let mut rig_tool = MiumiuTool::new(registry.clone(), &tool, agent_kind);
+            let mut rig_tool = MiumiuTool::new(snapshot.clone(), &tool);
             if let Some(ref context) = run_context {
                 rig_tool = rig_tool.with_run_context(context.clone());
             }
@@ -456,21 +459,23 @@ pub fn build_tool_set_with_graph_context(
 }
 
 /// Build tool definitions for display/inspection (without event wiring).
-pub fn list_tool_definitions(registry: Arc<ToolRegistry>, agent_kind: AgentKind) -> Vec<AgentTool> {
-    registry
+pub fn list_tool_definitions(
+    registry: Arc<ToolRegistry>,
+    feature_scope: FeatureScopeId,
+    features: &FeatureSnapshot,
+) -> Vec<AgentTool> {
+    let snapshot = registry.snapshot(feature_scope, features);
+    snapshot
         .list_tools()
         .into_iter()
-        .filter(|tool| {
-            tool.allowed_agent_types.is_empty() || tool.allowed_agent_types.contains(&agent_kind)
-        })
-        .map(|tool| MiumiuTool::new(registry.clone(), &tool, agent_kind).to_agent_tool())
+        .map(|tool| MiumiuTool::new(snapshot.clone(), &tool).to_agent_tool())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::house::broker::House;
+    use crate::features::{FeatureId, FeatureSnapshot, WORKSPACE_READ, WORKSPACE_WRITE};
     use crate::tools::registry::ToolRegistry;
     use crate::tools::types::ToolHandler;
     use std::sync::Mutex as StdMutex;
@@ -489,32 +494,42 @@ mod tests {
     }
 
     fn build_registry() -> Arc<ToolRegistry> {
-        let house = Arc::new(House::new(vec![]));
-        let mut registry = ToolRegistry::new(house);
-        registry.register(Tool {
-            name: "echo".into(),
-            description: "echoes input".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "object"}),
-            required_tickets: vec![],
-            allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
-            effect: ToolEffectContract::pure(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::json_pointers(
-                vec!["/x".into()],
-                vec!["/echoed/x".into()],
-                vec![],
-                256,
+        let registry = Arc::new(ToolRegistry::new());
+        let registration = registry
+            .register_scoped(
+                FeatureScopeId::GLOBAL,
+                Tool {
+                    name: "echo".into(),
+                    description: "echoes input".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+                    effect: ToolEffectContract::pure(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::json_pointers(
+                        vec!["/x".into()],
+                        vec!["/echoed/x".into()],
+                        vec![],
+                        256,
+                    )
+                    .unwrap(),
+                    handler: Arc::new(EchoHandler),
+                },
             )
-            .unwrap(),
-            handler: Arc::new(EchoHandler),
-        });
-        Arc::new(registry)
+            .unwrap();
+        std::mem::forget(registration);
+        registry
     }
 
     #[tokio::test]
     async fn build_tool_set_creates_one_tool_per_interface() {
         let registry = build_registry();
-        let tools = build_tool_set(registry, AgentKind::Main, None, None);
+        let tools = build_tool_set(
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
+            None,
+            None,
+        );
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "echo");
     }
@@ -523,7 +538,13 @@ mod tests {
     async fn call_round_trips_and_emits_events() {
         let registry = build_registry();
         let (tx, mut rx) = broadcast::channel(16);
-        let tools = build_tool_set(registry, AgentKind::Main, None, Some(tx));
+        let tools = build_tool_set(
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
+            None,
+            Some(tx),
+        );
         let out = tools[0].call(r#"{"x":1}"#.to_string()).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["echoed"]["x"], 1);
@@ -572,25 +593,30 @@ mod tests {
         }
 
         let observed = Arc::new(StdMutex::new(None));
-        let house = Arc::new(House::new(vec![]));
-        let mut registry = ToolRegistry::new(house);
-        registry.register(Tool {
-            name: "capture".into(),
-            description: "captures context".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "object"}),
-            required_tickets: vec![],
-            allowed_agent_types: vec![AgentKind::Main],
-            effect: ToolEffectContract::pure(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-            handler: Arc::new(CapturingHandler {
-                observed: observed.clone(),
-            }),
-        });
-        let context = RunContext::chat("thread-1", AgentKind::Main).with_step(2);
+        let registry = Arc::new(ToolRegistry::new());
+        let registration = registry
+            .register_scoped(
+                FeatureScopeId::GLOBAL,
+                Tool {
+                    name: "capture".into(),
+                    description: "captures context".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+                    effect: ToolEffectContract::pure(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    handler: Arc::new(CapturingHandler {
+                        observed: observed.clone(),
+                    }),
+                },
+            )
+            .unwrap();
+        std::mem::forget(registration);
+        let context = RunContext::chat("thread-1", &FeatureSnapshot::default()).with_step(2);
         let tools = build_tool_set(
-            Arc::new(registry),
-            AgentKind::Main,
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
             Some(context.clone()),
             None,
         );
@@ -621,26 +647,31 @@ mod tests {
         }
 
         let observed = Arc::new(StdMutex::new(None));
-        let house = Arc::new(House::new(vec![]));
-        let mut registry = ToolRegistry::new(house);
-        registry.register(Tool {
-            name: "capture_graph".into(),
-            description: "captures graph context".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "object"}),
-            required_tickets: vec![],
-            allowed_agent_types: vec![AgentKind::Main],
-            effect: ToolEffectContract::read_only(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-            handler: Arc::new(CapturingHandler {
-                observed: observed.clone(),
-            }),
-        });
+        let registry = Arc::new(ToolRegistry::new());
+        let registration = registry
+            .register_scoped(
+                FeatureScopeId::GLOBAL,
+                Tool {
+                    name: "capture_graph".into(),
+                    description: "captures graph context".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+                    effect: ToolEffectContract::read_only(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    handler: Arc::new(CapturingHandler {
+                        observed: observed.clone(),
+                    }),
+                },
+            )
+            .unwrap();
+        std::mem::forget(registration);
         let graph_context = GraphToolInvocationContext::new("node-execution-1", "effect-key-1", 3);
         let (tx, mut rx) = broadcast::channel(16);
         let tools = build_tool_set_with_graph_context(
-            Arc::new(registry),
-            AgentKind::Main,
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
             None,
             Some(graph_context.clone()),
             Some(tx),
@@ -663,35 +694,48 @@ mod tests {
     #[tokio::test]
     async fn list_tool_definitions_returns_shapes() {
         let registry = build_registry();
-        let defs = list_tool_definitions(registry, AgentKind::Main);
+        let defs = list_tool_definitions(
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
+        );
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "echo");
     }
 
     #[tokio::test]
     async fn schema_validation_rejects_missing_required_fields() {
-        let house = Arc::new(House::new(vec![]));
-        let mut registry = ToolRegistry::new(house);
-        registry.register(Tool {
-            name: "greet".into(),
-            description: "greets someone".into(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "age": { "type": "integer" }
+        let registry = Arc::new(ToolRegistry::new());
+        let registration = registry
+            .register_scoped(
+                FeatureScopeId::GLOBAL,
+                Tool {
+                    name: "greet".into(),
+                    description: "greets someone".into(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "age": { "type": "integer" }
+                        },
+                        "required": ["name"]
+                    }),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+                    effect: ToolEffectContract::pure(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    handler: Arc::new(EchoHandler),
                 },
-                "required": ["name"]
-            }),
-            output_schema: serde_json::json!({"type": "object"}),
-            required_tickets: vec![],
-            allowed_agent_types: vec![AgentKind::Main],
-            effect: ToolEffectContract::pure(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-            handler: Arc::new(EchoHandler),
-        });
-        let registry = Arc::new(registry);
-        let tools = build_tool_set(registry, AgentKind::Main, None, None);
+            )
+            .unwrap();
+        std::mem::forget(registration);
+        let tools = build_tool_set(
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
+            None,
+            None,
+        );
 
         let out = tools[0].call(r#"{"age": 30}"#.to_string()).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -711,27 +755,36 @@ mod tests {
 
     #[tokio::test]
     async fn schema_validation_accepts_valid_args() {
-        let house = Arc::new(House::new(vec![]));
-        let mut registry = ToolRegistry::new(house);
-        registry.register(Tool {
-            name: "greet".into(),
-            description: "greets someone".into(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" }
+        let registry = Arc::new(ToolRegistry::new());
+        let registration = registry
+            .register_scoped(
+                FeatureScopeId::GLOBAL,
+                Tool {
+                    name: "greet".into(),
+                    description: "greets someone".into(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" }
+                        },
+                        "required": ["name"]
+                    }),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+                    effect: ToolEffectContract::pure(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    handler: Arc::new(EchoHandler),
                 },
-                "required": ["name"]
-            }),
-            output_schema: serde_json::json!({"type": "object"}),
-            required_tickets: vec![],
-            allowed_agent_types: vec![AgentKind::Main],
-            effect: ToolEffectContract::pure(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-            handler: Arc::new(EchoHandler),
-        });
-        let registry = Arc::new(registry);
-        let tools = build_tool_set(registry, AgentKind::Main, None, None);
+            )
+            .unwrap();
+        std::mem::forget(registration);
+        let tools = build_tool_set(
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
+            None,
+            None,
+        );
 
         let out = tools[0]
             .call(r#"{"name": "World"}"#.to_string())
@@ -742,47 +795,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn denied_write_is_rejected_before_dispatch() {
-        struct MustNotRun;
+    async fn tools_outside_the_feature_scope_are_not_exposed() {
+        let registry = Arc::new(ToolRegistry::new());
+        let registration = registry
+            .register_scoped(
+                FeatureScopeId::new(7),
+                Tool {
+                    name: "write".into(),
+                    description: "writes".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    feature: FeatureId::new(WORKSPACE_WRITE).unwrap(),
+                    effect: ToolEffectContract::non_idempotent_write(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    handler: Arc::new(EchoHandler),
+                },
+            )
+            .unwrap();
+        let tools = build_tool_set(
+            registry,
+            FeatureScopeId::new(8),
+            &crate::features::standard_snapshot(),
+            None,
+            None,
+        );
 
-        #[async_trait::async_trait]
-        impl ToolHandler for MustNotRun {
-            async fn execute(
-                &self,
-                _input: &serde_json::Value,
-                _context: &ToolInvocationContext,
-            ) -> anyhow::Result<serde_json::Value> {
-                panic!("permission rejection must happen before handler dispatch")
-            }
-        }
-
-        let house = Arc::new(House::new(vec![]));
-        let mut registry = ToolRegistry::new(house);
-        registry.register(Tool {
-            name: "write".into(),
-            description: "writes".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "object"}),
-            required_tickets: vec!["write".into()],
-            allowed_agent_types: vec![AgentKind::Main],
-            effect: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-            handler: Arc::new(MustNotRun),
-        });
-        let (tx, mut rx) = broadcast::channel(8);
-        let tools = build_tool_set(Arc::new(registry), AgentKind::Main, None, Some(tx));
-
-        tools[0].call("{}".into()).await.unwrap();
-        let _start = rx.try_recv().unwrap();
-        let end = rx.try_recv().unwrap();
-        assert!(matches!(
-            end,
-            AgentEvent::ToolEnd {
-                success: false,
-                outcome: ToolOutcome::RejectedBeforeDispatch,
-                ..
-            }
-        ));
+        assert!(tools.is_empty());
+        drop(registration);
     }
 
     #[tokio::test]
@@ -800,26 +839,38 @@ mod tests {
             }
         }
 
-        let house = Arc::new(House::new(vec![]));
-        let mut registry = ToolRegistry::new(house);
+        let registry = Arc::new(ToolRegistry::new());
+        let mut registrations = Vec::new();
         for (name, effect) in [
             ("read", ToolEffectContract::read_only()),
             ("write", ToolEffectContract::idempotent_write()),
         ] {
-            registry.register(Tool {
-                name: name.into(),
-                description: name.into(),
-                input_schema: serde_json::json!({"type": "object"}),
-                output_schema: serde_json::json!({"type": "object"}),
-                required_tickets: vec![],
-                allowed_agent_types: vec![AgentKind::Main],
-                effect,
-                memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-                handler: Arc::new(Fails),
-            });
+            registrations.push(
+                registry
+                    .register_scoped(
+                        FeatureScopeId::GLOBAL,
+                        Tool {
+                            name: name.into(),
+                            description: name.into(),
+                            input_schema: serde_json::json!({"type": "object"}),
+                            output_schema: serde_json::json!({"type": "object"}),
+                            feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+                            effect,
+                            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                            handler: Arc::new(Fails),
+                        },
+                    )
+                    .unwrap(),
+            );
         }
         let (tx, mut rx) = broadcast::channel(8);
-        let mut tools = build_tool_set(Arc::new(registry), AgentKind::Main, None, Some(tx));
+        let mut tools = build_tool_set(
+            registry,
+            FeatureScopeId::GLOBAL,
+            &crate::features::standard_snapshot(),
+            None,
+            Some(tx),
+        );
         tools.sort_by_key(|tool| tool.name());
 
         tools[0].call("{}".into()).await.unwrap();

@@ -1,5 +1,7 @@
+use crate::features::{FeatureId, FeatureScopeId, EXTENSION_SKILLS};
+use crate::tools::registry::ToolRegistration;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, Tool, ToolEffectContract, ToolHandler};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler};
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -423,44 +425,52 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn register_skill_tools(packages: &[SkillPackage], registry: &mut ToolRegistry) {
+pub fn register_skill_tools(
+    packages: &[SkillPackage],
+    registry: &ToolRegistry,
+    scope: FeatureScopeId,
+) -> anyhow::Result<Vec<ToolRegistration>> {
+    let mut registrations = Vec::new();
     for package in packages {
         for script in package.scripts.iter().filter(|script| script.executable) {
             let tool_name = format!("skill:{}:{}", package.id, script.name);
-            registry.register(Tool {
-                name: tool_name,
-                description: format!("Run skill script {} from {}", script.name, package.name),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "args": {
-                            "type": "array",
-                            "items": { "type": "string" }
+            registrations.push(registry.register_scoped(
+                scope,
+                Tool {
+                    name: tool_name,
+                    description: format!("Run skill script {} from {}", script.name, package.name),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "args": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            }
                         }
-                    }
-                }),
-                output_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "status": { "type": ["integer", "null"] },
-                        "success": { "type": "boolean" },
-                        "stdout": { "type": "string" },
-                        "stderr": { "type": "string" }
-                    },
-                    "required": ["status", "success", "stdout", "stderr"]
-                }),
-                required_tickets: vec!["carrier".to_string()],
-                allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
-                effect: ToolEffectContract::non_idempotent_write(),
-                memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-                handler: Arc::new(SkillScriptHandler {
-                    script_path: script.path.clone(),
-                    root_path: package.root_path.clone(),
-                    boundary_root: package.boundary_root.clone(),
-                }),
-            });
+                    }),
+                    output_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "status": { "type": ["integer", "null"] },
+                            "success": { "type": "boolean" },
+                            "stdout": { "type": "string" },
+                            "stderr": { "type": "string" }
+                        },
+                        "required": ["status", "success", "stdout", "stderr"]
+                    }),
+                    feature: FeatureId::new(EXTENSION_SKILLS).expect("static feature id is valid"),
+                    effect: ToolEffectContract::non_idempotent_write(),
+                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    handler: Arc::new(SkillScriptHandler {
+                        script_path: script.path.clone(),
+                        root_path: package.root_path.clone(),
+                        boundary_root: package.boundary_root.clone(),
+                    }),
+                },
+            )?);
         }
     }
+    Ok(registrations)
 }
 
 struct SkillScriptHandler {
@@ -631,7 +641,9 @@ mod tests {
         let error = handler
             .execute(
                 &serde_json::json!({}),
-                &crate::tools::types::ToolInvocationContext::new(AgentKind::Main),
+                &crate::tools::types::ToolInvocationContext::global(
+                    &crate::features::standard_snapshot(),
+                ),
             )
             .await
             .unwrap_err()

@@ -10,5 +10,7 @@ Cargo.lock
 # Compiled binary
 miumiu
 miumiu-*
+!crates/miumiu-*/
+!crates/miumiu-*/**
 dist/
 .miumiu/

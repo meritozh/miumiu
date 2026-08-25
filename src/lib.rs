@@ -1,6 +1,7 @@
 pub mod agent;
+pub mod composition;
 pub mod daemon;
-pub mod house;
+pub mod features;
 pub mod llm;
 pub mod mcp;
 pub mod memory;

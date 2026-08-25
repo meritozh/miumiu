@@ -1,205 +1,538 @@
-//! Tool registry: a flat map of `Tool` by name.
-//!
-//! Replaces the old two-map design (`interfaces` + `implementations`) with a
-//! single `HashMap<String, Tool>`. Tools carry their schema, permission
-//! metadata, and handler together. House permission gating happens in
-//! `execute`, so every caller — rig agent loop, Rhai workflow engine, direct
-//! API — goes through the same enforcement path.
+//! Scoped tool registry with generation-safe reversible registrations.
 
-use crate::house::broker::House;
+use crate::features::{FeatureInstanceId, FeatureScopeId, FeatureSnapshot};
 use crate::tools::types::{Tool, ToolInvocationContext, ToolOutcome, ToolResult};
 use futures::FutureExt;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock, Weak};
 
-pub struct ToolRegistry {
-    tools: RwLock<HashMap<String, Tool>>,
-    house: Arc<House>,
+#[derive(Clone)]
+struct RegisteredTool {
+    generation: u64,
+    feature_instance: FeatureInstanceId,
+    tool: Tool,
 }
 
-impl ToolRegistry {
-    pub fn new(house: Arc<House>) -> Self {
-        Self {
-            tools: RwLock::new(HashMap::new()),
-            house,
+#[derive(Default)]
+struct RegistryState {
+    next_generation: u64,
+    tools: HashMap<(FeatureScopeId, String), RegisteredTool>,
+}
+
+/// Owns the tool topology. Agents execute immutable snapshots rather than
+/// looking up mutable global state at dispatch time.
+#[derive(Clone, Default)]
+pub struct ToolRegistry {
+    state: Arc<RwLock<RegistryState>>,
+}
+
+/// Unique ownership of one scoped tool registration.
+///
+/// Dropping an old registration cannot remove a newer replacement because the
+/// generation must still match.
+pub struct ToolRegistration {
+    state: Weak<RwLock<RegistryState>>,
+    scope: FeatureScopeId,
+    name: String,
+    generation: u64,
+}
+
+impl ToolRegistration {
+    pub fn replace(&mut self, tool: Tool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            tool.name == self.name,
+            "replacement tool name must remain `{}`",
+            self.name
+        );
+        let state = self
+            .state
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("tool registry is no longer available"))?;
+        let mut state = state.write().unwrap_or_else(|error| error.into_inner());
+        let key = (self.scope, self.name.clone());
+        let Some(current) = state.tools.get(&key) else {
+            anyhow::bail!("tool registration `{}` has been removed", self.name);
+        };
+        anyhow::ensure!(
+            current.generation == self.generation,
+            "tool registration `{}` has been superseded",
+            self.name
+        );
+        let feature_instance = current.feature_instance.clone();
+        state.next_generation = state.next_generation.saturating_add(1);
+        self.generation = state.next_generation;
+        state.tools.insert(
+            key,
+            RegisteredTool {
+                generation: self.generation,
+                feature_instance,
+                tool,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn dispose(mut self) {
+        self.remove();
+        self.state = Weak::new();
+    }
+
+    fn remove(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let mut state = state.write().unwrap_or_else(|error| error.into_inner());
+        let key = (self.scope, self.name.clone());
+        if state
+            .tools
+            .get(&key)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            state.tools.remove(&key);
+            state.next_generation = state.next_generation.saturating_add(1);
         }
     }
+}
 
-    /// Register a tool (requires `&mut self` — use during initialization).
-    pub fn register(&mut self, tool: Tool) {
-        self.tools
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tool.name.clone(), tool);
+impl Drop for ToolRegistration {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// One immutable tool topology used for a complete agent turn or graph run.
+#[derive(Clone)]
+pub struct ToolSetSnapshot {
+    scope: FeatureScopeId,
+    generation: u64,
+    feature_digest: String,
+    tools: Arc<BTreeMap<String, Tool>>,
+}
+
+impl ToolSetSnapshot {
+    pub fn scope(&self) -> FeatureScopeId {
+        self.scope
     }
 
-    /// Register a tool through a shared reference. Uses interior mutability
-    /// so tools can be added after the registry is wrapped in `Arc` (e.g.
-    /// the delegate tool, which needs runtime state like the router).
-    pub fn register_shared(&self, tool: Tool) {
-        self.replace_shared(tool);
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
-    /// Replace a tool through a shared reference, returning the prior entry.
-    /// Runtime-owned bridges use this to restore a shadowed tool when a
-    /// dynamic provider disappears.
-    pub fn replace_shared(&self, tool: Tool) -> Option<Tool> {
-        self.tools
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tool.name.clone(), tool)
+    pub fn feature_digest(&self) -> &str {
+        &self.feature_digest
     }
 
-    /// Remove one exact tool name through a shared reference.
-    pub fn unregister_shared(&self, name: &str) -> Option<Tool> {
-        self.tools
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(name)
-    }
-
-    /// Look up a tool by name.
     pub fn get(&self, name: &str) -> Option<Tool> {
-        self.tools
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
+        self.tools.get(name).cloned()
     }
 
-    /// Access the House permission broker for runtime policy updates.
-    pub fn house(&self) -> &Arc<House> {
-        &self.house
+    pub fn list_tools(&self) -> Vec<Tool> {
+        self.tools.values().cloned().collect()
     }
 
-    /// Execute a tool by name, with House permission checks and agent-type
-    /// filtering. Returns `ToolResult` (never an `Err`) so callers can inspect
-    /// `success` / `error` uniformly.
     pub async fn execute(
         &self,
         tool_name: &str,
         input: &serde_json::Value,
         context: &ToolInvocationContext,
     ) -> anyhow::Result<ToolResult> {
-        let tool = match self
-            .tools
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(tool_name)
-            .cloned()
+        if context.feature_scope != self.scope
+            || context.feature_digest.as_deref() != Some(self.feature_digest.as_str())
         {
-            Some(t) => t,
-            None => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: serde_json::Value::Null,
-                    outcome: ToolOutcome::RejectedBeforeDispatch,
-                    error: Some(format!("unknown tool: {tool_name}")),
-                });
-            }
-        };
-
-        self.execute_snapshot(&tool, input, context).await
-    }
-
-    /// Execute the exact registered tool snapshot exposed to a model turn.
-    /// This keeps the effect contract, permission metadata, and handler bound
-    /// to one dispatch even if a dynamic provider is reconciled concurrently.
-    pub(crate) async fn execute_snapshot(
-        &self,
-        tool: &Tool,
-        input: &serde_json::Value,
-        context: &ToolInvocationContext,
-    ) -> anyhow::Result<ToolResult> {
-        let tool_name = tool.name.as_str();
-        let agent_kind = context.agent_type;
-
-        if !tool.allowed_agent_types.is_empty() && !tool.allowed_agent_types.contains(&agent_kind) {
+            return Ok(ToolResult {
+                success: false,
+                output: serde_json::Value::Null,
+                outcome: ToolOutcome::RejectedBeforeDispatch,
+                error: Some("tool snapshot belongs to a different feature scope".to_string()),
+            });
+        }
+        let Some(tool) = self.tools.get(tool_name) else {
             return Ok(ToolResult {
                 success: false,
                 output: serde_json::Value::Null,
                 outcome: ToolOutcome::RejectedBeforeDispatch,
                 error: Some(format!(
-                    "agent type '{agent_kind}' not allowed for tool '{tool_name}'"
+                    "tool is not available in this feature scope: {tool_name}"
                 )),
             });
-        }
+        };
+        execute_tool(tool, input, context).await
+    }
+}
 
-        // House permission check — each required ticket must be granted.
-        if !tool.required_tickets.is_empty() {
-            for domain in &tool.required_tickets {
-                let request = crate::house::types::TicketRequest {
-                    agent_type: agent_kind.to_string(),
-                    domain: domain.clone(),
-                    scope: None,
-                    turn_id: context.run_id().map(str::to_string),
-                };
-                let result = self.house.request_ticket(&request).await;
-                if let crate::house::types::TicketResult::Denied { reason } = result {
-                    tracing::warn!(
-                        tool = %tool_name,
-                        agent_type = %agent_kind,
-                        domain = %domain,
-                        "tool permission denied: {reason}"
-                    );
-                    return Ok(ToolResult {
-                        success: false,
-                        output: serde_json::Value::Null,
-                        outcome: ToolOutcome::RejectedBeforeDispatch,
-                        error: Some(format!("permission denied: {reason}")),
-                    });
-                }
-            }
-        }
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-        // Wrap handler execution in catch_unwind so a panic in any tool
-        // handler degrades to a clean error result rather than crashing the
-        // agent turn. The AssertUnwindSafe wrapper is acceptable here: we
-        // treat the tool handler as a black box and don't rely on any
-        // invariants being preserved across a panic.
-        let handler_future = AssertUnwindSafe(tool.handler.execute(input, context));
-        match handler_future.catch_unwind().await {
-            Ok(Ok(output)) => Ok(ToolResult {
-                success: true,
-                output,
-                outcome: ToolOutcome::Succeeded,
-                error: None,
-            }),
-            Ok(Err(err)) => Ok(ToolResult {
-                success: false,
-                output: serde_json::Value::Null,
-                outcome: ToolOutcome::dispatched_failure(tool.effect),
-                error: Some(err.to_string()),
-            }),
-            Err(panic_payload) => {
-                let panic_msg = panic_payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| panic_payload.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_else(|| "unknown panic".to_string());
-                tracing::error!(
-                    tool = %tool_name,
-                    "tool handler panicked: {panic_msg}"
-                );
-                Ok(ToolResult {
-                    success: false,
-                    output: serde_json::Value::Null,
-                    outcome: ToolOutcome::dispatched_failure(tool.effect),
-                    error: Some(format!("tool handler panicked: {panic_msg}")),
-                })
-            }
+    pub fn register_scoped(
+        &self,
+        scope: FeatureScopeId,
+        tool: Tool,
+    ) -> anyhow::Result<ToolRegistration> {
+        let feature_instance = FeatureInstanceId::new(tool.feature.as_str())?;
+        self.register_scoped_for_instance(scope, feature_instance, tool)
+    }
+
+    pub fn register_scoped_for_instance(
+        &self,
+        scope: FeatureScopeId,
+        feature_instance: FeatureInstanceId,
+        tool: Tool,
+    ) -> anyhow::Result<ToolRegistration> {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (scope, tool.name.clone());
+        anyhow::ensure!(
+            !state.tools.contains_key(&key),
+            "tool `{}` is already registered in scope {}",
+            tool.name,
+            scope.get()
+        );
+        state.next_generation = state.next_generation.saturating_add(1);
+        let generation = state.next_generation;
+        state.tools.insert(
+            key,
+            RegisteredTool {
+                generation,
+                feature_instance,
+                tool: tool.clone(),
+            },
+        );
+        Ok(ToolRegistration {
+            state: Arc::downgrade(&self.state),
+            scope,
+            name: tool.name,
+            generation,
+        })
+    }
+
+    pub fn replace_scoped(&self, scope: FeatureScopeId, tool: Tool) -> ToolRegistration {
+        let feature_instance = FeatureInstanceId::new(tool.feature.as_str())
+            .expect("a valid feature id is also a valid feature instance id");
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        state.next_generation = state.next_generation.saturating_add(1);
+        let generation = state.next_generation;
+        let name = tool.name.clone();
+        state.tools.insert(
+            (scope, name.clone()),
+            RegisteredTool {
+                generation,
+                feature_instance,
+                tool,
+            },
+        );
+        ToolRegistration {
+            state: Arc::downgrade(&self.state),
+            scope,
+            name,
+            generation,
         }
     }
 
-    /// List all registered tools (for building rig tool sets or TUI display).
-    pub fn list_tools(&self) -> Vec<Tool> {
-        self.tools
+    pub(crate) fn replace_scoped_set(
+        &self,
+        scope: FeatureScopeId,
+        feature_instance: FeatureInstanceId,
+        owned: &HashMap<String, ToolRegistration>,
+        desired: BTreeMap<String, Tool>,
+    ) -> anyhow::Result<HashMap<String, ToolRegistration>> {
+        let registry = Arc::downgrade(&self.state);
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+
+        for (name, registration) in owned {
+            anyhow::ensure!(
+                Weak::ptr_eq(&registration.state, &registry)
+                    && registration.scope == scope
+                    && registration.name == *name,
+                "tool registration `{name}` is not owned by this scoped registry set"
+            );
+            let key = (scope, name.clone());
+            anyhow::ensure!(
+                state
+                    .tools
+                    .get(&key)
+                    .is_some_and(|entry| entry.generation == registration.generation),
+                "tool registration `{name}` has been removed or superseded"
+            );
+        }
+
+        for (name, tool) in &desired {
+            anyhow::ensure!(
+                tool.name == *name,
+                "desired tool key `{name}` does not match tool name `{}`",
+                tool.name
+            );
+            let key = (scope, name.clone());
+            if let Some(current) = state.tools.get(&key) {
+                anyhow::ensure!(
+                    owned
+                        .get(name)
+                        .is_some_and(|registration| registration.generation == current.generation),
+                    "tool `{name}` is already registered in scope {}",
+                    scope.get()
+                );
+            }
+        }
+
+        state.next_generation = state.next_generation.saturating_add(1);
+        let generation = state.next_generation;
+        for name in owned.keys() {
+            state.tools.remove(&(scope, name.clone()));
+        }
+
+        let mut registrations = HashMap::with_capacity(desired.len());
+        for (name, tool) in desired {
+            state.tools.insert(
+                (scope, name.clone()),
+                RegisteredTool {
+                    generation,
+                    feature_instance: feature_instance.clone(),
+                    tool,
+                },
+            );
+            registrations.insert(
+                name.clone(),
+                ToolRegistration {
+                    state: registry.clone(),
+                    scope,
+                    name,
+                    generation,
+                },
+            );
+        }
+        Ok(registrations)
+    }
+
+    pub fn snapshot(&self, scope: FeatureScopeId, features: &FeatureSnapshot) -> ToolSetSnapshot {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        let mut tools = BTreeMap::new();
+        for ((entry_scope, name), entry) in &state.tools {
+            if *entry_scope == FeatureScopeId::GLOBAL
+                && features.contains_instance(&entry.feature_instance, &entry.tool.feature)
+            {
+                tools.insert(name.clone(), entry.tool.clone());
+            }
+        }
+        if scope != FeatureScopeId::GLOBAL {
+            for ((entry_scope, name), entry) in &state.tools {
+                if *entry_scope == scope
+                    && features.contains_instance(&entry.feature_instance, &entry.tool.feature)
+                {
+                    tools.insert(name.clone(), entry.tool.clone());
+                }
+            }
+        }
+        ToolSetSnapshot {
+            scope,
+            generation: state.next_generation,
+            feature_digest: features.digest.clone(),
+            tools: Arc::new(tools),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+            .unwrap_or_else(|error| error.into_inner())
+            .next_generation
+    }
+}
+
+async fn execute_tool(
+    tool: &Tool,
+    input: &serde_json::Value,
+    context: &ToolInvocationContext,
+) -> anyhow::Result<ToolResult> {
+    let tool_name = tool.name.as_str();
+    let handler_future = AssertUnwindSafe(tool.handler.execute(input, context));
+    match handler_future.catch_unwind().await {
+        Ok(Ok(output)) => Ok(ToolResult {
+            success: true,
+            output,
+            outcome: ToolOutcome::Succeeded,
+            error: None,
+        }),
+        Ok(Err(error)) => Ok(ToolResult {
+            success: false,
+            output: serde_json::Value::Null,
+            outcome: ToolOutcome::dispatched_failure(tool.effect),
+            error: Some(error.to_string()),
+        }),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|value| value.to_string())
+                })
+                .unwrap_or_else(|| "unknown panic".to_string());
+            tracing::error!(tool = %tool_name, "tool handler panicked: {message}");
+            Ok(ToolResult {
+                success: false,
+                output: serde_json::Value::Null,
+                outcome: ToolOutcome::dispatched_failure(tool.effect),
+                error: Some(format!("tool handler panicked: {message}")),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::{
+        FeatureId, FeatureInstance, FeatureInstanceId, FeatureProfile, WORKSPACE_READ,
+    };
+    use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolHandler};
+    use serde_json::json;
+
+    struct Echo;
+
+    #[async_trait::async_trait]
+    impl ToolHandler for Echo {
+        async fn execute(
+            &self,
+            input: &serde_json::Value,
+            _context: &ToolInvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
+            Ok(input.clone())
+        }
+    }
+
+    fn tool(name: &str) -> Tool {
+        Tool {
+            name: name.to_string(),
+            description: "echo".to_string(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+            effect: ToolEffectContract::read_only(),
+            memory_exposure: MemoryExposureContract::none(),
+            handler: Arc::new(Echo),
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshots_are_scoped_and_immutable() {
+        let registry = ToolRegistry::new();
+        let local = FeatureScopeId::new(7);
+        let _global = registry
+            .register_scoped(FeatureScopeId::GLOBAL, tool("global"))
+            .unwrap();
+        let scoped = registry.register_scoped(local, tool("local")).unwrap();
+        let features = crate::features::standard_snapshot();
+        let before = registry.snapshot(local, &features);
+
+        assert!(before.get("global").is_some());
+        assert!(before.get("local").is_some());
+        drop(scoped);
+        let after = registry.snapshot(local, &features);
+        assert!(after.get("local").is_none());
+        assert!(before.get("local").is_some());
+    }
+
+    #[tokio::test]
+    async fn snapshot_execution_rejects_scope_and_digest_mismatch() {
+        let registry = ToolRegistry::new();
+        let scope = FeatureScopeId::new(7);
+        let _registration = registry
+            .register_scoped(FeatureScopeId::GLOBAL, tool("read"))
+            .unwrap();
+        let features = crate::features::standard_snapshot();
+        let snapshot = registry.snapshot(scope, &features);
+
+        let wrong_scope = snapshot
+            .execute(
+                "read",
+                &json!({}),
+                &ToolInvocationContext::new(FeatureScopeId::GLOBAL, &features),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_scope.outcome, ToolOutcome::RejectedBeforeDispatch);
+
+        let wrong_features = FeatureSnapshot::default();
+        let wrong_digest = snapshot
+            .execute(
+                "read",
+                &json!({}),
+                &ToolInvocationContext::new(scope, &wrong_features),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_digest.outcome, ToolOutcome::RejectedBeforeDispatch);
+    }
+
+    #[test]
+    fn snapshot_visibility_is_bound_to_an_exact_feature_instance() {
+        let registry = ToolRegistry::new();
+        let scope = FeatureScopeId::new(7);
+        let _primary = registry
+            .register_scoped_for_instance(
+                scope,
+                FeatureInstanceId::new("workspace-primary").unwrap(),
+                tool("primary"),
+            )
+            .unwrap();
+        let _secret = registry
+            .register_scoped_for_instance(
+                scope,
+                FeatureInstanceId::new("workspace-secret").unwrap(),
+                tool("secret"),
+            )
+            .unwrap();
+        let features = FeatureProfile {
+            id: "worker".to_string(),
+            revision: 1,
+            features: vec![FeatureInstance {
+                id: FeatureInstanceId::new("workspace-primary").unwrap(),
+                feature: FeatureId::new(WORKSPACE_READ).unwrap(),
+                config: serde_json::Value::Null,
+            }],
+        }
+        .snapshot()
+        .unwrap();
+
+        let snapshot = registry.snapshot(scope, &features);
+
+        assert!(snapshot.get("primary").is_some());
+        assert!(snapshot.get("secret").is_none());
+    }
+
+    #[test]
+    fn stale_registration_cannot_remove_a_replacement() {
+        let registry = ToolRegistry::new();
+        let registration = registry
+            .register_scoped(FeatureScopeId::GLOBAL, tool("read"))
+            .unwrap();
+        let replacement = registry.replace_scoped(FeatureScopeId::GLOBAL, tool("read"));
+        drop(registration);
+        assert!(registry
+            .snapshot(
+                FeatureScopeId::GLOBAL,
+                &crate::features::standard_snapshot()
+            )
+            .get("read")
+            .is_some());
+        drop(replacement);
+        assert!(registry
+            .snapshot(
+                FeatureScopeId::GLOBAL,
+                &crate::features::standard_snapshot()
+            )
+            .get("read")
+            .is_none());
     }
 }

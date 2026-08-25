@@ -5,14 +5,13 @@ use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
 use crate::agent::types::AgentConfig;
+use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY, NETWORK_WEB};
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
 use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
 use crate::runtime::run::RunContext;
-use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{
-    AgentKind, GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext,
-};
+use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
+use crate::tools::types::{GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext};
 use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
 use crate::workflow::{WorkflowStep, MAX_MEMORY_RECALL_LIMIT};
 
@@ -20,6 +19,7 @@ use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
 };
 use super::model::{EffectClass, NodeKind};
+use super::planner::ToolContract;
 
 pub(crate) const MAX_NODE_OUTPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_NODE_INPUT_BYTES: usize = 256 * 1024;
@@ -32,6 +32,9 @@ pub struct RuntimeGraphExecutor {
     router: Arc<LlmRouter>,
     memory: RuntimeMemoryHandle,
     rhai: RhaiWorkflowEngine,
+    feature_scope: FeatureScopeId,
+    feature_snapshot: Arc<FeatureSnapshot>,
+    worker_feature_snapshot: Arc<FeatureSnapshot>,
 }
 
 impl RuntimeGraphExecutor {
@@ -39,13 +42,35 @@ impl RuntimeGraphExecutor {
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
         memory: RuntimeMemoryHandle,
+        feature_scope: FeatureScopeId,
+        feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
-        let rhai = RhaiWorkflowEngine::new(memory.clone(), registry.clone(), router.clone());
+        let rhai = RhaiWorkflowEngine::new(
+            memory.clone(),
+            registry.clone(),
+            router.clone(),
+            feature_scope,
+            feature_snapshot.clone(),
+        );
+        let worker_feature_snapshot = Arc::new(
+            feature_snapshot
+                .attenuate(
+                    "worker",
+                    &[
+                        crate::features::WORKSPACE_READ,
+                        crate::features::WORKSPACE_WRITE,
+                    ],
+                )
+                .expect("worker features are an attenuation of the runtime profile"),
+        );
         Self {
             registry,
             router,
             memory,
             rhai,
+            feature_scope,
+            feature_snapshot,
+            worker_feature_snapshot,
         }
     }
 
@@ -55,7 +80,31 @@ impl RuntimeGraphExecutor {
         tool_name: &str,
         expected_schema_hash: Option<&str>,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let tool = self.registry.get(tool_name).ok_or_else(|| {
+        let tools = self
+            .registry
+            .snapshot(self.feature_scope, &self.feature_snapshot);
+        let actual_snapshot_digest = tool_set_snapshot_digest(&tools).map_err(|error| {
+            NodeExecutionFailure::permanent(
+                "incompatible_tool_snapshot",
+                format!("cannot identify current tool snapshot: {error}"),
+            )
+        })?;
+        if request.tool_snapshot_digest.is_empty()
+            || request.tool_snapshot_digest != actual_snapshot_digest
+        {
+            return Err(NodeExecutionFailure::permanent(
+                "incompatible_tool_snapshot",
+                format!(
+                    "graph tool snapshot {} does not match current snapshot {actual_snapshot_digest}",
+                    if request.tool_snapshot_digest.is_empty() {
+                        "<legacy-unverifiable>"
+                    } else {
+                        request.tool_snapshot_digest.as_str()
+                    }
+                ),
+            ));
+        }
+        let tool = tools.get(tool_name).ok_or_else(|| {
             NodeExecutionFailure::permanent(
                 "incompatible_tool",
                 format!("unknown tool: {tool_name}"),
@@ -99,34 +148,36 @@ impl RuntimeGraphExecutor {
             &tool.output_schema,
             &request.input,
         )?;
-        for permission in &tool.required_tickets {
-            ensure_declared_permission(&request.node.required_permissions, permission)?;
-        }
         let idempotency_key = request
             .idempotency_key
             .clone()
             .unwrap_or_else(|| request.run_id.clone());
-        let context = ToolInvocationContext::new(AgentKind::Main)
+        let context = ToolInvocationContext::new(self.feature_scope, &self.feature_snapshot)
             .with_run(RunContext::external(
                 &request.thread_id,
                 &request.run_id,
-                AgentKind::Main,
+                &self.feature_snapshot,
             ))
             .with_graph(GraphToolInvocationContext::new(
                 request.execution_id.clone(),
                 idempotency_key,
                 request.attempt,
             ));
-        let result = self
-            .registry
+        let result = tools
             .execute(tool_name, &request.input, &context)
             .await
             .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
         if !result.success {
-            return Err(classify_failure(
-                request.node.effect_class,
-                result.error.unwrap_or_else(|| "tool failed".to_string()),
-            ));
+            let message = result.error.unwrap_or_else(|| "tool failed".to_string());
+            if result.outcome == crate::tools::types::ToolOutcome::RejectedBeforeDispatch {
+                let code = if message.contains("feature scope") {
+                    "feature_unavailable"
+                } else {
+                    "incompatible_tool"
+                };
+                return Err(NodeExecutionFailure::permanent(code, message));
+            }
+            return Err(classify_failure(request.node.effect_class, message));
         }
         validate_tool_output_schema(
             tool_name,
@@ -213,10 +264,6 @@ impl RuntimeGraphExecutor {
             return bounded_output(output, request.node.effect_class);
         }
         let step_value = config.get("step").unwrap_or(config).clone();
-        let legacy_agent_kind = match config.get("agentKind").and_then(Value::as_str) {
-            Some("subagent") => AgentKind::Subagent,
-            _ => AgentKind::Main,
-        };
         let legacy_system_prompt = config
             .get("systemPrompt")
             .and_then(Value::as_str)
@@ -234,13 +281,17 @@ impl RuntimeGraphExecutor {
                     self.router.clone(),
                     self.registry.clone(),
                     AgentConfig {
-                        agent_kind: legacy_agent_kind,
+                        feature_scope: self.feature_scope,
+                        feature_snapshot: self.worker_feature_snapshot.clone(),
                         system_prompt: legacy_system_prompt.unwrap_or_default(),
                         ..Default::default()
                     },
                 );
-                let run_context =
-                    RunContext::external(&request.thread_id, &request.run_id, legacy_agent_kind);
+                let run_context = RunContext::external(
+                    &request.thread_id,
+                    &request.run_id,
+                    &self.worker_feature_snapshot,
+                );
                 agent
                     .prompt_with_context(&prompt, run_context)
                     .await
@@ -263,7 +314,7 @@ impl RuntimeGraphExecutor {
                     url, method, body, ..
                 },
             ) => {
-                ensure_declared_permission(&request.node.required_permissions, "carrier")?;
+                self.require_feature(NETWORK_WEB)?;
                 let client = reqwest::Client::new();
                 let outgoing = if method.eq_ignore_ascii_case("POST") {
                     client.post(url)
@@ -291,7 +342,7 @@ impl RuntimeGraphExecutor {
                 )
             }
             ("memorySearch", WorkflowStep::MemorySearch { query, limit, .. }) => {
-                ensure_declared_permission(&request.node.required_permissions, "query")?;
+                self.require_feature(KNOWLEDGE_MEMORY)?;
                 let limit = validate_memory_recall_limit(limit)?;
                 let response = self
                     .memory
@@ -324,6 +375,39 @@ impl RuntimeGraphExecutor {
             )),
         }
     }
+
+    fn require_feature(&self, feature: &str) -> Result<(), NodeExecutionFailure> {
+        if self.feature_snapshot.contains_feature_id(feature) {
+            Ok(())
+        } else {
+            Err(NodeExecutionFailure::permanent(
+                "feature_unavailable",
+                format!("feature `{feature}` is not available in this graph scope"),
+            ))
+        }
+    }
+}
+
+fn tool_set_snapshot_digest(snapshot: &ToolSetSnapshot) -> anyhow::Result<String> {
+    let contracts = snapshot
+        .list_tools()
+        .into_iter()
+        .map(|tool| {
+            let schema_hash =
+                tool_contract_schema_hash(&tool.input_schema, &tool.output_schema, tool.effect)?;
+            Ok(ToolContract {
+                name: tool.name,
+                feature: tool.feature,
+                description: tool.description,
+                input_schema: tool.input_schema,
+                output_schema: tool.output_schema,
+                schema_hash: Some(schema_hash),
+                effect_class: tool.effect.effect_class,
+                supports_idempotency: tool.effect.supports_idempotency_key,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(super::engine::tool_snapshot_digest(&contracts))
 }
 
 fn validate_memory_recall_limit(limit: Option<usize>) -> Result<usize, NodeExecutionFailure> {
@@ -534,10 +618,7 @@ fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecution
     if effect_class == EffectClass::NonIdempotentWrite {
         return NodeExecutionFailure::effect_unknown("effect_unknown", message);
     }
-    if lower.contains("permission denied") {
-        return NodeExecutionFailure::permanent("permission_denied", message);
-    }
-    if lower.contains("unknown tool") || lower.contains("not allowed for tool") {
+    if lower.contains("unknown tool") || lower.contains("not available in this feature scope") {
         return NodeExecutionFailure::permanent("incompatible_tool", message);
     }
     if lower.contains("timeout")
@@ -580,20 +661,6 @@ fn graph_memory_search_result_json(record: crate::memory::system::MemoryCitation
         "exactMatch": record.exact_match,
         "matchedTermCount": record.matched_term_count,
     })
-}
-
-fn ensure_declared_permission(
-    declared: &[String],
-    required: &str,
-) -> Result<(), NodeExecutionFailure> {
-    if declared.iter().any(|permission| permission == required) {
-        Ok(())
-    } else {
-        Err(NodeExecutionFailure::permanent(
-            "permission_denied",
-            format!("workflow does not declare required permission '{required}'"),
-        ))
-    }
 }
 
 #[cfg(test)]

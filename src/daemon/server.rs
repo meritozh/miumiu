@@ -11,7 +11,7 @@ use crate::llm::types::ChatContentPart;
 use crate::memory::system::{
     MemoryCitation, MemoryResponse, OperatorMemoryCommand, RuntimeMemoryCommand,
 };
-use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
+use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::graph::model::{
     GraphRun, TemplateCandidate, TemplateRef, WorkflowTemplateVersion,
 };
@@ -48,9 +48,6 @@ type ChatEventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Se
 /// How often to send SSE heartbeat comments (seconds). Keeps the connection
 /// alive during long model turns or tool executions.
 const SSE_HEARTBEAT_INTERVAL_SECS: u64 = 15;
-/// Maximum total time (seconds) allowed for one agent turn before the SSE
-/// stream is forcibly closed. This bounds resource usage for stuck turns.
-const SSE_TURN_TIMEOUT_SECS: u64 = 600; // 10 minutes
 
 const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -626,7 +623,6 @@ fn template_version_summary_json(stored: &Stored<WorkflowTemplateVersion>) -> Va
         "originCandidateId": stored.value.origin_candidate_id,
         "originRunIds": stored.value.origin_run_ids,
         "contentHash": stored.value.content_hash,
-        "requiredPermissions": stored.value.required_permissions,
         "createdAtTs": stored.value.created_at_ts,
         "publishedAtTs": stored.value.published_at_ts,
     });
@@ -640,6 +636,27 @@ fn bad_graph_request(message: impl Into<String>) -> Response {
         Json(json!({ "ok": false, "error": message.into() })),
     )
         .into_response()
+}
+
+fn feature_unavailable(error: &anyhow::Error) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "ok": false,
+            "code": "feature_unavailable",
+            "error": sanitize_error(error),
+        })),
+    )
+        .into_response()
+}
+
+macro_rules! require_graph {
+    ($runtime:expr) => {
+        match $runtime.graph_engine() {
+            Ok(engine) => engine,
+            Err(error) => return feature_unavailable(&error),
+        }
+    };
 }
 
 fn graph_error_status(message: &str) -> StatusCode {
@@ -829,8 +846,6 @@ struct CandidateDraftBody {
     #[serde(default)]
     output_schema: Option<Value>,
     #[serde(default)]
-    required_permissions: Vec<String>,
-    #[serde(default)]
     tool_schema_hashes: BTreeMap<String, String>,
 }
 
@@ -925,8 +940,11 @@ pub struct ChatServer {
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
-async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
-    let mcp_statuses = runtime.mcp_manager.get_statuses().await;
+async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
+    let mcp_statuses = match runtime.mcp_manager() {
+        Ok(manager) => manager.get_statuses().await,
+        Err(_) => Vec::new(),
+    };
     let mcp: Vec<Value> = mcp_statuses
         .iter()
         .map(|s| {
@@ -944,11 +962,24 @@ async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> 
         .metrics
         .turns_processed
         .load(std::sync::atomic::Ordering::Relaxed);
+    let features = runtime
+        .feature_snapshot()
+        .grants
+        .values()
+        .map(|grant| grant.feature.as_str())
+        .collect::<Vec<_>>();
     Json(json!({
         "status": "ok",
         "uptimeSecs": runtime.metrics.uptime_secs(),
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
+        "bundle": runtime.bundle_name(),
+        "featureProfile": {
+            "id": runtime.feature_snapshot().profile_id.as_str(),
+            "revision": runtime.feature_snapshot().profile_revision,
+            "digest": runtime.feature_snapshot().digest.as_str(),
+            "features": features,
+        },
         "sessions": {
             "total": session_count + 1, // +1 for default session
             "named": session_count,
@@ -961,7 +992,7 @@ async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> 
     }))
 }
 
-async fn metrics_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
+async fn metrics_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
     let snapshot = runtime.metrics.snapshot();
     Json(
         serde_json::to_value(&snapshot)
@@ -969,7 +1000,7 @@ async fn metrics_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value>
     )
 }
 
-async fn reload_handler(State(runtime): State<Arc<ChatRuntime>>) -> axum::response::Response {
+async fn reload_handler(State(runtime): State<Arc<Runtime>>) -> axum::response::Response {
     match runtime.reload_config().await {
         Ok(result) => Json(result).into_response(),
         Err(e) => {
@@ -983,24 +1014,38 @@ async fn reload_handler(State(runtime): State<Arc<ChatRuntime>>) -> axum::respon
     }
 }
 
-async fn chat_new_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
+async fn chat_new_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    runtime.create_session(&id).await;
-    Json(json!({ "ok": true, "sessionId": id }))
+    match runtime.try_create_session(&id).await {
+        Ok(_) => Json(json!({ "ok": true, "sessionId": id })).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "code": "session_capacity",
+                "error": sanitize_error(&error),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn memory_search_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<MemorySearchQuery>,
 ) -> Json<Value> {
     let limit = memory_recall_limit(query.limit);
-    let response = runtime
-        .runtime_memory
-        .execute(RuntimeMemoryCommand::Recall {
-            query: query.q.clone(),
-            limit,
-        })
-        .await;
+    let response = match runtime.runtime_memory() {
+        Ok(memory) => {
+            memory
+                .execute(RuntimeMemoryCommand::Recall {
+                    query: query.q.clone(),
+                    limit,
+                })
+                .await
+        }
+        Err(error) => Err(error),
+    };
     match response {
         Ok(MemoryResponse::Recall { batch }) => Json(json!({
             "query": query.q,
@@ -1048,7 +1093,7 @@ fn memory_search_result_json(citation: &MemoryCitation) -> Value {
 }
 
 async fn memory_retract_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Path(id): Path<String>,
     Json(request): Json<MemoryRetractRequest>,
 ) -> Response {
@@ -1106,7 +1151,7 @@ async fn memory_retract_handler(
 }
 
 async fn memory_operator_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(wire): Json<MemoryOperatorRequestV1>,
 ) -> Response {
     let request_id = wire.request_id.clone();
@@ -1126,7 +1171,7 @@ async fn memory_operator_handler(
 }
 
 async fn artifact_snapshot_upload_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -1215,7 +1260,7 @@ async fn artifact_snapshot_upload_handler(
 }
 
 async fn artifact_snapshot_download_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Path(snapshot_id): Path<String>,
 ) -> Response {
     let snapshot_id = match parse_record_ref(&format!("artifact-snapshot:{snapshot_id}")) {
@@ -1269,7 +1314,7 @@ async fn artifact_snapshot_download_handler(
 }
 
 async fn evidence_source_download_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Path(evidence_id): Path<String>,
 ) -> Response {
     let evidence_id = match parse_record_ref(&format!("evidence:{evidence_id}")) {
@@ -1379,19 +1424,27 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> anyhow::Re
     Ok(())
 }
 
-async fn workflows_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
-    Json(json!({
-        "workflows": runtime.workflow_runner.definitions(),
-        "rhaiScripts": runtime.workflow_runner.rhai_scripts(),
-        "diagnostics": runtime.workflow_runner.diagnostics(),
-    }))
+async fn workflows_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    match runtime.workflow_runner() {
+        Ok(runner) => Json(json!({
+            "workflows": runner.definitions(),
+            "rhaiScripts": runner.rhai_scripts(),
+            "diagnostics": runner.diagnostics(),
+        }))
+        .into_response(),
+        Err(error) => feature_unavailable(&error),
+    }
 }
 
 async fn rhai_run_handler(
     Path(name): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> axum::response::Response {
-    match runtime.workflow_runner.run_rhai(&name).await {
+    let runner = match runtime.workflow_runner() {
+        Ok(runner) => runner,
+        Err(error) => return feature_unavailable(&error),
+    };
+    match runner.run_rhai(&name).await {
         Ok(output) => Json(json!({ "ok": true, "output": output })).into_response(),
         Err(error) => {
             tracing::error!("/rhai/{name}/run failed: {error}");
@@ -1406,9 +1459,13 @@ async fn rhai_run_handler(
 
 async fn workflow_run_handler(
     Path(id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> axum::response::Response {
-    match runtime.workflow_runner.run_once(&id).await {
+    let runner = match runtime.workflow_runner() {
+        Ok(runner) => runner,
+        Err(error) => return feature_unavailable(&error),
+    };
+    match runner.run_once(&id).await {
         Ok(mut run) => {
             if let Some(err) = run.error.take() {
                 run.error = Some(sanitize_error_str(&err));
@@ -1428,14 +1485,14 @@ async fn workflow_run_handler(
 
 async fn workflow_runs_handler(
     Path(id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<RunsQuery>,
 ) -> axum::response::Response {
-    match runtime
-        .workflow_runner
-        .list_runs(&id, query.limit.unwrap_or(20))
-        .await
-    {
+    let runner = match runtime.workflow_runner() {
+        Ok(runner) => runner,
+        Err(error) => return feature_unavailable(&error),
+    };
+    match runner.list_runs(&id, query.limit.unwrap_or(20)).await {
         Ok(runs) => {
             let sanitized_runs: Vec<Value> = runs
                 .into_iter()
@@ -1460,7 +1517,7 @@ async fn workflow_runs_handler(
 }
 
 async fn graph_dynamic_run_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<DynamicGraphRunRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("threadId", &body.thread_id)
@@ -1471,8 +1528,8 @@ async fn graph_dynamic_run_handler(
         return bad_graph_request(error);
     }
 
-    match runtime
-        .graph_engine
+    let graph = require_graph!(runtime);
+    match graph
         .plan_and_run(body.thread_id, body.goal, body.inputs)
         .await
     {
@@ -1486,7 +1543,7 @@ async fn graph_dynamic_run_handler(
 }
 
 async fn graph_runs_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<GraphRunsQuery>,
 ) -> Response {
     let limit = match bounded_limit(
@@ -1498,7 +1555,8 @@ async fn graph_runs_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    match runtime.graph_engine.store().list_runs(limit) {
+    let graph = require_graph!(runtime);
+    match graph.store().list_runs(limit) {
         Ok(runs) => {
             let runs = runs.iter().map(graph_run_summary_json).collect::<Vec<_>>();
             Json(json!({ "runs": runs, "limit": limit })).into_response()
@@ -1509,7 +1567,7 @@ async fn graph_runs_handler(
 
 async fn graph_run_detail_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<GraphRunDetailQuery>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
@@ -1542,7 +1600,8 @@ async fn graph_run_detail_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    let store = runtime.graph_engine.store();
+    let graph = require_graph!(runtime);
+    let store = graph.store();
     let run = match store.get_run(&run_id) {
         Ok(Some(run)) => run,
         Ok(None) => {
@@ -1615,7 +1674,7 @@ async fn graph_run_detail_handler(
 
 async fn graph_cancel_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
         return bad_graph_request(error);
@@ -1628,7 +1687,7 @@ async fn graph_cancel_handler(
 
 async fn graph_suspend_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<ManualSuspendRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id)
@@ -1647,7 +1706,7 @@ async fn graph_suspend_handler(
 
 async fn graph_resume_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
         return bad_graph_request(error);
@@ -1660,7 +1719,7 @@ async fn graph_resume_handler(
 
 async fn graph_approval_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<ApprovalResolutionRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id).and_then(|_| {
@@ -1683,7 +1742,7 @@ async fn graph_approval_handler(
 
 async fn graph_effect_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<EffectResolutionRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
@@ -1732,7 +1791,7 @@ async fn graph_effect_handler(
 }
 
 async fn graph_candidates_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<CandidateListQuery>,
 ) -> Response {
     let limit = match bounded_limit(
@@ -1744,7 +1803,8 @@ async fn graph_candidates_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    match runtime.graph_engine.store().list_candidates(limit) {
+    let graph = require_graph!(runtime);
+    match graph.store().list_candidates(limit) {
         Ok(candidates) => Json(json!({
             "candidates": candidates.iter().map(candidate_summary_json).collect::<Vec<_>>(),
             "limit": limit,
@@ -1756,12 +1816,13 @@ async fn graph_candidates_handler(
 
 async fn graph_candidate_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id) {
         return bad_graph_request(error);
     }
-    match runtime.graph_engine.store().get_candidate(&candidate_id) {
+    let graph = require_graph!(runtime);
+    match graph.store().get_candidate(&candidate_id) {
         Ok(Some(candidate)) => {
             Json(json!({ "candidate": stored_public_json(&candidate) })).into_response()
         }
@@ -1775,7 +1836,7 @@ async fn graph_candidate_handler(
 }
 
 async fn graph_candidate_draft_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidateDraftBody>,
 ) -> Response {
     if let Some(candidate_id) = body.candidate_id.as_deref() {
@@ -1789,7 +1850,6 @@ async fn graph_candidate_draft_handler(
         return bad_graph_request(error);
     }
     if body.parameterizations.len() > MAX_GRAPH_COLLECTION_ITEMS
-        || body.required_permissions.len() > MAX_GRAPH_COLLECTION_ITEMS
         || body.tool_schema_hashes.len() > MAX_GRAPH_COLLECTION_ITEMS
     {
         return bad_graph_request(format!(
@@ -1834,11 +1894,6 @@ async fn graph_candidate_draft_handler(
             }
         }
     }
-    for permission in &body.required_permissions {
-        if let Err(error) = validate_identifier("required permission", permission) {
-            return bad_graph_request(error);
-        }
-    }
     for (tool_name, schema_hash) in &body.tool_schema_hashes {
         if let Err(error) = validate_identifier("tool name", tool_name)
             .and_then(|_| validate_identifier("tool schema hash", schema_hash))
@@ -1874,10 +1929,10 @@ async fn graph_candidate_draft_handler(
     if let Some(schema) = body.output_schema {
         request.output_schema = schema;
     }
-    request.required_permissions = body.required_permissions;
     request.tool_schema_hashes = body.tool_schema_hashes;
 
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.create_draft_from_successful_run(request) {
         Ok(candidate) => (
             StatusCode::CREATED,
@@ -1895,7 +1950,7 @@ async fn graph_candidate_draft_handler(
 
 async fn graph_candidate_validate_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidateValidationBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id) {
@@ -1911,7 +1966,8 @@ async fn graph_candidate_validate_handler(
             return bad_graph_request(error);
         }
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.validate_candidate(
         &candidate_id,
         body.expected_revision,
@@ -1931,7 +1987,7 @@ async fn graph_candidate_validate_handler(
 
 async fn graph_candidate_test_run_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidateTestRunBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id)
@@ -1941,14 +1997,15 @@ async fn graph_candidate_test_run_handler(
     {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     let prepared = match manager.prepare_candidate_test_run(&candidate_id, &body.inputs) {
         Ok(prepared) => prepared,
         Err(error) => return graph_operation_error("prepareCandidateTestRun", &error),
     };
     let mut request = GraphRunRequest::new(body.thread_id, prepared.graph, body.inputs);
     request.candidate_test = Some(prepared.provenance);
-    match runtime.graph_engine.run(request).await {
+    match graph.run(request).await {
         Ok(run) => (
             StatusCode::CREATED,
             Json(json!({
@@ -1967,7 +2024,7 @@ async fn graph_candidate_test_run_handler(
 
 async fn graph_candidate_promote_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidatePromotionBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id)
@@ -1982,17 +2039,14 @@ async fn graph_candidate_promote_handler(
             body.description.len()
         ));
     }
-    let already_published = match runtime
-        .graph_engine
-        .store()
-        .list_template_versions(&body.template_id)
-    {
+    let graph = require_graph!(runtime);
+    let already_published = match graph.store().list_template_versions(&body.template_id) {
         Ok(versions) => versions
             .iter()
             .any(|version| version.value.origin_candidate_id == candidate_id),
         Err(error) => return graph_internal_error("inspectCandidatePromotion", &error),
     };
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.promote_candidate(PromotionRequest {
         candidate_id,
         expected_candidate_revision: body.expected_revision,
@@ -2020,7 +2074,7 @@ async fn graph_candidate_promote_handler(
 }
 
 async fn graph_templates_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<TemplateListQuery>,
 ) -> Response {
     let limit = match bounded_limit(
@@ -2032,7 +2086,8 @@ async fn graph_templates_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    let store = runtime.graph_engine.store();
+    let graph = require_graph!(runtime);
+    let store = graph.store();
     let mut versions =
         match store.list_all_template_versions(MAX_GRAPH_RECORD_LIMIT.saturating_add(1)) {
             Ok(versions) => versions,
@@ -2095,7 +2150,7 @@ async fn graph_templates_handler(
 
 async fn graph_template_versions_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<TemplateVersionListQuery>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
@@ -2110,7 +2165,8 @@ async fn graph_template_versions_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    let store = runtime.graph_engine.store();
+    let graph = require_graph!(runtime);
+    let store = graph.store();
     let mut versions = match store.list_template_versions(&template_id) {
         Ok(versions) => versions,
         Err(error) => return graph_internal_error("listTemplateVersions", &error),
@@ -2134,12 +2190,13 @@ async fn graph_template_versions_handler(
 
 async fn graph_template_version_handler(
     Path((template_id, version)): Path<(String, u64)>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.resolve(&template_id, TemplateSelector::Version(version)) {
         Ok(template) => Json(json!({
             "templateVersion": stored_public_json(&template),
@@ -2152,12 +2209,13 @@ async fn graph_template_version_handler(
 
 async fn graph_template_active_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.resolve(&template_id, TemplateSelector::Active) {
         Ok(template) => Json(json!({
             "templateVersion": stored_public_json(&template),
@@ -2170,13 +2228,14 @@ async fn graph_template_active_handler(
 
 async fn graph_template_activate_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateActivateBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.set_active_alias(
         &template_id,
         body.version,
@@ -2198,13 +2257,14 @@ async fn graph_template_activate_handler(
 
 async fn graph_template_rollback_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateRollbackBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.rollback_alias(
         &template_id,
         body.target_version,
@@ -2220,13 +2280,14 @@ async fn graph_template_rollback_handler(
 
 async fn graph_template_disable_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateDisableBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.disable_active_alias(&template_id, body.expected_revision, current_timestamp()) {
         Ok(alias) => {
             Json(json!({ "ok": true, "alias": stored_public_json(&alias) })).into_response()
@@ -2237,7 +2298,7 @@ async fn graph_template_disable_handler(
 
 async fn graph_template_run_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateInvocationBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id)
@@ -2251,7 +2312,8 @@ async fn graph_template_run_handler(
         TemplateInvocationSelector::Active => TemplateSelector::Active,
         TemplateInvocationSelector::Version { version } => TemplateSelector::Version(version),
     };
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     let template = match manager.resolve(&template_id, selector) {
         Ok(template) => template,
         Err(error) => return graph_operation_error("resolveTemplateForRun", &error),
@@ -2266,7 +2328,7 @@ async fn graph_template_run_handler(
         template_id: template_id.clone(),
         version: template_version,
     });
-    match runtime.graph_engine.run(request).await {
+    match graph.run(request).await {
         Ok(run) => (
             StatusCode::CREATED,
             Json(json!({
@@ -2284,7 +2346,7 @@ async fn graph_template_run_handler(
 }
 
 async fn chat_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<ChatRequest>,
 ) -> axum::response::Response {
     let session_id = match body.session_id.as_deref() {
@@ -2348,142 +2410,30 @@ async fn chat_handler(
         }
     };
 
-    runtime.spawn_tracked(async move {
-        // Keep the permit alive for the duration of the turn. It is
-        // automatically released when this task exits (via Drop).
-        let _permit = _permit;
+    runtime
+        .spawn_tracked(async move {
+            // Keep the permit alive for the duration of the turn. It is
+            // automatically released when this task exits (via Drop).
+            let _permit = _permit;
 
-        tracing::info!(
-            request_id = %req_id,
-            session_id = %sess_id,
-            "starting turn execution"
-        );
-
-        let mut subscriber = session.agent.subscribe();
-
-        if let Err(error) = session.run_turn_parts(user_parts).await {
-            tracing::error!(
+            tracing::info!(
                 request_id = %req_id,
                 session_id = %sess_id,
-                "chat turn failed: {error}"
+                "starting turn execution"
             );
-            let _ = tx
-                .send(Ok(error_event(sanitize_error(&error))))
-                .await;
-            return;
-        }
 
-        // Absolute deadline for the entire turn.
-        let turn_deadline =
-            tokio::time::Instant::now() + Duration::from_secs(SSE_TURN_TIMEOUT_SECS);
-
-        loop {
-            tokio::select! {
-                // Overall turn timeout: if the turn takes too long, abort.
-                () = tokio::time::sleep_until(turn_deadline) => {
-                    tracing::warn!(
-                        request_id = %req_id,
-                        session_id = %sess_id,
-                        "SSE turn timeout after {SSE_TURN_TIMEOUT_SECS}s"
-                    );
-                    let _ = tx.send(Ok(error_event("turn timeout"))).await;
-                    break;
-                }
-                // Periodic heartbeat to keep the connection alive during long
-                // model turns or slow tool executions.
-                _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)) => {
-                    // Send an empty-data event as a keepalive. SSE clients
-                    // treat events without an event type as no-ops.
-                    let _ = tx.send(Ok(Event::default().data(""))).await;
-                }
-                // Agent event from the broadcast channel.
-                event = subscriber.recv() => {
-                    match event {
-                        Ok(AgentEvent::Done { stop_reason, .. }) => {
-                            let _ = tx.send(Ok(done_event(stop_reason.to_string()))).await;
-                            tracing::info!(
-                                request_id = %req_id,
-                                session_id = %sess_id,
-                                "turn completed successfully"
-                            );
-                            break;
-                        }
-                        Ok(AgentEvent::Error { message }) => {
-                            let _ = tx.send(Ok(error_event(sanitize_error_str(&message)))).await;
-                            break;
-                        }
-                        Ok(agent_event) => {
-                            let sse_event = match &agent_event {
-                                AgentEvent::TextDelta { delta } => {
-                                    Event::default().event("text_delta").data(delta.clone())
-                                }
-                                AgentEvent::Reasoning { delta } => {
-                                    Event::default().event("reasoning").data(delta.clone())
-                                }
-                                AgentEvent::ToolStart {
-                                    tool_name,
-                                    tool_call_id,
-                                    arguments,
-                                    effect_contract,
-                                    ..
-                                } => json_event(
-                                    "tool_start",
-                                    json!({
-                                        "tool_name": tool_name,
-                                        "tool_call_id": tool_call_id,
-                                        "arguments": arguments,
-                                        "effect_contract": effect_contract,
-                                    }),
-                                ),
-                                AgentEvent::ToolEnd {
-                                    tool_name,
-                                    tool_call_id,
-                                    result,
-                                    success,
-                                    outcome,
-                                    error,
-                                } => {
-                                    let sanitized_error = error
-                                        .as_deref()
-                                        .map(sanitize_error_str);
-                                    json_event(
-                                        "tool_end",
-                                        json!({
-                                            "tool_name": tool_name,
-                                            "tool_call_id": tool_call_id,
-                                            "result": result,
-                                            "success": success,
-                                            "outcome": outcome,
-                                            "error": sanitized_error,
-                                        }),
-                                    )
-                                }
-                                AgentEvent::TurnStart { turn } => json_event(
-                                    "turn_start",
-                                    json!({ "turn": turn }),
-                                ),
-                                // Done/Error handled above; this arm is for
-                                // any future variants we haven't matched.
-                                _ => continue,
-                            };
-                            if tx.send(Ok(sse_event)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            let _ = tx
-                                .send(Ok(error_event(format!("dropped {n} events (slow client)"))))
-                                .await;
-                            break;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }).await;
+            let prepared = session.prepare_turn_parts(user_parts.clone());
+            let subscriber = prepared.subscribe();
+            drive_chat_sse(
+                session.run_prepared_turn(prepared, user_parts),
+                subscriber,
+                tx,
+                &req_id,
+                &sess_id,
+            )
+            .await;
+        })
+        .await;
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let boxed: ChatEventStream = Box::pin(stream);
@@ -2495,6 +2445,211 @@ async fn chat_handler(
         );
     }
     response
+}
+
+async fn drive_chat_sse<F>(
+    turn: F,
+    mut subscriber: tokio::sync::broadcast::Receiver<AgentEvent>,
+    tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    request_id: &str,
+    session_id: &str,
+) where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    tokio::pin!(turn);
+    let mut turn_completed = false;
+    let mut terminal_event_seen = false;
+    let mut client_connected = true;
+    let mut agent_events_open = true;
+
+    loop {
+        tokio::select! {
+            result = &mut turn, if !turn_completed => {
+                turn_completed = true;
+                if let Err(error) = result {
+                    tracing::error!(
+                        request_id,
+                        session_id,
+                        "chat turn failed: {error}"
+                    );
+                    if client_connected {
+                        try_forward_sse(
+                            &tx,
+                            &mut client_connected,
+                            error_event(sanitize_error(&error)),
+                        );
+                    }
+                    break;
+                }
+                if terminal_event_seen {
+                    break;
+                }
+            }
+            // Periodic heartbeat to keep the connection alive during long
+            // model turns or slow tool executions.
+            _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)), if client_connected => {
+                // Send an empty-data event as a keepalive. SSE clients
+                // treat events without an event type as no-ops.
+                try_forward_sse(&tx, &mut client_connected, Event::default().data(""));
+            }
+            // Agent event from the broadcast channel.
+            event = subscriber.recv(), if agent_events_open => {
+                match event {
+                    Ok(AgentEvent::Done { stop_reason, .. }) => {
+                        terminal_event_seen = true;
+                        if client_connected {
+                            try_forward_sse(
+                                &tx,
+                                &mut client_connected,
+                                done_event(stop_reason.to_string()),
+                            );
+                        }
+                        tracing::info!(
+                            request_id,
+                            session_id,
+                            "turn completed successfully"
+                        );
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                    Ok(AgentEvent::Error { message }) => {
+                        terminal_event_seen = true;
+                        if client_connected {
+                            try_forward_sse(
+                                &tx,
+                                &mut client_connected,
+                                error_event(sanitize_error_str(&message)),
+                            );
+                        }
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                    Ok(agent_event) => {
+                        let sse_event = match &agent_event {
+                            AgentEvent::TextDelta { delta } => {
+                                Event::default().event("text_delta").data(delta.clone())
+                            }
+                            AgentEvent::Reasoning { delta } => {
+                                Event::default().event("reasoning").data(delta.clone())
+                            }
+                            AgentEvent::ToolStart {
+                                tool_name,
+                                tool_call_id,
+                                arguments,
+                                effect_contract,
+                                ..
+                            } => json_event(
+                                "tool_start",
+                                json!({
+                                    "tool_name": tool_name,
+                                    "tool_call_id": tool_call_id,
+                                    "arguments": arguments,
+                                    "effect_contract": effect_contract,
+                                }),
+                            ),
+                            AgentEvent::ToolEnd {
+                                tool_name,
+                                tool_call_id,
+                                result,
+                                success,
+                                outcome,
+                                error,
+                            } => {
+                                let sanitized_error = error.as_deref().map(sanitize_error_str);
+                                json_event(
+                                    "tool_end",
+                                    json!({
+                                        "tool_name": tool_name,
+                                        "tool_call_id": tool_call_id,
+                                        "result": result,
+                                        "success": success,
+                                        "outcome": outcome,
+                                        "error": sanitized_error,
+                                    }),
+                                )
+                            }
+                            AgentEvent::TurnStart { turn } => {
+                                json_event("turn_start", json!({ "turn": turn }))
+                            }
+                            AgentEvent::Progress {
+                                epoch,
+                                model_iterations,
+                                compacted_messages,
+                                usage,
+                            } => json_event(
+                                "progress",
+                                json!({
+                                    "epoch": epoch,
+                                    "modelIterations": model_iterations,
+                                    "compactedMessages": compacted_messages,
+                                    "usage": usage,
+                                }),
+                            ),
+                            // Done/Error handled above; this arm is for
+                            // any future variants we haven't matched.
+                            _ => continue,
+                        };
+                        if client_connected {
+                            try_forward_sse(&tx, &mut client_connected, sse_event);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        if client_connected {
+                            try_forward_sse(
+                                &tx,
+                                &mut client_connected,
+                                error_event(format!("dropped {n} events (slow client)")),
+                            );
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        agent_events_open = false;
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn try_forward_sse(
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    client_connected: &mut bool,
+    event: Event,
+) {
+    match tx.try_send(Ok(event)) {
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            *client_connected = false;
+        }
+    }
+}
+
+async fn chat_cancel_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let Some(session) = runtime.get_session(&session_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown session {session_id}") })),
+        )
+            .into_response();
+    };
+    let cancelling = session.cancel_active_turn();
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "sessionId": session_id,
+            "status": if cancelling { "cancelling" } else { "idle" }
+        })),
+    )
+        .into_response()
 }
 
 fn json_event(event_name: &str, payload: Value) -> Event {
@@ -2534,7 +2689,7 @@ fn request_parts(body: ChatRequest) -> Result<Vec<ChatContentPart>, String> {
 
 impl ChatServer {
     pub async fn start(
-        runtime: Arc<ChatRuntime>,
+        runtime: Arc<Runtime>,
         port: u16,
         auth_token: Option<String>,
         memory_operator_capability: String,
@@ -2554,6 +2709,7 @@ impl ChatServer {
             .route("/metrics", get(metrics_handler))
             .route("/reload", post(reload_handler))
             .route("/chat/new", post(chat_new_handler))
+            .route("/chat/{session_id}/cancel", post(chat_cancel_handler))
             .route(
                 "/chat",
                 post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
@@ -2762,6 +2918,126 @@ mod tests {
         assert!(serde_json::from_value::<MemoryRetractRequest>(json!({})).is_err());
     }
 
+    #[tokio::test]
+    async fn dropped_sse_receiver_does_not_cancel_the_turn() {
+        let (events, subscriber) = tokio::sync::broadcast::channel(8);
+        let (client_tx, client_rx) = tokio::sync::mpsc::channel(1);
+        drop(client_rx);
+
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_by_turn = completed.clone();
+        let events_from_turn = events.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let turn = async move {
+            let _ = events_from_turn.send(AgentEvent::TextDelta {
+                delta: "started".to_string(),
+            });
+            let _ = started_tx.send(());
+            finish_rx.await.unwrap();
+            completed_by_turn.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = events_from_turn.send(AgentEvent::Done {
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: Default::default(),
+            });
+            Ok(())
+        };
+
+        let task = tokio::spawn(drive_chat_sse(
+            turn, subscriber, client_tx, "request", "session",
+        ));
+        started_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !task.is_finished(),
+            "dropping the SSE receiver must not drop the turn future"
+        );
+
+        finish_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn full_sse_queue_does_not_stop_polling_the_turn() {
+        let (events, subscriber) = tokio::sync::broadcast::channel(8);
+        let (client_tx, _client_rx) = tokio::sync::mpsc::channel(1);
+        client_tx
+            .try_send(Ok(Event::default().data("already full")))
+            .unwrap();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_by_turn = completed.clone();
+        let events_from_turn = events.clone();
+        let turn = async move {
+            let _ = events_from_turn.send(AgentEvent::TextDelta {
+                delta: "must be dropped without blocking".to_string(),
+            });
+            completed_by_turn.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = events_from_turn.send(AgentEvent::Done {
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: Default::default(),
+            });
+            Ok(())
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_chat_sse(turn, subscriber, client_tx, "request", "session"),
+        )
+        .await
+        .expect("a full SSE queue must not block turn polling");
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_cancel_handler_accepts_an_existing_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            crate::memory::paths::RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1"
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_dream": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
+                    }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
+        let session = runtime.create_session("cancel-me").await;
+        assert!(!session.cancel_active_turn());
+
+        let response =
+            chat_cancel_handler(State(runtime.clone()), Path("cancel-me".to_string())).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let missing =
+            chat_cancel_handler(State(runtime.clone()), Path("missing".to_string())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn operator_handler_executes_without_reopening_owned_stores() {
         let temp = tempfile::tempdir().unwrap();
@@ -2784,12 +3060,17 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
                         "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             })
             .to_string(),
         )
         .unwrap();
-        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let operation_id = mmdb::native_memory::OperationId::new();
         let request =
             MemoryOperatorRequestV1::from_application(&OperatorMemoryCommand::RememberUserClaim {
@@ -2836,12 +3117,17 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
                         "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             })
             .to_string(),
         )
         .unwrap();
-        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let capability = "a".repeat(64);
         let server = ChatServer::start(runtime.clone(), 0, None, capability.clone(), shutdown_rx)
@@ -3227,7 +3513,6 @@ mod tests {
                 edges: Vec::new(),
                 limits: Default::default(),
             },
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             origin_candidate_id: "candidate".to_string(),
             origin_run_ids: vec!["run".to_string()],

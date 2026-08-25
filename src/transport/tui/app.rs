@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use crate::agent::subagent::{SubAgentEvent, SubAgentStatus};
 use crate::llm::types::ChatContentPart;
 use crate::memory::paths::RuntimePaths;
-use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::chat_runtime::Runtime;
 use crate::runtime::conversation::{
     ConversationEvent, ConversationItemContent, ConversationProjection, ConversationStatus,
     ConversationTurnRecord, NoticeLevel,
@@ -32,7 +32,7 @@ use super::support::{
 use super::timeline::{build_timeline, notice_turn, TimelineBlockKind};
 
 pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
-    let runtime = Arc::new(ChatRuntime::start(&paths).await?);
+    let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await?);
     let mut app = ChatTuiApp::new(runtime.clone(), paths);
     app.restore_initial_session().await;
     let result = app.run().await;
@@ -41,7 +41,7 @@ pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
 }
 
 impl ChatTuiApp {
-    pub(super) fn new(runtime: Arc<ChatRuntime>, paths: RuntimePaths) -> Self {
+    pub(super) fn new(runtime: Arc<Runtime>, paths: RuntimePaths) -> Self {
         let (events_tx, events_rx) = mpsc::channel(256);
         let skills = load_skill_entries(runtime.skills.as_ref());
         let agents = load_agents(Path::new(&paths.agents_dir));
@@ -1734,7 +1734,7 @@ mod tests {
         ChatTuiApp, DetailOverlay,
     };
     use crate::memory::paths::RuntimePaths;
-    use crate::runtime::chat_runtime::ChatRuntime;
+    use crate::runtime::chat_runtime::Runtime;
     use crate::runtime::conversation::{
         ConversationEvent, ConversationItemContent, ConversationItemRecord, ConversationStatus,
         ConversationTurnRecord,
@@ -2136,7 +2136,7 @@ mod tests {
         assert!(!popup_content_contains(popup, (11, 10)));
     }
 
-    async fn test_app() -> (tempfile::TempDir, Arc<ChatRuntime>, ChatTuiApp) {
+    async fn test_app() -> (tempfile::TempDir, Arc<Runtime>, ChatTuiApp) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -2156,12 +2156,17 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "stub-model" },
                         "general": { "provider": "openrouter", "model": "stub-model" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             }))
             .unwrap(),
         )
         .unwrap();
-        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let app = ChatTuiApp::new(runtime.clone(), paths);
         (tmp, runtime, app)
     }

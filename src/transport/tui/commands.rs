@@ -9,7 +9,7 @@ use crate::llm::types::{ChatContentPart, ChatMessage};
 use crate::memory::system::{
     MemoryCitation, MemoryResponse, OperatorMemoryCommand, RuntimeMemoryCommand,
 };
-use crate::runtime::chat_runtime::ChatRuntime;
+use crate::runtime::chat_runtime::Runtime;
 use crate::runtime::conversation::{
     ConversationDisposition, ConversationEvent, ConversationItemContent, ConversationItemRecord,
     ConversationStatus, ConversationTurnRecord, NoticeLevel, ToolCategory,
@@ -25,7 +25,7 @@ use crate::runtime::memory_record::{
 };
 use crate::runtime::run::{RunContext, RunKind, RunPhase};
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
-use crate::tools::types::{AgentKind, ToolInvocationContext};
+use crate::tools::types::ToolInvocationContext;
 
 use super::slash::{SlashCommand, SlashEntry, SlashEntryKind};
 use super::state::{AppEvent, ChatTuiApp, FocusPane, ProviderSummary, SessionPickerEntry};
@@ -176,12 +176,7 @@ impl ChatTuiApp {
             }
             SlashEntryKind::Command(SlashCommand::Clear) => {
                 let session_id = self.active_session.session_id().to_string();
-                if let Err(error) = self
-                    .runtime
-                    .runtime_memory
-                    .clear_chat_session_data(&self.runtime.store, &session_id)
-                    .await
-                {
+                if let Err(error) = self.runtime.clear_chat_session_data(&session_id).await {
                     self.push_system_message(&format!("Could not clear the conversation: {error}"));
                     return Ok(());
                 }
@@ -293,7 +288,14 @@ impl ChatTuiApp {
                 }
             },
             SlashEntryKind::Command(SlashCommand::Workflows) => {
-                let scripts = self.runtime.workflow_runner.rhai_scripts();
+                let runner = match self.runtime.workflow_runner() {
+                    Ok(runner) => runner,
+                    Err(error) => {
+                        self.push_system_message(&error.to_string());
+                        return Ok(());
+                    }
+                };
+                let scripts = runner.rhai_scripts();
                 if scripts.is_empty() {
                     self.push_system_message("No Rhai workflow scripts found. Place .rhai files in your workflows directory.");
                 } else {
@@ -357,12 +359,19 @@ impl ChatTuiApp {
         };
 
         format!(
-            "Commands:\n{}\n\nKeyboard: Ctrl+P actions, Ctrl+B runtime details, Ctrl+O fold operations, Ctrl+T thinking. Esc closes the innermost surface, aborts active work, or asks for unmodified Enter confirmation before clearing a draft. Ctrl+C aborts without quitting, asks for unmodified Enter confirmation before clearing an idle draft, or asks for one before quitting from an idle empty composer.\nEditing: Shift+Enter newline where supported, Up/Down history, Ctrl+A/E move, Ctrl+W/U/K delete.\nInline: @agent routes, @path attaches file context, !cmd runs shell when House grants shell.\n\n{skill_hint}",
+            "Commands:\n{}\n\nKeyboard: Ctrl+P actions, Ctrl+B runtime details, Ctrl+O fold operations, Ctrl+T thinking. Esc closes the innermost surface, aborts active work, or asks for unmodified Enter confirmation before clearing a draft. Ctrl+C aborts without quitting, asks for unmodified Enter confirmation before clearing an idle draft, or asks for one before quitting from an idle empty composer.\nEditing: Shift+Enter newline where supported, Up/Down history, Ctrl+A/E move, Ctrl+W/U/K delete.\nInline: @agent routes, @path attaches file context, !cmd runs shell when the active profile includes process/shell.\n\n{skill_hint}",
             commands.join("\n")
         )
     }
 
     async fn handle_graph_workflow_command(&mut self, tail: &str) {
+        let graph = match self.runtime.graph_engine() {
+            Ok(graph) => graph.clone(),
+            Err(error) => {
+                self.push_system_message(&error.to_string());
+                return;
+            }
+        };
         let operation = match parse_graph_slash_operation(tail) {
             Ok(operation) => operation,
             Err(error) => {
@@ -374,9 +383,7 @@ impl ChatTuiApp {
         match operation {
             GraphSlashOperation::Help => self.push_system_message(GRAPH_COMMAND_HELP),
             GraphSlashOperation::List { limit } => {
-                let result = self
-                    .runtime
-                    .graph_engine
+                let result = graph
                     .store()
                     .list_runs(limit)
                     .map(|runs| format_graph_run_list(&runs));
@@ -387,13 +394,12 @@ impl ChatTuiApp {
                 run_id,
                 event_limit,
             } => {
-                let result =
-                    inspect_graph_run(self.runtime.graph_engine.as_ref(), &run_id, event_limit);
+                let result = inspect_graph_run(&graph, &run_id, event_limit);
                 self.push_graph_notice_result("Could not inspect graph run", result)
                     .await;
             }
             GraphSlashOperation::Goal { goal, inputs } => {
-                let engine = self.runtime.graph_engine.clone();
+                let engine = graph.clone();
                 let session_id = self.active_session.session_id().to_string();
                 let display = format!("/graph goal {goal}");
                 let result = self
@@ -408,11 +414,7 @@ impl ChatTuiApp {
             }
             GraphSlashOperation::Cancel { run_id } => {
                 let result = match self.runtime.cancel_graph_operator_run(run_id).await {
-                    Ok(run) => inspect_graph_run(
-                        self.runtime.graph_engine.as_ref(),
-                        &run.run_id,
-                        DEFAULT_GRAPH_EVENT_LIMIT,
-                    ),
+                    Ok(run) => inspect_graph_run(&graph, &run.run_id, DEFAULT_GRAPH_EVENT_LIMIT),
                     Err(error) => Err(error),
                 };
                 self.push_graph_notice_result("Could not cancel graph run", result)
@@ -424,11 +426,7 @@ impl ChatTuiApp {
                     .suspend_graph_operator_run(run_id, reason)
                     .await
                 {
-                    Ok(run) => inspect_graph_run(
-                        self.runtime.graph_engine.as_ref(),
-                        &run.run_id,
-                        DEFAULT_GRAPH_EVENT_LIMIT,
-                    ),
+                    Ok(run) => inspect_graph_run(&graph, &run.run_id, DEFAULT_GRAPH_EVENT_LIMIT),
                     Err(error) => Err(error),
                 };
                 self.push_graph_notice_result("Could not suspend graph run", result)
@@ -494,6 +492,13 @@ impl ChatTuiApp {
     }
 
     async fn handle_graph_template_command(&mut self, tail: &str) {
+        let graph = match self.runtime.graph_engine() {
+            Ok(graph) => graph.clone(),
+            Err(error) => {
+                self.push_system_message(&error.to_string());
+                return;
+            }
+        };
         let operation = match parse_template_slash_operation(tail) {
             Ok(operation) => operation,
             Err(error) => {
@@ -505,10 +510,7 @@ impl ChatTuiApp {
         match operation {
             TemplateSlashOperation::Help => self.push_system_message(TEMPLATE_COMMAND_HELP),
             TemplateSlashOperation::List { template_id } => {
-                let result = format_template_list(
-                    self.runtime.graph_engine.as_ref(),
-                    template_id.as_deref(),
-                );
+                let result = format_template_list(&graph, template_id.as_deref());
                 self.push_graph_notice_result("Could not list graph templates", result)
                     .await;
             }
@@ -517,7 +519,7 @@ impl ChatTuiApp {
                 selector,
                 inputs,
             } => {
-                let engine = self.runtime.graph_engine.clone();
+                let engine = graph.clone();
                 let session_id = self.active_session.session_id().to_string();
                 let selector_label = match selector {
                     TemplateSelector::Active => "active".to_string(),
@@ -577,6 +579,7 @@ impl ChatTuiApp {
     where
         F: Future<Output = Result<GraphRun>> + Send + 'static,
     {
+        let graph = self.runtime.graph_engine()?.clone();
         if self.pending {
             self.push_system_message("A turn is already running. Wait for it to finish.");
             return Ok(());
@@ -647,7 +650,7 @@ impl ChatTuiApp {
                 let execution = match operation.await {
                     Ok(run) => {
                         let result = graph_run_snapshot_value(
-                            runtime.graph_engine.as_ref(),
+                            &graph,
                             &run,
                             MAX_GRAPH_NODE_SUMMARIES,
                             DEFAULT_GRAPH_EVENT_LIMIT,
@@ -748,7 +751,10 @@ impl ChatTuiApp {
             .iter()
             .filter(|provider| provider.enabled)
             .count();
-        let mcp_statuses = self.runtime.mcp_manager.get_statuses().await;
+        let mcp_statuses = match self.runtime.mcp_manager() {
+            Ok(manager) => manager.get_statuses().await,
+            Err(_) => Vec::new(),
+        };
         let connected_mcp = mcp_statuses
             .iter()
             .filter(|status| status.connected)
@@ -756,8 +762,11 @@ impl ChatTuiApp {
         let mcp_tools: usize = mcp_statuses.iter().map(|status| status.tool_count).sum();
         let metrics = self.runtime.metrics.snapshot();
         let named_sessions = self.runtime.session_count().await;
-        let workflow_count = self.runtime.workflow_runner.definitions().len();
-        let rhai_count = self.runtime.workflow_runner.rhai_scripts().len();
+        let (workflow_count, rhai_count) = self
+            .runtime
+            .workflow_runner_if_available()
+            .map(|runner| (runner.definitions().len(), runner.rhai_scripts().len()))
+            .unwrap_or_default();
         let running_tasks = self
             .tasks
             .iter()
@@ -774,9 +783,20 @@ impl ChatTuiApp {
                 )
             })
             .count();
+        let feature_profile = self.runtime.feature_snapshot();
+        let feature_ids = feature_profile
+            .grants
+            .values()
+            .map(|grant| grant.feature.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
 
         let body = format!(
-            "Session: {}\nModel: {model}\nAgent: {}\nSkill: {}\nProviders: {enabled_provider_count}/{provider_count} enabled\nMCP: {connected_mcp}/{} connected, {mcp_tools} tool(s)\nWorkflows: {workflow_count} definition(s), {rhai_count} Rhai script(s)\nTasks: {running_tasks} running, {} visible\nSub-agents: {running_sub_agents} running, {} visible\nSessions: {} named, {} total\nMetrics: {} turn(s), {} active, {} tool call(s), {} memory write(s), {}s uptime",
+            "Bundle: {}\nProfile: {} r{} ({})\nFeatures: {feature_ids}\nSession: {}\nModel: {model}\nAgent: {}\nSkill: {}\nProviders: {enabled_provider_count}/{provider_count} enabled\nMCP: {connected_mcp}/{} connected, {mcp_tools} tool(s)\nWorkflows: {workflow_count} definition(s), {rhai_count} Rhai script(s)\nTasks: {running_tasks} running, {} visible\nSub-agents: {running_sub_agents} running, {} visible\nSessions: {} named, {} total\nMetrics: {} turn(s), {} active, {} tool call(s), {} memory write(s), {}s uptime",
+            self.runtime.bundle_name(),
+            feature_profile.profile_id,
+            feature_profile.profile_revision,
+            feature_profile.digest,
             self.active_session.session_id(),
             self.active_agent
                 .as_deref()
@@ -857,15 +877,18 @@ impl ChatTuiApp {
             return;
         }
 
-        match self
-            .runtime
-            .runtime_memory
-            .execute(RuntimeMemoryCommand::Recall {
-                query: query.to_string(),
-                limit: 10,
-            })
-            .await
-        {
+        let response = match self.runtime.runtime_memory() {
+            Ok(memory) => {
+                memory
+                    .execute(RuntimeMemoryCommand::Recall {
+                        query: query.to_string(),
+                        limit: 10,
+                    })
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match response {
             Ok(MemoryResponse::Recall { batch }) if batch.citations.is_empty() => {
                 self.push_system_message("No matching memories found.");
             }
@@ -1271,11 +1294,18 @@ impl ChatTuiApp {
         };
         let content =
             export_conversation_markdown(self.active_session.session_id(), &self.conversation);
-        let context = ToolInvocationContext::new(AgentKind::Main);
+        let context = ToolInvocationContext::new(
+            self.active_session.feature_scope(),
+            self.active_session.feature_snapshot(),
+        );
 
         match self
             .runtime
             .tool_registry
+            .snapshot(
+                self.active_session.feature_scope(),
+                self.active_session.feature_snapshot(),
+            )
             .execute(
                 "write",
                 &serde_json::json!({ "path": path, "content": content }),
@@ -1478,8 +1508,14 @@ impl ChatTuiApp {
         let runtime = self.runtime.clone();
         let events_tx = self.events_tx.clone();
         let session_id = self.active_session.session_id().to_string();
+        let feature_scope = self.active_session.feature_scope();
+        let feature_snapshot = self.active_session.feature_snapshot().clone();
         let command = command.to_string();
-        let context = RunContext::root(&session_id, RunKind::Task, AgentKind::Main);
+        let context = RunContext::root(
+            &session_id,
+            RunKind::Task,
+            self.active_session.feature_snapshot(),
+        );
         let run_id = context.run_id.clone();
         let mut turn =
             ConversationTurnRecord::new(&session_id, &run_id, RunKind::Task, &original_input);
@@ -1552,9 +1588,11 @@ impl ChatTuiApp {
                 let execution = async {
                     let step = run.begin_step(RunPhase::AgentLoop)?;
                     rt.store.upsert_conversation_turn(&turn).await?;
-                    let invocation = ToolInvocationContext::new(AgentKind::Main).with_run(step);
+                    let invocation =
+                        ToolInvocationContext::new(feature_scope, &feature_snapshot).with_run(step);
                     let result = rt
                         .tool_registry
+                        .snapshot(feature_scope, &feature_snapshot)
                         .execute(
                             "shell",
                             &serde_json::json!({ "command": command }),
@@ -1683,6 +1721,7 @@ impl ChatTuiApp {
     }
 
     async fn start_workflow_run(&mut self, name: String) -> Result<()> {
+        let workflow_runner = self.runtime.workflow_runner()?.clone();
         if self.pending {
             self.push_system_message("A turn is already running. Wait for the stream to finish.");
             return Ok(());
@@ -1695,7 +1734,11 @@ impl ChatTuiApp {
         let runtime = self.runtime.clone();
         let events_tx = self.events_tx.clone();
         let session_id = self.active_session.session_id().to_string();
-        let context = RunContext::root(&session_id, RunKind::Workflow, AgentKind::Main);
+        let context = RunContext::root(
+            &session_id,
+            RunKind::Workflow,
+            self.active_session.feature_snapshot(),
+        );
         let run_id = context.run_id.clone();
         let mut turn = ConversationTurnRecord::new(
             &session_id,
@@ -1767,7 +1810,7 @@ impl ChatTuiApp {
                 let result = async {
                     run.begin_step(RunPhase::AgentLoop)?;
                     rt.store.upsert_conversation_turn(&turn).await?;
-                    let output = rt.workflow_runner.run_rhai(&name).await?;
+                    let output = workflow_runner.run_rhai(&name).await?;
                     let now = now_u64();
                     let mut completed_item = workflow_item;
                     completed_item.revision = completed_item.revision.saturating_add(1);
@@ -2360,7 +2403,7 @@ fn truncate_str(s: &str, width: usize) -> String {
     }
 }
 
-async fn load_workspace_file_candidates(runtime: &ChatRuntime) -> Vec<String> {
+async fn load_workspace_file_candidates(runtime: &Runtime) -> Vec<String> {
     let mut files = Vec::new();
     collect_workspace_file_candidates(
         runtime.workspace_root(),
@@ -2550,18 +2593,25 @@ fn char_to_byte_index(input: &str, char_index: usize) -> usize {
         .unwrap_or(input.len())
 }
 
-async fn build_file_reference_prefix(runtime: &ChatRuntime, user_input: &str) -> String {
+async fn build_file_reference_prefix(runtime: &Runtime, user_input: &str) -> String {
     let references = extract_file_references(user_input);
     if references.is_empty() {
         return String::new();
     }
 
-    let context = ToolInvocationContext::new(AgentKind::Main);
+    let context = ToolInvocationContext::new(
+        runtime.default_session().feature_scope(),
+        runtime.default_session().feature_snapshot(),
+    );
     let mut blocks = Vec::new();
     for path in references {
         let input = serde_json::json!({ "path": path });
         match runtime
             .tool_registry
+            .snapshot(
+                runtime.default_session().feature_scope(),
+                runtime.default_session().feature_snapshot(),
+            )
             .execute("read", &input, &context)
             .await
         {
@@ -3579,7 +3629,7 @@ fn conversation_item(
 
 async fn emit_direct_failure(
     events_tx: &tokio::sync::mpsc::Sender<AppEvent>,
-    runtime: &ChatRuntime,
+    runtime: &Runtime,
     turn: &mut ConversationTurnRecord,
     run_id: &str,
     session_id: &str,
@@ -3642,7 +3692,7 @@ fn shell_exit_label(output: &serde_json::Value) -> String {
 }
 
 pub(super) async fn build_prompt(
-    runtime: &ChatRuntime,
+    runtime: &Runtime,
     user_input: &str,
     active_skill: Option<(String, String)>,
     active_agent: Option<String>,
@@ -3789,7 +3839,8 @@ mod tests {
         let (_tmp, runtime, mut app) = command_test_app().await;
         app.conversation.clear();
         let run = runtime
-            .graph_engine
+            .graph_engine()
+            .unwrap()
             .create_run(GraphRunRequest::new(
                 "tui-test",
                 test_guard_graph("tui-inspect"),
@@ -3830,7 +3881,7 @@ mod tests {
     async fn graph_operation_projects_completion_as_typed_workflow() {
         let (_tmp, runtime, mut app) = command_test_app().await;
         app.conversation.clear();
-        let engine = runtime.graph_engine.clone();
+        let engine = runtime.graph_engine().unwrap().clone();
 
         app.start_graph_operation(
             "/graph goal local guard".to_string(),
@@ -4062,13 +4113,16 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "stub-model" },
                         "general": { "provider": "openrouter", "model": "stub-model" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             }))
             .unwrap(),
         )
         .unwrap();
 
-        let runtime = ChatRuntime::start(&paths).await.unwrap();
+        let runtime = Runtime::start::<crate::composition::DefaultBundle>(&paths)
+            .await
+            .unwrap();
         let prefix = build_file_reference_prefix(&runtime, "summarize @note.txt").await;
         assert!(prefix.contains(r#"<file path="note.txt">"#));
         assert!(prefix.contains("hello from file"));
@@ -4115,13 +4169,18 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "vendor/model-one" },
                         "general": { "provider": "openrouter", "model": "vendor/model-one" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             }))
             .unwrap(),
         )
         .unwrap();
 
-        let runtime = std::sync::Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = std::sync::Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let mut app = ChatTuiApp::new(runtime.clone(), paths);
         app.handle_command("/model").await.unwrap();
 
@@ -4312,7 +4371,7 @@ mod tests {
             .unwrap();
     }
 
-    async fn command_test_app() -> (tempfile::TempDir, std::sync::Arc<ChatRuntime>, ChatTuiApp) {
+    async fn command_test_app() -> (tempfile::TempDir, std::sync::Arc<Runtime>, ChatTuiApp) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -4350,12 +4409,17 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "vendor/model" },
                         "general": { "provider": "openrouter", "model": "vendor/model" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             }))
             .unwrap(),
         )
         .unwrap();
-        let runtime = std::sync::Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = std::sync::Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let app = ChatTuiApp::new(runtime.clone(), paths);
         (tmp, runtime, app)
     }
@@ -4381,7 +4445,6 @@ mod tests {
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: None,
-                required_permissions: Vec::new(),
                 postcondition: None,
             }],
             edges: Vec::new(),

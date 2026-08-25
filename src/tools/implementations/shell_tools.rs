@@ -1,8 +1,7 @@
-use crate::tools::registry::ToolRegistry;
+use crate::features::{FeatureId, FeatureScopeId, PROCESS_SHELL};
+use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{
-    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
-};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,8 +77,16 @@ fn capped_output(bytes: &[u8]) -> (String, bool) {
     (text, truncated)
 }
 
-pub fn register_shell_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
-    registry.register(Tool {
+pub fn register_shell_tools(
+    registry: &ToolRegistry,
+    scope: FeatureScopeId,
+    sandbox: Arc<Sandbox>,
+) -> anyhow::Result<ToolRegistration> {
+    registry.register_scoped(scope, shell_tool(sandbox))
+}
+
+pub fn shell_tool(sandbox: Arc<Sandbox>) -> Tool {
+    Tool {
         name: "shell".into(),
         description: "Run a shell command in the workspace".into(),
         input_schema: serde_json::json!({
@@ -107,46 +114,44 @@ pub fn register_shell_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) 
                 "stdout_truncated", "stderr_truncated", "duration_ms"
             ]
         }),
-        required_tickets: vec!["shell".into()],
-        allowed_agent_types: vec![AgentKind::Main],
+        feature: FeatureId::new(PROCESS_SHELL).expect("static feature id is valid"),
         effect: ToolEffectContract::non_idempotent_write(),
         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         handler: Arc::new(ShellHandler { sandbox }),
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::house::broker::House;
-    use crate::house::types::HousePolicy;
     use crate::tools::types::ToolInvocationContext;
 
-    fn shell_registry(root: &std::path::Path, domains: &[&str]) -> ToolRegistry {
-        let house = Arc::new(House::new(vec![HousePolicy {
-            agent_type: "main".into(),
-            allowed_domains: domains.iter().map(|domain| domain.to_string()).collect(),
-            max_tickets_per_turn: None,
-        }]));
+    fn shell_registry(
+        root: &std::path::Path,
+        scope: FeatureScopeId,
+    ) -> (ToolRegistry, ToolRegistration) {
         let sandbox = Sandbox::new(
             root.to_path_buf(),
             crate::tools::sandbox::SandboxLimits::default(),
         )
         .unwrap();
-        let mut registry = ToolRegistry::new(house);
-        register_shell_tools(&mut registry, sandbox);
-        registry
+        let registry = ToolRegistry::new();
+        let registration = register_shell_tools(&registry, scope, sandbox).unwrap();
+        (registry, registration)
     }
 
     #[tokio::test]
     async fn shell_tool_runs_in_workspace() {
         let tmp = tempfile::tempdir().unwrap();
-        let registry = shell_registry(tmp.path(), &["shell"]);
+        let scope = FeatureScopeId::new(7);
+        let (registry, _registration) = shell_registry(tmp.path(), scope);
+        let features = crate::features::standard_snapshot();
         let result = registry
+            .snapshot(scope, &features)
             .execute(
                 "shell",
                 &serde_json::json!({ "command": "pwd; printf ok" }),
-                &ToolInvocationContext::new(AgentKind::Main),
+                &ToolInvocationContext::new(scope, &features),
             )
             .await
             .unwrap();
@@ -161,19 +166,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_tool_requires_shell_ticket() {
+    async fn shell_tool_is_absent_outside_its_feature_scope() {
         let tmp = tempfile::tempdir().unwrap();
-        let registry = shell_registry(tmp.path(), &["read"]);
+        let shell_scope = FeatureScopeId::new(7);
+        let other_scope = FeatureScopeId::new(8);
+        let (registry, _registration) = shell_registry(tmp.path(), shell_scope);
+        let features = crate::features::standard_snapshot();
         let result = registry
+            .snapshot(other_scope, &features)
             .execute(
                 "shell",
                 &serde_json::json!({ "command": "printf nope" }),
-                &ToolInvocationContext::new(AgentKind::Main),
+                &ToolInvocationContext::new(other_scope, &features),
             )
             .await
             .unwrap();
 
         assert!(!result.success);
-        assert!(result.error.unwrap().contains("permission denied"));
+        assert!(result.error.unwrap().contains("not available"));
     }
 }
