@@ -417,7 +417,7 @@ pub struct CoreComposition {
 }
 
 impl CoreComposition {
-    pub async fn start<B: Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
+    pub(crate) async fn start<B: Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let app = App::new().with_static(B::source(paths.clone()));
         let mut specs = B::host_plugins().into_iter();
         let config_spec = specs

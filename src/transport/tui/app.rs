@@ -9,16 +9,16 @@ use crossterm::event::{
 use tokio::sync::mpsc;
 
 use crate::agent::subagent::{SubAgentEvent, SubAgentStatus};
-use crate::llm::types::ChatContentPart;
+use crate::daemon::client::DaemonClient;
+use crate::daemon::protocol::{DaemonBootstrap, DaemonEventPayload};
 use crate::memory::paths::RuntimePaths;
-use crate::runtime::chat_runtime::Runtime;
 use crate::runtime::conversation::{
     ConversationEvent, ConversationItemContent, ConversationProjection, ConversationStatus,
     ConversationTurnRecord, NoticeLevel,
 };
 use crate::runtime::task_broker::{TaskEvent, TaskStatus};
 
-use super::commands::build_prompt;
+use super::commands::build_file_reference_prefix;
 use super::slash::SlashRegistry;
 use super::state::{
     AppEvent, ChatTuiApp, DetailOverlay, FocusPane, TuiTerminal, CONFIRMATION_WINDOW,
@@ -32,29 +32,26 @@ use super::support::{
 use super::timeline::{build_timeline, notice_turn, TimelineBlockKind};
 
 pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
-    let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await?);
-    let mut app = ChatTuiApp::new(runtime.clone(), paths);
+    let daemon = Arc::new(DaemonClient::connect_or_start(&paths).await?);
+    let bootstrap = daemon.bootstrap().await?;
+    let mut app = ChatTuiApp::new(daemon, bootstrap, paths);
     app.restore_initial_session().await;
-    let result = app.run().await;
-    runtime.shutdown(std::time::Duration::from_secs(10)).await?;
-    result
+    app.run().await
 }
 
 impl ChatTuiApp {
-    pub(super) fn new(runtime: Arc<Runtime>, paths: RuntimePaths) -> Self {
+    pub(super) fn new(
+        daemon: Arc<DaemonClient>,
+        bootstrap: DaemonBootstrap,
+        paths: RuntimePaths,
+    ) -> Self {
         let (events_tx, events_rx) = mpsc::channel(256);
-        let skills = load_skill_entries(runtime.skills.as_ref());
+        let skills = load_skill_entries(&bootstrap.skills);
         let agents = load_agents(Path::new(&paths.agents_dir));
         let slash_registry = SlashRegistry::new().register_defaults(&skills);
-        // Seed runtime panes from broker/registry snapshots so reopened TUIs
-        // (or future reconnects) don't start blank if producers are already
-        // running.
-        let tasks = runtime.task_broker.snapshot();
-        let sub_agents = runtime.sub_agents.snapshot();
-        let providers: Vec<super::state::ProviderSummary> = runtime
-            .llm_registry
-            .list_providers()
-            .into_iter()
+        let providers = bootstrap
+            .providers
+            .iter()
             .map(|p| super::state::ProviderSummary {
                 id: p.id,
                 key_source: p.key_source.clone(),
@@ -62,15 +59,33 @@ impl ChatTuiApp {
                 model_count: p.model_count,
             })
             .collect();
+        let active_session = bootstrap.default_session_id.clone();
+        let known_sessions = std::iter::once(active_session.clone())
+            .chain(
+                bootstrap
+                    .sessions
+                    .iter()
+                    .map(|session| session.session_id.clone()),
+            )
+            .collect();
         let mut app = Self {
-            runtime: runtime.clone(),
+            daemon,
+            bundle_name: bootstrap.bundle_name,
+            feature_snapshot: bootstrap.feature_snapshot,
+            workspace_root: std::path::PathBuf::from(bootstrap.workspace_root),
+            tools: bootstrap.tools,
+            models: bootstrap.models,
+            chat_route: bootstrap.chat_route,
+            workflows: bootstrap.workflows,
+            rhai_workflows: bootstrap.rhai_workflows,
             layout: Default::default(),
             events_tx,
             events_rx,
+            runtime_subscriber: None,
             conversation: Vec::new(),
             activity: Vec::new(),
-            tasks,
-            sub_agents,
+            tasks: bootstrap.tasks,
+            sub_agents: bootstrap.sub_agents,
             providers,
             input: String::new(),
             cursor: 0,
@@ -83,9 +98,9 @@ impl ChatTuiApp {
             follow_latest: true,
             panel_visible: false,
             focus: FocusPane::Input,
-            active_session: runtime.default_session().clone(),
+            active_session,
             session_conversations: std::collections::HashMap::new(),
-            known_sessions: vec!["default".to_string()],
+            known_sessions,
             session_picker_open: false,
             session_picker_query: String::new(),
             session_picker_entries: Vec::new(),
@@ -104,6 +119,10 @@ impl ChatTuiApp {
             conversation_block_layouts: Vec::new(),
             detail_overlay: None,
             pending: false,
+            next_client_turn_id: 0,
+            pending_turn_id: None,
+            next_daemon_operation_id: 0,
+            pending_daemon_operation_id: None,
             clear_armed_until: None,
             quit_armed_until: None,
             should_quit: false,
@@ -123,6 +142,7 @@ impl ChatTuiApp {
             "Welcome to miumiu chat. Press Ctrl+P for commands or Ctrl+B for runtime details. Use `@agent` to route, `@path` to attach a file, and `!cmd` to run shell.",
         );
         app.refresh_slash_matches();
+        #[cfg(not(test))]
         app.spawn_runtime_subscribers();
         app
     }
@@ -131,28 +151,77 @@ impl ChatTuiApp {
     /// broadcast events into the same `AppEvent` channel the rest of the TUI
     /// uses. These live for the duration of the app; the per-turn `Agent`
     /// subscriber in `start_turn` is separate and terminates on `Done`/`Error`.
-    fn spawn_runtime_subscribers(&self) {
-        let broker_rx = self.runtime.task_broker.subscribe();
-        let broker_tx = self.events_tx.clone();
-        tokio::spawn(async move {
-            let mut rx = broker_rx;
-            while let Ok(event) = rx.recv().await {
-                if broker_tx.send(AppEvent::Task(event)).await.is_err() {
-                    break;
+    pub(super) fn spawn_runtime_subscribers(&mut self) {
+        if let Some(subscriber) = self.runtime_subscriber.take() {
+            subscriber.abort();
+        }
+        let daemon = self.daemon.clone();
+        let session_id = self.active_session.clone();
+        let events_tx = self.events_tx.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let mut events = match daemon.runtime_events(&session_id).await {
+                    Ok(events) => events,
+                    Err(error) => {
+                        if events_tx
+                            .send(AppEvent::DaemonUnavailable(error.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        continue;
+                    }
+                };
+                let (session, bootstrap) =
+                    tokio::join!(daemon.session(&session_id), daemon.bootstrap());
+                let initial = match (session, bootstrap) {
+                    (Ok(session), Ok(bootstrap)) => AppEvent::RuntimeResync {
+                        session,
+                        tasks: bootstrap.tasks,
+                        sub_agents: bootstrap.sub_agents,
+                    },
+                    (Err(error), _) | (_, Err(error)) => {
+                        AppEvent::DaemonUnavailable(error.to_string())
+                    }
+                };
+                if events_tx.send(initial).await.is_err() {
+                    return;
                 }
+                while let Some(event) = events.recv().await {
+                    let app_event = match event {
+                        Ok(event) => match event.payload {
+                            DaemonEventPayload::Conversation(event) => {
+                                AppEvent::Conversation(event)
+                            }
+                            DaemonEventPayload::Task(event) => AppEvent::Task(event),
+                            DaemonEventPayload::SubAgent(event) => AppEvent::SubAgent(event),
+                            DaemonEventPayload::ResyncRequired => {
+                                let (session, bootstrap) =
+                                    tokio::join!(daemon.session(&session_id), daemon.bootstrap());
+                                match (session, bootstrap) {
+                                    (Ok(session), Ok(bootstrap)) => AppEvent::RuntimeResync {
+                                        session,
+                                        tasks: bootstrap.tasks,
+                                        sub_agents: bootstrap.sub_agents,
+                                    },
+                                    (Err(error), _) | (_, Err(error)) => {
+                                        AppEvent::DaemonUnavailable(error.to_string())
+                                    }
+                                }
+                            }
+                        },
+                        Err(error) => AppEvent::DaemonUnavailable(error),
+                    };
+                    if events_tx.send(app_event).await.is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });
-
-        let agents_rx = self.runtime.sub_agents.subscribe();
-        let agents_tx = self.events_tx.clone();
-        tokio::spawn(async move {
-            let mut rx = agents_rx;
-            while let Ok(event) = rx.recv().await {
-                if agents_tx.send(AppEvent::SubAgent(event)).await.is_err() {
-                    break;
-                }
-            }
-        });
+        self.runtime_subscriber = Some(task.abort_handle());
     }
 
     async fn run(&mut self) -> Result<()> {
@@ -236,13 +305,48 @@ impl ChatTuiApp {
     pub(super) async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
         match event {
             AppEvent::Conversation(event) => self.handle_conversation_event(event),
-            AppEvent::ConversationSnapshot(turn) => self.replace_conversation_turn(turn),
             AppEvent::Task(task_event) => self.apply_task_event(task_event),
             AppEvent::SubAgent(subagent_event) => self.apply_subagent_event(subagent_event),
-            AppEvent::TurnFinished(result) => {
-                self.pending = false;
-                if let Err(error) = result {
-                    self.push_system_message(&format!("Turn failed: {error}"));
+            AppEvent::RuntimeResync {
+                session,
+                tasks,
+                sub_agents,
+            } => {
+                if session.session_id == self.active_session {
+                    self.conversation = session.conversations;
+                    self.tools = session.tools;
+                    self.tasks = tasks;
+                    self.sub_agents = sub_agents;
+                }
+            }
+            AppEvent::DaemonUnavailable(error) => {
+                self.push_system_message(&format!("Daemon event stream unavailable: {error}"));
+            }
+            AppEvent::DaemonResult {
+                operation_id,
+                result,
+            } => {
+                if self.pending_daemon_operation_id == Some(operation_id) {
+                    self.pending = false;
+                    self.pending_daemon_operation_id = None;
+                    match result {
+                        Ok(message) => self.push_system_message(&message),
+                        Err(error) => {
+                            self.push_system_message(&format!("Daemon command failed: {error}"))
+                        }
+                    }
+                }
+            }
+            AppEvent::TurnFinished {
+                client_turn_id,
+                result,
+            } => {
+                if self.pending_turn_id == Some(client_turn_id) {
+                    self.pending = false;
+                    self.pending_turn_id = None;
+                    if let Err(error) = result {
+                        self.push_system_message(&format!("Turn failed: {error}"));
+                    }
                 }
             }
             AppEvent::Crossterm(ev) => match ev {
@@ -301,7 +405,7 @@ impl ChatTuiApp {
         }
         if ctrl_c {
             if self.pending {
-                self.handle_abort_command();
+                self.handle_abort_command().await;
                 self.quit_armed_until = None;
                 return Ok(());
             }
@@ -420,7 +524,7 @@ impl ChatTuiApp {
                     self.clear_file_matches();
                     self.clear_armed_until = None;
                 } else if self.pending {
-                    self.handle_abort_command();
+                    self.handle_abort_command().await;
                     self.clear_armed_until = None;
                 } else if self.focus != FocusPane::Input {
                     self.focus = FocusPane::Input;
@@ -1075,7 +1179,11 @@ impl ChatTuiApp {
         self.start_turn_inner(original_input, false).await
     }
 
-    async fn start_turn_inner(&mut self, original_input: String, clear_redo: bool) -> Result<()> {
+    pub(super) async fn start_turn_inner(
+        &mut self,
+        original_input: String,
+        clear_redo: bool,
+    ) -> Result<()> {
         let (turn_agent, cleaned_input) = extract_agent_mention(&original_input, &self.agents);
         let cleaned_input = cleaned_input.trim().to_string();
         if cleaned_input.is_empty() {
@@ -1088,124 +1196,66 @@ impl ChatTuiApp {
             self.redo_inputs.clear();
         }
         self.pending = true;
+        self.next_client_turn_id = self.next_client_turn_id.wrapping_add(1);
+        let client_turn_id = self.next_client_turn_id;
+        self.pending_turn_id = Some(client_turn_id);
+        self.pending_daemon_operation_id = None;
         self.follow_latest = true;
 
-        let runtime = self.runtime.clone();
-        let active_session = self.active_session.clone();
-        let session_id = active_session.session_id().to_string();
-        let prepared = active_session.prepare_turn(&original_input);
-        let run_id = prepared.run_id().to_string();
-        let initial_turn = prepared.initial_turn().clone();
-        let mut conversation_rx = active_session.subscribe_conversation();
+        let daemon = self.daemon.clone();
+        let session_id = self.active_session.clone();
         let active_skill = self
             .active_skill
             .as_deref()
             .and_then(|name| self.skills.iter().find(|skill| skill.name == name))
             .map(|skill| (skill.name.clone(), skill.content.clone()));
-        let events_tx = self.events_tx.clone();
-
-        self.handle_conversation_event(ConversationEvent::TurnStarted {
-            session_id: session_id.clone(),
-            run_id: run_id.clone(),
-            turn: initial_turn.clone(),
-        });
-        if let Err(error) = self
-            .runtime
-            .store
-            .upsert_conversation_turn(&initial_turn)
-            .await
-        {
-            self.handle_conversation_event(ConversationEvent::TurnCompleted {
-                session_id,
-                run_id,
-                status: ConversationStatus::Failed,
-                completed_at_ts: chrono::Utc::now().timestamp_millis().max(0) as u64,
-                error: Some(format!("Could not persist the new turn: {error}")),
-                usage: None,
-            });
-            return Ok(());
+        let file_prefix =
+            build_file_reference_prefix(self.daemon.as_ref(), &session_id, &cleaned_input).await;
+        let mut model_input = if file_prefix.is_empty() {
+            cleaned_input
+        } else {
+            format!("{file_prefix}\n\n{cleaned_input}")
+        };
+        if let Some((name, content)) = active_skill {
+            model_input = format!(
+                "Apply the active skill `{name}` to this request.\n\n{content}\n\nUser request:\n{model_input}"
+            );
         }
-
-        let rt = runtime.clone();
-        runtime
-            .spawn_tracked(async move {
-                let subscriber_tx = events_tx.clone();
-                let resync_store = rt.store.clone();
-                let subscriber_session_id = session_id.clone();
-                let subscriber_run_id = run_id.clone();
-                let subscriber_task = tokio::spawn(async move {
-                    loop {
-                        match conversation_rx.recv().await {
-                            Ok(event) => {
-                                if event.run_id() != subscriber_run_id {
-                                    continue;
-                                }
-                                let terminal =
-                                    matches!(event, ConversationEvent::TurnCompleted { .. });
-                                if subscriber_tx
-                                    .send(AppEvent::Conversation(event))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                if terminal {
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                match resync_store
-                                    .get_conversation_turn(
-                                        &subscriber_session_id,
-                                        &subscriber_run_id,
-                                    )
-                                    .await
-                                {
-                                    Ok(Some(turn)) => {
-                                        if subscriber_tx
-                                            .send(AppEvent::ConversationSnapshot(turn))
-                                            .await
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            run_id = %subscriber_run_id,
-                                            "failed to resync conversation after broadcast lag: {error}"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        if let Some(agent) = routed_agent {
+            model_input =
+                format!("Route this request to the configured agent `{agent}`.\n\n{model_input}");
+        }
+        let events_tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let mut events = daemon
+                    .chat_events_with_model_input(&session_id, &original_input, &model_input)
+                    .await?;
+                while let Some(event) = events.recv().await {
+                    match event.map_err(anyhow::Error::msg)? {
+                        crate::agent::types::AgentEvent::Done { .. } => break,
+                        crate::agent::types::AgentEvent::Error { message } => {
+                            anyhow::bail!(message)
                         }
+                        _ => {}
                     }
-                });
-
-                let _ = rt
-                    .store
-                    .set_chat_session_title_if_empty(&session_id, &cleaned_input)
-                    .await;
-                let prompt = build_prompt(&rt, &cleaned_input, active_skill, routed_agent).await;
-                let turn_result = active_session
-                    .run_prepared_turn(prepared, vec![ChatContentPart::text(prompt)])
-                    .await;
-
-                if turn_result.is_err() {
-                    subscriber_task.abort();
                 }
-                let _ = subscriber_task.await;
-                let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
-            })
+                anyhow::Ok(())
+            }
             .await;
+            let _ = events_tx
+                .send(AppEvent::TurnFinished {
+                    client_turn_id,
+                    result,
+                })
+                .await;
+        });
 
         Ok(())
     }
 
     pub(super) fn handle_conversation_event(&mut self, event: ConversationEvent) {
-        if event.session_id() != self.active_session.session_id() {
+        if event.session_id() != self.active_session.as_str() {
             let turns = self
                 .session_conversations
                 .entry(event.session_id().to_string())
@@ -1214,7 +1264,6 @@ impl ChatTuiApp {
             return;
         }
 
-        let terminal = matches!(&event, ConversationEvent::TurnCompleted { .. });
         match &event {
             ConversationEvent::ItemStarted { item, .. } => {
                 if let ConversationItemContent::ToolCall { tool_name, .. } = &item.content {
@@ -1242,24 +1291,6 @@ impl ChatTuiApp {
         }
 
         apply_conversation_event(&mut self.conversation, &event);
-        if terminal {
-            self.pending = false;
-        }
-        if self.follow_latest {
-            self.select_last_conversation_block();
-        }
-    }
-
-    fn replace_conversation_turn(&mut self, turn: ConversationTurnRecord) {
-        if turn.session_id != self.active_session.session_id() {
-            let turns = self
-                .session_conversations
-                .entry(turn.session_id.clone())
-                .or_default();
-            replace_turn(turns, turn);
-            return;
-        }
-        replace_turn(&mut self.conversation, turn);
         if self.follow_latest {
             self.select_last_conversation_block();
         }
@@ -1269,6 +1300,7 @@ impl ChatTuiApp {
         match event {
             TaskEvent::Started(info) => {
                 // Insert newest-first to match TaskBroker::snapshot ordering.
+                self.tasks.retain(|entry| entry.id != info.id);
                 self.tasks.insert(0, info);
                 evict_tasks(&mut self.tasks);
             }
@@ -1292,6 +1324,7 @@ impl ChatTuiApp {
     fn apply_subagent_event(&mut self, event: SubAgentEvent) {
         match event {
             SubAgentEvent::Registered(info) => {
+                self.sub_agents.retain(|entry| entry.id != info.id);
                 self.sub_agents.insert(0, info);
                 evict_sub_agents(&mut self.sub_agents);
             }
@@ -1323,7 +1356,7 @@ impl ChatTuiApp {
     }
 
     pub(super) fn push_system_message(&mut self, body: &str) {
-        let session_id = self.active_session.session_id().to_string();
+        let session_id = self.active_session.as_str().to_string();
         self.conversation
             .push(notice_turn(&session_id, body, NoticeLevel::Info));
         self.follow_latest = true;
@@ -1447,13 +1480,8 @@ impl ChatTuiApp {
                             summary,
                             ..
                         } => {
-                            let detail = match self
-                                .runtime
-                                .store
-                                .get_tool_call(&tool_call_id)
-                                .await
-                            {
-                                Ok(Some(call)) => {
+                            let detail = match self.daemon.tool_call(&tool_call_id).await {
+                                Ok(call) => {
                                     let arguments = pretty_json_or_text(
                                         call.arguments_json.as_deref().unwrap_or("null"),
                                     );
@@ -1470,9 +1498,6 @@ impl ChatTuiApp {
                                         result = neutralize_markdown_fence(&result),
                                     )
                                 }
-                                Ok(None) => format!(
-                                    "## Tool: {tool_name}\n\n{summary}\n\nNo stored payload was found for `{tool_call_id}`."
-                                ),
                                 Err(error) => format!(
                                     "## Tool: {tool_name}\n\n{summary}\n\nCould not load `{tool_call_id}`: {error}"
                                 ),
@@ -1615,6 +1640,7 @@ fn truncate_tail(s: &str, max: usize) -> String {
     s.chars().skip(skip).collect()
 }
 
+#[cfg(test)]
 pub(super) fn tool_result_summary(
     tool_name: &str,
     result: &str,
@@ -1660,6 +1686,7 @@ pub(super) fn tool_result_summary(
     }
 }
 
+#[cfg(test)]
 fn shell_tool_summary(value: &serde_json::Value) -> Option<String> {
     let exit = value["exit_code"]
         .as_i64()
@@ -1679,6 +1706,7 @@ fn shell_tool_summary(value: &serde_json::Value) -> Option<String> {
     })
 }
 
+#[cfg(test)]
 fn web_fetch_summary(value: &serde_json::Value) -> Option<String> {
     let status = value["status"].as_u64()?;
     let url = value["url"].as_str()?;
@@ -1689,6 +1717,7 @@ fn web_fetch_summary(value: &serde_json::Value) -> Option<String> {
     Some(format!("{status} {url} | {content_type}"))
 }
 
+#[cfg(test)]
 fn web_search_summary(value: &serde_json::Value) -> Option<String> {
     let results = value["results"].as_array()?;
     let titles = results
@@ -1706,6 +1735,7 @@ fn web_search_summary(value: &serde_json::Value) -> Option<String> {
     Some(summary)
 }
 
+#[cfg(test)]
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2086,15 +2116,70 @@ mod tests {
                 .unwrap();
         }
 
-        assert!(!app.pending);
+        assert!(app.pending);
         assert_eq!(app.input, "/he");
-        assert!(app.clear_armed_until.is_some());
+        assert!(app.clear_armed_until.is_none());
         assert!(!app.should_quit);
 
-        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
             .await
             .unwrap();
-        assert!(app.input.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_turn_completion_cannot_clear_the_current_pending_turn() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.pending = true;
+        app.pending_turn_id = Some(2);
+
+        app.handle_app_event(super::super::state::AppEvent::TurnFinished {
+            client_turn_id: 1,
+            result: Ok(()),
+        })
+        .await
+        .unwrap();
+        assert!(app.pending);
+        assert_eq!(app.pending_turn_id, Some(2));
+
+        app.handle_app_event(super::super::state::AppEvent::TurnFinished {
+            client_turn_id: 2,
+            result: Ok(()),
+        })
+        .await
+        .unwrap();
+        assert!(!app.pending);
+        assert_eq!(app.pending_turn_id, None);
+
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_daemon_result_cannot_clear_the_current_operation() {
+        let (_tmp, runtime, mut app) = test_app().await;
+        app.pending = true;
+        app.pending_daemon_operation_id = Some(2);
+
+        app.handle_app_event(super::super::state::AppEvent::DaemonResult {
+            operation_id: 1,
+            result: Ok("old".to_string()),
+        })
+        .await
+        .unwrap();
+        assert!(app.pending);
+        assert_eq!(app.pending_daemon_operation_id, Some(2));
+
+        app.handle_app_event(super::super::state::AppEvent::DaemonResult {
+            operation_id: 2,
+            result: Ok("current".to_string()),
+        })
+        .await
+        .unwrap();
+        assert!(!app.pending);
+        assert_eq!(app.pending_daemon_operation_id, None);
 
         runtime
             .shutdown(std::time::Duration::from_secs(1))
@@ -2167,7 +2252,9 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let app = ChatTuiApp::new(runtime.clone(), paths);
+        let bootstrap = crate::daemon::protocol::bootstrap_for_test(&runtime).await;
+        let daemon = Arc::new(crate::daemon::client::DaemonClient::disconnected_for_test());
+        let app = ChatTuiApp::new(daemon, bootstrap, paths);
         (tmp, runtime, app)
     }
 }

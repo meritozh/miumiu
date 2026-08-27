@@ -10,8 +10,13 @@ dependencies.
 MiuMiu separates its control plane from its data plane.
 
 ```text
-CLI / TUI / daemon
+CLI / TUI / plain chat
         |
+        | versioned HTTP commands + SSE events
+        v
+Daemon (required, one per data root)
+        |
+        | owns the only Runtime instance
         v
 Runtime facade
         |
@@ -39,7 +44,16 @@ Nucleus `Context`; only adapters under
 
 [`Runtime`](../src/runtime/chat_runtime.rs) is a narrow facade over the mounted
 services. Optional bundle capabilities are accessed through methods that return
-an explicit unavailable error. Transports do not construct domain services.
+an explicit unavailable error. The daemon is the only production owner allowed
+to construct this facade. CLI, plain chat, and TUI use `DaemonClient`, validate
+the daemon API version and data root, and never fall back to an embedded
+Runtime.
+
+`service start/status/stop`, `setup`/`config`, and `memory reset` are bootstrap
+or offline operations and therefore remain outside the daemon. All ordinary
+Memory, Workflow, Graph, MCP, Skills, Catalog, Logs, and Plugins operations run
+inside the daemon so the data root has one lifecycle owner and one set of store
+leases.
 
 ## Workspace
 
@@ -359,19 +373,27 @@ leaves that dimension unlimited.
 
 The binary supports:
 
-- interactive and plain chat;
-- local daemon lifecycle;
-- memory operator commands;
-- graph and workflow operator commands;
-- MCP and skill inspection;
-- model catalog operations;
-- extension package inspection.
+- interactive and plain chat through the daemon;
+- local daemon lifecycle and bootstrap/offline commands;
+- daemon-backed memory operator commands;
+- daemon-backed graph and workflow operator commands;
+- daemon-backed MCP, skill, catalog, log, and extension inspection.
 
 `GET /health` reports Bundle name and the active feature profile identity,
 digest, and feature list. Endpoints for unavailable optional capabilities
 return `feature_unavailable` rather than constructing hidden fallback services.
 `POST /chat/{session_id}/cancel` explicitly cancels an active chat turn; SSE
 disconnect alone does not.
+
+The versioned client control plane starts with `GET /v1/bootstrap`, which
+returns the daemon identity, data root, active Feature Profile, routes, tools,
+sessions, tasks, extensions, and metrics. `GET /v1/events` multiplexes
+conversation, task, and sub-agent updates with sequence numbers. A lagging or
+reconnected client receives a resync signal and reloads its session snapshot
+from `GET /v1/sessions/{session_id}`. Every non-health daemon request requires
+the per-install 0600 local capability. Client-control, chat, graph, and
+workflow routes also require the matching API-version header; the optional
+bearer token remains an additional policy layer.
 
 ## Verification
 

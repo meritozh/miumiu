@@ -76,7 +76,7 @@ pub enum ServiceCommands {
     Status,
     Start {
         #[arg(long)]
-        foreground: Option<String>,
+        foreground: bool,
     },
     Stop,
 }

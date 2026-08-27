@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const DAEMON_READY_IO_TIMEOUT: Duration = Duration::from_millis(250);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub struct ServiceStatusResult {
     pub running: bool,
@@ -265,7 +266,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     }
 
     // Poll for graceful exit.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
     while Instant::now() < deadline {
         if !is_pid_alive(pid) {
             try_remove_pid_file_if_matches(paths, pid);

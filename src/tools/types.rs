@@ -396,7 +396,8 @@ impl std::fmt::Debug for Tool {
 }
 
 /// Result of a tool execution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub success: bool,
     pub output: serde_json::Value,

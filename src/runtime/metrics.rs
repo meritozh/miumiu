@@ -111,7 +111,7 @@ impl Default for Metrics {
 }
 
 /// A point-in-time snapshot of all metrics, suitable for JSON serialization.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MetricsSnapshot {
     pub uptime_secs: u64,
     pub turns_processed: u64,

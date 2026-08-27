@@ -1319,6 +1319,10 @@ impl Plugin for SessionRuntimePlugin {
             },
             config.daemon.max_sessions,
         ));
+        sessions
+            .restore_default_session()
+            .await
+            .map_err(|error| apply_error(self.name(), error))?;
         let dispose_sessions = sessions.clone();
         ctx.effect_fn(move || async move {
             dispose_sessions.abort_all().await;

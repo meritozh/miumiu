@@ -46,6 +46,11 @@ const MEMORY_WORKER_STALL_RETRY_DELAYS: [std::time::Duration; 2] = [
     std::time::Duration::from_secs(2),
 ];
 
+struct ActiveTurn {
+    request_id: Option<String>,
+    turn: AgentTurn,
+}
+
 /// One isolated chat session. Holds its own `Agent` and a per-session lock that
 /// serializes `prompt` calls so two concurrent HTTP requests on the same
 /// session id can't interleave history.
@@ -61,7 +66,7 @@ pub struct SessionAgent {
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     feature_snapshot: Arc<FeatureSnapshot>,
     prompt_lock: Mutex<()>,
-    active_turn: std::sync::Mutex<Option<AgentTurn>>,
+    active_turn: std::sync::Mutex<Option<ActiveTurn>>,
     /// Timestamp of last activity (turn start). Used for LRU eviction.
     last_active: std::sync::atomic::AtomicU64,
 }
@@ -140,12 +145,21 @@ impl SessionRuntime {
         &self.default_session
     }
 
+    pub(crate) async fn restore_default_session(&self) -> anyhow::Result<()> {
+        let messages = self.store.load_chat_messages("default").await?;
+        self.default_session.restore_messages(&messages).await?;
+        self.store.ensure_chat_session("default", "chat").await
+    }
+
     #[cfg(test)]
     pub(crate) fn prompts(&self) -> &Arc<PromptRuntime> {
         &self.prompts
     }
 
     pub async fn try_create_session(&self, id: &str) -> anyhow::Result<Arc<SessionAgent>> {
+        if id == self.default_session.session_id() {
+            return Ok(self.default_session.clone());
+        }
         let mut sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get(id) {
             return Ok(session.clone());
@@ -154,7 +168,7 @@ impl SessionRuntime {
         if sessions.len() >= self.max_sessions {
             if let Some(evict_id) = sessions
                 .values()
-                .filter(|session| !session.has_active_turn())
+                .filter(|session| !session.has_active_turn() && Arc::strong_count(session) == 1)
                 .min_by_key(|session| {
                     session
                         .last_active
@@ -185,11 +199,10 @@ impl SessionRuntime {
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(now),
         });
+        let messages = self.store.load_chat_messages(id).await?;
+        session.restore_messages(&messages).await?;
+        self.store.ensure_chat_session(id, "chat").await?;
         sessions.insert(id.to_string(), session.clone());
-        drop(sessions);
-        if let Err(error) = self.store.ensure_chat_session(id, "chat").await {
-            tracing::warn!("failed to persist chat session {id}: {error}");
-        }
         Ok(session)
     }
 
@@ -206,6 +219,9 @@ impl SessionRuntime {
     }
 
     pub async fn get_session(&self, id: &str) -> Option<Arc<SessionAgent>> {
+        if id == self.default_session.session_id() {
+            return Some(self.default_session.clone());
+        }
         self.sessions.lock().await.get(id).cloned()
     }
 
@@ -231,6 +247,7 @@ impl SessionRuntime {
             .iter()
             .filter(|(_, session)| {
                 !session.has_active_turn()
+                    && Arc::strong_count(session) == 1
                     && now.saturating_sub(
                         session
                             .last_active
@@ -259,6 +276,7 @@ pub struct PreparedChatTurn {
     context: RunContext,
     initial_turn: ConversationTurnRecord,
     agent_turn: AgentTurn,
+    request_id: Option<String>,
     /// Exact user-authored text used for native evidence and recall.
     canonical_user_text: String,
     /// Exact user-authored content retained in durable conversation history.
@@ -296,6 +314,19 @@ impl PreparedChatTurn {
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
         self.agent_turn.subscribe()
+    }
+
+    pub(crate) fn abort_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.agent_turn.abort_handle()
+    }
+
+    pub(crate) fn bind_request_id(&mut self, request_id: String) {
+        self.request_id = Some(request_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.agent_turn.is_aborted()
     }
 }
 
@@ -337,6 +368,7 @@ impl SessionAgent {
             context,
             initial_turn,
             agent_turn: self.agent.new_turn(),
+            request_id: None,
             canonical_user_parts: vec![ChatContentPart::text(&display_text)],
             canonical_user_text: display_text,
         }
@@ -353,8 +385,8 @@ impl SessionAgent {
             .active_turn
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(turn) = active.as_ref() {
-            turn.abort();
+        if let Some(active) = active.as_ref() {
+            active.turn.abort();
             true
         } else {
             false
@@ -366,6 +398,52 @@ impl SessionAgent {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_some()
+    }
+
+    pub(crate) fn cancel_active_turn_request(&self, request_id: &str) -> bool {
+        let active = self
+            .active_turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(active) = active
+            .as_ref()
+            .filter(|active| active.request_id.as_deref() == Some(request_id))
+        {
+            active.turn.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn try_reserve_turn(&self, prepared: &PreparedChatTurn) -> bool {
+        let Ok(_history_guard) = self.prompt_lock.try_lock() else {
+            return false;
+        };
+        let mut active = self
+            .active_turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if active.is_some() {
+            return false;
+        }
+        *active = Some(ActiveTurn {
+            request_id: prepared.request_id.clone(),
+            turn: prepared.agent_turn.clone(),
+        });
+        true
+    }
+
+    pub(crate) fn try_lock_history(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.prompt_lock.try_lock().ok()?;
+        if self.has_active_turn() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    pub(crate) async fn lock_operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.prompt_lock.lock().await
     }
 
     pub async fn run_turn(&self, input: &str) -> anyhow::Result<()> {
@@ -387,7 +465,11 @@ impl SessionAgent {
         parts: Vec<ChatContentPart>,
     ) -> anyhow::Result<()> {
         let _guard = self.prompt_lock.lock().await;
-        let _active_turn = ActiveTurnGuard::install(&self.active_turn, &prepared.agent_turn);
+        let _active_turn = ActiveTurnGuard::install_with_request(
+            &self.active_turn,
+            &prepared.agent_turn,
+            prepared.request_id.clone(),
+        );
         // Mark this session as recently active for LRU eviction.
         self.last_active.store(
             chrono::Utc::now().timestamp() as u64,
@@ -398,6 +480,7 @@ impl SessionAgent {
             context,
             mut initial_turn,
             agent_turn,
+            request_id: _,
             canonical_user_text,
             canonical_user_parts,
         } = prepared;
@@ -947,17 +1030,29 @@ fn ensure_turn_not_aborted(turn: &AgentTurn) -> anyhow::Result<()> {
 }
 
 struct ActiveTurnGuard<'a> {
-    slot: &'a std::sync::Mutex<Option<AgentTurn>>,
+    slot: &'a std::sync::Mutex<Option<ActiveTurn>>,
     abort_handle: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<'a> ActiveTurnGuard<'a> {
+    #[cfg(test)]
     fn install(
-        slot: &'a std::sync::Mutex<Option<AgentTurn>>,
+        slot: &'a std::sync::Mutex<Option<ActiveTurn>>,
         turn: &AgentTurn,
     ) -> ActiveTurnGuard<'a> {
+        Self::install_with_request(slot, turn, None)
+    }
+
+    fn install_with_request(
+        slot: &'a std::sync::Mutex<Option<ActiveTurn>>,
+        turn: &AgentTurn,
+        request_id: Option<String>,
+    ) -> ActiveTurnGuard<'a> {
         let mut active = slot.lock().unwrap_or_else(|error| error.into_inner());
-        *active = Some(turn.clone());
+        *active = Some(ActiveTurn {
+            request_id,
+            turn: turn.clone(),
+        });
         Self {
             slot,
             abort_handle: turn.abort_handle(),
@@ -970,7 +1065,7 @@ impl Drop for ActiveTurnGuard<'_> {
         let mut active = self.slot.lock().unwrap_or_else(|error| error.into_inner());
         if active
             .as_ref()
-            .is_some_and(|turn| Arc::ptr_eq(&turn.abort_handle(), &self.abort_handle))
+            .is_some_and(|active| Arc::ptr_eq(&active.turn.abort_handle(), &self.abort_handle))
         {
             *active = None;
         }
@@ -1074,6 +1169,7 @@ pub struct Runtime {
     pub(crate) memory: Option<Arc<AssistantMemory>>,
     pub(crate) runtime_memory: Option<RuntimeMemoryHandle>,
     operator_memory: Option<OperatorMemoryHandle>,
+    #[cfg(test)]
     pub(crate) run_engine: Arc<RunEngine>,
     pub(crate) graph_engine: Option<Arc<GraphEngine>>,
     pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
@@ -1190,7 +1286,7 @@ impl Runtime {
         }
     }
 
-    pub async fn start<B: crate::composition::Bundle>(
+    pub(crate) async fn start<B: crate::composition::Bundle>(
         paths: &RuntimePaths,
     ) -> anyhow::Result<Self> {
         let core = crate::composition::CoreComposition::start::<B>(paths).await?;
@@ -1211,7 +1307,8 @@ impl Runtime {
         let memory_wakeup_tx = memory_services
             .as_ref()
             .map(|services| services.wakeup_tx.clone());
-        let run_engine = core.runs;
+        #[cfg(test)]
+        let run_engine = core.runs.clone();
 
         let sandbox = core.sandbox;
         let workspace_root = sandbox.root().to_path_buf();
@@ -1249,6 +1346,7 @@ impl Runtime {
             memory,
             runtime_memory,
             operator_memory,
+            #[cfg(test)]
             run_engine,
             graph_engine,
             mcp_manager,
@@ -1573,6 +1671,10 @@ impl Runtime {
 
     pub fn workspace_root(&self) -> &std::path::Path {
         &self.workspace_root
+    }
+
+    pub(crate) fn paths(&self) -> &RuntimePaths {
+        &self.paths
     }
 
     pub async fn run_turn(&self, user_input: &str) -> anyhow::Result<()> {
@@ -2306,6 +2408,7 @@ mod tests {
         assert!(sessions.get_session("active").await.is_some());
 
         drop(active_guard);
+        drop(first);
         let replacement = sessions.try_create_session("replacement").await.unwrap();
         assert_eq!(replacement.session_id(), "replacement");
         assert!(sessions.get_session("active").await.is_none());
@@ -2370,6 +2473,104 @@ mod tests {
         assert!(runtime.drop_session("sess-x").await);
         assert!(runtime.get_session("sess-x").await.is_none());
         assert!(!runtime.drop_session("sess-x").await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_session_lookup_reuses_the_singleton() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+
+        let default = runtime.default_session().clone();
+        assert!(Arc::ptr_eq(
+            &default,
+            &runtime.try_create_session("default").await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &default,
+            &runtime.get_session("default").await.unwrap()
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_reservation_rejects_a_second_pending_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+        let session = runtime.default_session();
+        let first = session.prepare_turn("first");
+        let second = session.prepare_turn("second");
+
+        assert!(session.try_reserve_turn(&first));
+        assert!(!session.try_reserve_turn(&second));
+        assert!(session.cancel_active_turn());
+        assert!(first.agent_turn.is_aborted());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_session_restores_history_after_runtime_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+        runtime
+            .default_session()
+            .restore_messages(&[crate::llm::types::ChatMessage::User(
+                "persisted default".to_string(),
+            )])
+            .await
+            .unwrap();
+        runtime
+            .store
+            .persist_session_messages(
+                "default",
+                "seed-default",
+                &runtime.default_session().agent.messages().await,
+            )
+            .await
+            .unwrap();
+        runtime
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        drop(runtime);
+
+        let restarted = build_runtime(&tmp).await;
+        assert!(restarted
+            .default_session()
+            .agent
+            .messages()
+            .await
+            .iter()
+            .any(|message| matches!(
+                message,
+                crate::llm::types::ChatMessage::User(text) if text == "persisted default"
+            )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recreated_session_restores_persisted_model_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&tmp).await;
+        let session = runtime.try_create_session("restored").await.unwrap();
+        session
+            .restore_messages(&[
+                crate::llm::types::ChatMessage::User("remember me".to_string()),
+                crate::llm::types::ChatMessage::Assistant("remembered".to_string()),
+            ])
+            .await
+            .unwrap();
+        runtime
+            .store
+            .persist_session_messages("restored", "seed-turn", &session.agent.messages().await)
+            .await
+            .unwrap();
+
+        assert!(runtime.drop_session("restored").await);
+        let restored = runtime.try_create_session("restored").await.unwrap();
+        let messages = restored.agent.messages().await;
+        assert!(messages.iter().any(
+            |message| matches!(message, crate::llm::types::ChatMessage::User(text) if text == "remember me")
+        ));
+        assert!(messages.iter().any(
+            |message| matches!(message, crate::llm::types::ChatMessage::Assistant(text) if text == "remembered")
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

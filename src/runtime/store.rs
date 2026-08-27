@@ -668,6 +668,91 @@ impl RuntimeStore {
         Ok(())
     }
 
+    pub async fn persisted_chat_history_turn_id(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let entry = self
+            .state
+            .scan_prefix(NS_CHAT_MESSAGES, scoped_prefix(session_id), 1)?
+            .into_iter()
+            .next();
+        entry
+            .map(|entry| {
+                serde_json::from_value::<StoredMessage>(entry.value)
+                    .map(|stored| stored.turn_id)
+                    .map_err(Into::into)
+            })
+            .transpose()
+    }
+
+    pub async fn commit_session_undo(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        messages: Option<(&str, &[ChatMessage])>,
+    ) -> anyhow::Result<bool> {
+        let turn_key = conversation_turn_key_from_ids(session_id, run_id);
+        let Some(turn_entry) = self.state.get(NS_CONVERSATION_TURNS, &turn_key)? else {
+            return Ok(false);
+        };
+        let mut turn: ConversationTurnRecord = serde_json::from_value(turn_entry.value.clone())?;
+        anyhow::ensure!(
+            turn.session_id == session_id && turn.run_id == run_id,
+            "conversation turn identity mismatch"
+        );
+        if turn.disposition != ConversationDisposition::Visible {
+            return Ok(false);
+        }
+        turn.disposition = ConversationDisposition::Undone;
+        let mut mutations = vec![NamespacedStateMutation::new(
+            NS_CONVERSATION_TURNS,
+            StateMutation::Put {
+                key: turn_key,
+                value: serde_json::to_value(turn)?,
+                expected_revision: Some(turn_entry.revision),
+            },
+        )];
+
+        if let Some((history_turn_id, messages)) = messages {
+            let prefix = scoped_prefix(session_id);
+            let mut existing = self
+                .state
+                .scan_prefix(NS_CHAT_MESSAGES, &prefix, usize::MAX)?
+                .into_iter()
+                .map(|entry| (entry.key, entry.revision))
+                .collect::<BTreeMap<_, _>>();
+            for (index, message) in messages.iter().enumerate() {
+                let mut key = prefix.clone();
+                key.extend_from_slice(&(index as u64).to_be_bytes());
+                let expected_revision = existing.remove(&key).unwrap_or(0);
+                mutations.push(NamespacedStateMutation::new(
+                    NS_CHAT_MESSAGES,
+                    StateMutation::Put {
+                        key,
+                        value: serde_json::to_value(StoredMessage {
+                            turn_id: history_turn_id.to_string(),
+                            message: message.clone(),
+                        })?,
+                        expected_revision: Some(expected_revision),
+                    },
+                ));
+            }
+            mutations.extend(existing.into_iter().map(|(key, revision)| {
+                NamespacedStateMutation::new(
+                    NS_CHAT_MESSAGES,
+                    StateMutation::Delete {
+                        key,
+                        expected_revision: Some(revision),
+                    },
+                )
+            }));
+        }
+
+        self.state.apply_namespaced(mutations)?;
+        Ok(true)
+    }
+
     pub async fn record_tool_call_start(
         &self,
         session_id: &str,
@@ -700,7 +785,58 @@ impl RuntimeStore {
         effect_contract: ToolEffectContract,
         memory_exposure: MemoryExposureContract,
     ) -> anyhow::Result<()> {
+        self.write_tool_call_start(
+            session_id,
+            turn_id,
+            tool_call_id,
+            tool_name,
+            arguments,
+            effect_contract,
+            memory_exposure,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_tool_call_start_with_memory_exposure(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        effect_contract: ToolEffectContract,
+        memory_exposure: MemoryExposureContract,
+    ) -> anyhow::Result<()> {
+        self.write_tool_call_start(
+            session_id,
+            turn_id,
+            tool_call_id,
+            tool_name,
+            arguments,
+            effect_contract,
+            memory_exposure,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_tool_call_start(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        effect_contract: ToolEffectContract,
+        memory_exposure: MemoryExposureContract,
+        allow_replace: bool,
+    ) -> anyhow::Result<()> {
         let existing_entry = self.state.get(NS_TOOL_CALLS, tool_call_id.as_bytes())?;
+        anyhow::ensure!(
+            allow_replace || existing_entry.is_none(),
+            "tool call `{tool_call_id}` already exists"
+        );
         let existing = existing_entry
             .as_ref()
             .map(|entry| serde_json::from_value::<ToolCallEntry>(entry.value.clone()))
@@ -743,9 +879,11 @@ impl RuntimeStore {
                 StateMutation::Put {
                     key: tool_call_id.as_bytes().to_vec(),
                     value: serde_json::to_value(call)?,
-                    expected_revision: Some(
-                        existing_entry.as_ref().map_or(0, |entry| entry.revision),
-                    ),
+                    expected_revision: Some(if allow_replace {
+                        existing_entry.as_ref().map_or(0, |entry| entry.revision)
+                    } else {
+                        0
+                    }),
                 },
             ),
             NamespacedStateMutation::new(

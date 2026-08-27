@@ -1,31 +1,26 @@
-use std::future::Future;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::llm::types::{ChatContentPart, ChatMessage};
-use crate::memory::system::{
-    MemoryCitation, MemoryResponse, OperatorMemoryCommand, RuntimeMemoryCommand,
-};
-use crate::runtime::chat_runtime::Runtime;
+#[cfg(test)]
+use crate::llm::types::ChatMessage;
+use crate::memory::system::{MemoryCitation, MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::conversation::{
-    ConversationDisposition, ConversationEvent, ConversationItemContent, ConversationItemRecord,
-    ConversationStatus, ConversationTurnRecord, NoticeLevel, ToolCategory,
+    ConversationDisposition, ConversationEvent, ConversationItemContent, ConversationTurnRecord,
+    NoticeLevel,
 };
-use crate::runtime::graph::model::{
-    GraphRun, GraphRunStatus, TemplateAlias, TemplateRef, WorkflowTemplateVersion,
-};
-use crate::runtime::graph::store::Stored;
-use crate::runtime::graph::templates::{TemplateManager, TemplateSelector};
-use crate::runtime::graph::{EffectResolution, GraphEngine, GraphRunRequest};
+#[cfg(test)]
+use crate::runtime::conversation::{ConversationItemRecord, ConversationStatus, ToolCategory};
+#[cfg(test)]
+use crate::runtime::graph::model::GraphRunStatus;
+use crate::runtime::graph::templates::TemplateSelector;
+use crate::runtime::graph::EffectResolution;
 use crate::runtime::memory_record::{
     inspected_record_revision, parse_record_ref, record_ref_label,
 };
-use crate::runtime::run::{RunContext, RunKind, RunPhase};
+use crate::runtime::run::RunKind;
 use crate::runtime::task_broker::{TaskKind, TaskStatus};
-use crate::tools::types::ToolInvocationContext;
 
 use super::slash::{SlashCommand, SlashEntry, SlashEntryKind};
 use super::state::{AppEvent, ChatTuiApp, FocusPane, ProviderSummary, SessionPickerEntry};
@@ -34,8 +29,6 @@ use super::timeline::notice_turn;
 const MAX_FILE_REFERENCES: usize = 6;
 const MAX_FILE_CONTEXT_BYTES: usize = 128 * 1024;
 const MAX_FILE_COMPLETIONS: usize = 50;
-const MAX_FILE_CANDIDATES: usize = 5_000;
-const MAX_FILE_CANDIDATE_DEPTH: usize = 16;
 const MAX_GRAPH_LIST_LIMIT: usize = 50;
 const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
 const MAX_GRAPH_EVENT_LIMIT: usize = 50;
@@ -43,9 +36,6 @@ const DEFAULT_GRAPH_EVENT_LIMIT: usize = 12;
 const MAX_GRAPH_GOAL_BYTES: usize = 32 * 1024;
 const MAX_GRAPH_JSON_BYTES: usize = 64 * 1024;
 const MAX_GRAPH_IDENTIFIER_BYTES: usize = 256;
-const MAX_GRAPH_NODE_SUMMARIES: usize = 10;
-const MAX_GRAPH_READY_SUMMARIES: usize = 16;
-const MAX_GRAPH_PAYLOAD_SUMMARY_CHARS: usize = 512;
 
 const GRAPH_COMMAND_HELP: &str = "\
 Graph workflow commands:
@@ -117,6 +107,17 @@ enum TemplateSlashOperation {
     },
 }
 
+enum DaemonUiRequest {
+    Get {
+        path: String,
+        query: Vec<(String, String)>,
+    },
+    Post {
+        path: String,
+        body: Value,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileReferenceQuery {
     query: String,
@@ -139,8 +140,10 @@ impl ChatTuiApp {
                 let help = self.help_text();
                 self.push_system_message(&help);
             }
-            SlashEntryKind::Command(SlashCommand::Model) => self.handle_model_command(tail.trim()),
-            SlashEntryKind::Command(SlashCommand::Abort) => self.handle_abort_command(),
+            SlashEntryKind::Command(SlashCommand::Model) => {
+                self.handle_model_command(tail.trim()).await
+            }
+            SlashEntryKind::Command(SlashCommand::Abort) => self.handle_abort_command().await,
             SlashEntryKind::Command(SlashCommand::Panel) => self.handle_panel_command(),
             SlashEntryKind::Command(SlashCommand::Status) => self.handle_status_command().await,
             SlashEntryKind::Command(SlashCommand::Memory) => {
@@ -175,12 +178,11 @@ impl ChatTuiApp {
                 self.should_quit = true;
             }
             SlashEntryKind::Command(SlashCommand::Clear) => {
-                let session_id = self.active_session.session_id().to_string();
-                if let Err(error) = self.runtime.clear_chat_session_data(&session_id).await {
+                let session_id = self.active_session.as_str().to_string();
+                if let Err(error) = self.daemon.clear_session(&session_id).await {
                     self.push_system_message(&format!("Could not clear the conversation: {error}"));
                     return Ok(());
                 }
-                self.active_session.agent.reset_history().await;
                 self.conversation.clear();
                 self.activity.clear();
                 self.redo_inputs.clear();
@@ -201,9 +203,7 @@ impl ChatTuiApp {
             }
             SlashEntryKind::Command(SlashCommand::Tools) => {
                 let body = self
-                    .active_session
-                    .agent
-                    .tool_definitions()
+                    .tools
                     .iter()
                     .map(|tool| format!("- {}: {}", tool.name, tool.description))
                     .collect::<Vec<_>>()
@@ -212,13 +212,7 @@ impl ChatTuiApp {
             }
             SlashEntryKind::Command(SlashCommand::Tool) => {
                 let name = tail.trim();
-                match self
-                    .active_session
-                    .agent
-                    .tool_definitions()
-                    .iter()
-                    .find(|tool| tool.name == name)
-                {
+                match self.tools.iter().find(|tool| tool.name == name) {
                     Some(tool) => {
                         let schema = serde_json::to_string_pretty(&tool.parameters_schema)
                             .unwrap_or_default();
@@ -288,18 +282,11 @@ impl ChatTuiApp {
                 }
             },
             SlashEntryKind::Command(SlashCommand::Workflows) => {
-                let runner = match self.runtime.workflow_runner() {
-                    Ok(runner) => runner,
-                    Err(error) => {
-                        self.push_system_message(&error.to_string());
-                        return Ok(());
-                    }
-                };
-                let scripts = runner.rhai_scripts();
-                if scripts.is_empty() {
+                if self.rhai_workflows.is_empty() {
                     self.push_system_message("No Rhai workflow scripts found. Place .rhai files in your workflows directory.");
                 } else {
-                    let body = scripts
+                    let body = self
+                        .rhai_workflows
                         .iter()
                         .map(|s| format!("- {} ({})", s.name, s.path))
                         .collect::<Vec<_>>()
@@ -365,13 +352,6 @@ impl ChatTuiApp {
     }
 
     async fn handle_graph_workflow_command(&mut self, tail: &str) {
-        let graph = match self.runtime.graph_engine() {
-            Ok(graph) => graph.clone(),
-            Err(error) => {
-                self.push_system_message(&error.to_string());
-                return;
-            }
-        };
         let operation = match parse_graph_slash_operation(tail) {
             Ok(operation) => operation,
             Err(error) => {
@@ -379,126 +359,73 @@ impl ChatTuiApp {
                 return;
             }
         };
-
-        match operation {
-            GraphSlashOperation::Help => self.push_system_message(GRAPH_COMMAND_HELP),
-            GraphSlashOperation::List { limit } => {
-                let result = graph
-                    .store()
-                    .list_runs(limit)
-                    .map(|runs| format_graph_run_list(&runs));
-                self.push_graph_notice_result("Could not list graph runs", result)
-                    .await;
+        let daemon = self.daemon.clone();
+        let session_id = self.active_session.clone();
+        let request = match operation {
+            GraphSlashOperation::Help => {
+                self.push_system_message(GRAPH_COMMAND_HELP);
+                return;
             }
+            GraphSlashOperation::List { limit } => DaemonUiRequest::Get {
+                path: "/graph/runs".to_string(),
+                query: vec![("limit".to_string(), limit.to_string())],
+            },
             GraphSlashOperation::Inspect {
                 run_id,
                 event_limit,
-            } => {
-                let result = inspect_graph_run(&graph, &run_id, event_limit);
-                self.push_graph_notice_result("Could not inspect graph run", result)
-                    .await;
-            }
-            GraphSlashOperation::Goal { goal, inputs } => {
-                let engine = graph.clone();
-                let session_id = self.active_session.session_id().to_string();
-                let display = format!("/graph goal {goal}");
-                let result = self
-                    .start_graph_operation(display, "Dynamic graph goal".to_string(), async move {
-                        engine.plan_and_run(session_id, goal, inputs).await
-                    })
-                    .await;
-                if let Err(error) = result {
-                    self.pending = false;
-                    self.push_system_message(&format!("Could not start graph goal: {error}"));
-                }
-            }
-            GraphSlashOperation::Cancel { run_id } => {
-                let result = match self.runtime.cancel_graph_operator_run(run_id).await {
-                    Ok(run) => inspect_graph_run(&graph, &run.run_id, DEFAULT_GRAPH_EVENT_LIMIT),
-                    Err(error) => Err(error),
-                };
-                self.push_graph_notice_result("Could not cancel graph run", result)
-                    .await;
-            }
-            GraphSlashOperation::Suspend { run_id, reason } => {
-                let result = match self
-                    .runtime
-                    .suspend_graph_operator_run(run_id, reason)
-                    .await
-                {
-                    Ok(run) => inspect_graph_run(&graph, &run.run_id, DEFAULT_GRAPH_EVENT_LIMIT),
-                    Err(error) => Err(error),
-                };
-                self.push_graph_notice_result("Could not suspend graph run", result)
-                    .await;
-            }
-            GraphSlashOperation::Resume { run_id } => {
-                let runtime = self.runtime.clone();
-                let display = format!("/graph resume {run_id}");
-                let result = self
-                    .start_graph_operation(display, "Resumed graph run".to_string(), async move {
-                        runtime.resume_graph_operator_run(run_id).await
-                    })
-                    .await;
-                if let Err(error) = result {
-                    self.pending = false;
-                    self.push_system_message(&format!("Could not resume graph run: {error}"));
-                }
-            }
+            } => DaemonUiRequest::Get {
+                path: format!("/graph/runs/{run_id}"),
+                query: vec![("eventsLimit".to_string(), event_limit.to_string())],
+            },
+            GraphSlashOperation::Goal { goal, inputs } => DaemonUiRequest::Post {
+                path: "/graph/runs/dynamic".to_string(),
+                body: json!({ "threadId": session_id, "goal": goal, "inputs": inputs }),
+            },
+            GraphSlashOperation::Cancel { run_id } => DaemonUiRequest::Post {
+                path: format!("/graph/runs/{run_id}/cancel"),
+                body: json!({}),
+            },
+            GraphSlashOperation::Suspend { run_id, reason } => DaemonUiRequest::Post {
+                path: format!("/graph/runs/{run_id}/suspend"),
+                body: json!({ "reason": reason }),
+            },
+            GraphSlashOperation::Resume { run_id } => DaemonUiRequest::Post {
+                path: format!("/graph/runs/{run_id}/resume"),
+                body: json!({}),
+            },
             GraphSlashOperation::Approve {
                 run_id,
                 approved,
                 payload,
-            } => {
-                let runtime = self.runtime.clone();
-                let decision = if approved { "approve" } else { "reject" };
-                let display = format!("/graph approve {run_id} {decision}");
-                let result = self
-                    .start_graph_operation(
-                        display,
-                        "Graph approval resolution".to_string(),
-                        async move {
-                            runtime
-                                .resolve_graph_approval_operator_run(run_id, approved, payload)
-                                .await
-                        },
-                    )
-                    .await;
-                if let Err(error) = result {
-                    self.pending = false;
-                    self.push_system_message(&format!("Could not resolve graph approval: {error}"));
-                }
-            }
+            } => DaemonUiRequest::Post {
+                path: format!("/graph/runs/{run_id}/approval"),
+                body: json!({ "approved": approved, "payload": payload }),
+            },
             GraphSlashOperation::ResolveEffect { run_id, resolution } => {
-                let runtime = self.runtime.clone();
-                let display = format!("/graph effect {run_id}");
-                let result = self
-                    .start_graph_operation(
-                        display,
-                        "Graph effect resolution".to_string(),
-                        async move {
-                            runtime
-                                .resolve_graph_effect_operator_run(run_id, resolution)
-                                .await
-                        },
-                    )
-                    .await;
-                if let Err(error) = result {
-                    self.pending = false;
-                    self.push_system_message(&format!("Could not resolve graph effect: {error}"));
+                let body = match resolution {
+                    EffectResolution::Committed {
+                        output,
+                        external_receipt_id,
+                    } => json!({
+                        "committed": true,
+                        "output": output,
+                        "externalReceiptId": external_receipt_id,
+                    }),
+                    EffectResolution::NotCommitted { retry } => json!({
+                        "committed": false,
+                        "retry": retry,
+                    }),
+                };
+                DaemonUiRequest::Post {
+                    path: format!("/graph/runs/{run_id}/effect"),
+                    body,
                 }
             }
-        }
+        };
+        self.start_daemon_operation(daemon, request);
     }
 
     async fn handle_graph_template_command(&mut self, tail: &str) {
-        let graph = match self.runtime.graph_engine() {
-            Ok(graph) => graph.clone(),
-            Err(error) => {
-                self.push_system_message(&error.to_string());
-                return;
-            }
-        };
         let operation = match parse_template_slash_operation(tail) {
             Ok(operation) => operation,
             Err(error) => {
@@ -506,229 +433,101 @@ impl ChatTuiApp {
                 return;
             }
         };
-
-        match operation {
-            TemplateSlashOperation::Help => self.push_system_message(TEMPLATE_COMMAND_HELP),
-            TemplateSlashOperation::List { template_id } => {
-                let result = format_template_list(&graph, template_id.as_deref());
-                self.push_graph_notice_result("Could not list graph templates", result)
-                    .await;
+        let request = match operation {
+            TemplateSlashOperation::Help => {
+                self.push_system_message(TEMPLATE_COMMAND_HELP);
+                return;
             }
+            TemplateSlashOperation::List { template_id } => DaemonUiRequest::Get {
+                path: template_id
+                    .map(|id| format!("/graph/templates/{id}/versions"))
+                    .unwrap_or_else(|| "/graph/templates".to_string()),
+                query: vec![("limit".to_string(), "100".to_string())],
+            },
             TemplateSlashOperation::Run {
                 template_id,
                 selector,
                 inputs,
             } => {
-                let engine = graph.clone();
-                let session_id = self.active_session.session_id().to_string();
-                let selector_label = match selector {
-                    TemplateSelector::Active => "active".to_string(),
-                    TemplateSelector::Version(version) => format!("version {version}"),
+                let selector = match selector {
+                    TemplateSelector::Active => json!({ "selector": "active" }),
+                    TemplateSelector::Version(version) => {
+                        json!({ "selector": "version", "version": version })
+                    }
                 };
-                let display = format!("/template run {template_id} {selector_label}");
-                let result = self
-                    .start_graph_operation(
-                        display,
-                        format!("Graph template {template_id}"),
-                        async move {
-                            let manager = TemplateManager::new(engine.store().clone());
-                            let template = manager.resolve(&template_id, selector)?;
-                            validate_graph_template_inputs(&template.value.input_schema, &inputs)?;
-                            let version = template.value.version;
-                            engine
-                                .run(GraphRunRequest {
-                                    run_id: None,
-                                    thread_id: session_id,
-                                    parent_run_id: None,
-                                    parent_execution_id: None,
-                                    template: Some(TemplateRef {
-                                        template_id,
-                                        version,
-                                    }),
-                                    candidate_test: None,
-                                    graph: template.value.graph,
-                                    inputs,
-                                })
-                                .await
-                        },
-                    )
-                    .await;
-                if let Err(error) = result {
-                    self.pending = false;
-                    self.push_system_message(&format!("Could not start graph template: {error}"));
+                let mut body = selector;
+                body["threadId"] = json!(self.active_session);
+                body["inputs"] = inputs;
+                DaemonUiRequest::Post {
+                    path: format!("/graph/templates/{template_id}/runs"),
+                    body,
                 }
             }
-        }
+        };
+        self.start_daemon_operation(self.daemon.clone(), request);
     }
 
-    async fn push_graph_notice_result(&mut self, prefix: &str, result: Result<String>) {
-        match result {
-            Ok(text) => self.push_durable_notice(&text, NoticeLevel::Info).await,
-            Err(error) => {
-                self.push_system_message(&format!("{prefix}: {error}"));
-            }
-        }
-    }
-
-    async fn start_graph_operation<F>(
+    fn start_daemon_operation(
         &mut self,
-        display_text: String,
-        label: String,
-        operation: F,
-    ) -> Result<()>
-    where
-        F: Future<Output = Result<GraphRun>> + Send + 'static,
-    {
-        let graph = self.runtime.graph_engine()?.clone();
+        daemon: std::sync::Arc<crate::daemon::client::DaemonClient>,
+        request: DaemonUiRequest,
+    ) {
         if self.pending {
             self.push_system_message("A turn is already running. Wait for it to finish.");
-            return Ok(());
+            return;
         }
-
         self.pending = true;
-        self.redo_inputs.clear();
-        self.follow_latest = true;
-
-        let runtime = self.runtime.clone();
+        self.pending_turn_id = None;
+        self.next_daemon_operation_id = self.next_daemon_operation_id.wrapping_add(1);
+        let operation_id = self.next_daemon_operation_id;
+        self.pending_daemon_operation_id = Some(operation_id);
         let events_tx = self.events_tx.clone();
-        let session_id = self.active_session.session_id().to_string();
-        let conversation_run_id = format!("graph-ui-{}", uuid::Uuid::new_v4());
-        let mut turn = ConversationTurnRecord::new(
-            &session_id,
-            &conversation_run_id,
-            RunKind::Workflow,
-            display_text,
-        );
-        let workflow_item = conversation_item(
-            &conversation_run_id,
-            1,
-            ConversationStatus::Running,
-            ConversationItemContent::Workflow {
-                name: label.clone(),
-                output: json!({"status": "starting"}),
-            },
-        );
-
-        self.handle_conversation_event(ConversationEvent::TurnStarted {
-            session_id: session_id.clone(),
-            run_id: conversation_run_id.clone(),
-            turn: turn.clone(),
-        });
-        self.handle_conversation_event(ConversationEvent::ItemStarted {
-            session_id: session_id.clone(),
-            run_id: conversation_run_id.clone(),
-            item: workflow_item.clone(),
-        });
-        turn.items.push(workflow_item.clone());
-
-        if let Err(error) = runtime.store.upsert_conversation_turn(&turn).await {
-            self.pending = false;
-            let now = now_u64();
-            let mut failed_item = workflow_item;
-            failed_item.status = ConversationStatus::Failed;
-            failed_item.revision = failed_item.revision.saturating_add(1);
-            failed_item.completed_at_ts = Some(now);
-            self.handle_conversation_event(ConversationEvent::ItemCompleted {
-                session_id: session_id.clone(),
-                run_id: conversation_run_id.clone(),
-                item: failed_item,
-            });
-            self.handle_conversation_event(ConversationEvent::TurnCompleted {
-                session_id,
-                run_id: conversation_run_id,
-                status: ConversationStatus::Failed,
-                completed_at_ts: now,
-                error: Some(format!("Could not persist graph operation: {error}")),
-                usage: None,
-            });
-            return Ok(());
-        }
-
-        runtime
-            .clone()
-            .spawn_tracked(async move {
-                let execution = match operation.await {
-                    Ok(run) => {
-                        let result = graph_run_snapshot_value(
-                            &graph,
-                            &run,
-                            MAX_GRAPH_NODE_SUMMARIES,
-                            DEFAULT_GRAPH_EVENT_LIMIT,
-                        );
-                        match result {
-                            Ok(output) => {
-                                let now = now_u64();
-                                let conversation_status = conversation_status_for_graph(run.status);
-                                let mut completed_item = workflow_item;
-                                completed_item.status = conversation_status;
-                                completed_item.revision = completed_item.revision.saturating_add(1);
-                                completed_item.completed_at_ts = Some(now);
-                                completed_item.content = ConversationItemContent::Workflow {
-                                    name: label,
-                                    output,
-                                };
-                                let _ = events_tx
-                                    .send(AppEvent::Conversation(
-                                        ConversationEvent::ItemCompleted {
-                                            session_id: session_id.clone(),
-                                            run_id: conversation_run_id.clone(),
-                                            item: completed_item.clone(),
-                                        },
-                                    ))
-                                    .await;
-                                turn.items[1] = completed_item;
-                                turn.status = conversation_status;
-                                turn.completed_at_ts = Some(now);
-                                turn.error = run.error.clone();
-                                let _ = events_tx
-                                    .send(AppEvent::Conversation(
-                                        ConversationEvent::TurnCompleted {
-                                            session_id: session_id.clone(),
-                                            run_id: conversation_run_id.clone(),
-                                            status: turn.status,
-                                            completed_at_ts: now,
-                                            error: turn.error.clone(),
-                                            usage: None,
-                                        },
-                                    ))
-                                    .await;
-                                runtime.store.upsert_conversation_turn(&turn).await
-                            }
-                            Err(error) => Err(error),
-                        }
-                    }
-                    Err(error) => Err(error),
-                };
-
-                if let Err(error) = &execution {
-                    emit_direct_failure(
-                        &events_tx,
-                        runtime.as_ref(),
-                        &mut turn,
-                        &conversation_run_id,
-                        &session_id,
-                        error.to_string(),
-                    )
-                    .await;
+        tokio::spawn(async move {
+            let result = match request {
+                DaemonUiRequest::Get { path, query } => {
+                    let query = query
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.clone()))
+                        .collect::<Vec<_>>();
+                    daemon
+                        .get_json::<Value>(&path, &query)
+                        .await
+                        .and_then(|value| serde_json::to_string_pretty(&value).map_err(Into::into))
                 }
-                let _ = events_tx.send(AppEvent::TurnFinished(execution)).await;
-            })
-            .await;
-
-        Ok(())
+                DaemonUiRequest::Post { path, body } => daemon
+                    .post_json::<Value, _>(&path, &body)
+                    .await
+                    .and_then(|value| serde_json::to_string_pretty(&value).map_err(Into::into)),
+            }
+            .map_err(|error| error.to_string());
+            let _ = events_tx
+                .send(AppEvent::DaemonResult {
+                    operation_id,
+                    result,
+                })
+                .await;
+        });
     }
 
-    pub(super) fn handle_abort_command(&mut self) {
-        if !self.pending && self.runtime.metrics.active_turns() == 0 {
+    pub(super) async fn handle_abort_command(&mut self) {
+        if !self.pending {
             self.push_system_message("No turn is currently running.");
             return;
         }
+        if self.pending_turn_id.is_none() {
+            self.push_system_message(
+                "The current daemon operation cannot be cancelled; waiting for its result.",
+            );
+            return;
+        }
 
-        self.active_session.agent.abort();
-        self.runtime.sub_agents.abort_all();
-        self.pending = false;
-        self.finish_streaming_assistant();
-        self.push_system_message("Abort requested for the current turn and any child agents.");
+        match self.daemon.cancel_chat(&self.active_session).await {
+            Ok(()) => {
+                self.finish_streaming_assistant();
+                self.push_system_message("Abort requested for the current daemon-owned turn.");
+            }
+            Err(error) => self.push_system_message(&format!("Abort failed: {error}")),
+        }
     }
 
     fn handle_panel_command(&mut self) {
@@ -742,6 +541,13 @@ impl ChatTuiApp {
     }
 
     async fn handle_status_command(&mut self) {
+        let bootstrap = match self.daemon.bootstrap().await {
+            Ok(bootstrap) => bootstrap,
+            Err(error) => {
+                self.push_system_message(&format!("Could not read daemon status: {error}"));
+                return;
+            }
+        };
         let model = self
             .active_chat_model()
             .unwrap_or_else(|| "not configured".to_string());
@@ -751,22 +557,16 @@ impl ChatTuiApp {
             .iter()
             .filter(|provider| provider.enabled)
             .count();
-        let mcp_statuses = match self.runtime.mcp_manager() {
-            Ok(manager) => manager.get_statuses().await,
-            Err(_) => Vec::new(),
-        };
+        let mcp_statuses = &bootstrap.mcp;
         let connected_mcp = mcp_statuses
             .iter()
             .filter(|status| status.connected)
             .count();
         let mcp_tools: usize = mcp_statuses.iter().map(|status| status.tool_count).sum();
-        let metrics = self.runtime.metrics.snapshot();
-        let named_sessions = self.runtime.session_count().await;
-        let (workflow_count, rhai_count) = self
-            .runtime
-            .workflow_runner_if_available()
-            .map(|runner| (runner.definitions().len(), runner.rhai_scripts().len()))
-            .unwrap_or_default();
+        let metrics = &bootstrap.metrics;
+        let named_sessions = bootstrap.sessions.len();
+        let workflow_count = bootstrap.workflows.len();
+        let rhai_count = bootstrap.rhai_workflows.len();
         let running_tasks = self
             .tasks
             .iter()
@@ -783,7 +583,7 @@ impl ChatTuiApp {
                 )
             })
             .count();
-        let feature_profile = self.runtime.feature_snapshot();
+        let feature_profile = &bootstrap.feature_snapshot;
         let feature_ids = feature_profile
             .grants
             .values()
@@ -793,11 +593,11 @@ impl ChatTuiApp {
 
         let body = format!(
             "Bundle: {}\nProfile: {} r{} ({})\nFeatures: {feature_ids}\nSession: {}\nModel: {model}\nAgent: {}\nSkill: {}\nProviders: {enabled_provider_count}/{provider_count} enabled\nMCP: {connected_mcp}/{} connected, {mcp_tools} tool(s)\nWorkflows: {workflow_count} definition(s), {rhai_count} Rhai script(s)\nTasks: {running_tasks} running, {} visible\nSub-agents: {running_sub_agents} running, {} visible\nSessions: {} named, {} total\nMetrics: {} turn(s), {} active, {} tool call(s), {} memory write(s), {}s uptime",
-            self.runtime.bundle_name(),
+            bootstrap.bundle_name,
             feature_profile.profile_id,
             feature_profile.profile_revision,
             feature_profile.digest,
-            self.active_session.session_id(),
+            self.active_session.as_str(),
             self.active_agent
                 .as_deref()
                 .map(|agent| format!("@{agent}"))
@@ -836,8 +636,8 @@ impl ChatTuiApp {
                 }
             };
             let inspected = match self
-                .runtime
-                .execute_operator_memory(OperatorMemoryCommand::Inspect {
+                .daemon
+                .execute_memory(&OperatorMemoryCommand::Inspect {
                     record,
                     revision: None,
                 })
@@ -854,8 +654,8 @@ impl ChatTuiApp {
                 }
             };
             match self
-                .runtime
-                .execute_operator_memory(OperatorMemoryCommand::Retract {
+                .daemon
+                .execute_memory(&OperatorMemoryCommand::Retract {
                     record,
                     expected_revision: inspected_record_revision(&inspected),
                 })
@@ -877,17 +677,13 @@ impl ChatTuiApp {
             return;
         }
 
-        let response = match self.runtime.runtime_memory() {
-            Ok(memory) => {
-                memory
-                    .execute(RuntimeMemoryCommand::Recall {
-                        query: query.to_string(),
-                        limit: 10,
-                    })
-                    .await
-            }
-            Err(error) => Err(error),
-        };
+        let response = self
+            .daemon
+            .execute_memory(&OperatorMemoryCommand::Recall {
+                query: query.to_string(),
+                limit: 10,
+            })
+            .await;
         match response {
             Ok(MemoryResponse::Recall { batch }) if batch.citations.is_empty() => {
                 self.push_system_message("No matching memories found.");
@@ -908,12 +704,19 @@ impl ChatTuiApp {
 
     async fn handle_logs_command(&mut self, tail: &str) {
         let (kind, limit) = parse_log_args(tail);
+        let logs = match self.daemon.recent_logs(limit).await {
+            Ok(logs) => logs,
+            Err(error) => {
+                self.push_system_message(&format!("Log query failed: {error}"));
+                return;
+            }
+        };
         match kind {
-            "turns" => match self.runtime.store.list_recent_turns(limit).await {
-                Ok(turns) if turns.is_empty() => {
+            "turns" => match logs.turns {
+                turns if turns.is_empty() => {
                     self.push_system_message("No chat turns recorded yet.");
                 }
-                Ok(turns) => {
+                turns => {
                     let body = turns
                         .iter()
                         .map(|turn| {
@@ -935,13 +738,12 @@ impl ChatTuiApp {
                         .join("\n");
                     self.push_system_message(&format!("Recent turns:\n{body}"));
                 }
-                Err(error) => self.push_system_message(&format!("Log query failed: {error}")),
             },
-            "tools" => match self.runtime.store.list_recent_tool_calls(limit).await {
-                Ok(calls) if calls.is_empty() => {
+            "tools" => match logs.tools {
+                calls if calls.is_empty() => {
                     self.push_system_message("No tool calls recorded yet.");
                 }
-                Ok(calls) => {
+                calls => {
                     let body = calls
                         .iter()
                         .map(|call| {
@@ -962,16 +764,21 @@ impl ChatTuiApp {
                         .join("\n");
                     self.push_system_message(&format!("Recent tool calls:\n{body}"));
                 }
-                Err(error) => self.push_system_message(&format!("Log query failed: {error}")),
             },
             _ => self.push_system_message("Usage: /logs [turns|tools] [limit]"),
         }
     }
 
     async fn handle_reload_command(&mut self) {
-        match self.runtime.reload_config().await {
+        match self
+            .daemon
+            .post_json::<Value, _>("/reload", &json!({}))
+            .await
+        {
             Ok(summary) => {
-                self.refresh_provider_snapshot();
+                if let Ok(bootstrap) = self.daemon.bootstrap().await {
+                    self.apply_bootstrap(bootstrap);
+                }
                 let summary = serde_json::to_string_pretty(&summary).unwrap_or_default();
                 self.push_system_message(&format!(
                     "Runtime config reloaded:\n{summary}\n\nStanding orders apply to new sessions. Restart the TUI to refresh skill and agent lists."
@@ -1016,9 +823,9 @@ impl ChatTuiApp {
             return;
         }
         self.save_current_session_conversation();
-        let current = self.active_session.session_id().to_string();
-        let persisted = match self.runtime.store.list_chat_sessions(100).await {
-            Ok(entries) => entries,
+        let current = self.active_session.as_str().to_string();
+        let persisted = match self.daemon.bootstrap().await {
+            Ok(bootstrap) => bootstrap.sessions,
             Err(error) => {
                 self.push_system_message(&format!("Could not load conversations: {error}"));
                 return;
@@ -1026,12 +833,6 @@ impl ChatTuiApp {
         };
         let mut entries = Vec::with_capacity(persisted.len() + self.known_sessions.len());
         for summary in persisted {
-            let live = summary.session_id == "default"
-                || self
-                    .runtime
-                    .get_session(&summary.session_id)
-                    .await
-                    .is_some();
             entries.push(SessionPickerEntry {
                 id: summary.session_id,
                 title: one_line(&summary.title),
@@ -1039,7 +840,7 @@ impl ChatTuiApp {
                 status: summary.status,
                 turn_count: summary.turn_count,
                 updated_at_ts: summary.updated_at_ts,
-                live,
+                live: true,
             });
         }
         for id in self.known_sessions.clone() {
@@ -1079,7 +880,7 @@ impl ChatTuiApp {
                     })
                     .count(),
                 updated_at_ts: 0,
-                live: id == "default" || self.runtime.get_session(&id).await.is_some(),
+                live: true,
             });
         }
         entries.sort_by(|left, right| {
@@ -1099,7 +900,7 @@ impl ChatTuiApp {
         if tail.is_empty() {
             self.push_system_message(&format!(
                 "Current session: {}\nUsage: /session <id> or /session list",
-                self.active_session.session_id()
+                self.active_session.as_str()
             ));
             return;
         }
@@ -1128,24 +929,24 @@ impl ChatTuiApp {
             return;
         }
 
-        let current = self.active_session.session_id();
+        let current = self.active_session.as_str();
         if !fresh && current == id {
             self.push_system_message(&format!("Already on session: {id}"));
             return;
         }
 
         self.save_current_session_conversation();
-        let session = if id == "default" {
-            self.runtime.default_session().clone()
-        } else if fresh {
-            self.runtime.create_session(id).await
-        } else if let Some(existing) = self.runtime.get_session(id).await {
-            existing
-        } else {
-            self.runtime.create_session(id).await
+        let snapshot = match self.daemon.session(id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.push_system_message(&format!("Could not open session {id}: {error}"));
+                return;
+            }
         };
 
-        self.active_session = session;
+        self.active_session = id.to_string();
+        self.tools = snapshot.tools;
+        self.spawn_runtime_subscribers();
         self.ensure_known_session(id);
         self.redo_inputs.clear();
         self.activity.clear();
@@ -1154,33 +955,7 @@ impl ChatTuiApp {
         } else if fresh {
             self.conversation.clear();
         } else {
-            match self.runtime.store.load_chat_messages(id).await {
-                Ok(messages) => {
-                    if let Err(error) = self.active_session.restore_messages(&messages).await {
-                        self.push_system_message(&format!(
-                            "Could not restore model history for {id}: {error}"
-                        ));
-                    }
-                    match self.runtime.store.load_conversation_turns(id).await {
-                        Ok(turns) if !turns.is_empty() => self.conversation = turns,
-                        Ok(_) => {
-                            self.conversation = legacy_turns_from_messages(id, &messages);
-                        }
-                        Err(error) => {
-                            self.conversation = legacy_turns_from_messages(id, &messages);
-                            self.push_system_message(&format!(
-                                "Could not restore typed conversation for {id}: {error}"
-                            ));
-                        }
-                    }
-                }
-                Err(error) => {
-                    self.conversation.clear();
-                    self.push_system_message(&format!(
-                        "Could not restore conversation {id}: {error}"
-                    ));
-                }
-            }
+            self.conversation = snapshot.conversations;
         }
 
         let action = if fresh {
@@ -1192,7 +967,7 @@ impl ChatTuiApp {
     }
 
     fn save_current_session_conversation(&mut self) {
-        let id = self.active_session.session_id().to_string();
+        let id = self.active_session.as_str().to_string();
         self.session_conversations
             .insert(id, self.conversation.clone());
     }
@@ -1204,23 +979,12 @@ impl ChatTuiApp {
     }
 
     pub(super) async fn restore_initial_session(&mut self) {
-        let id = self.active_session.session_id().to_string();
-        let Ok(messages) = self.runtime.store.load_chat_messages(&id).await else {
+        let id = self.active_session.as_str().to_string();
+        let Ok(snapshot) = self.daemon.session(&id).await else {
             return;
         };
-        if !messages.is_empty() {
-            if let Err(error) = self.active_session.restore_messages(&messages).await {
-                tracing::warn!("failed to restore session history for {id}: {error}");
-            }
-        }
-        self.conversation = match self.runtime.store.load_conversation_turns(&id).await {
-            Ok(turns) if !turns.is_empty() => turns,
-            Ok(_) => legacy_turns_from_messages(&id, &messages),
-            Err(error) => {
-                tracing::warn!("failed to restore typed conversation for {id}: {error}");
-                legacy_turns_from_messages(&id, &messages)
-            }
-        };
+        self.tools = snapshot.tools;
+        self.conversation = snapshot.conversations;
         if self.conversation.is_empty() {
             return;
         }
@@ -1281,7 +1045,7 @@ impl ChatTuiApp {
             return;
         };
         self.close_session_picker();
-        if entry.id != self.active_session.session_id() {
+        if entry.id != self.active_session.as_str() {
             self.switch_to_session(&entry.id, false).await;
         }
     }
@@ -1293,34 +1057,34 @@ impl ChatTuiApp {
             path.to_string()
         };
         let content =
-            export_conversation_markdown(self.active_session.session_id(), &self.conversation);
-        let context = ToolInvocationContext::new(
-            self.active_session.feature_scope(),
-            self.active_session.feature_snapshot(),
-        );
-
+            export_conversation_markdown(self.active_session.as_str(), &self.conversation);
+        let operation_id = uuid::Uuid::new_v4().to_string();
         match self
-            .runtime
-            .tool_registry
-            .snapshot(
-                self.active_session.feature_scope(),
-                self.active_session.feature_snapshot(),
-            )
-            .execute(
+            .daemon
+            .execute_tool(
+                &operation_id,
+                &self.active_session,
                 "write",
-                &serde_json::json!({ "path": path, "content": content }),
-                &context,
+                serde_json::json!({ "path": path, "content": content }),
             )
             .await
         {
-            Ok(result) if result.success => {
+            Ok(response) if response.result.success => {
                 self.push_system_message(&format!("Exported transcript to {path}"));
             }
-            Ok(result) => {
-                let error = result.error.unwrap_or_else(|| "write failed".to_string());
-                self.push_system_message(&format!("Export failed: {error}"));
+            Ok(response) => {
+                let error = response
+                    .result
+                    .error
+                    .unwrap_or_else(|| "write failed".to_string());
+                self.push_system_message(&format!(
+                    "Export failed: {error} (operation: {})",
+                    response.operation_id
+                ));
             }
-            Err(error) => self.push_system_message(&format!("Export failed: {error}")),
+            Err(error) => self.push_system_message(&format!(
+                "Export failed: {error} (operation: {operation_id})"
+            )),
         }
     }
 
@@ -1329,70 +1093,25 @@ impl ChatTuiApp {
             self.push_system_message("A turn is already running. Wait for the stream to finish.");
             return;
         }
-
-        let Some((input, run_id, run_kind)) = self.remove_last_visible_user_turn() else {
-            self.push_system_message("Nothing to undo.");
-            return;
-        };
-
-        let session_id = self.active_session.session_id().to_string();
-        let disposition_result = self
-            .runtime
-            .store
-            .set_conversation_disposition(&session_id, &run_id, ConversationDisposition::Undone)
-            .await;
-        let persisted = match disposition_result {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                let legacy_turns = self
-                    .conversation
-                    .iter()
-                    .filter(|turn| turn.run_id.starts_with("legacy-"))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let mut result = Ok(());
-                for turn in legacy_turns {
-                    if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
-                        result = Err(error);
-                        break;
-                    }
+        match self
+            .daemon
+            .update_session_history(
+                &self.active_session,
+                &crate::daemon::protocol::SessionHistoryRequest::Undo,
+            )
+            .await
+        {
+            Ok(response) => match response.input {
+                Some(input) => {
+                    let _ = self.remove_last_visible_user_turn();
+                    self.redo_inputs.push(input);
+                    self.push_system_message("Undid the last user turn.");
                 }
-                result
+                None => self.push_system_message("Nothing to undo."),
+            },
+            Err(error) => {
+                self.push_system_message(&format!("Undo could not be persisted: {error}"))
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = persisted {
-            if let Some(turn) = self
-                .conversation
-                .iter_mut()
-                .find(|turn| turn.run_id == run_id)
-            {
-                turn.disposition = ConversationDisposition::Visible;
-            }
-            self.push_system_message(&format!("Undo could not be persisted: {error}"));
-            return;
-        }
-
-        let removed_model_history =
-            run_kind == RunKind::Chat && self.active_session.agent.remove_last_user_turn().await;
-        if removed_model_history {
-            let messages = self.active_session.agent.messages().await;
-            if let Err(error) = self
-                .runtime
-                .store
-                .persist_session_messages(&session_id, &run_id, &messages)
-                .await
-            {
-                self.push_system_message(&format!(
-                    "Turn was marked undone, but model history persistence failed: {error}"
-                ));
-            }
-        }
-        self.redo_inputs.push(input);
-        if removed_model_history {
-            self.push_system_message("Undid the last user turn.");
-        } else {
-            self.push_system_message("Undid the last visible user entry.");
         }
     }
 
@@ -1423,52 +1142,35 @@ impl ChatTuiApp {
             return;
         }
 
-        let history_removed = self.active_session.agent.compact_history(6).await;
-        if history_removed == 0 {
-            self.push_system_message("Nothing to compact yet.");
-            return;
-        }
-
-        let session_id = self.active_session.session_id().to_string();
-        let run_id = self
-            .conversation
-            .iter()
-            .rev()
-            .find(|turn| turn.disposition == ConversationDisposition::Visible)
-            .map(|turn| turn.run_id.clone())
-            .unwrap_or_else(|| format!("compact-{}", uuid::Uuid::new_v4()));
-        let messages = self.active_session.agent.messages().await;
-        if let Err(error) = self
-            .runtime
-            .store
-            .persist_session_messages(&session_id, &run_id, &messages)
+        match self
+            .daemon
+            .update_session_history(
+                &self.active_session,
+                &crate::daemon::protocol::SessionHistoryRequest::Compact { keep_recent: 6 },
+            )
             .await
         {
-            self.push_system_message(&format!(
-                "Model context compacted in memory, but persistence failed: {error}"
-            ));
-            return;
+            Ok(response) if response.removed_messages == 0 => {
+                self.push_system_message("Nothing to compact yet.")
+            }
+            Ok(response) => {
+                self.push_system_message(&format!(
+                    "Compacted {} model-history message(s). The visible timeline is unchanged.",
+                    response.removed_messages
+                ));
+            }
+            Err(error) => self.push_system_message(&format!("Compaction failed: {error}")),
         }
-        self.push_durable_notice(
-            &format!(
-                "Compacted {history_removed} model-history message(s). The visible timeline is unchanged."
-            ),
-            NoticeLevel::Info,
-        )
-        .await;
     }
 
     async fn push_durable_notice(&mut self, text: &str, level: NoticeLevel) {
-        let session_id = self.active_session.session_id().to_string();
+        let session_id = self.active_session.as_str().to_string();
         let turn = notice_turn(&session_id, text, level);
         self.handle_conversation_event(ConversationEvent::TurnStarted {
             session_id,
             run_id: turn.run_id.clone(),
-            turn: turn.clone(),
+            turn,
         });
-        if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
-            self.push_system_message(&format!("Could not persist notice: {error}"));
-        }
     }
 
     fn remove_last_visible_user_turn(&mut self) -> Option<(String, String, RunKind)> {
@@ -1493,227 +1195,73 @@ impl ChatTuiApp {
             .trim_start()
             .strip_prefix('!')
             .unwrap_or_default()
-            .trim();
+            .trim()
+            .to_string();
         if command.is_empty() {
             self.push_system_message("Usage: !<shell command>");
             return Ok(());
         }
-
         if clear_redo {
             self.redo_inputs.clear();
         }
         self.pending = true;
-        self.follow_latest = true;
-
-        let runtime = self.runtime.clone();
+        self.pending_turn_id = None;
+        self.next_daemon_operation_id = self.next_daemon_operation_id.wrapping_add(1);
+        let client_operation_id = self.next_daemon_operation_id;
+        self.pending_daemon_operation_id = Some(client_operation_id);
+        let daemon = self.daemon.clone();
+        let session_id = self.active_session.clone();
         let events_tx = self.events_tx.clone();
-        let session_id = self.active_session.session_id().to_string();
-        let feature_scope = self.active_session.feature_scope();
-        let feature_snapshot = self.active_session.feature_snapshot().clone();
-        let command = command.to_string();
-        let context = RunContext::root(
-            &session_id,
-            RunKind::Task,
-            self.active_session.feature_snapshot(),
-        );
-        let run_id = context.run_id.clone();
-        let mut turn =
-            ConversationTurnRecord::new(&session_id, &run_id, RunKind::Task, &original_input);
-        let command_item = conversation_item(
-            &run_id,
-            1,
-            ConversationStatus::Running,
-            ConversationItemContent::Command {
-                command: command.clone(),
-                output: String::new(),
-                exit_code: None,
-            },
-        );
-        self.handle_conversation_event(ConversationEvent::TurnStarted {
-            session_id: session_id.clone(),
-            run_id: run_id.clone(),
-            turn: turn.clone(),
-        });
-        self.handle_conversation_event(ConversationEvent::ItemStarted {
-            session_id: session_id.clone(),
-            run_id: run_id.clone(),
-            item: command_item.clone(),
-        });
-        turn.items.push(command_item.clone());
-        if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
-            let now = now_u64();
-            let mut failed_item = command_item;
-            failed_item.status = ConversationStatus::Failed;
-            failed_item.revision = failed_item.revision.saturating_add(1);
-            failed_item.completed_at_ts = Some(now);
-            self.handle_conversation_event(ConversationEvent::ItemCompleted {
-                session_id: session_id.clone(),
-                run_id: run_id.clone(),
-                item: failed_item,
-            });
-            self.handle_conversation_event(ConversationEvent::TurnCompleted {
-                session_id,
-                run_id,
-                status: ConversationStatus::Failed,
-                completed_at_ts: now,
-                error: Some(format!("Could not persist the command: {error}")),
-                usage: None,
-            });
-            return Ok(());
-        }
-
-        let rt = runtime.clone();
-        runtime
-            .spawn_tracked(async move {
-                let task = rt.task_broker.submit(TaskKind::Shell, command.clone());
-                task.progress("running");
-
-                let mut run = match rt.run_engine.begin(context).await {
-                    Ok(run) => run,
-                    Err(error) => {
-                        emit_direct_failure(
-                            &events_tx,
-                            &rt,
-                            &mut turn,
-                            &run_id,
-                            &session_id,
-                            error.to_string(),
-                        )
-                        .await;
-                        task.finish_err(error.to_string());
-                        let _ = events_tx.send(AppEvent::TurnFinished(Err(error))).await;
-                        return;
-                    }
-                };
-                let execution = async {
-                    let step = run.begin_step(RunPhase::AgentLoop)?;
-                    rt.store.upsert_conversation_turn(&turn).await?;
-                    let invocation =
-                        ToolInvocationContext::new(feature_scope, &feature_snapshot).with_run(step);
-                    let result = rt
-                        .tool_registry
-                        .snapshot(feature_scope, &feature_snapshot)
-                        .execute(
-                            "shell",
-                            &serde_json::json!({ "command": command }),
-                            &invocation,
-                        )
-                        .await;
-
-                    let (message, exit_code, status, failure) = match result {
-                        Ok(result) if result.success => {
-                            let shell_ok = result.output["success"].as_bool().unwrap_or(false);
-                            let exit_code = result.output["exit_code"].as_i64();
-                            if shell_ok {
-                                task.finish_ok();
-                            } else {
-                                task.finish_err(shell_exit_label(&result.output));
-                            }
-                            (
-                                format_shell_output(&result.output),
-                                exit_code,
-                                if shell_ok {
-                                    ConversationStatus::Completed
-                                } else {
-                                    ConversationStatus::Failed
-                                },
-                                (!shell_ok).then(|| shell_exit_label(&result.output)),
-                            )
-                        }
-                        Ok(result) => {
-                            let error = result.error.unwrap_or_else(|| "shell failed".to_string());
-                            task.finish_err(error.clone());
-                            (
-                                format!("Shell command failed: {error}"),
-                                None,
-                                ConversationStatus::Failed,
-                                Some(error),
-                            )
-                        }
-                        Err(error) => {
-                            task.finish_err(error.to_string());
-                            (
-                                format!("Shell command failed: {error}"),
-                                None,
-                                ConversationStatus::Failed,
-                                Some(error.to_string()),
-                            )
-                        }
-                    };
-
-                    let now = now_u64();
-                    let mut completed_item = command_item;
-                    completed_item.revision = completed_item.revision.saturating_add(1);
-                    completed_item.status = status;
-                    completed_item.completed_at_ts = Some(now);
-                    completed_item.content = ConversationItemContent::Command {
-                        command,
-                        output: message,
-                        exit_code,
-                    };
-                    let _ = events_tx
-                        .send(AppEvent::Conversation(ConversationEvent::ItemCompleted {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            item: completed_item.clone(),
-                        }))
-                        .await;
-                    turn.items[1] = completed_item;
-                    turn.status = status;
-                    turn.completed_at_ts = Some(now);
-                    turn.error = failure.clone();
-                    let _ = events_tx
-                        .send(AppEvent::Conversation(ConversationEvent::TurnCompleted {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            status,
-                            completed_at_ts: now,
-                            error: failure.clone(),
-                            usage: None,
-                        }))
-                        .await;
-                    rt.store.upsert_conversation_turn(&turn).await?;
-
-                    if status == ConversationStatus::Completed {
-                        run.complete_step()?;
-                        run.complete().await?;
+        let tool_operation_id = uuid::Uuid::new_v4().to_string();
+        tokio::spawn(async move {
+            let result = daemon
+                .execute_tool(
+                    &tool_operation_id,
+                    &session_id,
+                    "shell",
+                    json!({ "command": command }),
+                )
+                .await
+                .and_then(|response| {
+                    let result = response.result;
+                    if result.success {
+                        Ok(format_shell_output(&result.output))
                     } else {
-                        let error = failure.as_deref().unwrap_or("command failed");
-                        run.fail_step(error)?;
-                        run.fail(error).await?;
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            result.error.unwrap_or_else(|| "shell failed".to_string())
+                        ))
                     }
-                    anyhow::Ok(())
-                }
+                })
+                .map_err(|error| format!("{error} (operation: {tool_operation_id})"));
+            let _ = events_tx
+                .send(AppEvent::DaemonResult {
+                    operation_id: client_operation_id,
+                    result,
+                })
                 .await;
-
-                if let Err(error) = &execution {
-                    emit_direct_failure(
-                        &events_tx,
-                        &rt,
-                        &mut turn,
-                        &run_id,
-                        &session_id,
-                        error.to_string(),
-                    )
-                    .await;
-                    let _ = run.fail(&error.to_string()).await;
-                }
-                let _ = events_tx.send(AppEvent::TurnFinished(execution)).await;
-            })
-            .await;
-
+        });
         Ok(())
     }
 
-    fn refresh_provider_snapshot(&mut self) {
-        self.providers = self
-            .runtime
-            .llm_registry
-            .list_providers()
+    fn apply_bootstrap(&mut self, bootstrap: crate::daemon::protocol::DaemonBootstrap) {
+        self.bundle_name = bootstrap.bundle_name;
+        self.feature_snapshot = bootstrap.feature_snapshot;
+        self.workspace_root = std::path::PathBuf::from(bootstrap.workspace_root);
+        self.tools = bootstrap.tools;
+        self.models = bootstrap.models;
+        self.chat_route = bootstrap.chat_route;
+        self.tasks = bootstrap.tasks;
+        self.sub_agents = bootstrap.sub_agents;
+        self.workflows = bootstrap.workflows;
+        self.rhai_workflows = bootstrap.rhai_workflows;
+        self.skills = super::support::load_skill_entries(&bootstrap.skills);
+        self.providers = bootstrap
+            .providers
             .into_iter()
             .map(|provider| ProviderSummary {
                 id: provider.id,
-                key_source: provider.key_source.clone(),
+                key_source: provider.key_source,
                 enabled: provider.enabled,
                 model_count: provider.model_count,
             })
@@ -1721,270 +1269,32 @@ impl ChatTuiApp {
     }
 
     async fn start_workflow_run(&mut self, name: String) -> Result<()> {
-        let workflow_runner = self.runtime.workflow_runner()?.clone();
         if self.pending {
-            self.push_system_message("A turn is already running. Wait for the stream to finish.");
+            self.push_system_message("A turn is already running. Wait for it to finish.");
             return Ok(());
         }
-
-        self.pending = true;
         self.redo_inputs.clear();
-        self.follow_latest = true;
-
-        let runtime = self.runtime.clone();
-        let events_tx = self.events_tx.clone();
-        let session_id = self.active_session.session_id().to_string();
-        let context = RunContext::root(
-            &session_id,
-            RunKind::Workflow,
-            self.active_session.feature_snapshot(),
-        );
-        let run_id = context.run_id.clone();
-        let mut turn = ConversationTurnRecord::new(
-            &session_id,
-            &run_id,
-            RunKind::Workflow,
-            format!("/workflow {name}"),
-        );
-        let workflow_item = conversation_item(
-            &run_id,
-            1,
-            ConversationStatus::Running,
-            ConversationItemContent::Workflow {
-                name: name.clone(),
-                output: serde_json::Value::Null,
+        self.start_daemon_operation(
+            self.daemon.clone(),
+            DaemonUiRequest::Post {
+                path: format!("/rhai/{name}/run"),
+                body: json!({}),
             },
         );
-        self.handle_conversation_event(ConversationEvent::TurnStarted {
-            session_id: session_id.clone(),
-            run_id: run_id.clone(),
-            turn: turn.clone(),
-        });
-        self.handle_conversation_event(ConversationEvent::ItemStarted {
-            session_id: session_id.clone(),
-            run_id: run_id.clone(),
-            item: workflow_item.clone(),
-        });
-        turn.items.push(workflow_item.clone());
-        if let Err(error) = self.runtime.store.upsert_conversation_turn(&turn).await {
-            let now = now_u64();
-            let mut failed_item = workflow_item;
-            failed_item.status = ConversationStatus::Failed;
-            failed_item.revision = failed_item.revision.saturating_add(1);
-            failed_item.completed_at_ts = Some(now);
-            self.handle_conversation_event(ConversationEvent::ItemCompleted {
-                session_id: session_id.clone(),
-                run_id: run_id.clone(),
-                item: failed_item,
-            });
-            self.handle_conversation_event(ConversationEvent::TurnCompleted {
-                session_id,
-                run_id,
-                status: ConversationStatus::Failed,
-                completed_at_ts: now,
-                error: Some(format!("Could not persist the workflow: {error}")),
-                usage: None,
-            });
-            return Ok(());
-        }
-
-        let rt = runtime.clone();
-        runtime
-            .spawn_tracked(async move {
-                let mut run = match rt.run_engine.begin(context).await {
-                    Ok(run) => run,
-                    Err(error) => {
-                        emit_direct_failure(
-                            &events_tx,
-                            &rt,
-                            &mut turn,
-                            &run_id,
-                            &session_id,
-                            error.to_string(),
-                        )
-                        .await;
-                        let _ = events_tx.send(AppEvent::TurnFinished(Err(error))).await;
-                        return;
-                    }
-                };
-                let result = async {
-                    run.begin_step(RunPhase::AgentLoop)?;
-                    rt.store.upsert_conversation_turn(&turn).await?;
-                    let output = workflow_runner.run_rhai(&name).await?;
-                    let now = now_u64();
-                    let mut completed_item = workflow_item;
-                    completed_item.revision = completed_item.revision.saturating_add(1);
-                    completed_item.status = ConversationStatus::Completed;
-                    completed_item.completed_at_ts = Some(now);
-                    completed_item.content = ConversationItemContent::Workflow { name, output };
-                    let _ = events_tx
-                        .send(AppEvent::Conversation(ConversationEvent::ItemCompleted {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            item: completed_item.clone(),
-                        }))
-                        .await;
-                    turn.items[1] = completed_item;
-                    turn.status = ConversationStatus::Completed;
-                    turn.completed_at_ts = Some(now);
-                    let _ = events_tx
-                        .send(AppEvent::Conversation(ConversationEvent::TurnCompleted {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            status: ConversationStatus::Completed,
-                            completed_at_ts: now,
-                            error: None,
-                            usage: None,
-                        }))
-                        .await;
-                    rt.store.upsert_conversation_turn(&turn).await?;
-                    run.complete_step()?;
-                    run.complete().await
-                }
-                .await;
-
-                if let Err(error) = &result {
-                    emit_direct_failure(
-                        &events_tx,
-                        &rt,
-                        &mut turn,
-                        &run_id,
-                        &session_id,
-                        error.to_string(),
-                    )
-                    .await;
-                    let _ = run.fail(&error.to_string()).await;
-                }
-                let _ = events_tx.send(AppEvent::TurnFinished(result)).await;
-            })
-            .await;
-
         Ok(())
     }
 
     async fn start_slash_skill_turn(&mut self, skill_name: String, prompt: String) -> Result<()> {
-        if self.pending {
-            self.push_system_message("A turn is already running. Wait for the stream to finish.");
-            return Ok(());
-        }
-
-        self.pending = true;
-        self.redo_inputs.clear();
-        self.follow_latest = true;
-
-        let runtime = self.runtime.clone();
-        let active_session = self.active_session.clone();
-        let session_id = active_session.session_id().to_string();
-        let display_text = format!("/{skill_name} {prompt}");
-        let prepared = active_session.prepare_turn(display_text);
-        let run_id = prepared.run_id().to_string();
-        let initial_turn = prepared.initial_turn().clone();
-        let mut conversation_rx = active_session.subscribe_conversation();
-        let active_skill = self
-            .skills
-            .iter()
-            .find(|skill| skill.name == skill_name)
-            .map(|skill| (skill.name.clone(), skill.content.clone()));
-        let routed_agent = self.active_agent.clone();
-        let events_tx = self.events_tx.clone();
-
-        self.handle_conversation_event(ConversationEvent::TurnStarted {
-            session_id: session_id.clone(),
-            run_id: run_id.clone(),
-            turn: initial_turn.clone(),
-        });
-        if let Err(error) = self
-            .runtime
-            .store
-            .upsert_conversation_turn(&initial_turn)
-            .await
-        {
-            self.handle_conversation_event(ConversationEvent::TurnCompleted {
-                session_id,
-                run_id,
-                status: ConversationStatus::Failed,
-                completed_at_ts: now_u64(),
-                error: Some(format!("Could not persist the new turn: {error}")),
-                usage: None,
-            });
-            return Ok(());
-        }
-
-        let rt = runtime.clone();
-        runtime
-            .spawn_tracked(async move {
-                let subscriber_tx = events_tx.clone();
-                let resync_store = rt.store.clone();
-                let subscriber_session_id = session_id.clone();
-                let subscriber_run_id = run_id.clone();
-                let subscriber_task = tokio::spawn(async move {
-                    loop {
-                        match conversation_rx.recv().await {
-                            Ok(event) => {
-                                if event.run_id() != subscriber_run_id {
-                                    continue;
-                                }
-                                let terminal =
-                                    matches!(event, ConversationEvent::TurnCompleted { .. });
-                                if subscriber_tx
-                                    .send(AppEvent::Conversation(event))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                if terminal {
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                if let Ok(Some(turn)) = resync_store
-                                    .get_conversation_turn(
-                                        &subscriber_session_id,
-                                        &subscriber_run_id,
-                                    )
-                                    .await
-                                {
-                                    if subscriber_tx
-                                        .send(AppEvent::ConversationSnapshot(turn))
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                });
-
-                let _ = rt
-                    .store
-                    .set_chat_session_title_if_empty(&session_id, &prompt)
-                    .await;
-                let prompt_text = build_prompt(&rt, &prompt, active_skill, routed_agent).await;
-                let turn_result = active_session
-                    .run_prepared_turn(prepared, vec![ChatContentPart::text(prompt_text)])
-                    .await;
-
-                if turn_result.is_err() {
-                    subscriber_task.abort();
-                }
-                let _ = subscriber_task.await;
-                let _ = events_tx.send(AppEvent::TurnFinished(turn_result)).await;
-            })
-            .await;
-
-        Ok(())
+        let previous = self.active_skill.replace(skill_name);
+        let result = self.start_turn_inner(prompt, true).await;
+        self.active_skill = previous;
+        result
     }
 
     fn handle_providers_command(&mut self) {
         let lines: Vec<String> = self
-            .runtime
-            .llm_registry
-            .list_providers()
-            .into_iter()
+            .providers
+            .iter()
             .map(|p| {
                 let key = match &p.key_source {
                     crate::llm::registry::KeySource::None => "no key".to_string(),
@@ -2013,7 +1323,11 @@ impl ChatTuiApp {
         } else {
             ProviderId::from_route_name(filter)
         };
-        let models = self.runtime.llm_registry.list_models(filter_id);
+        let models = self
+            .models
+            .iter()
+            .filter(|model| filter_id.is_none_or(|provider| model.info.provider == provider))
+            .collect::<Vec<_>>();
         if models.is_empty() {
             self.push_system_message(if filter.is_empty() {
                 "No models in catalog."
@@ -2068,7 +1382,7 @@ impl ChatTuiApp {
         self.push_system_message(&lines.join("\n"));
     }
 
-    fn handle_model_command(&mut self, tail: &str) {
+    async fn handle_model_command(&mut self, tail: &str) {
         match tail {
             "" => {
                 self.input = "/model ".to_string();
@@ -2090,12 +1404,17 @@ impl ChatTuiApp {
                     );
                     return;
                 };
-                // The registry validates provider/model/key and swaps the
-                // chat route atomically; the next turn uses it. No restart.
-                match self.runtime.llm_registry.set_chat_route(provider, model) {
-                    Ok(()) => self.push_system_message(&format!(
-                        "Chat route switched to {provider}/{model}. Next turn uses it."
-                    )),
+                match self.daemon.set_chat_route(provider, model).await {
+                    Ok(()) => {
+                        self.chat_route = Some(crate::llm::types::RouteConfig {
+                            provider: provider.to_string(),
+                            model: model.to_string(),
+                            fallback: None,
+                        });
+                        self.push_system_message(&format!(
+                            "Chat route switched to {provider}/{model}. Next turn uses it."
+                        ));
+                    }
                     Err(error) => {
                         self.push_system_message(&format!("Cannot switch model: {error}"))
                     }
@@ -2106,10 +1425,9 @@ impl ChatTuiApp {
 
     /// Active chat model label for the status bar, e.g. "anthropic/claude-…".
     pub(super) fn active_chat_model(&self) -> Option<String> {
-        self.runtime
-            .llm_registry
-            .route_for(crate::llm::types::TaskType::Chat)
-            .map(|r| format!("{}/{}", r.provider, r.model))
+        self.chat_route
+            .as_ref()
+            .map(|route| format!("{}/{}", route.provider, route.model))
     }
 
     pub(super) fn apply_agent_target(&mut self, target: Option<String>) {
@@ -2153,17 +1471,10 @@ impl ChatTuiApp {
         let current = self.active_chat_model();
         let normalized = query.trim().to_lowercase();
         let mut models = self
-            .runtime
-            .llm_registry
-            .list_models(None)
-            .into_iter()
+            .models
+            .iter()
             .filter(|model| model.source != ModelSource::Catalog)
-            .filter(|model| {
-                self.runtime
-                    .llm_registry
-                    .provider(model.info.provider)
-                    .is_some_and(|provider| provider.enabled && provider.api_key.is_some())
-            })
+            .filter(|model| model.selectable)
             .map(|model| {
                 (
                     format!("{}/{}", model.info.provider.as_route_name(), model.info.id),
@@ -2182,7 +1493,11 @@ impl ChatTuiApp {
                 else {
                     return Vec::new();
                 };
-                if let Some(info) = self.runtime.llm_registry.get_model(provider_id, model) {
+                if let Some(info) = self
+                    .models
+                    .iter()
+                    .find(|info| info.info.provider == provider_id && info.info.id == model)
+                {
                     models.push((route.clone(), info.info.name.clone()));
                 }
             }
@@ -2301,7 +1616,7 @@ impl ChatTuiApp {
         };
 
         if !self.file_candidates_loaded {
-            self.file_candidates = load_workspace_file_candidates(&self.runtime).await;
+            self.file_candidates = self.daemon.workspace_files().await.unwrap_or_default();
             self.file_candidates_loaded = true;
         }
 
@@ -2403,17 +1718,7 @@ fn truncate_str(s: &str, width: usize) -> String {
     }
 }
 
-async fn load_workspace_file_candidates(runtime: &Runtime) -> Vec<String> {
-    let mut files = Vec::new();
-    collect_workspace_file_candidates(
-        runtime.workspace_root(),
-        runtime.workspace_root(),
-        0,
-        &mut files,
-    );
-    normalize_file_candidates(files, runtime.workspace_root())
-}
-
+#[cfg(test)]
 fn normalize_file_candidates(files: Vec<String>, workspace_root: &Path) -> Vec<String> {
     let mut paths = files
         .into_iter()
@@ -2424,6 +1729,7 @@ fn normalize_file_candidates(files: Vec<String>, workspace_root: &Path) -> Vec<S
     paths
 }
 
+#[cfg(test)]
 fn normalize_file_candidate(file: &str, workspace_root: &Path) -> Option<String> {
     let path = Path::new(file);
     let path = if path.is_absolute() {
@@ -2438,62 +1744,6 @@ fn normalize_file_candidate(file: &str, workspace_root: &Path) -> Option<String>
     } else {
         Some(display)
     }
-}
-
-fn collect_workspace_file_candidates(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    files: &mut Vec<String>,
-) {
-    if depth > MAX_FILE_CANDIDATE_DEPTH || files.len() >= MAX_FILE_CANDIDATES {
-        return;
-    }
-
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().to_string();
-        if should_skip_file_picker_name(&name) || file_type.is_symlink() {
-            continue;
-        }
-
-        let path = entry.path();
-        if file_type.is_file() {
-            if let Some(path) = normalize_file_candidate(&path.to_string_lossy(), root) {
-                files.push(path);
-            }
-            if files.len() >= MAX_FILE_CANDIDATES {
-                return;
-            }
-        } else if file_type.is_dir() && !should_skip_file_picker_dir(&name) {
-            dirs.push(path);
-        }
-    }
-
-    dirs.sort();
-    for dir in dirs {
-        collect_workspace_file_candidates(root, &dir, depth + 1, files);
-        if files.len() >= MAX_FILE_CANDIDATES {
-            return;
-        }
-    }
-}
-
-fn should_skip_file_picker_name(name: &str) -> bool {
-    name.starts_with('.')
-}
-
-fn should_skip_file_picker_dir(name: &str) -> bool {
-    matches!(
-        name,
-        "target" | "node_modules" | "dist" | "build" | "coverage" | ".git"
-    )
 }
 
 fn detect_file_reference_query(
@@ -2593,29 +1843,26 @@ fn char_to_byte_index(input: &str, char_index: usize) -> usize {
         .unwrap_or(input.len())
 }
 
-async fn build_file_reference_prefix(runtime: &Runtime, user_input: &str) -> String {
+pub(super) async fn build_file_reference_prefix(
+    daemon: &crate::daemon::client::DaemonClient,
+    session_id: &str,
+    user_input: &str,
+) -> String {
     let references = extract_file_references(user_input);
     if references.is_empty() {
         return String::new();
     }
 
-    let context = ToolInvocationContext::new(
-        runtime.default_session().feature_scope(),
-        runtime.default_session().feature_snapshot(),
-    );
     let mut blocks = Vec::new();
     for path in references {
         let input = serde_json::json!({ "path": path });
-        match runtime
-            .tool_registry
-            .snapshot(
-                runtime.default_session().feature_scope(),
-                runtime.default_session().feature_snapshot(),
-            )
-            .execute("read", &input, &context)
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        match daemon
+            .execute_tool(&operation_id, session_id, "read", input)
             .await
         {
-            Ok(result) if result.success => {
+            Ok(response) if response.result.success => {
+                let result = response.result;
                 let content = result.output["content"].as_str().unwrap_or_default();
                 let (content, capped) = truncate_utf8_bytes(content, MAX_FILE_CONTEXT_BYTES);
                 let truncated = capped || result.output["truncated"].as_bool().unwrap_or(false);
@@ -2631,18 +1878,23 @@ async fn build_file_reference_prefix(runtime: &Runtime, user_input: &str) -> Str
                     escape_xml_attr(&path),
                 ));
             }
-            Ok(result) => {
-                let error = result.error.unwrap_or_else(|| "read failed".to_string());
+            Ok(response) => {
+                let error = response
+                    .result
+                    .error
+                    .unwrap_or_else(|| "read failed".to_string());
                 blocks.push(format!(
-                    r#"<file path="{}" error="{}" />"#,
+                    r#"<file path="{}" error="{}" operation="{}" />"#,
                     escape_xml_attr(&path),
-                    escape_xml_attr(&error)
+                    escape_xml_attr(&error),
+                    response.operation_id,
                 ));
             }
             Err(error) => blocks.push(format!(
-                r#"<file path="{}" error="{}" />"#,
+                r#"<file path="{}" error="{}" operation="{}" />"#,
                 escape_xml_attr(&path),
-                escape_xml_attr(&error.to_string())
+                escape_xml_attr(&error.to_string()),
+                operation_id,
             )),
         }
     }
@@ -2731,6 +1983,7 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(test)]
 fn strip_dynamic_context(text: &str) -> &str {
     if text.starts_with("Context:\n") {
         text.split_once("\n\n")
@@ -2741,6 +1994,7 @@ fn strip_dynamic_context(text: &str) -> &str {
     }
 }
 
+#[cfg(test)]
 fn legacy_turns_from_messages(
     session_id: &str,
     messages: &[ChatMessage],
@@ -2812,6 +2066,7 @@ fn legacy_turns_from_messages(
     turns
 }
 
+#[cfg(test)]
 fn persisted_assistant_parts(text: &str) -> (String, Vec<String>) {
     let mut visible = Vec::new();
     let mut tools = Vec::new();
@@ -2833,6 +2088,7 @@ fn persisted_assistant_parts(text: &str) -> (String, Vec<String>) {
     (visible.join("\n").trim().to_string(), tools)
 }
 
+#[cfg(test)]
 fn push_legacy_tool(
     current: &mut Option<ConversationTurnRecord>,
     pending_tools: &mut std::collections::VecDeque<String>,
@@ -2870,6 +2126,7 @@ fn push_legacy_tool(
     ));
 }
 
+#[cfg(test)]
 fn complete_legacy_turn(turn: &mut ConversationTurnRecord) {
     turn.status = if turn
         .items
@@ -2883,6 +2140,7 @@ fn complete_legacy_turn(turn: &mut ConversationTurnRecord) {
     turn.completed_at_ts = Some(turn.started_at_ts);
 }
 
+#[cfg(test)]
 fn legacy_item(
     run_id: &str,
     sequence: u64,
@@ -3225,238 +2483,7 @@ fn parse_bounded_json_object(label: &str, input: &str) -> Result<Value> {
     Ok(value)
 }
 
-fn inspect_graph_run(engine: &GraphEngine, run_id: &str, event_limit: usize) -> Result<String> {
-    let run = engine
-        .store()
-        .get_run(run_id)?
-        .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?
-        .value;
-    let snapshot = graph_run_snapshot_value(engine, &run, MAX_GRAPH_NODE_SUMMARIES, event_limit)?;
-    Ok(format!(
-        "Graph run snapshot:\n{}",
-        serde_json::to_string_pretty(&snapshot)?
-    ))
-}
-
-fn graph_run_snapshot_value(
-    engine: &GraphEngine,
-    run: &GraphRun,
-    node_limit: usize,
-    event_limit: usize,
-) -> Result<Value> {
-    let mut nodes = engine.store().list_node_executions(&run.run_id)?;
-    let node_start = nodes.len().saturating_sub(node_limit);
-    let nodes = nodes.split_off(node_start);
-
-    let after_sequence = run.next_event_seq.checked_sub(event_limit as u64 + 1);
-    let events = engine
-        .store()
-        .list_events(&run.run_id, after_sequence, event_limit)?;
-
-    let ready = run
-        .ready_node_ids
-        .iter()
-        .take(MAX_GRAPH_READY_SUMMARIES)
-        .cloned()
-        .collect::<Vec<_>>();
-    let suspension = run.suspension.as_ref().map(|suspension| {
-        json!({
-            "reason": serialized_label(suspension.reason),
-            "nodeId": suspension.node_id,
-            "payload": compact_value_summary(&suspension.payload),
-        })
-    });
-    let node_summaries = nodes
-        .into_iter()
-        .map(|stored| {
-            let node = stored.value;
-            json!({
-                "nodeId": node.node_id,
-                "attempt": node.attempt,
-                "status": serialized_label(node.status),
-                "planRevision": node.plan_revision,
-                "executionId": node.execution_id,
-                "errorCode": node.error_code,
-                "error": node.error.map(|error| truncate_graph_summary(&error)),
-            })
-        })
-        .collect::<Vec<_>>();
-    let event_summaries = events
-        .into_iter()
-        .map(|stored| {
-            let event = stored.value;
-            json!({
-                "sequence": event.sequence,
-                "kind": serialized_label(event.kind),
-                "planRevision": event.plan_revision,
-                "stateRevision": event.state_revision,
-                "nodeExecutionId": event.node_execution_id,
-                "payload": compact_value_summary(&event.payload),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    Ok(json!({
-        "runId": run.run_id,
-        "status": serialized_label(run.status),
-        "activePlanRevision": run.active_plan_revision,
-        "stateRevision": run.state_revision,
-        "readyNodeIds": ready,
-        "readyNodeCount": run.ready_node_ids.len(),
-        "runningNodeId": run.running_node_id,
-        "suspension": suspension,
-        "template": run.template,
-        "candidateTest": run.candidate_test,
-        "error": run.error,
-        "recentNodes": node_summaries,
-        "recentEvents": event_summaries,
-    }))
-}
-
-fn format_graph_run_list(runs: &[Stored<GraphRun>]) -> String {
-    if runs.is_empty() {
-        return "No durable graph runs recorded.".to_string();
-    }
-    let mut lines = vec![format!("Durable graph runs ({}):", runs.len())];
-    lines.extend(runs.iter().map(|stored| {
-        let run = &stored.value;
-        let ready = if run.ready_node_ids.is_empty() {
-            "-".to_string()
-        } else {
-            run.ready_node_ids
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let running = run.running_node_id.as_deref().unwrap_or("-");
-        let candidate_test = run
-            .candidate_test
-            .as_ref()
-            .map(|candidate| {
-                format!(
-                    " candidateTest={}@r{}",
-                    candidate.candidate_id, candidate.revision
-                )
-            })
-            .unwrap_or_default();
-        let suspension = run
-            .suspension
-            .as_ref()
-            .map(|value| {
-                format!(
-                    " suspension={}@{}",
-                    serialized_label(value.reason),
-                    value.node_id
-                )
-            })
-            .unwrap_or_default();
-        format!(
-            "- {} status={} plan={} state={} ready={} running={}{}{}",
-            run.run_id,
-            serialized_label(run.status),
-            run.active_plan_revision,
-            run.state_revision,
-            ready,
-            running,
-            candidate_test,
-            suspension,
-        )
-    }));
-    lines.join("\n")
-}
-
-fn format_template_list(engine: &GraphEngine, template_id: Option<&str>) -> Result<String> {
-    match template_id {
-        None => {
-            let aliases = engine.store().list_aliases()?;
-            if aliases.is_empty() {
-                return Ok(
-                    "No active template aliases recorded. Use /template list <template-id> to inspect known immutable versions."
-                        .to_string(),
-                );
-            }
-            let total = aliases.len();
-            let lines = aliases
-                .iter()
-                .take(MAX_GRAPH_LIST_LIMIT)
-                .map(|stored| format_template_alias(&stored.value, stored.revision))
-                .collect::<Vec<_>>();
-            let suffix = if total > lines.len() {
-                format!("\n… {} more alias(es) omitted", total - lines.len())
-            } else {
-                String::new()
-            };
-            Ok(format!(
-                "Graph template aliases:\n{}{}",
-                lines.join("\n"),
-                suffix
-            ))
-        }
-        Some(template_id) => {
-            validate_graph_identifier("template ID", template_id)?;
-            let alias = engine.store().get_alias(template_id)?;
-            let versions = engine.store().list_template_versions(template_id)?;
-            if alias.is_none() && versions.is_empty() {
-                return Ok(format!(
-                    "No graph template recorded with ID '{template_id}'."
-                ));
-            }
-            let mut lines = Vec::new();
-            if let Some(alias) = alias {
-                lines.push(format_template_alias(&alias.value, alias.revision));
-            } else {
-                lines.push(format!("{template_id}: no active alias"));
-            }
-            let total = versions.len();
-            let start = total.saturating_sub(MAX_GRAPH_LIST_LIMIT);
-            lines.extend(
-                versions[start..]
-                    .iter()
-                    .map(|stored| format_template_version(&stored.value)),
-            );
-            if start > 0 {
-                lines.push(format!("… {start} older version(s) omitted"));
-            }
-            Ok(format!(
-                "Graph template '{template_id}':\n{}",
-                lines.join("\n")
-            ))
-        }
-    }
-}
-
-fn format_template_alias(alias: &TemplateAlias, storage_revision: u64) -> String {
-    let active = alias
-        .active_version
-        .map(|version| format!("v{version}"))
-        .unwrap_or_else(|| "disabled".to_string());
-    format!(
-        "- {} active={} aliasRevision={} storageRevision={} disabled={:?}",
-        alias.template_id, active, alias.revision, storage_revision, alias.disabled_versions
-    )
-}
-
-fn format_template_version(version: &WorkflowTemplateVersion) -> String {
-    format!(
-        "- {}@{} name={} origin={} published={}",
-        version.template_id,
-        version.version,
-        version.name,
-        version.origin_candidate_id,
-        format_ts(version.published_at_ts),
-    )
-}
-
-fn validate_graph_template_inputs(schema: &Value, inputs: &Value) -> Result<()> {
-    let validator = jsonschema::Validator::new(schema)
-        .map_err(|error| anyhow::anyhow!("template has invalid input schema: {error}"))?;
-    validator
-        .validate(inputs)
-        .map_err(|error| anyhow::anyhow!("template inputs failed validation: {error}"))
-}
-
+#[cfg(test)]
 fn conversation_status_for_graph(status: GraphRunStatus) -> ConversationStatus {
     match status {
         GraphRunStatus::Failed => ConversationStatus::Failed,
@@ -3465,31 +2492,7 @@ fn conversation_status_for_graph(status: GraphRunStatus) -> ConversationStatus {
     }
 }
 
-fn serialized_label<T: Serialize>(value: T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn compact_value_summary(value: &Value) -> String {
-    let encoded = serde_json::to_string(value).unwrap_or_else(|_| "<unserializable>".to_string());
-    truncate_graph_summary(&encoded)
-}
-
-fn truncate_graph_summary(value: &str) -> String {
-    let mut chars = value.chars();
-    let prefix = chars
-        .by_ref()
-        .take(MAX_GRAPH_PAYLOAD_SUMMARY_CHARS)
-        .collect::<String>();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
-}
-
+#[cfg(test)]
 fn legacy_tool_category(tool_name: &str) -> ToolCategory {
     match tool_name {
         "read" | "glob" | "grep" | "list" => ToolCategory::Explore,
@@ -3609,68 +2612,6 @@ fn turn_assistant_text(turn: &ConversationTurnRecord) -> Option<&str> {
         })
 }
 
-fn conversation_item(
-    run_id: &str,
-    sequence: u64,
-    status: ConversationStatus,
-    content: ConversationItemContent,
-) -> ConversationItemRecord {
-    let now = now_u64();
-    ConversationItemRecord {
-        item_id: format!("{run_id}:{sequence}"),
-        sequence,
-        revision: 1,
-        status,
-        started_at_ts: now,
-        completed_at_ts: (status != ConversationStatus::Running).then_some(now),
-        content,
-    }
-}
-
-async fn emit_direct_failure(
-    events_tx: &tokio::sync::mpsc::Sender<AppEvent>,
-    runtime: &Runtime,
-    turn: &mut ConversationTurnRecord,
-    run_id: &str,
-    session_id: &str,
-    error: String,
-) {
-    let now = now_u64();
-    for item in &mut turn.items {
-        if item.status != ConversationStatus::Running {
-            continue;
-        }
-        item.status = ConversationStatus::Failed;
-        item.revision = item.revision.saturating_add(1);
-        item.completed_at_ts = Some(now);
-        let _ = events_tx
-            .send(AppEvent::Conversation(ConversationEvent::ItemCompleted {
-                session_id: session_id.to_string(),
-                run_id: run_id.to_string(),
-                item: item.clone(),
-            }))
-            .await;
-    }
-    turn.status = ConversationStatus::Failed;
-    turn.completed_at_ts = Some(now);
-    turn.error = Some(error.clone());
-    let _ = events_tx
-        .send(AppEvent::Conversation(ConversationEvent::TurnCompleted {
-            session_id: session_id.to_string(),
-            run_id: run_id.to_string(),
-            status: ConversationStatus::Failed,
-            completed_at_ts: now,
-            error: Some(error),
-            usage: None,
-        }))
-        .await;
-    let _ = runtime.store.upsert_conversation_turn(turn).await;
-}
-
-fn now_u64() -> u64 {
-    chrono::Utc::now().timestamp_millis().max(0) as u64
-}
-
 fn format_shell_output(output: &serde_json::Value) -> String {
     let mut sections = vec![format!("Shell command {}", shell_exit_label(output))];
     let stdout = output["stdout"].as_str().unwrap_or_default().trim_end();
@@ -3691,42 +2632,9 @@ fn shell_exit_label(output: &serde_json::Value) -> String {
     }
 }
 
-pub(super) async fn build_prompt(
-    runtime: &Runtime,
-    user_input: &str,
-    active_skill: Option<(String, String)>,
-    active_agent: Option<String>,
-) -> String {
-    let mut parts = Vec::new();
-
-    let file_prefix = build_file_reference_prefix(runtime, user_input).await;
-    if !file_prefix.is_empty() {
-        parts.push(file_prefix);
-    }
-
-    if let Some((skill_name, skill_prompt)) = active_skill {
-        parts.push(format!("Active skill '{}':\n{}", skill_name, skill_prompt));
-    }
-
-    if let Some(agent) = active_agent {
-        parts.push(format!(
-            "The user routed this turn to agent '{}'. Treat that as the requested persona or task focus.",
-            agent
-        ));
-    }
-
-    parts.push(user_input.to_string());
-    parts.join("\n\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::paths::RuntimePaths;
-    use crate::runtime::graph::model::{
-        EffectClass, GraphDefinition, GraphLimits, GraphNode, NodeKind, Predicate, RetryPolicy,
-        ValueBinding, GRAPH_SCHEMA_VERSION,
-    };
     use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
 
     #[test]
@@ -3832,103 +2740,6 @@ mod tests {
         assert!(parse_template_slash_operation("run report").is_err());
         assert!(parse_template_slash_operation("run report draft").is_err());
         assert!(parse_template_slash_operation("run report version 0").is_err());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn graph_inspect_command_projects_durable_state_as_typed_notice() {
-        let (_tmp, runtime, mut app) = command_test_app().await;
-        app.conversation.clear();
-        let run = runtime
-            .graph_engine()
-            .unwrap()
-            .create_run(GraphRunRequest::new(
-                "tui-test",
-                test_guard_graph("tui-inspect"),
-                json!({}),
-            ))
-            .await
-            .unwrap();
-
-        app.handle_command(&format!("/graph inspect {} 5", run.run_id))
-            .await
-            .unwrap();
-
-        let notice = app
-            .conversation
-            .iter()
-            .flat_map(|turn| &turn.items)
-            .find_map(|item| match &item.content {
-                ConversationItemContent::Notice { text, .. }
-                    if text.contains("Graph run snapshot") =>
-                {
-                    Some(text)
-                }
-                _ => None,
-            })
-            .expect("graph snapshot notice");
-        assert!(notice.contains(r#""status": "planned""#));
-        assert!(notice.contains(r#""activePlanRevision": 1"#));
-        assert!(notice.contains(r#""ready-node""#));
-        assert!(notice.contains(r#""recentEvents""#));
-
-        runtime
-            .shutdown(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn graph_operation_projects_completion_as_typed_workflow() {
-        let (_tmp, runtime, mut app) = command_test_app().await;
-        app.conversation.clear();
-        let engine = runtime.graph_engine().unwrap().clone();
-
-        app.start_graph_operation(
-            "/graph goal local guard".to_string(),
-            "Dynamic graph goal".to_string(),
-            async move {
-                engine
-                    .run(GraphRunRequest::new(
-                        "tui-test",
-                        test_guard_graph("tui-complete"),
-                        json!({}),
-                    ))
-                    .await
-            },
-        )
-        .await
-        .unwrap();
-        assert!(app.pending);
-        finish_pending_turn(&mut app).await;
-        assert!(!app.pending);
-
-        let output = app
-            .conversation
-            .iter()
-            .flat_map(|turn| &turn.items)
-            .find_map(|item| match &item.content {
-                ConversationItemContent::Workflow { name, output }
-                    if name == "Dynamic graph goal" =>
-                {
-                    Some(output)
-                }
-                _ => None,
-            })
-            .expect("typed graph workflow output");
-        assert_eq!(output["status"], "completed");
-        assert_eq!(output["activePlanRevision"], 1);
-        assert_eq!(output["readyNodeCount"], 0);
-        assert_eq!(output["runningNodeId"], Value::Null);
-        assert_eq!(output["recentNodes"][0]["nodeId"], "ready-node");
-        assert_eq!(output["recentNodes"][0]["status"], "succeeded");
-        assert!(output["recentEvents"]
-            .as_array()
-            .is_some_and(|events| !events.is_empty()));
-
-        runtime
-            .shutdown(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
     }
 
     #[test]
@@ -4074,403 +2885,5 @@ mod tests {
         ];
         let normalized = normalize_file_candidates(files, Path::new("/workspace"));
         assert_eq!(normalized, vec!["Cargo.toml", "src/main.rs"]);
-    }
-
-    #[test]
-    fn workspace_file_candidates_skip_bulky_build_dirs() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("Cargo.toml"), "[package]").unwrap();
-        std::fs::create_dir_all(tmp.path().join("target/debug")).unwrap();
-        std::fs::write(tmp.path().join("target/debug/noise"), "compiled").unwrap();
-
-        let mut files = Vec::new();
-        collect_workspace_file_candidates(tmp.path(), tmp.path(), 0, &mut files);
-        files.sort();
-
-        assert_eq!(files, vec!["Cargo.toml"]);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn file_reference_prefix_reads_workspace_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-        std::fs::write(tmp.path().join("note.txt"), "hello from file").unwrap();
-        std::fs::write(
-            &paths.config,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "workspaceRoot": tmp.path().to_string_lossy(),
-                "llm": {
-                    "providers": {
-                        "openrouter": {
-                            "apiKey": "stub",
-                            "baseUrl": "http://127.0.0.1:1"
-                        }
-                    },
-                    "routing": {
-                        "chat": { "provider": "openrouter", "model": "stub-model" },
-                        "memory_dream": { "provider": "openrouter", "model": "stub-model" },
-                        "memory_lawyer": { "provider": "openrouter", "model": "stub-model" },
-                        "general": { "provider": "openrouter", "model": "stub-model" }
-                    }
-                },
-                "agents": crate::runtime::config::AgentProfilesConfig::default()
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let runtime = Runtime::start::<crate::composition::DefaultBundle>(&paths)
-            .await
-            .unwrap();
-        let prefix = build_file_reference_prefix(&runtime, "summarize @note.txt").await;
-        assert!(prefix.contains(r#"<file path="note.txt">"#));
-        assert!(prefix.contains("hello from file"));
-        runtime
-            .shutdown(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn model_command_opens_picker_and_switches_configured_model() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-        let model = |name: &str| {
-            serde_json::json!({
-                "name": name,
-                "limit": { "context": 4096, "output": 512 },
-                "capabilities": {
-                    "tools": true,
-                    "reasoning": false,
-                    "attachment": false,
-                    "modalities": { "input": ["text"], "output": ["text"] }
-                }
-            })
-        };
-        std::fs::write(
-            &paths.config,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "llm": {
-                    "providers": {
-                        "openrouter": {
-                            "apiKey": "stub",
-                            "baseUrl": "http://127.0.0.1:1",
-                            "models": {
-                                "vendor/model-one": model("Model One"),
-                                "vendor/model-two": model("Model Two")
-                            }
-                        }
-                    },
-                    "routing": {
-                        "chat": { "provider": "openrouter", "model": "vendor/model-one" },
-                        "memory_dream": { "provider": "openrouter", "model": "vendor/model-one" },
-                        "memory_lawyer": { "provider": "openrouter", "model": "vendor/model-one" },
-                        "general": { "provider": "openrouter", "model": "vendor/model-one" }
-                    }
-                },
-                "agents": crate::runtime::config::AgentProfilesConfig::default()
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let runtime = std::sync::Arc::new(
-            Runtime::start::<crate::composition::DefaultBundle>(&paths)
-                .await
-                .unwrap(),
-        );
-        let mut app = ChatTuiApp::new(runtime.clone(), paths);
-        app.handle_command("/model").await.unwrap();
-
-        assert_eq!(app.input, "/model ");
-        assert!(app.model_popup_visible());
-        assert_eq!(app.slash_matches.len(), 2);
-        assert_eq!(app.slash_matches[0].source, "Current");
-
-        app.input = "/model two".to_string();
-        app.cursor = app.input.chars().count();
-        app.refresh_slash_matches();
-        assert_eq!(app.slash_matches.len(), 1);
-        assert!(app.slash_matches[0].name.ends_with("vendor/model-two"));
-
-        assert!(app.apply_selected_slash_completion());
-        let selected = app.input.clone();
-        assert_eq!(selected, "/model openrouter/vendor/model-two");
-
-        app.handle_command(&selected).await.unwrap();
-        assert_eq!(
-            app.active_chat_model().as_deref(),
-            Some("openrouter/vendor/model-two")
-        );
-
-        runtime
-            .shutdown(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn direct_commands_are_durable_and_undo_redo_keeps_model_history() {
-        let (_tmp, runtime, mut app) = command_test_app().await;
-        app.conversation.clear();
-        app.active_session
-            .restore_messages(&[
-                ChatMessage::User("model turn".to_string()),
-                ChatMessage::Assistant("model answer".to_string()),
-            ])
-            .await
-            .unwrap();
-        let model_history = message_snapshot(&app.active_session.agent.messages().await);
-
-        app.start_shell_command("!printf typed-shell".to_string())
-            .await
-            .unwrap();
-        finish_pending_turn(&mut app).await;
-        assert!(app.conversation.iter().any(|turn| {
-            turn.items.iter().any(|item| {
-                matches!(
-                    &item.content,
-                    ConversationItemContent::Command {
-                        output,
-                        exit_code: Some(0),
-                        ..
-                    } if output.contains("typed-shell")
-                )
-            })
-        }));
-
-        app.start_workflow_run("typed".to_string()).await.unwrap();
-        finish_pending_turn(&mut app).await;
-        assert!(app.conversation.iter().any(|turn| {
-            turn.run_kind == RunKind::Workflow
-                && turn.items.iter().any(|item| {
-                    matches!(
-                        &item.content,
-                        ConversationItemContent::Workflow { name, output }
-                            if name == "typed" && output["answer"] == 42
-                    )
-                })
-        }));
-
-        app.start_shell_command("!false".to_string()).await.unwrap();
-        finish_pending_turn(&mut app).await;
-        let failed_run_id = app
-            .conversation
-            .iter()
-            .rev()
-            .find(|turn| turn_user_text(turn) == Some("!false"))
-            .map(|turn| turn.run_id.clone())
-            .unwrap();
-        assert_eq!(
-            app.conversation
-                .iter()
-                .find(|turn| turn.run_id == failed_run_id)
-                .unwrap()
-                .status,
-            ConversationStatus::Failed
-        );
-
-        app.handle_undo_command().await;
-        assert_eq!(
-            message_snapshot(&app.active_session.agent.messages().await),
-            model_history
-        );
-        assert_eq!(
-            runtime
-                .store
-                .get_conversation_turn("default", &failed_run_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .disposition,
-            ConversationDisposition::Undone
-        );
-
-        app.handle_redo_command().await.unwrap();
-        finish_pending_turn(&mut app).await;
-        assert!(app.conversation.iter().any(|turn| {
-            turn.run_id != failed_run_id
-                && turn.disposition == ConversationDisposition::Visible
-                && turn_user_text(turn) == Some("!false")
-        }));
-
-        app.handle_command("/clear").await.unwrap();
-        assert!(runtime
-            .store
-            .load_chat_messages("default")
-            .await
-            .unwrap()
-            .is_empty());
-        let restored = runtime
-            .store
-            .load_conversation_turns("default")
-            .await
-            .unwrap();
-        assert!(restored.iter().all(|turn| turn_user_text(turn).is_none()));
-
-        runtime
-            .shutdown(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compact_persists_model_history_without_removing_timeline() {
-        let (_tmp, runtime, mut app) = command_test_app().await;
-        let mut turn =
-            ConversationTurnRecord::new("default", "visible-run", RunKind::Chat, "keep me");
-        turn.status = ConversationStatus::Completed;
-        turn.completed_at_ts = Some(turn.started_at_ts);
-        runtime.store.upsert_conversation_turn(&turn).await.unwrap();
-        app.conversation = vec![turn.clone()];
-
-        let mut messages = Vec::new();
-        for index in 0..8 {
-            messages.push(ChatMessage::User(format!("user {index}")));
-            messages.push(ChatMessage::Assistant(format!("assistant {index}")));
-        }
-        app.active_session
-            .restore_messages(&messages)
-            .await
-            .unwrap();
-
-        app.handle_compact_command().await;
-
-        assert_eq!(app.conversation[0], turn);
-        assert!(app.conversation.iter().any(|turn| {
-            turn.items.iter().any(|item| {
-                matches!(
-                    &item.content,
-                    ConversationItemContent::Notice { text, .. }
-                        if text.contains("visible timeline is unchanged")
-                )
-            })
-        }));
-        assert!(runtime
-            .store
-            .load_conversation_turns("default")
-            .await
-            .unwrap()
-            .iter()
-            .any(|stored| stored.run_id == "visible-run"));
-        assert!(
-            runtime
-                .store
-                .load_chat_messages("default")
-                .await
-                .unwrap()
-                .len()
-                <= 7
-        );
-
-        runtime
-            .shutdown(std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-    }
-
-    async fn command_test_app() -> (tempfile::TempDir, std::sync::Arc<Runtime>, ChatTuiApp) {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-        std::fs::write(
-            std::path::Path::new(&paths.workflows_dir).join("typed.rhai"),
-            "#{ answer: 42 }",
-        )
-        .unwrap();
-        std::fs::write(
-            &paths.config,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "workspaceRoot": tmp.path().to_string_lossy(),
-                "llm": {
-                    "providers": {
-                        "openrouter": {
-                            "apiKey": "stub",
-                            "baseUrl": "http://127.0.0.1:1",
-                            "models": {
-                                "vendor/model": {
-                                    "name": "Model",
-                                    "limit": { "context": 4096, "output": 512 },
-                                    "capabilities": {
-                                        "tools": true,
-                                        "reasoning": true,
-                                        "attachment": false,
-                                        "modalities": { "input": ["text"], "output": ["text"] }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "routing": {
-                        "chat": { "provider": "openrouter", "model": "vendor/model" },
-                        "memory_dream": { "provider": "openrouter", "model": "vendor/model" },
-                        "memory_lawyer": { "provider": "openrouter", "model": "vendor/model" },
-                        "general": { "provider": "openrouter", "model": "vendor/model" }
-                    }
-                },
-                "agents": crate::runtime::config::AgentProfilesConfig::default()
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let runtime = std::sync::Arc::new(
-            Runtime::start::<crate::composition::DefaultBundle>(&paths)
-                .await
-                .unwrap(),
-        );
-        let app = ChatTuiApp::new(runtime.clone(), paths);
-        (tmp, runtime, app)
-    }
-
-    fn test_guard_graph(graph_id: &str) -> GraphDefinition {
-        GraphDefinition {
-            schema_version: GRAPH_SCHEMA_VERSION,
-            graph_id: graph_id.to_string(),
-            entry_node_id: "ready-node".to_string(),
-            terminal_node_ids: vec!["ready-node".to_string()],
-            nodes: vec![GraphNode {
-                node_id: "ready-node".to_string(),
-                kind: NodeKind::Guard {
-                    predicate: Predicate::Truthy {
-                        value: ValueBinding::Literal {
-                            value: Value::Bool(true),
-                        },
-                    },
-                },
-                effect_class: EffectClass::Pure,
-                input_bindings: Vec::new(),
-                output_pointer: None,
-                idempotency_key: None,
-                retry_policy: RetryPolicy::default(),
-                timeout_ms: None,
-                postcondition: None,
-            }],
-            edges: Vec::new(),
-            limits: GraphLimits::default(),
-        }
-    }
-
-    async fn finish_pending_turn(app: &mut ChatTuiApp) {
-        loop {
-            let event =
-                tokio::time::timeout(std::time::Duration::from_secs(5), app.events_rx.recv())
-                    .await
-                    .expect("turn timed out")
-                    .expect("event channel closed");
-            let finished = matches!(&event, AppEvent::TurnFinished(_));
-            app.handle_app_event(event).await.unwrap();
-            if finished {
-                break;
-            }
-        }
-    }
-
-    fn message_snapshot(messages: &[ChatMessage]) -> Vec<(String, String)> {
-        messages
-            .iter()
-            .map(|message| (message.role().to_string(), message.text_for_storage()))
-            .collect()
     }
 }

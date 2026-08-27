@@ -54,7 +54,8 @@ const OPENROUTER_KEEP: &[&str] = &[
     "meta-llama/llama-3.3-70b-instruct",
 ];
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RefreshSummary {
     pub added: Vec<String>,
     pub updated: Vec<String>,
@@ -71,6 +72,12 @@ pub async fn refresh(paths: &RuntimePaths) -> Result<RefreshSummary> {
     let diff = diff_against_existing(&paths.catalog, &entries)?;
     atomic_write(&paths.catalog, &entries)?;
     Ok(diff)
+}
+
+pub async fn diff(paths: &RuntimePaths) -> Result<RefreshSummary> {
+    let raw = fetch_models_dev().await?;
+    let entries = transform(&raw)?;
+    diff_against_existing(&paths.catalog, &entries)
 }
 
 async fn fetch_models_dev() -> Result<serde_json::Value> {

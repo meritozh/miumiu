@@ -75,7 +75,8 @@ impl From<McpStdioConfig> for McpServerConfig {
 // ---------------------------------------------------------------------------
 
 /// Information about a discovered MCP tool.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct McpToolInfo {
     pub server_name: String,
     pub tool_name: String,
@@ -85,7 +86,8 @@ pub struct McpToolInfo {
 }
 
 /// Connection status of a single MCP server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpConnectionStatus {
     pub server_name: String,
     pub connected: bool,

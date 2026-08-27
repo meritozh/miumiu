@@ -77,6 +77,11 @@ pub struct Agent {
     conversation_summary: Arc<RwLock<Option<String>>>,
 }
 
+pub(crate) struct AgentHistorySnapshot {
+    history: Vec<RigMessage>,
+    conversation_summary: Option<String>,
+}
+
 impl Agent {
     pub fn new(
         router: Arc<dyn LlmRouterTrait>,
@@ -469,6 +474,18 @@ impl Agent {
     pub async fn reset_history(&self) {
         self.history.write().await.clear();
         *self.conversation_summary.write().await = None;
+    }
+
+    pub(crate) async fn snapshot_history_state(&self) -> AgentHistorySnapshot {
+        AgentHistorySnapshot {
+            history: self.history.read().await.clone(),
+            conversation_summary: self.conversation_summary.read().await.clone(),
+        }
+    }
+
+    pub(crate) async fn restore_history_state(&self, snapshot: AgentHistorySnapshot) {
+        *self.history.write().await = snapshot.history;
+        *self.conversation_summary.write().await = snapshot.conversation_summary;
     }
 
     /// Restore text conversation history from persisted messages. Dynamic
