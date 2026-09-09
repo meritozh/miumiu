@@ -213,9 +213,7 @@ impl TemplateManager {
             .map_err(|error| anyhow::anyhow!("source graph is invalid: {error}"))?;
 
         let mut graph = plan.value.graph;
-        // A reusable candidate freezes the reviewed graph. Dynamic replanning
-        // remains a discovery-run capability, never a template-run capability.
-        graph.limits.max_replans = 0;
+        // The template stays immutable; each invocation owns its plan revisions.
         let mut input_schema = request.input_schema;
         for parameter in &request.parameterizations {
             parameterize_node_input(&mut graph, &run.value.inputs, &mut input_schema, parameter)?;
@@ -232,6 +230,7 @@ impl TemplateManager {
         let required_permissions = merge_required_permissions(&graph, request.required_permissions);
         let tool_schema_hashes = merge_tool_schema_hashes(&graph, request.tool_schema_hashes)?;
         let candidate = TemplateCandidate {
+            origin_template: run.value.template.clone(),
             schema_version: GRAPH_SCHEMA_VERSION,
             candidate_id: request.candidate_id,
             revision: 1,
@@ -425,6 +424,8 @@ impl TemplateManager {
                 .ok_or_else(|| anyhow::anyhow!("template version overflow"))
         })?;
         let version = WorkflowTemplateVersion {
+            origin_template: stored.value.origin_template.clone(),
+            validation_reports: stored.value.validation_reports.clone(),
             schema_version: GRAPH_SCHEMA_VERSION,
             template_id: request.template_id,
             version: version_number,
@@ -1259,7 +1260,6 @@ fn validate_candidate_run(
         .ok_or_else(|| anyhow::anyhow!("validation run '{run_id}' has no active plan"))?;
     let mut expected = candidate.proposed_graph.clone();
     let mut actual = plan.value.graph;
-    actual.limits.max_replans = 0;
     materialize_node_input_bindings(&mut expected, &run.value.inputs)?;
     materialize_node_input_bindings(&mut actual, &run.value.inputs)?;
     redact_graph(&mut actual, Some(&run.value.inputs))?;
@@ -1621,6 +1621,7 @@ mod tests {
         candidate_test: Option<CandidateTestRef>,
     ) {
         let run = GraphRun {
+            context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             thread_id: format!("thread-{run_id}"),
@@ -1647,6 +1648,8 @@ mod tests {
             error: None,
         };
         let plan = PlanRevision {
+            context_refs: Vec::new(),
+            constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             revision: 1,

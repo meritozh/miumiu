@@ -1,0 +1,2050 @@
+use super::*;
+use crate::agent::types::{AgentEvent, TokenUsage};
+use crate::house::broker::House;
+use crate::llm::providers::agent_loop::{
+    run_agent_with_model, AgentRunParams, NonReplayableAgentError,
+};
+use crate::llm::types::StopReason;
+use crate::runtime::conversation::{ConversationItemContent, ConversationStatus};
+use crate::runtime::run::RunKind;
+use crate::tools::registry::ToolRegistry;
+use crate::tools::types::{
+    AgentKind, MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
+};
+use rig_core::completion::{
+    AssistantContent, CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
+    Message,
+};
+use rig_core::message::UserContent;
+use rig_core::streaming::StreamingCompletionResponse;
+use rig_core::test_utils::{MockCompletionModel, MockResponse, MockStreamEvent};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn coordinator() -> (tempfile::TempDir, Arc<ContextCoordinator>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let database = Arc::new(MemoryDatabase::create_context(tmp.path().join("context")).unwrap());
+    let runtime = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
+    (tmp, ContextCoordinator::new(database, runtime).unwrap())
+}
+
+async fn turn(coordinator: &Arc<ContextCoordinator>, session: &str) -> Arc<ContextTurn> {
+    let run = RunContext::chat(session, AgentKind::Main);
+    let record =
+        ConversationTurnRecord::new(session, &run.run_id, RunKind::Chat, "complete the research");
+    coordinator
+        .begin_turn(
+            run,
+            vec![ChatContentPart::text("complete the research")],
+            record,
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+async fn history(coordinator: &ContextCoordinator, session: &str) -> Vec<RecordHeader> {
+    let mut entries = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let page = coordinator.history(session, cursor, 100).await.unwrap();
+        entries.extend(page.entries);
+        match page.next_sequence {
+            Some(next) => cursor = next,
+            None => return entries,
+        }
+    }
+}
+
+struct Echo {
+    calls: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+#[async_trait::async_trait]
+impl ToolHandler for Echo {
+    async fn execute(
+        &self,
+        input: &Value,
+        _invocation: &ToolInvocationContext,
+    ) -> anyhow::Result<Value> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(serde_json::json!({ "input": input, "original": "完整原文abc".repeat(self.bytes / 15) }))
+    }
+}
+
+fn registry(bytes: usize, calls: Arc<AtomicUsize>) -> Arc<ToolRegistry> {
+    let mut registry = ToolRegistry::new(Arc::new(House::new(vec![])));
+    registry.register(Tool {
+        name: "echo".into(),
+        description: "return the evidence".into(),
+        input_schema: serde_json::json!({ "type": "object" }),
+        output_schema: serde_json::json!({}),
+        required_tickets: vec![],
+        allowed_agent_types: vec![AgentKind::Main],
+        effect: ToolEffectContract::read_only(),
+        memory_exposure: MemoryExposureContract::none(),
+        handler: Arc::new(Echo { calls, bytes }),
+    });
+    Arc::new(registry)
+}
+
+fn params(
+    turn: Arc<ContextTurn>,
+    registry: Arc<ToolRegistry>,
+    events: broadcast::Sender<AgentEvent>,
+    budget: u32,
+) -> AgentRunParams {
+    AgentRunParams {
+        system_prompt: Some("Complete the research task. Do not repeat unknown effects.".into()),
+        history: Vec::new(),
+        prompt: Message::user("complete the research"),
+        registry,
+        max_turns: 16,
+        aborted: Arc::new(AtomicBool::new(false)),
+        events,
+        model_output_limit: 2048,
+        agent_kind: AgentKind::Main,
+        run_context: Some(turn.run.clone()),
+        context: Some(turn),
+        replay_guard: Arc::new(AtomicBool::new(false)),
+        model_context_limit: budget,
+        model_input_limit: None,
+        explicit_context_budget: None,
+    }
+}
+
+async fn finish(turn: &ContextTurn) {
+    turn.emit(AgentEvent::Done {
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage::default(),
+    })
+    .await
+    .unwrap();
+    let (record, _) = turn.projected_turn().await;
+    turn.coordinator
+        .runtime
+        .upsert_conversation_turn(&record)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lost_ack_replays_one_original_and_does_not_execute_anything() {
+    let (_tmp, coordinator) = coordinator();
+    let run = RunContext::chat("lost-ack", AgentKind::Main);
+    let record = ConversationTurnRecord::new("lost-ack", &run.run_id, RunKind::Chat, "exact input");
+    coordinator.fail_ack.store(true, Ordering::SeqCst);
+    assert!(coordinator
+        .begin_turn(
+            run.clone(),
+            vec![ChatContentPart::text("exact input")],
+            record.clone(),
+            None
+        )
+        .await
+        .is_err());
+    assert_eq!(coordinator.recover_pending().await.unwrap(), 1);
+    let recovered = coordinator
+        .begin_turn(
+            run,
+            vec![ChatContentPart::text("exact input")],
+            record,
+            None,
+        )
+        .await
+        .unwrap();
+    let entries = history(&coordinator, "lost-ack").await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].pin, recovered.user.pin);
+    assert!(coordinator
+        .state
+        .scan_prefix(NS_PENDING, [], 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn startup_rebuilds_tool_receipts_without_a_runtime_session_projection() {
+    let (_tmp, coordinator) = coordinator();
+    let run = RunContext::chat("native-only-session", AgentKind::Main);
+    for id in ["finished-call", "interrupted-call"] {
+        let start = AgentEvent::ToolStart {
+            tool_name: "echo".into(),
+            tool_call_id: id.into(),
+            arguments: serde_json::json!({"id":id}),
+            effect_contract: ToolEffectContract::default(),
+            memory_exposure: MemoryExposureContract::none(),
+        };
+        coordinator
+            .append(
+                &run,
+                format!("{}:tool:{id}:call", run.run_id),
+                HistoryKind::ToolCall {
+                    message_id: None,
+                    call_id: id.into(),
+                    tool_name: "echo".into(),
+                },
+                serde_json::to_value(start).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let end = AgentEvent::ToolEnd {
+        tool_name: "echo".into(),
+        tool_call_id: "finished-call".into(),
+        result: "retained original".into(),
+        success: true,
+        outcome: crate::tools::types::ToolOutcome::Succeeded,
+        error: None,
+    };
+    coordinator
+        .append(
+            &run,
+            format!("{}:tool:finished-call:result", run.run_id),
+            HistoryKind::ToolResult {
+                call_id: "finished-call".into(),
+                outcome: ToolOutcome::Succeeded,
+            },
+            serde_json::to_value(end).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(coordinator
+        .runtime
+        .list_chat_sessions(10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 1);
+    let finished = coordinator
+        .runtime
+        .get_tool_call("finished-call")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.result_json.as_deref(), Some("retained original"));
+    let interrupted = coordinator
+        .runtime
+        .get_tool_call("interrupted-call")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        interrupted.outcome,
+        Some(crate::tools::types::ToolOutcome::EffectUnknown)
+    );
+    assert_eq!(history(&coordinator, &run.thread_id).await.len(), 4);
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    assert_eq!(
+        coordinator
+            .runtime
+            .get_tool_call("finished-call")
+            .await
+            .unwrap()
+            .unwrap()
+            .completed_at_ts,
+        finished.completed_at_ts
+    );
+    assert_eq!(history(&coordinator, &run.thread_id).await.len(), 4);
+}
+
+#[tokio::test]
+async fn actual_output_cap_reports_truncation_and_restore_counts_tool_results() {
+    use rig_core::completion::Usage;
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "bounded-output").await;
+    let mut usage = Usage::new();
+    usage.output_tokens = 4096;
+    let mut turns = (0..6)
+        .map(|i| {
+            vec![
+                MockStreamEvent::tool_call(
+                    format!("read-{i}"),
+                    "echo",
+                    serde_json::json!({"index":i}),
+                ),
+                MockStreamEvent::final_response_with_default_usage(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    turns.push(vec![
+        MockStreamEvent::text("output cut at the request limit"),
+        MockStreamEvent::final_response(usage),
+    ]);
+    let model = MockCompletionModel::from_stream_turns(turns);
+    let (events, _) = broadcast::channel(8);
+    let mut request = params(
+        active.clone(),
+        registry(6000, Arc::new(AtomicUsize::new(0))),
+        events,
+        131072,
+    );
+    request.model_output_limit = 8192;
+    let result = run_agent_with_model(model, request).await.unwrap();
+    assert_eq!(result.stop_reason, StopReason::Length);
+    finish(&active).await;
+    let restored = coordinator
+        .restore_available_window("bounded-output", 8192, None)
+        .await
+        .unwrap();
+    assert!(serde_json::to_vec(&restored).unwrap().len() <= 8192);
+    assert!(serde_json::to_string(&restored)
+        .unwrap()
+        .contains("output cut at the request limit"));
+    assert_protocol(restored.iter());
+}
+
+#[tokio::test]
+async fn terminal_source_pages_preserve_cross_page_chinese_characters() {
+    let (_tmp, coordinator) = coordinator();
+    let run = RunContext::chat("text-pages", AgentKind::Main);
+    let value = serde_json::json!({"text":"完整原文😀".repeat(1600)});
+    let original = coordinator
+        .append(
+            &run,
+            "utf8-pages".into(),
+            HistoryKind::Notice,
+            value.clone(),
+        )
+        .await
+        .unwrap();
+    let mut offset = 0;
+    let mut text = String::new();
+    loop {
+        let page = coordinator
+            .read_source_text(
+                "text-pages",
+                original.history_sequence.unwrap(),
+                offset,
+                8192,
+            )
+            .await
+            .unwrap();
+        assert!(!page.text.contains('\u{fffd}'));
+        text.push_str(&page.text);
+        match page.next_offset {
+            Some(next) => {
+                assert!(next > offset);
+                offset = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(text, value.to_string());
+}
+
+#[tokio::test]
+async fn unavailable_interrupted_call_settles_without_recreating_its_history() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "purged-orphan").await;
+    active
+        .emit(AgentEvent::TurnStart { turn: 0 })
+        .await
+        .unwrap();
+    active
+        .emit(AgentEvent::TextDelta {
+            delta: "erase this source".into(),
+        })
+        .await
+        .unwrap();
+    active
+        .finish_model(&Message::assistant("erase this source"))
+        .await
+        .unwrap();
+    active
+        .emit(AgentEvent::ToolStart {
+            tool_name: "echo".into(),
+            tool_call_id: "orphan".into(),
+            arguments: serde_json::json!({"x":1}),
+            effect_contract: ToolEffectContract::default(),
+            memory_exposure: MemoryExposureContract::none(),
+        })
+        .await
+        .unwrap();
+    let headers = history(&coordinator, "purged-orphan").await;
+    let source = headers
+        .iter()
+        .find(|header| {
+            matches!(
+                header.history.as_ref().unwrap().kind,
+                HistoryKind::AssistantFragment { .. }
+            )
+        })
+        .unwrap()
+        .pin
+        .clone();
+    coordinator
+        .database
+        .context(coordinator.access(None, Actor::User))
+        .unwrap()
+        .purge(OperationId::new(), source)
+        .unwrap();
+    let pending = HistoryIntent {
+        era: coordinator.database.era_id(),
+        access: coordinator.access(Some(&active.run), Actor::System),
+        operation: OperationId::new(),
+        input: HistoryInput {
+            sources: Vec::new(),
+            session: active.run.thread_id.clone(),
+            event_id: "orphan:invalid-recovery-result".into(),
+            scope: Scope::Personal,
+            kind: HistoryKind::ToolResult {
+                call_id: "orphan".into(),
+                outcome: ToolOutcome::EffectUnknown,
+            },
+            media_type: "application/json".into(),
+            occurred_at_ms: 1,
+            expected_sequence: None,
+        },
+        payload: "null".into(),
+    };
+    coordinator
+        .state
+        .put(
+            NS_PENDING,
+            pending.operation.to_string(),
+            serde_json::to_value(pending).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 1);
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    let call = coordinator
+        .runtime
+        .get_tool_call("orphan")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        call.outcome,
+        Some(crate::tools::types::ToolOutcome::EffectUnknown)
+    );
+    assert_eq!(
+        history(&coordinator, "purged-orphan").await.len(),
+        headers.len()
+    );
+    assert!(coordinator
+        .state
+        .scan_prefix(NS_PENDING, [], 100)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn rejected_dependency_depth_does_not_poison_storage_recovery() {
+    let (_tmp, coordinator) = coordinator();
+    let run = RunContext::chat("dependency-budget", AgentKind::Main);
+    let mut pin = coordinator
+        .append(&run, "chain-0".into(), HistoryKind::Notice, Value::Null)
+        .await
+        .unwrap()
+        .pin;
+    for depth in 1..=32 {
+        pin = coordinator
+            .append_with_sources(
+                &run,
+                format!("chain-{depth}"),
+                HistoryKind::Notice,
+                Value::Null,
+                vec![pin],
+            )
+            .await
+            .unwrap()
+            .pin;
+    }
+    let error = coordinator
+        .append_with_sources(
+            &run,
+            "chain-rejected".into(),
+            HistoryKind::Notice,
+            Value::Null,
+            vec![pin.clone()],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ContextError>(),
+        Some(ContextError::BudgetExceeded)
+    ));
+    assert!(coordinator
+        .state
+        .scan_prefix(NS_PENDING, [], 100)
+        .unwrap()
+        .is_empty());
+    let pending = HistoryIntent {
+        era: coordinator.database.era_id(),
+        access: coordinator.access(Some(&run), Actor::System),
+        operation: OperationId::new(),
+        input: HistoryInput {
+            sources: vec![pin],
+            session: run.thread_id.clone(),
+            event_id: "pending-depth-rejected".into(),
+            scope: Scope::Personal,
+            kind: HistoryKind::Notice,
+            media_type: "application/json".into(),
+            occurred_at_ms: 1,
+            expected_sequence: None,
+        },
+        payload: "null".into(),
+    };
+    coordinator
+        .state
+        .put(
+            NS_PENDING,
+            pending.operation.to_string(),
+            serde_json::to_value(pending).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(coordinator.recover_pending().await.unwrap(), 1);
+    assert!(coordinator
+        .state
+        .scan_prefix(NS_PENDING, [], 100)
+        .unwrap()
+        .is_empty());
+    assert_eq!(history(&coordinator, &run.thread_id).await.len(), 33);
+    let other = RunContext::chat("unrelated-session", AgentKind::Main);
+    assert_eq!(
+        coordinator
+            .append(
+                &other,
+                "unrelated-original".into(),
+                HistoryKind::Notice,
+                Value::Null
+            )
+            .await
+            .unwrap()
+            .history_sequence,
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn dependency_budget_does_not_block_interrupted_call_settlement() {
+    let (_tmp, coordinator) = coordinator();
+    let run = RunContext::chat("orphan-at-source-bound", AgentKind::Main);
+    let mut source = coordinator
+        .append(&run, "orphan-root".into(), HistoryKind::Notice, Value::Null)
+        .await
+        .unwrap()
+        .pin;
+    for depth in 1..=31 {
+        source = coordinator
+            .append_with_sources(
+                &run,
+                format!("orphan-depth-{depth}"),
+                HistoryKind::Notice,
+                Value::Null,
+                vec![source],
+            )
+            .await
+            .unwrap()
+            .pin;
+    }
+    let start = AgentEvent::ToolStart {
+        tool_name: "echo".into(),
+        tool_call_id: "deep-orphan".into(),
+        arguments: serde_json::json!({}),
+        effect_contract: ToolEffectContract::default(),
+        memory_exposure: MemoryExposureContract::none(),
+    };
+    let call = coordinator
+        .append_with_sources(
+            &run,
+            "deep-orphan:call".into(),
+            HistoryKind::ToolCall {
+                message_id: None,
+                call_id: "deep-orphan".into(),
+                tool_name: "echo".into(),
+            },
+            serde_json::to_value(start).unwrap(),
+            vec![source],
+        )
+        .await
+        .unwrap();
+    assert!(coordinator.read_payload(call.pin, 0, 1).await.is_ok());
+    let count = history(&coordinator, &run.thread_id).await.len();
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 1);
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    let settled = coordinator
+        .runtime
+        .get_tool_call("deep-orphan")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        settled.outcome,
+        Some(crate::tools::types::ToolOutcome::EffectUnknown)
+    );
+    assert_eq!(history(&coordinator, &run.thread_id).await.len(), count);
+    assert!(coordinator
+        .state
+        .scan_prefix(NS_PENDING, [], 100)
+        .unwrap()
+        .is_empty());
+}
+
+struct NestedCheckpoint {
+    coordinator: Arc<ContextCoordinator>,
+    child: Arc<std::sync::Mutex<Option<RunContext>>>,
+}
+
+#[async_trait::async_trait]
+impl ToolHandler for NestedCheckpoint {
+    async fn execute(
+        &self,
+        _: &Value,
+        invocation: &ToolInvocationContext,
+    ) -> anyhow::Result<Value> {
+        let run = invocation
+            .run
+            .as_ref()
+            .unwrap()
+            .child(RunKind::Subagent, AgentKind::Main);
+        *self.child.lock().unwrap() = Some(run.clone());
+        let record = ConversationTurnRecord::new(
+            &run.thread_id,
+            &run.run_id,
+            RunKind::Subagent,
+            "child-only-instruction",
+        );
+        let child = self
+            .coordinator
+            .begin_turn(
+                run,
+                vec![ChatContentPart::text("child-only-instruction")],
+                record,
+                None,
+            )
+            .await?;
+        child.emit(AgentEvent::TurnStart { turn: 0 }).await?;
+        child
+            .emit(AgentEvent::TextDelta {
+                delta: "child-only-progress".into(),
+            })
+            .await?;
+        child
+            .finish_model(&Message::assistant("child-only-progress"))
+            .await?;
+        finish(&child).await;
+        child
+            .save_checkpoint(
+                super::window::CheckpointSummary {
+                    goal: "child-only-goal".into(),
+                    constraints: vec![],
+                    progress: vec!["child-only-progress".into()],
+                    next_step: "child-only-next".into(),
+                },
+                child.checkpoint_anchor().await?,
+            )
+            .await?;
+        let overlapping = turn(&self.coordinator, &child.run.thread_id).await;
+        finish(&overlapping).await;
+        Ok(serde_json::json!({"result":"parent-known-result"}))
+    }
+}
+
+#[tokio::test]
+async fn child_checkpoints_and_interleaved_users_preserve_parent_tool_pairs_after_reopen() {
+    let (tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "nested-checkpoints").await;
+    let child_run = Arc::new(std::sync::Mutex::new(None));
+    let registry = registry(32, Arc::new(AtomicUsize::new(0)));
+    let mut nested = registry.get("echo").unwrap();
+    nested.handler = Arc::new(NestedCheckpoint {
+        coordinator: coordinator.clone(),
+        child: child_run.clone(),
+    });
+    registry.register_shared(nested);
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("nested-read", "echo", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("parent research complete"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let (events, _) = broadcast::channel(8);
+    run_agent_with_model(
+        model,
+        params(active.clone(), registry.clone(), events, 32768),
+    )
+    .await
+    .unwrap();
+    finish(&active).await;
+    let child = child_run.lock().unwrap().clone().unwrap();
+    let original_count = history(&coordinator, &active.run.thread_id).await.len();
+    drop(active);
+    drop(registry);
+    drop(coordinator);
+    let database = Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap());
+    let runtime = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
+    let recovered = ContextCoordinator::new(database, runtime).unwrap();
+    let restored = recovered
+        .restore_window("nested-checkpoints")
+        .await
+        .unwrap();
+    assert_protocol(restored.iter());
+    let text = serde_json::to_string(&restored).unwrap();
+    assert!(
+        text.contains("complete the research")
+            && text.contains("parent-known-result")
+            && text.contains("parent research complete")
+    );
+    assert!(
+        !text.contains("child-only-") && !text.contains("effect_unknown"),
+        "{text}"
+    );
+    let child_window = recovered
+        .restore_turn_window_at_epoch(&child)
+        .await
+        .unwrap()
+        .0;
+    assert!(serde_json::to_string(&child_window)
+        .unwrap()
+        .contains("child-only-goal"));
+    assert_eq!(
+        history(&recovered, "nested-checkpoints").await.len(),
+        original_count
+    );
+}
+
+#[tokio::test]
+async fn copied_context_output_and_subsequent_model_text_follow_source_purge() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "copied-context").await;
+    let store = coordinator
+        .database
+        .context(coordinator.access(Some(&active.run), Actor::System))
+        .unwrap();
+    let kind = store
+        .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+        .unwrap()
+        .pin;
+    let source = store
+        .save_object(
+            OperationId::new(),
+            ObjectInput {
+                type_pin: kind,
+                scope: Scope::Personal,
+                properties: std::collections::BTreeMap::from([(
+                    "text".into(),
+                    serde_json::json!("private-derived-text"),
+                )]),
+                sources: vec![active.user.pin.clone()],
+                information: InformationKind::Inference,
+                temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+            },
+        )
+        .unwrap()
+        .pin;
+    let registry = registry(32, Arc::new(AtomicUsize::new(0)));
+    registry.register_shared(coordinator.tool());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call(
+                "inspect-source",
+                "context",
+                serde_json::json!({"command":"inspect","pin":source}),
+            ),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("private-derived-text"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let (events, _) = broadcast::channel(8);
+    run_agent_with_model(model, params(active.clone(), registry, events, 32768))
+        .await
+        .unwrap();
+    finish(&active).await;
+    let copied = history(&coordinator, "copied-context")
+        .await
+        .into_iter()
+        .find(|header| {
+            matches!(
+                header.history.as_ref().unwrap().kind,
+                HistoryKind::ToolResult { .. }
+            )
+        })
+        .unwrap();
+    assert!(copied.sources.contains(&source));
+    coordinator
+        .database
+        .context(coordinator.access(None, Actor::User))
+        .unwrap()
+        .purge(OperationId::new(), source)
+        .unwrap();
+    assert!(coordinator.read_payload(copied.pin, 0, 100).await.is_err());
+    assert!(
+        !serde_json::to_string(&coordinator.restore_window("copied-context").await.unwrap())
+            .unwrap()
+            .contains("private-derived-text")
+    );
+}
+
+#[tokio::test]
+async fn inspected_context_revision_commits_its_result_and_reopens_without_replay() {
+    use crate::tools::rig_bridge::MiumiuTool;
+    use rig_core::tool::ToolDyn;
+    let (tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "inspect-then-revise").await;
+    let store = coordinator
+        .database
+        .context(coordinator.access(Some(&active.run), Actor::System))
+        .unwrap();
+    let kind = store
+        .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+        .unwrap()
+        .pin;
+    let mut input = ObjectInput {
+        type_pin: kind,
+        scope: Scope::Personal,
+        properties: std::collections::BTreeMap::from([(
+            "text".into(),
+            serde_json::json!("old decision"),
+        )]),
+        sources: vec![active.user.pin.clone()],
+        information: InformationKind::Inference,
+        temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+    };
+    let old = store
+        .save_object(OperationId::new(), input.clone())
+        .unwrap()
+        .pin;
+    let registry = registry(32, Arc::new(AtomicUsize::new(0)));
+    let tool = coordinator.tool();
+    registry.register_shared(tool.clone());
+    let inspect = MiumiuTool::new(registry.clone(), &tool, AgentKind::Main)
+        .with_context(active.clone())
+        .with_run_context(active.run.clone())
+        .with_call_id("inspect-old".into());
+    inspect
+        .call(serde_json::json!({"command":"inspect","pin":old}).to_string())
+        .await
+        .unwrap();
+    input
+        .properties
+        .insert("text".into(), serde_json::json!("new decision"));
+    let revise = MiumiuTool::new(registry.clone(), &tool, AgentKind::Main)
+        .with_context(active.clone())
+        .with_run_context(active.run.clone())
+        .with_call_id("revise-old".into());
+    let outcome = revise
+        .call(serde_json::json!({"command":"revise","expected":old,"input":input}).to_string())
+        .await;
+    assert_eq!(
+        store.head(&old.record).unwrap().pin.revision,
+        2,
+        "the write must have committed before checking its result"
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let (call, result) = store
+        .tool_history(&active.run.thread_id, "revise-old")
+        .unwrap();
+    assert!(call.as_ref().unwrap().sources.contains(&old));
+    let result = result.unwrap();
+    assert!(matches!(
+        result.history.as_ref().unwrap().kind,
+        HistoryKind::ToolResult {
+            outcome: ToolOutcome::Succeeded,
+            ..
+        }
+    ));
+    assert!(store.read(&result.pin).is_ok());
+    let count = history(&coordinator, &active.run.thread_id).await.len();
+    drop(inspect);
+    drop(revise);
+    drop(registry);
+    drop(tool);
+    drop(store);
+    drop(active);
+    drop(coordinator);
+    let database = Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap());
+    let runtime = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
+    let recovered = ContextCoordinator::new(database, runtime).unwrap();
+    assert_eq!(recovered.recover_interrupted().await.unwrap(), 0);
+    assert_eq!(
+        recovered
+            .runtime
+            .get_tool_call("revise-old")
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Some(crate::tools::types::ToolOutcome::Succeeded)
+    );
+    assert_eq!(
+        history(&recovered, "inspect-then-revise").await.len(),
+        count
+    );
+    let store = recovered
+        .database
+        .context(recovered.access(None, Actor::User))
+        .unwrap();
+    let current = store.head(&old.record).unwrap().pin;
+    store.purge(OperationId::new(), current).unwrap();
+    assert!(matches!(
+        store.read(&result.pin),
+        Err(ContextError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn lagged_subscriber_does_not_lose_stream_or_large_tool_originals() {
+    let (_tmp, coordinator) = coordinator();
+    let turn = turn(&coordinator, "lagged").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (events, mut subscriber) = broadcast::channel(1);
+    let mut fragments = (0..130)
+        .map(|i| MockStreamEvent::text(format!("fragment-{i};")))
+        .collect::<Vec<_>>();
+    fragments.push(MockStreamEvent::final_response_with_default_usage());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("evidence", "echo", serde_json::json!({"part":1})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        fragments,
+    ]);
+    run_agent_with_model(
+        model,
+        params(
+            turn.clone(),
+            registry(900_000, calls.clone()),
+            events,
+            32768,
+        ),
+    )
+    .await
+    .unwrap();
+    finish(&turn).await;
+    assert!(matches!(
+        subscriber.try_recv(),
+        Err(broadcast::error::TryRecvError::Lagged(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let entries = history(&coordinator, "lagged").await;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(
+                entry.history.as_ref().unwrap().kind,
+                HistoryKind::AssistantFragment { .. }
+            ))
+            .count(),
+        130
+    );
+    let result = entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                entry.history.as_ref().unwrap().kind,
+                HistoryKind::ToolResult { .. }
+            )
+        })
+        .unwrap();
+    assert!(result.payload.bytes > 512 * 1024);
+    let mut raw = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = coordinator
+            .read_payload(result.pin.clone(), offset, 4096)
+            .await
+            .unwrap();
+        assert!(page.bytes.len() <= 4096);
+        raw.extend(page.bytes);
+        match page.next_offset {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    let original: AgentEvent = serde_json::from_slice(&raw).unwrap();
+    let AgentEvent::ToolEnd { result, .. } = original else {
+        panic!("wrong original")
+    };
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(
+        result["original"].as_str().unwrap(),
+        "完整原文abc".repeat(900_000 / 15)
+    );
+    let turns = coordinator
+        .runtime
+        .load_conversation_turns("lagged")
+        .await
+        .unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, ConversationStatus::Completed);
+    let text = turns[0]
+        .items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ConversationItemContent::AssistantMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(text.starts_with("fragment-0;"));
+    assert!(text.ends_with("fragment-129;"));
+    assert!(turns[0].items.iter().all(|item| item.source.is_some()));
+}
+
+#[tokio::test]
+async fn agent_saved_inference_is_immediately_recalled_across_sessions_and_agents() {
+    let (_tmp, coordinator) = coordinator();
+    let turn = turn(&coordinator, "source-session").await;
+    let invocation = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(turn.run.clone())
+        .with_invocation_id("save-inference");
+    let input = serde_json::json!({"command":"save_note", "text":"Project cobalt requires point-in-time data", "title":"cobalt constraint", "sources":[turn.user.pin]});
+    let tool = coordinator.tool();
+    let receipt = tool.handler.execute(&input, &invocation).await.unwrap();
+    assert_eq!(
+        receipt,
+        tool.handler.execute(&input, &invocation).await.unwrap()
+    );
+    let mut next = RunContext::chat("another-session", AgentKind::Subagent);
+    next.parent_run_id = Some(turn.run.run_id.clone());
+    let found = coordinator.recall(&next, "cobalt".into()).await.unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(
+        found.hits[0].record.header.information,
+        InformationKind::Inference
+    );
+    assert_eq!(
+        found.hits[0].record.header.provenance.agent.as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        found.hits[0].record.header.sources,
+        std::slice::from_ref(&turn.user.pin)
+    );
+    let isolated = coordinator
+        .database
+        .context(ContextAccess::new("another-user", Actor::Assistant))
+        .unwrap();
+    assert!(isolated
+        .recall(ContextQuery {
+            text: "cobalt".into(),
+            seeds: vec![],
+            valid_at_ms: None,
+            budget: RecallBudget::default()
+        })
+        .unwrap()
+        .hits
+        .is_empty());
+    assert!(tool.handler.execute(&serde_json::json!({"command":"save_note","text":"forged","sources":[turn.user.pin],"actor":"user"}), &invocation).await.is_err());
+}
+
+#[tokio::test]
+async fn interrupted_dispatch_becomes_unknown_and_recovery_never_reexecutes_it() {
+    let (_tmp, coordinator) = coordinator();
+    let turn = turn(&coordinator, "interrupted").await;
+    turn.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
+    turn.emit(AgentEvent::TextDelta {
+        delta: "partial".into(),
+    })
+    .await
+    .unwrap();
+    turn.emit(AgentEvent::ToolStart {
+        tool_name: "write_milestone".into(),
+        tool_call_id: "existing-write".into(),
+        arguments: serde_json::json!({"id":"m1"}),
+        effect_contract: ToolEffectContract::non_idempotent_write(),
+        memory_exposure: MemoryExposureContract::none(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 2);
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    let entries = history(&coordinator, "interrupted").await;
+    assert!(entries.iter().any(|header| matches!(
+        header.history.as_ref().unwrap().kind,
+        HistoryKind::AssistantTerminal {
+            status: MessageStatus::Interrupted,
+            ..
+        }
+    )));
+    let result = coordinator
+        .runtime
+        .get_tool_call("existing-write")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        Some(crate::tools::types::ToolOutcome::EffectUnknown)
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(
+                entry.history.as_ref().unwrap().kind,
+                HistoryKind::ToolCall { .. }
+            ))
+            .count(),
+        1
+    );
+}
+
+#[derive(Clone, Default)]
+struct WindowModel {
+    steps: Arc<AtomicUsize>,
+    checkpoints: Arc<AtomicUsize>,
+    fail_checkpoint: bool,
+    requests: Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
+}
+
+impl CompletionModel for WindowModel {
+    type Response = MockResponse;
+    type StreamingResponse = MockResponse;
+    type Client = ();
+    fn make(_: &(), _: impl Into<String>) -> Self {
+        Self::default()
+    }
+    async fn completion(
+        &self,
+        _: CompletionRequest,
+    ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+        Err(CompletionError::ProviderError(
+            "streaming only fixture".into(),
+        ))
+    }
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+        assert_protocol(request.chat_history.iter());
+        let checkpoint = request.tools.is_empty();
+        self.requests.lock().unwrap().push(request.clone());
+        let events = if checkpoint {
+            self.checkpoints.fetch_add(1, Ordering::SeqCst);
+            if self.fail_checkpoint {
+                vec![MockStreamEvent::text("invalid checkpoint")]
+            } else {
+                vec![MockStreamEvent::text(serde_json::json!({"goal":"complete the research","constraints":["keep the session"],"progress":[format!("{} steps completed", self.steps.load(Ordering::SeqCst))],"next_step":"continue research"}).to_string())]
+            }
+        } else {
+            let step = self.steps.fetch_add(1, Ordering::SeqCst);
+            if step < 10 {
+                vec![
+                    MockStreamEvent::text(format!("evidence {step}: {}", "x".repeat(1800))),
+                    MockStreamEvent::tool_call(
+                        format!("call-{step}"),
+                        "echo",
+                        serde_json::json!({"step":step}),
+                    ),
+                ]
+            } else {
+                vec![MockStreamEvent::text("research complete")]
+            }
+        };
+        let mut events = events;
+        events.push(MockStreamEvent::final_response_with_default_usage());
+        MockCompletionModel::from_stream_turns([events])
+            .stream(request)
+            .await
+    }
+}
+
+fn assert_protocol<'a>(messages: impl Iterator<Item = &'a Message>) {
+    let mut pending = std::collections::HashSet::new();
+    for message in messages {
+        match message {
+            Message::Assistant { content, .. } => {
+                assert!(pending.is_empty(), "unpaired calls before next assistant");
+                for content in content.iter() {
+                    if let AssistantContent::ToolCall(call) = content {
+                        assert!(pending.insert(call.id.clone()));
+                    }
+                }
+            }
+            Message::User { content } => {
+                for content in content.iter() {
+                    if let UserContent::ToolResult(result) = content {
+                        assert!(pending.remove(&result.id), "orphan result {}", result.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(pending.is_empty(), "unpaired tool calls");
+}
+
+#[tokio::test]
+async fn three_window_switches_keep_one_run_and_restore_without_duplicate_history() {
+    let (_tmp, coordinator) = coordinator();
+    let turn = turn(&coordinator, "continuous").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = WindowModel::default();
+    let (events, _) = broadcast::channel(4);
+    let result = run_agent_with_model(
+        model.clone(),
+        params(turn.clone(), registry(6000, calls.clone()), events, 8192),
+    )
+    .await
+    .unwrap();
+    assert!(model.checkpoints.load(Ordering::SeqCst) >= 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    finish(&turn).await;
+    let originals = history(&coordinator, "continuous").await;
+    assert!(originals
+        .iter()
+        .all(|header| header.provenance.run.as_deref() == Some(&turn.run.run_id)));
+    assert_eq!(
+        originals
+            .iter()
+            .filter(|header| matches!(
+                header.history.as_ref().unwrap().kind,
+                HistoryKind::UserMessage
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        originals
+            .iter()
+            .filter(|header| matches!(
+                header.history.as_ref().unwrap().kind,
+                HistoryKind::ToolCall { .. }
+            ))
+            .count(),
+        10
+    );
+    assert_eq!(
+        originals
+            .iter()
+            .filter(|header| matches!(
+                header.history.as_ref().unwrap().kind,
+                HistoryKind::ToolResult { .. }
+            ))
+            .count(),
+        10
+    );
+    for (i, header) in originals.iter().enumerate() {
+        assert_eq!(header.history.as_ref().unwrap().sequence, i as u64 + 1);
+    }
+    let checkpoint = coordinator
+        .database
+        .context(coordinator.access(None, Actor::System))
+        .unwrap()
+        .latest_checkpoint("continuous")
+        .unwrap()
+        .unwrap();
+    assert!(checkpoint.checkpoint.unwrap().window >= 3);
+    let restored = coordinator.restore_window("continuous").await.unwrap();
+    assert_protocol(restored.iter());
+    assert!(serde_json::to_string(&restored)
+        .unwrap()
+        .contains("research complete"));
+    assert_eq!(originals, history(&coordinator, "continuous").await);
+    // New user input extends the same session while remaining a distinct run.
+    let next = super::tests::turn(&coordinator, "continuous").await;
+    assert_ne!(next.run.run_id, turn.run.run_id);
+    assert_eq!(
+        history(&coordinator, "continuous").await.len(),
+        originals.len() + 1
+    );
+}
+
+#[tokio::test]
+async fn invalid_checkpoint_retains_originals_and_cannot_replay_tool_effects() {
+    let (_tmp, coordinator) = coordinator();
+    let turn = turn(&coordinator, "failed-checkpoint").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = WindowModel {
+        fail_checkpoint: true,
+        ..WindowModel::default()
+    };
+    let (events, _) = broadcast::channel(4);
+    let error = run_agent_with_model(
+        model.clone(),
+        params(turn, registry(6000, calls.clone()), events, 8192),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.is::<NonReplayableAgentError>());
+    assert_eq!(model.checkpoints.load(Ordering::SeqCst), 1);
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+    let originals = history(&coordinator, "failed-checkpoint").await;
+    let restored = coordinator
+        .restore_window("failed-checkpoint")
+        .await
+        .unwrap();
+    assert_protocol(restored.iter());
+    assert!(serde_json::to_string(&restored)
+        .unwrap()
+        .contains("evidence 0"));
+    assert_eq!(originals, history(&coordinator, "failed-checkpoint").await);
+}
+
+#[tokio::test]
+async fn purged_fragment_invalidates_aggregate_checkpoint_and_display_cache() {
+    let (_tmp, coordinator) = coordinator();
+    let turn = turn(&coordinator, "purged").await;
+    turn.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
+    turn.emit(AgentEvent::TextDelta {
+        delta: "withdraw-this-secret".into(),
+    })
+    .await
+    .unwrap();
+    let fragment = turn.last_source().await.unwrap();
+    turn.finish_model(&Message::assistant("withdraw-this-secret"))
+        .await
+        .unwrap();
+    finish(&turn).await;
+    let checkpoint = turn
+        .save_checkpoint(
+            super::window::CheckpointSummary {
+                goal: "test".into(),
+                constraints: vec![],
+                progress: vec!["withdraw-this-secret".into()],
+                next_step: "continue".into(),
+            },
+            turn.checkpoint_anchor().await.unwrap(),
+        )
+        .await
+        .unwrap();
+    let checkpoint_pin: RecordPin =
+        serde_json::from_value(checkpoint["header"]["pin"].clone()).unwrap();
+    let owner = coordinator
+        .database
+        .context(ContextAccess::new(OWNER, Actor::User))
+        .unwrap();
+    owner.purge(OperationId::new(), fragment).unwrap();
+    assert!(matches!(
+        owner.read(&checkpoint_pin),
+        Err(ContextError::Unavailable(_))
+    ));
+    let restored = coordinator.restore_window("purged").await.unwrap();
+    assert!(!serde_json::to_string(&restored)
+        .unwrap()
+        .contains("withdraw-this-secret"));
+    let display = coordinator
+        .runtime
+        .load_conversation_turns("purged")
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&display)
+        .unwrap()
+        .contains("withdraw-this-secret"));
+}
+
+#[tokio::test]
+async fn committed_terminal_with_lost_ack_does_not_poison_later_history() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "terminal-ack").await;
+    active
+        .emit(AgentEvent::TurnStart { turn: 0 })
+        .await
+        .unwrap();
+    active
+        .emit(AgentEvent::TextDelta {
+            delta: "committed answer".into(),
+        })
+        .await
+        .unwrap();
+    coordinator.fail_ack.store(true, Ordering::SeqCst);
+    assert!(active
+        .finish_model(&Message::assistant("committed answer"))
+        .await
+        .is_err());
+    active
+        .emit(AgentEvent::Error {
+            message: "transport acknowledgement lost".into(),
+        })
+        .await
+        .unwrap();
+    let _next = turn(&coordinator, "terminal-ack").await;
+    let records = history(&coordinator, "terminal-ack").await;
+    let terminals = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.history.as_ref().unwrap().kind,
+                HistoryKind::AssistantTerminal { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminals.len(), 1);
+    assert!(matches!(
+        terminals[0].history.as_ref().unwrap().kind,
+        HistoryKind::AssistantTerminal {
+            status: MessageStatus::Completed,
+            ..
+        }
+    ));
+    assert!(coordinator
+        .state
+        .scan_prefix(NS_PENDING, [], 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn purged_call_cannot_return_through_aggregate_cache_or_loaded_window() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "tool-purge").await;
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::text("private-call-copy"),
+            MockStreamEvent::tool_call(
+                "private",
+                "echo",
+                serde_json::json!({"secret":"private-call-copy"}),
+            ),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let (events, _) = broadcast::channel(8);
+    run_agent_with_model(
+        model,
+        params(
+            active.clone(),
+            registry(16, Arc::new(AtomicUsize::new(0))),
+            events,
+            8192,
+        ),
+    )
+    .await
+    .unwrap();
+    finish(&active).await;
+    let mut loaded = coordinator.restore_window("tool-purge").await.unwrap();
+    assert!(serde_json::to_string(&loaded)
+        .unwrap()
+        .contains("private-call-copy"));
+    let records = history(&coordinator, "tool-purge").await;
+    let call = records
+        .iter()
+        .find(|record| {
+            matches!(
+                record.history.as_ref().unwrap().kind,
+                HistoryKind::ToolCall { .. }
+            )
+        })
+        .unwrap();
+    coordinator
+        .database
+        .context(ContextAccess::new(OWNER, Actor::User))
+        .unwrap()
+        .purge(OperationId::new(), call.pin.clone())
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&coordinator.restore_window("tool-purge").await.unwrap())
+            .unwrap()
+            .contains("private-call-copy")
+    );
+    for value in [
+        serde_json::to_value(coordinator.runtime.list_chat_sessions(10).await.unwrap()).unwrap(),
+        serde_json::to_value(
+            coordinator
+                .runtime
+                .get_conversation_turn("tool-purge", &active.run.run_id)
+                .await
+                .unwrap(),
+        )
+        .unwrap(),
+        serde_json::to_value(
+            coordinator
+                .runtime
+                .load_chat_messages("tool-purge")
+                .await
+                .unwrap(),
+        )
+        .unwrap(),
+    ] {
+        assert!(!value.to_string().contains("private-call-copy"));
+    }
+    coordinator.request_compaction("tool-purge").await.unwrap();
+    let checkpoint_model = WindowModel::default();
+    active
+        .prepare_window(
+            &checkpoint_model,
+            &mut loaded,
+            None,
+            &[],
+            &WindowBudget::resolve(8192, None, 2048, None).unwrap(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(checkpoint_model.checkpoints.load(Ordering::SeqCst), 1);
+    assert!(
+        !format!("{:?}", checkpoint_model.requests.lock().unwrap()).contains("private-call-copy")
+    );
+}
+
+#[tokio::test]
+async fn long_query_and_large_frozen_image_remain_readable_after_file_deletion() {
+    use crate::llm::types::ImageSource;
+    let (tmp, coordinator) = coordinator();
+    let path = tmp.path().join("original.png");
+    let bytes = vec![23_u8; 600 * 1024];
+    std::fs::write(&path, &bytes).unwrap();
+    let parts = vec![
+        ChatContentPart::text("explain this image"),
+        ChatContentPart::Image {
+            source: ImageSource::LocalPath {
+                path: path.to_string_lossy().into_owned(),
+            },
+            alt: None,
+        },
+    ];
+    let run = RunContext::chat("large-image", AgentKind::Main);
+    let record = ConversationTurnRecord::new(
+        "large-image",
+        &run.run_id,
+        RunKind::Chat,
+        "explain this image",
+    );
+    let active = coordinator
+        .begin_turn(run, parts.clone(), record, None)
+        .await
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let model_parts = coordinator
+        .frozen_model_parts(&parts, &active.user_parts, parts.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        &model_parts[1],
+        ChatContentPart::Image {
+            source: ImageSource::Base64 { .. },
+            ..
+        }
+    ));
+    let prefix = coordinator
+        .recall_prefix(&active.run, "文档代码".repeat(4097), None)
+        .await
+        .unwrap();
+    assert!(prefix.contains("recalled"));
+    active
+        .emit(AgentEvent::TurnStart { turn: 0 })
+        .await
+        .unwrap();
+    active
+        .emit(AgentEvent::TextDelta {
+            delta: "visible response".into(),
+        })
+        .await
+        .unwrap();
+    active
+        .finish_model(&Message::assistant("visible response"))
+        .await
+        .unwrap();
+    finish(&active).await;
+    let display = coordinator.conversation("large-image").await.unwrap();
+    assert_eq!(display.len(), 1);
+    assert!(serde_json::to_string(&display)
+        .unwrap()
+        .contains("visible response"));
+    let mut raw = Vec::new();
+    let mut offset = 0;
+    loop {
+        let source = coordinator
+            .read_source("large-image", 1, offset, 8192)
+            .await
+            .unwrap();
+        raw.extend(source.page.bytes);
+        match source.page.next_offset {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    let original: UserHistory = serde_json::from_slice(&raw).unwrap();
+    let ChatContentPart::Image {
+        source: ImageSource::Base64 { data, .. },
+        ..
+    } = &original.parts[1]
+    else {
+        panic!("image was not frozen");
+    };
+    use base64::Engine;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap(),
+        bytes
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_invalidation_can_recover_a_history_larger_than_the_model() {
+    let (_tmp, coordinator) = coordinator();
+    let mut original_source = None;
+    for _ in 0..4 {
+        let active = turn(&coordinator, "long-recovery").await;
+        original_source = Some(active.user.pin.clone());
+        active
+            .emit(AgentEvent::TurnStart { turn: 0 })
+            .await
+            .unwrap();
+        active
+            .emit(AgentEvent::TextDelta {
+                delta: "evidence ".repeat(1800),
+            })
+            .await
+            .unwrap();
+        active
+            .finish_model(&Message::assistant("evidence ".repeat(1800)))
+            .await
+            .unwrap();
+        finish(&active).await;
+        active
+            .save_checkpoint(
+                super::window::CheckpointSummary {
+                    goal: "research".into(),
+                    constraints: vec![],
+                    progress: vec!["old progress".into()],
+                    next_step: "continue".into(),
+                },
+                active.checkpoint_anchor().await.unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let owner = coordinator
+        .database
+        .context(coordinator.access(None, Actor::System))
+        .unwrap();
+    let kind = owner
+        .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+        .unwrap()
+        .pin;
+    let input = ObjectInput {
+        type_pin: kind,
+        scope: Scope::Personal,
+        properties: std::collections::BTreeMap::from([(
+            "text".into(),
+            serde_json::json!("research correction"),
+        )]),
+        sources: vec![original_source.unwrap()],
+        information: InformationKind::Observation,
+        temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+    };
+    let saved = owner
+        .save_object(OperationId::new(), input.clone())
+        .unwrap();
+    owner
+        .revise_object(OperationId::new(), saved.pin, input)
+        .unwrap();
+    let restored = coordinator.restore_window("long-recovery").await.unwrap();
+    assert!(serde_json::to_vec(&restored).unwrap().len() > 30_000);
+    let active = turn(&coordinator, "long-recovery").await;
+    let (events, _) = broadcast::channel(8);
+    let model = WindowModel::default();
+    model.steps.store(10, Ordering::SeqCst);
+    let mut request = params(
+        active.clone(),
+        registry(16, Arc::new(AtomicUsize::new(0))),
+        events,
+        8192,
+    );
+    request.history = restored;
+    run_agent_with_model(model.clone(), request).await.unwrap();
+    assert!(model.checkpoints.load(Ordering::SeqCst) >= 1);
+    let checkpoint = owner.latest_checkpoint("long-recovery").unwrap().unwrap();
+    assert!(owner.read(&checkpoint.pin).is_ok());
+    assert_protocol(
+        coordinator
+            .restore_window("long-recovery")
+            .await
+            .unwrap()
+            .iter(),
+    );
+}
+
+#[tokio::test]
+async fn clear_and_undo_change_views_without_deleting_originals() {
+    let (_tmp, coordinator) = coordinator();
+    let first = turn(&coordinator, "views").await;
+    first.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
+    first
+        .emit(AgentEvent::TextDelta {
+            delta: "reversible first result".into(),
+        })
+        .await
+        .unwrap();
+    first
+        .finish_model(&Message::assistant("reversible first result"))
+        .await
+        .unwrap();
+    finish(&first).await;
+    coordinator
+        .runtime
+        .set_conversation_disposition(
+            "views",
+            &first.run.run_id,
+            crate::runtime::conversation::ConversationDisposition::Undone,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&coordinator.restore_window("views").await.unwrap())
+            .unwrap()
+            .contains("reversible first result")
+    );
+    assert_eq!(
+        coordinator.conversation("views").await.unwrap()[0].disposition,
+        crate::runtime::conversation::ConversationDisposition::Undone
+    );
+    coordinator
+        .runtime
+        .clear_conversation_turns("views")
+        .await
+        .unwrap();
+    assert!(coordinator.conversation("views").await.unwrap().is_empty());
+    assert!(coordinator
+        .restore_window("views")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!coordinator
+        .read_payload(first.user.pin.clone(), 0, 8192)
+        .await
+        .unwrap()
+        .bytes
+        .is_empty());
+    let _next = turn(&coordinator, "views").await;
+    assert_eq!(coordinator.conversation("views").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn restart_replays_lost_history_ack_from_disk_once() {
+    let (tmp, coordinator) = coordinator();
+    let run = RunContext::chat("reopen", AgentKind::Main);
+    coordinator.fail_ack.store(true, Ordering::SeqCst);
+    assert!(coordinator
+        .begin_turn(
+            run.clone(),
+            vec![ChatContentPart::text("durable original")],
+            ConversationTurnRecord::new("reopen", &run.run_id, RunKind::Chat, "durable original"),
+            None
+        )
+        .await
+        .is_err());
+    drop(coordinator);
+    let database = Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap());
+    let runtime = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
+    let recovered = ContextCoordinator::new(database, runtime).unwrap();
+    assert_eq!(recovered.recover_pending().await.unwrap(), 1);
+    assert_eq!(recovered.recover_pending().await.unwrap(), 0);
+    assert_eq!(history(&recovered, "reopen").await.len(), 1);
+}
+
+#[tokio::test]
+async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "business-action").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = registry(128, calls.clone());
+    let mut echo = registry.get("echo").unwrap();
+    echo.effect = ToolEffectContract::non_idempotent_write();
+    registry.register_shared(echo);
+    let store = coordinator
+        .database
+        .context(coordinator.access(Some(&active.run), Actor::System))
+        .unwrap();
+    let kind = store
+        .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+        .unwrap()
+        .pin;
+    let target = store
+        .save_object(
+            OperationId::new(),
+            ObjectInput {
+                type_pin: kind.clone(),
+                scope: Scope::Personal,
+                properties: std::collections::BTreeMap::from([(
+                    "text".into(),
+                    serde_json::json!("pending"),
+                )]),
+                sources: vec![active.user.pin.clone()],
+                information: InformationKind::Observation,
+                temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+            },
+        )
+        .unwrap()
+        .pin;
+    let action = store
+        .define_action(
+            OperationId::new(),
+            ActionDefinition {
+                name: "pmo.advance".into(),
+                description: "Advance the target milestone".into(),
+                scope: Scope::Personal,
+                target_type: kind,
+                inputs: std::collections::BTreeMap::from([(
+                    "text".into(),
+                    PropertyDefinition {
+                        value_type: PropertyType::Text,
+                        required: true,
+                    },
+                )]),
+                preconditions: vec![ActionCondition::Equals {
+                    property: "text".into(),
+                    value: serde_json::json!("pending"),
+                }],
+                sources: vec![active.user.pin.clone()],
+            },
+        )
+        .unwrap()
+        .pin;
+    let expected_name = format!("action_{}", action.record.id);
+    assert!(registry.get(&expected_name).is_none());
+    assert_eq!(
+        store.actions_for(&target, 10, None).unwrap().actions.len(),
+        1
+    );
+    let name = coordinator
+        .bind_action(
+            &registry,
+            ActionBinding {
+                action: action.clone(),
+                tool_name: "echo".into(),
+                arguments: std::collections::BTreeMap::from([(
+                    "text".into(),
+                    ActionArgument::Input {
+                        name: "text".into(),
+                    },
+                )]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(name, expected_name);
+    let invocation = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(active.run.clone())
+        .with_invocation_id("advance-1");
+    let input = serde_json::json!({"target":target,"inputs":{"text":"completed"}});
+    let result = registry.execute(&name, &input, &invocation).await.unwrap();
+    assert!(result.success, "{:?}", result.error);
+    assert!(
+        registry
+            .execute(&name, &input, &invocation)
+            .await
+            .unwrap()
+            .success
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let pin: RecordPin = serde_json::from_value(result.output["pin"].clone()).unwrap();
+    let record = store.read(&pin).unwrap();
+    assert!(matches!(
+        record.body,
+        RecordBody::ActionExecution(ActionExecution {
+            status: ActionStatus::Succeeded,
+            ..
+        })
+    ));
+    let unfinished = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(active.run.clone())
+        .with_invocation_id("advance-unknown");
+    let identity = format!("{}:action:advance-unknown:prepare", active.run.run_id);
+    store
+        .prepare_action(
+            operation_id(&identity),
+            ActionInvocation {
+                action: action.clone(),
+                target: target.clone(),
+                inputs: std::collections::BTreeMap::from([(
+                    "text".into(),
+                    serde_json::json!("completed"),
+                )]),
+                sources: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(
+        !registry
+            .execute(&name, &input, &unfinished)
+            .await
+            .unwrap()
+            .success
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut changed = registry.get("echo").unwrap();
+    changed.required_tickets = vec!["restricted".into()];
+    registry.register_shared(changed);
+    let next = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(active.run.clone())
+        .with_invocation_id("advance-2");
+    assert!(
+        !registry
+            .execute(&name, &input, &next)
+            .await
+            .unwrap()
+            .success
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(coordinator
+        .bind_action(
+            &registry,
+            ActionBinding {
+                action: action.clone(),
+                tool_name: name.clone(),
+                arguments: std::collections::BTreeMap::new()
+            }
+        )
+        .await
+        .is_err());
+    coordinator
+        .database
+        .context(coordinator.access(None, Actor::User))
+        .unwrap()
+        .purge(OperationId::new(), action)
+        .unwrap();
+    let (tools, _) = coordinator.model_tools(&registry).await.unwrap();
+    assert!(tools.iter().all(
+        |tool| tool.name != name && !tool.description.contains("Advance the target milestone")
+    ));
+    assert!(registry.get(&name).is_none());
+}
+
+#[tokio::test]
+async fn durable_business_action_result_finishes_after_restart_without_dispatch() {
+    let (tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "action-completion-restart").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = registry(128, calls.clone());
+    let mut echo = registry.get("echo").unwrap();
+    echo.effect = ToolEffectContract::non_idempotent_write();
+    registry.register_shared(echo);
+    let store = coordinator
+        .database
+        .context(coordinator.access(Some(&active.run), Actor::System))
+        .unwrap();
+    let kind = store
+        .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+        .unwrap()
+        .pin;
+    let target = store
+        .save_object(
+            OperationId::new(),
+            ObjectInput {
+                type_pin: kind.clone(),
+                scope: Scope::Personal,
+                properties: std::collections::BTreeMap::from([(
+                    "text".into(),
+                    serde_json::json!("pending"),
+                )]),
+                sources: vec![active.user.pin.clone()],
+                information: InformationKind::Observation,
+                temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+            },
+        )
+        .unwrap()
+        .pin;
+    let action = store
+        .define_action(
+            OperationId::new(),
+            ActionDefinition {
+                name: "pmo.persisted".into(),
+                description: "Persist milestone".into(),
+                scope: Scope::Personal,
+                target_type: kind,
+                inputs: std::collections::BTreeMap::new(),
+                preconditions: Vec::new(),
+                sources: vec![active.user.pin.clone()],
+            },
+        )
+        .unwrap()
+        .pin;
+    let name = coordinator
+        .bind_action(
+            &registry,
+            ActionBinding {
+                action,
+                tool_name: "echo".into(),
+                arguments: std::collections::BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let invocation = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(active.run.clone())
+        .with_invocation_id("write-once");
+    let input = serde_json::json!({"target":target,"inputs":{}});
+    coordinator
+        .fail_action_completion
+        .store(true, Ordering::SeqCst);
+    assert!(
+        !registry
+            .execute(&name, &input, &invocation)
+            .await
+            .unwrap()
+            .success
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        coordinator
+            .state
+            .scan_prefix("context.action_completions", [], 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let originals = history(&coordinator, "action-completion-restart").await;
+    assert!(originals.iter().any(|header| matches!(
+        header.history.as_ref().unwrap().kind,
+        HistoryKind::ToolResult {
+            outcome: ToolOutcome::Succeeded,
+            ..
+        }
+    )));
+    drop(store);
+    drop(active);
+    drop(registry);
+    drop(coordinator);
+    let database = Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap());
+    let runtime = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
+    let recovered = ContextCoordinator::new(database, runtime).unwrap();
+    assert_eq!(recovered.recover_interrupted().await.unwrap(), 1);
+    assert_eq!(recovered.recover_interrupted().await.unwrap(), 0);
+    assert!(recovered
+        .state
+        .scan_prefix("context.action_completions", [], 10)
+        .unwrap()
+        .is_empty());
+    let restored_registry = self::registry(128, calls.clone());
+    let mut echo = restored_registry.get("echo").unwrap();
+    echo.effect = ToolEffectContract::non_idempotent_write();
+    restored_registry.register_shared(echo);
+    assert_eq!(
+        recovered
+            .restore_action_bindings(&restored_registry)
+            .await
+            .unwrap(),
+        1
+    );
+    let replay = restored_registry
+        .execute(&name, &input, &invocation)
+        .await
+        .unwrap();
+    assert!(replay.success, "{:?}", replay.error);
+    let pin: RecordPin = serde_json::from_value(replay.output["pin"].clone()).unwrap();
+    assert_eq!(replay.context_sources, vec![pin.clone()]);
+    let store = recovered
+        .database
+        .context(recovered.access(None, Actor::System))
+        .unwrap();
+    assert!(matches!(
+        store.read(&pin).unwrap().body,
+        RecordBody::ActionExecution(ActionExecution {
+            status: ActionStatus::Succeeded,
+            ..
+        })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        history(&recovered, "action-completion-restart").await,
+        originals
+    );
+}

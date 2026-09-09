@@ -1,41 +1,28 @@
-//! Drive rig's multi-turn agent loop and translate its streamed output into
-//! miumiu's `AgentEvent`s.
-//!
-//! `rig::Agent` owns the tool-execution loop (model → tool calls → execute →
-//! feed results → repeat until no tool calls or `max_turns`). We build a
-//! per-provider `Agent<M>` from the routed model, hand it our tools via
-//! `MiumiuTool` (from `tools::rig_bridge`), drive its streaming multi-turn
-//! prompt, and forward streamed text/reasoning as `AgentEvent`s.
-//!
-//! Tool events (`ToolStart`/`ToolEnd`) are emitted by `MiumiuTool` itself
-//! (which has the real `success`/`error`), not derived from the stream.
-//!
-//! History: rig's `FinalResponse::history()` returns only the *current turn's*
-//! messages, so we prepend the prior history to produce the full accumulated
-//! conversation for the caller to store.
-//!
-//! `stop_reason` is `Stop` on normal completion; `Length` / `ContentFilter`
-//! would require downcasting the provider raw response (future work).
+//! Model/tool driver with awaited history boundaries before dispatch and reuse.
+//! Provider wire formats and SSE aggregation remain in rig.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt;
-use rig_core::agent::{
-    AgentBuilder, HookAction, MultiTurnStreamItem, PromptHook, ToolCallHookAction,
-};
+use rig_core::agent::{HookAction, PromptHook, ToolCallHookAction};
+use rig_core::completion::{AssistantContent, ToolDefinition};
 use rig_core::completion::{CompletionModel, GetTokenUsage, Message as RigMessage};
-use rig_core::streaming::{StreamedAssistantContent, StreamingPrompt};
+use rig_core::message::{ToolResult, ToolResultContent, UserContent};
+use rig_core::streaming::StreamedAssistantContent;
+use rig_core::tool::ToolDyn;
+use rig_core::OneOrMany;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
 use crate::agent::types::{AgentEvent, TokenUsage};
 use crate::llm::types::StopReason;
+use crate::runtime::context::{ContextTurn, WindowBudget};
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::rig_bridge::build_tool_set;
+use crate::tools::rig_bridge::MiumiuTool;
 
 /// Per-request hook: cooperative cancellation + repetitive-call detection.
 ///
@@ -181,6 +168,14 @@ pub struct AgentRunParams {
     pub agent_kind: crate::tools::types::AgentKind,
     /// Durable execution identity supplied by the runtime.
     pub run_context: Option<RunContext>,
+    /// The actual execution path awaits this sink; broadcast is presentation.
+    pub context: Option<Arc<ContextTurn>>,
+    /// Shared across provider retries and fallback. Once progress is accepted,
+    /// retrying the whole agent turn could duplicate text or external effects.
+    pub replay_guard: Arc<AtomicBool>,
+    pub model_context_limit: u32,
+    pub model_input_limit: Option<u32>,
+    pub explicit_context_budget: Option<usize>,
 }
 
 /// What the agent loop produced for one turn.
@@ -203,97 +198,242 @@ where
     M::StreamingResponse:
         Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
 {
-    let AgentRunParams {
-        system_prompt,
-        history,
-        prompt,
-        registry,
-        max_turns,
-        aborted,
-        events,
-        model_output_limit,
-        agent_kind,
-        run_context,
-    } = params;
-
-    // rig's FinalResponse.history() is turn-only; keep the prior history so we
-    // can return the full accumulated conversation.
-    let prior_history = history.clone();
-
-    // Build tool set directly from registry (no ToolDispatch shim).
-    let tools = build_tool_set(registry, agent_kind, run_context, Some(events.clone()));
-
-    let mut builder = AgentBuilder::new(model);
-    if let Some(system) = system_prompt.as_deref() {
-        if !system.is_empty() {
-            builder = builder.preamble(system);
+    let guard = params.replay_guard.clone();
+    let result = drive_model(model, params).await;
+    result.map_err(|error| {
+        if guard.load(Ordering::SeqCst) {
+            error.context(NonReplayableAgentError)
+        } else {
+            error
         }
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("agent progress is durable; restarting the turn is unsafe")]
+pub struct NonReplayableAgentError;
+
+async fn emit(params: &AgentRunParams, event: AgentEvent) -> Result<()> {
+    if let Some(context) = &params.context {
+        context.emit(event.clone()).await?;
     }
-    let agent = builder.tools(tools).default_max_turns(max_turns).build();
+    let _ = params.events.send(event);
+    Ok(())
+}
 
-    let hook = AbortHook::new(aborted, events.clone());
-    let mut stream = agent
-        .stream_prompt(prompt)
-        .with_history(history)
-        .multi_turn(max_turns)
-        .with_hook(hook)
-        .await;
-
-    let mut final_history: Option<Vec<RigMessage>> = None;
-    let mut final_usage: Option<TokenUsage> = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(content)) => match content {
+async fn drive_model<M>(model: M, params: AgentRunParams) -> Result<AgentRunOutput>
+where
+    M: CompletionModel + 'static,
+    M::StreamingResponse:
+        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
+{
+    let budget = if params.context.is_some() {
+        Some(WindowBudget::resolve(
+            params.model_context_limit,
+            params.model_input_limit,
+            params.model_output_limit,
+            params.explicit_context_budget,
+        )?)
+    } else {
+        None
+    };
+    let mut history = params.history.clone();
+    history.push(params.prompt.clone());
+    let hook = AbortHook::new(params.aborted.clone(), params.events.clone());
+    let mut usage = TokenUsage::default();
+    let mut last_output_tokens = 0;
+    for turn in 0..params.max_turns {
+        anyhow::ensure!(!hook.aborted(), "aborted by caller");
+        let mut snapshot_attempt = 0;
+        let tools = loop {
+            let (registered, epoch) = if let Some(context) = &params.context {
+                let (tools, epoch) = context.coordinator.model_tools(&params.registry).await?;
+                (tools, Some(epoch))
+            } else {
+                (params.registry.list_tools(), None)
+            };
+            let tools = registered
+                .into_iter()
+                .filter(|tool| {
+                    tool.allowed_agent_types.is_empty()
+                        || tool.allowed_agent_types.contains(&params.agent_kind)
+                })
+                .map(|tool| ToolDefinition {
+                    name: tool.name,
+                    description: tool.description,
+                    parameters: tool.input_schema,
+                })
+                .collect::<Vec<_>>();
+            if let (Some(context), Some(budget)) = (&params.context, &budget) {
+                context
+                    .prepare_window(
+                        &model,
+                        &mut history,
+                        params.system_prompt.as_deref(),
+                        &tools,
+                        budget,
+                        &params.aborted,
+                        &params.replay_guard,
+                    )
+                    .await?;
+                if Some(context.coordinator.availability_epoch().await?) != epoch {
+                    snapshot_attempt += 1;
+                    anyhow::ensure!(
+                        snapshot_attempt < 3,
+                        "context kept changing before model dispatch"
+                    );
+                    continue;
+                }
+            }
+            break tools;
+        };
+        // A persisted message start already makes this attempt non-replayable.
+        if params.context.is_some() {
+            params.replay_guard.store(true, Ordering::SeqCst);
+        }
+        emit(&params, AgentEvent::TurnStart { turn }).await?;
+        let prompt = history
+            .last()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("empty model window"))?;
+        let mut request = model
+            .completion_request(prompt)
+            .messages(history[..history.len() - 1].to_vec())
+            .tools(tools.clone());
+        if let Some(system) = &params.system_prompt {
+            request = request.preamble(system.clone());
+        }
+        if let Some(budget) = &budget {
+            request = request.max_tokens(budget.output_tokens as u64);
+        }
+        let mut stream = request.stream().await?;
+        let mut meaningful = false;
+        while let Some(item) = stream.next().await {
+            anyhow::ensure!(!hook.aborted(), "aborted by caller");
+            match item? {
                 StreamedAssistantContent::Text(text) => {
-                    let _ = events.send(AgentEvent::TextDelta { delta: text.text });
+                    meaningful |= !text.text.is_empty();
+                    params.replay_guard.store(true, Ordering::SeqCst);
+                    emit(&params, AgentEvent::TextDelta { delta: text.text }).await?;
                 }
                 StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
-                    let _ = events.send(AgentEvent::Reasoning { delta: reasoning });
+                    params.replay_guard.store(true, Ordering::SeqCst);
+                    emit(&params, AgentEvent::Reasoning { delta: reasoning }).await?;
                 }
-                // Tool calls/results are surfaced by MiumiuTool;
-                // full reasoning blocks, tool-call deltas, and the raw final
-                // response are not surfaced here.
+                StreamedAssistantContent::ToolCall { .. } => {
+                    meaningful = true;
+                }
                 StreamedAssistantContent::Reasoning(_)
-                | StreamedAssistantContent::ToolCall { .. }
                 | StreamedAssistantContent::ToolCallDelta { .. }
                 | StreamedAssistantContent::Final(_) => {}
-            },
-            // Tool results are emitted by MiumiuTool; ignore the stream copy.
-            Ok(MultiTurnStreamItem::StreamUserItem(_)) => {}
-            Ok(MultiTurnStreamItem::FinalResponse(final_response)) => {
-                if let Some(turn) = final_response.history() {
-                    let mut full = prior_history.clone();
-                    full.extend(turn.iter().cloned());
-                    final_history = Some(full);
-                }
-                let usage = final_response.usage();
-                final_usage = Some(TokenUsage {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    total_tokens: usage.total_tokens,
-                });
-            }
-            // `MultiTurnStreamItem` is `#[non_exhaustive]`.
-            Ok(_) => {}
-            Err(error) => {
-                return Err(anyhow::anyhow!(error.to_string()));
             }
         }
+        anyhow::ensure!(!hook.aborted(), "aborted by caller");
+        let calls: Vec<_> = stream
+            .choice
+            .iter()
+            .filter_map(|part| match part {
+                AssistantContent::ToolCall(call) => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+        anyhow::ensure!(
+            meaningful || !calls.is_empty(),
+            "model returned no text or tool calls"
+        );
+        if let Some(tokens) = stream
+            .response
+            .as_ref()
+            .and_then(GetTokenUsage::token_usage)
+        {
+            usage.input_tokens += tokens.input_tokens;
+            usage.output_tokens += tokens.output_tokens;
+            usage.total_tokens += tokens.total_tokens;
+            last_output_tokens = tokens.output_tokens;
+        }
+        let message = RigMessage::Assistant {
+            id: stream.message_id.clone(),
+            content: stream.choice.clone(),
+        };
+        if let Some(context) = &params.context {
+            context.finish_model(&message).await?;
+        }
+        history.push(message);
+        if calls.is_empty() {
+            let stop_reason = determine_stop_reason(
+                &history,
+                last_output_tokens,
+                budget.as_ref().map_or(params.model_output_limit, |budget| {
+                    budget.output_tokens as u32
+                }),
+            );
+            return Ok(AgentRunOutput {
+                history,
+                stop_reason,
+                usage,
+            });
+        }
+        let mut results = Vec::new();
+        let call_count = calls.len();
+        let mut call_ids = std::collections::HashSet::new();
+        for call in calls {
+            anyhow::ensure!(
+                call_ids.insert(call.id.clone()),
+                "duplicate provider tool call id"
+            );
+            anyhow::ensure!(!hook.aborted(), "aborted by caller");
+            let args = serde_json::to_string(&call.function.arguments)?;
+            anyhow::ensure!(
+                !hook.is_repetitive_call(&call.function.name, &args),
+                "agent loop terminated: repetitive tool call '{}' detected",
+                call.function.name
+            );
+            let tool = params.registry.get(&call.function.name).ok_or_else(|| {
+                anyhow::anyhow!("model requested unknown tool '{}'", call.function.name)
+            })?;
+            // Include the model turn so provider-local IDs cannot collide across calls.
+            let identity = format!(
+                "{}:{turn}:{}",
+                params
+                    .run_context
+                    .as_ref()
+                    .map_or("agent", |run| run.run_id.as_str()),
+                call.id
+            );
+            let mut shim = MiumiuTool::new(params.registry.clone(), &tool, params.agent_kind)
+                .with_call_id(identity)
+                .with_events(params.events.clone());
+            if let Some(run) = &params.run_context {
+                shim = shim.with_run_context(run.clone());
+            }
+            if let Some(context) = &params.context {
+                shim = shim.with_context(context.clone());
+            }
+            params.replay_guard.store(true, Ordering::SeqCst);
+            // A persistence error is terminal. Tool failures themselves are returned
+            // as tool output by the shim after persisting their actual outcome.
+            let mut output = shim.call(args).await?;
+            if let Some(budget) = &budget {
+                output = crate::runtime::context::bounded_tool_output(
+                    &output,
+                    budget.tool_bytes(call_count),
+                );
+            }
+            results.push(UserContent::ToolResult(ToolResult {
+                id: call.id,
+                call_id: call.call_id,
+                content: ToolResultContent::from_tool_output(output),
+            }));
+        }
+        history.push(RigMessage::User {
+            content: OneOrMany::many(results)?,
+        });
     }
-
-    // Determine stop_reason from the final history + usage.
-    let output_tokens = final_usage.as_ref().map(|u| u.output_tokens).unwrap_or(0);
-    let stop_reason = determine_stop_reason(
-        final_history.as_deref().unwrap_or(&prior_history),
-        output_tokens,
-        model_output_limit,
-    );
-
+    // Preserve the final paired tool messages for a subsequent continuation.
     Ok(AgentRunOutput {
-        history: final_history.unwrap_or(prior_history),
-        stop_reason,
-        usage: final_usage.unwrap_or_default(),
+        history,
+        stop_reason: StopReason::ToolCalls,
+        usage,
     })
 }
 
@@ -389,6 +529,11 @@ mod tests {
             model_output_limit: 4096,
             agent_kind: crate::tools::types::AgentKind::Main,
             run_context: None,
+            context: None,
+            replay_guard: Arc::new(AtomicBool::new(false)),
+            model_context_limit: 0,
+            model_input_limit: None,
+            explicit_context_budget: None,
         }
     }
 

@@ -16,6 +16,8 @@ pub enum Commands {
     },
     /// Run the first-run setup wizard (configure provider, API key, model).
     Setup,
+    /// Open the native GPUI desktop app.
+    Desktop,
     Config,
     Service {
         #[command(subcommand)]
@@ -25,6 +27,11 @@ pub enum Commands {
     Memory {
         #[command(subcommand)]
         subcommand: MemoryCommands,
+    },
+    /// Read full, source-addressed session history.
+    Context {
+        #[command(subcommand)]
+        subcommand: ContextCommands,
     },
     Workflow {
         #[command(subcommand)]
@@ -52,6 +59,27 @@ pub enum Commands {
     Log {
         #[command(subcommand)]
         subcommand: LogCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ContextCommands {
+    /// List original history headers; use source to read an entry.
+    History {
+        session: String,
+        #[arg(long, default_value = "0")]
+        after: u64,
+        #[arg(long, default_value = "20")]
+        limit: usize,
+    },
+    /// Read original bytes by sequence and offset; JSON bytes are lossless across UTF-8 boundaries.
+    Source {
+        session: String,
+        sequence: u64,
+        #[arg(long, default_value = "0")]
+        offset: u64,
+        #[arg(long, default_value = "8192")]
+        limit: usize,
     },
 }
 
@@ -178,7 +206,7 @@ pub enum MemoryCommands {
         #[arg(long)]
         output: String,
     },
-    /// Replace the closed semantic-memory store after exact interactive confirmation.
+    /// Reset the closed context store, including original history, after exact confirmation.
     Reset,
 }
 
@@ -373,6 +401,14 @@ pub enum WorkflowCommands {
 
 #[derive(Subcommand)]
 pub enum GraphCommands {
+    /// Replace this run's user constraints at the expected revision.
+    Constraints {
+        run_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        constraints: String,
+    },
     /// List recent graph runs.
     List {
         #[arg(long, default_value = "20")]
@@ -1073,5 +1109,46 @@ mod tests {
                 .to_string();
         assert!(passages.contains("end_exclusive"));
         assert!(passages.contains("half-open"));
+    }
+
+    #[test]
+    fn context_pages_and_constraint_versions_parse_without_losing_values() {
+        let cli = Cli::try_parse_from([
+            "miumiu",
+            "context",
+            "source",
+            "research-session",
+            "7",
+            "--offset",
+            "8191",
+            "--limit",
+            "8192",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Commands::Context { subcommand: ContextCommands::Source { session, sequence:7, offset:8191, limit:8192 } } if session == "research-session")
+        );
+        let cli = Cli::try_parse_from([
+            "miumiu",
+            "workflow",
+            "graph",
+            "constraints",
+            "run-1",
+            "--expected-revision",
+            "3",
+            "--constraints",
+            r#"["read only","保留完整原文"]"#,
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Constraints { run_id, expected_revision:3, constraints } } } if run_id == "run-1" && constraints.contains("保留完整原文"))
+        );
+        assert!(Cli::try_parse_from(["miumiu", "context", "source", "session", "-1"]).is_err());
+    }
+
+    #[test]
+    fn desktop_command_parses() {
+        let parsed = Cli::try_parse_from(["miumiu", "desktop"]).unwrap();
+        assert!(matches!(parsed.command, Commands::Desktop));
     }
 }

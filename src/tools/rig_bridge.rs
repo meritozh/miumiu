@@ -88,6 +88,8 @@ pub struct MiumiuTool {
     run_context: Option<RunContext>,
     graph_context: Option<GraphToolInvocationContext>,
     events: Option<broadcast::Sender<AgentEvent>>,
+    context: Option<Arc<crate::runtime::context::ContextTurn>>,
+    call_id: Option<String>,
 }
 
 impl MiumiuTool {
@@ -104,6 +106,8 @@ impl MiumiuTool {
             run_context: None,
             graph_context: None,
             events: None,
+            context: None,
+            call_id: None,
         }
     }
 
@@ -111,6 +115,34 @@ impl MiumiuTool {
     pub fn with_events(mut self, events: broadcast::Sender<AgentEvent>) -> Self {
         self.events = Some(events);
         self
+    }
+
+    pub fn with_context(mut self, context: Arc<crate::runtime::context::ContextTurn>) -> Self {
+        self.context = Some(context);
+        self
+    }
+
+    pub fn with_call_id(mut self, id: String) -> Self {
+        self.call_id = Some(id);
+        self
+    }
+
+    async fn emit(&self, event: AgentEvent) -> anyhow::Result<()> {
+        self.emit_with_sources(event, Vec::new()).await
+    }
+
+    async fn emit_with_sources(
+        &self,
+        event: AgentEvent,
+        sources: Vec<mmdb::context::RecordPin>,
+    ) -> anyhow::Result<()> {
+        if let Some(context) = &self.context {
+            context.emit_with_sources(event.clone(), sources).await?;
+        }
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
+        }
+        Ok(())
     }
 
     /// Associate this tool instance with a durable run for House accounting
@@ -160,6 +192,7 @@ impl ToolDyn for MiumiuTool {
             let id = graph_context
                 .as_ref()
                 .map(|graph| graph.node_execution_id.clone())
+                .or_else(|| self.call_id.clone())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
             let parsed = serde_json::from_str::<serde_json::Value>(&args);
@@ -175,31 +208,31 @@ impl ToolDyn for MiumiuTool {
                 "tool call started"
             );
 
-            if let Some(ref events) = self.events {
-                let _ = events.send(AgentEvent::ToolStart {
-                    tool_name: name.clone(),
-                    tool_call_id: id.clone(),
-                    arguments: start_args,
-                    effect_contract: self.effect,
-                    memory_exposure: self.memory_exposure.clone(),
-                });
-            }
+            self.emit(AgentEvent::ToolStart {
+                tool_name: name.clone(),
+                tool_call_id: id.clone(),
+                arguments: start_args,
+                effect_contract: self.effect,
+                memory_exposure: self.memory_exposure.clone(),
+            })
+            .await
+            .map_err(|error| ToolError::ToolCallError(error.into()))?;
 
             let value = match parsed {
                 Ok(value) => value,
                 Err(error) => {
                     let message = format!("invalid arguments JSON: {error}");
                     let result = format_tool_error(&name, &message, 0);
-                    if let Some(ref events) = self.events {
-                        let _ = events.send(AgentEvent::ToolEnd {
-                            tool_name: name,
-                            tool_call_id: id,
-                            result: result.clone(),
-                            success: false,
-                            outcome: ToolOutcome::RejectedBeforeDispatch,
-                            error: Some(message),
-                        });
-                    }
+                    self.emit(AgentEvent::ToolEnd {
+                        tool_name: name,
+                        tool_call_id: id,
+                        result: result.clone(),
+                        success: false,
+                        outcome: ToolOutcome::RejectedBeforeDispatch,
+                        error: Some(message),
+                    })
+                    .await
+                    .map_err(|error| ToolError::ToolCallError(error.into()))?;
                     return Ok(result);
                 }
             };
@@ -207,20 +240,21 @@ impl ToolDyn for MiumiuTool {
             if let Err(error) = validate_tool_arguments(&name, &self.parameters, &value) {
                 let message = error.clone();
                 let result = format_tool_error(&name, &message, 0);
-                if let Some(ref events) = self.events {
-                    let _ = events.send(AgentEvent::ToolEnd {
-                        tool_name: name,
-                        tool_call_id: id,
-                        result: result.clone(),
-                        success: false,
-                        outcome: ToolOutcome::RejectedBeforeDispatch,
-                        error: Some(error),
-                    });
-                }
+                self.emit(AgentEvent::ToolEnd {
+                    tool_name: name,
+                    tool_call_id: id,
+                    result: result.clone(),
+                    success: false,
+                    outcome: ToolOutcome::RejectedBeforeDispatch,
+                    error: Some(error),
+                })
+                .await
+                .map_err(|error| ToolError::ToolCallError(error.into()))?;
                 return Ok(result);
             }
 
-            let mut ctx = ToolInvocationContext::new(self.agent_kind);
+            let mut ctx =
+                ToolInvocationContext::new(self.agent_kind).with_invocation_id(id.clone());
             if let Some(run_context) = run_context {
                 ctx = ctx.with_run(run_context);
             }
@@ -272,7 +306,7 @@ impl ToolDyn for MiumiuTool {
                                 "{truncated}\n\n... [truncated: {total} chars total, showing first {MAX_TOOL_OUTPUT_CHARS}]"
                             )
                         } else {
-                            raw_result
+                            raw_result.clone()
                         };
 
                         tracing::debug!(
@@ -281,31 +315,41 @@ impl ToolDyn for MiumiuTool {
                             run_id = ?run_id,
                             "tool call succeeded"
                         );
-                        if let Some(ref events) = self.events {
-                            let _ = events.send(AgentEvent::ToolEnd {
+                        self.emit_with_sources(
+                            AgentEvent::ToolEnd {
                                 tool_name: name,
                                 tool_call_id: id,
-                                result: result.clone(),
+                                result: raw_result,
                                 success: true,
                                 outcome: tool_result.outcome,
                                 error: None,
-                            });
+                            },
+                            tool_result.context_sources,
+                        )
+                        .await
+                        .map_err(|error| ToolError::ToolCallError(error.into()))?;
+                        if let Some(context) = &self.context {
+                            return Ok(serde_json::json!({
+                                "result": serde_json::from_str::<serde_json::Value>(&result).unwrap_or(serde_json::Value::String(result)),
+                                "source": context.last_source().await,
+                            }).to_string());
                         }
                         return Ok(result);
                     }
                     Ok(tool_result) => {
                         let message = tool_result.error.unwrap_or_else(|| "tool failed".into());
                         let result = format_tool_error(&name, &message, 0);
-                        if let Some(ref events) = self.events {
-                            let _ = events.send(AgentEvent::ToolEnd {
-                                tool_name: name,
-                                tool_call_id: id,
-                                result: result.clone(),
-                                success: false,
-                                outcome: tool_result.outcome,
-                                error: Some(message),
-                            });
-                        }
+                        self.emit(AgentEvent::ToolEnd {
+                            tool_name: name,
+                            tool_call_id: id,
+                            result: serde_json::to_string(&tool_result.output)
+                                .unwrap_or_else(|_| result.clone()),
+                            success: false,
+                            outcome: tool_result.outcome,
+                            error: Some(message),
+                        })
+                        .await
+                        .map_err(|error| ToolError::ToolCallError(error.into()))?;
                         return Ok(result);
                     }
                     Err(error) => {
@@ -322,16 +366,16 @@ impl ToolDyn for MiumiuTool {
                         );
                         if is_permanent || attempt == max_retries {
                             let result = format_tool_error(&name, &message, attempt);
-                            if let Some(ref events) = self.events {
-                                let _ = events.send(AgentEvent::ToolEnd {
-                                    tool_name: name,
-                                    tool_call_id: id,
-                                    result: result.clone(),
-                                    success: false,
-                                    outcome: ToolOutcome::dispatched_failure(self.effect),
-                                    error: Some(message),
-                                });
-                            }
+                            self.emit(AgentEvent::ToolEnd {
+                                tool_name: name,
+                                tool_call_id: id,
+                                result: result.clone(),
+                                success: false,
+                                outcome: ToolOutcome::dispatched_failure(self.effect),
+                                error: Some(message),
+                            })
+                            .await
+                            .map_err(|error| ToolError::ToolCallError(error.into()))?;
                             return Ok(result);
                         }
                         last_error = Some(message);

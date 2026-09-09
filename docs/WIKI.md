@@ -2,6 +2,8 @@
 
 > MiuMiu is a local, self-contained personal AI agent service.
 
+Product baseline: [Graph Context and Dynamic Workflow](FEATURES.md) (Chinese). Current implementation and limits: [Continuous Context and Dynamic Workflows](CONTEXT-DESIGN.md).
+
 MiuMiu is a single Rust binary that runs a personal AI agent on your machine. It
 talks to remote LLM providers (Codex, Anthropic, OpenAI, OpenRouter, DeepSeek, z.ai) but
 keeps **all state local**: conversation history, evidence-first long-term memory, the
@@ -53,8 +55,8 @@ startup and is the only thing transports (TUI, CLI, daemon HTTP server) hold.
 └───┬───┘  └────┬────┘  └────┬────┘  └───┬────┘  └─────┬──────┘
     │           │            │           │
     │      ┌────▼────┐  ┌────▼────┐  ┌────▼───────────┐
-    │      │Providers│  │ House   │  │ state/runtime │
-    │      │(rig)    │  │         │  │ state/memory  │
+    │      │Providers│  │ House   │  │ runtime-context│
+    │      │(rig)    │  │         │  │ context-v1     │
     │      └─────────┘  └─────────┘  └───────────────┘
     │
     └─ MiumiuTool bridge ─→ ToolRegistry::execute
@@ -64,21 +66,19 @@ startup and is the only thing transports (TUI, CLI, daemon HTTP server) hold.
 **Key flow of one chat turn:**
 
 1. A transport calls `ChatRuntime::run_turn(input)` (or a `SessionAgent::run_turn`).
-2. `AssistantMemory::begin_turn` captures the canonical user text as exact evidence,
-   creates a structural recall case, and returns bounded, untrusted reference data.
-3. `Agent::prompt` builds `AgentRunParams` and calls `LlmRouter::run_agent` with that
-   reference data as ephemeral model context.
-4. The router resolves the provider/model route and dispatches into a per-provider
-   wrapper that drives **rig's** multi-turn loop (model → tool calls → results → repeat).
-5. Tool calls flow through the rig bridge to `ToolRegistry::execute`,
-   which enforces **House** permissions before running the handler.
-6. Streamed `AgentEvent`s (text deltas, reasoning, tool start/end) are broadcast to subscribers.
-7. `AssistantMemory::end_turn` atomically commits the terminal conversation, memory
-   ledger, and durable outbox job. Restart reconciliation repairs interrupted turn
-   boundaries from canonical runtime and native records.
-8. A later memory drain captures terminal sources, runs Dream and Lawyer with
-   checkpointed state, and completes the job after a durable review or no-change
-   result. Only separate adjudication can activate the proposal.
+2. `ContextCoordinator::begin_turn` durably saves canonical user input in the
+   session history before preparing bounded recall references.
+3. `Agent::prompt_parts_durable` supplies those references as ephemeral model input.
+4. The router resolves actual model limits. The application loop uses rig for
+   provider protocols and streaming, and checks its working budget before every call.
+5. Tool intent is durable before `ToolRegistry` performs House checks and dispatch.
+   Full results and effect states are durable before further model reasoning.
+6. UI subscribers receive events after their history writes. Lagged subscribers
+   rebuild a view from mmdb without changing original message identities.
+7. A terminal history record is confirmed before the runtime publishes completion.
+   Restart recovery reconciles pending storage acknowledgements without executing tools.
+8. The agent's `context` tool saves source-backed inferences directly. Legacy
+   Dream/Lawyer jobs and explicit proposal adjudication remain separate operator APIs.
 
 Graph workflows use the same router, tool registry, House checks, and memory
 store, but they do not run through the chat loop. `GraphEngine` validates a bounded
@@ -95,7 +95,7 @@ library (`src/lib.rs`). The library re-exports the following top-level modules
 
 | Module | Path | Responsibility |
 |--------|------|----------------|
-| `agent` | [src/agent/](../src/agent) | The agent abstraction over rig's tool loop; event types; tool dispatch seam; sub-agent registry. |
+| `agent` | [src/agent/](../src/agent) | Agent lifecycle, working messages, durable model and tool events, and the sub-agent registry. |
 | `daemon` | [src/daemon/](../src/daemon) | Background service lifecycle (PID file, setsid), axum HTTP server, and the main loop. |
 | `house` | [src/house/](../src/house) | Permission broker: domain-based capability tickets gating tool execution. |
 | `llm` | [src/llm/](../src/llm) | Model catalog, runtime registry, per-task router, provider wire-protocol wrappers (built on rig). |
@@ -123,6 +123,7 @@ then dispatches on the top-level command:
 | `chat [--plain]` | `run_chat` | Launches the TUI, or a plain stdin/stdout REPL with `--plain`. |
 | `service {status,start,stop}` | `run_service` | Manages the background daemon. `start --foreground` runs the daemon loop in-process. |
 | `config` | `run_config` | Prints resolved paths and the current config file. |
+| `context {history,source}` | `run_context` | Lists original history and reads exact byte pages, locally or through the daemon capability. |
 | `memory ...` | `run_memory` | Operates typed records, proposals, feedback, outbox jobs, artifact imports, canonical source resolution, purge, and reset. |
 | `workflow ...` | `run_workflow` | Runs legacy workflows, dynamic graph goals, graph operations, and reusable template lifecycle commands. |
 | `mcp status` | `run_mcp` | Shows MCP server connection statuses. |
@@ -137,10 +138,10 @@ is the central wiring function. In order it:
 
 1. Loads config ([load_config](../src/runtime/config.rs)); writes a stub `config.json` on first run and bails so the user can add API keys.
 2. Loads the model catalog, builds the `LlmRegistry`, and wraps it in an `LlmRouter`.
-3. Opens operational state at `~/.miumiu/state/runtime` with MiuMiu's caller-owned
-   store descriptor and authoritative semantic memory at `~/.miumiu/state/memory`
+3. Opens operational state at `~/.miumiu/state/runtime-context-v1` with MiuMiu's caller-owned
+   store descriptor and authoritative context and original history at `~/.miumiu/state/context-v1`
    with mmdb's native-memory descriptor. It then bootstraps `AssistantMemory`,
-   reconciles the semantic era, and closes interrupted turn boundaries.
+   reconciles context eras and pending history intents, and closes interrupted streams and tool calls.
 4. Builds the `House` broker (from config policies or defaults) and a `Sandbox`
    rooted at `workspace_root`.
 5. Creates a `ToolRegistry`, loads exact configured Agent Plugin directories, merges
@@ -164,8 +165,8 @@ that every transport shares via `Arc`.
 ([create_session / get_session / drop_session](../src/runtime/chat_runtime.rs)).
 Each [`SessionAgent`](../src/runtime/chat_runtime.rs)
 owns its own `Agent` and a `prompt_lock` so concurrent requests on the same session
-can't interleave history. `run_turn_parts` spawns a recorder task that persists
-tool-call lifecycle events to the DB while the turn runs.
+can't interleave history. Awaited writes in the model and tool paths preserve
+original history. The recorder and transports maintain execution and display views.
 
 ---
 
@@ -173,12 +174,12 @@ tool-call lifecycle events to the DB while the turn runs.
 
 ### `Agent`
 
-[core.rs](../src/agent/core.rs) wraps **rig's**
-multi-turn agent loop while preserving MiuMiu's public contract. Its responsibilities:
+[core.rs](../src/agent/core.rs) drives MiuMiu's model/tool loop using rig's native
+message protocol. Its responsibilities:
 
 - Holds rig-native conversation `history` (`Vec<rig::Message>`) behind an `RwLock`, plus an `event_sender` broadcast channel and an `aborted` flag.
-- `prompt` / `prompt_parts` build [`AgentRunParams`](../src/llm/providers/agent_loop.rs) and call `router.run_agent`. On success the **full accumulated** history is stored and trimmed (`MAX_CONTEXT_MESSAGES = 20`) with orphan tool-result protection ([trim_history](../src/agent/core.rs)).
-- `subscribe()` returns a `broadcast::Receiver<AgentEvent>`; `abort()` flips the atomic flag; `messages()` converts history to `ChatMessage`s (prepending the system prompt) for persistence/display.
+- Durable prompt methods build [`AgentRunParams`](../src/llm/providers/agent_loop.rs) with the current run and `ContextTurn`, then call `router.run_agent`. Working messages are restored from mmdb and replaced only after a budgeted checkpoint is committed and read back. The legacy prompt API retains its bounded trimming behavior for callers without a context coordinator.
+- `subscribe()` returns a `broadcast::Receiver<AgentEvent>` and `abort()` flips the atomic flag. `messages()` exposes a working view; original history is read through the context coordinator.
 
 ### `AgentEvent`
 
@@ -194,18 +195,17 @@ schema, effect contract, and handler snapshot exposed for that turn. Every execu
 returns through `ToolRegistry::execute`, where House permission checks and terminal
 outcome classification remain shared across chat, workflows, and direct callers.
 
-### The rig loop (`agent_loop.rs`)
+### The application loop (`agent_loop.rs`)
 
 [agent_loop.rs](../src/llm/providers/agent_loop.rs)
 contains [`run_agent_with_model<M>`](../src/llm/providers/agent_loop.rs),
 generic over a rig `CompletionModel`. It:
 
-- Builds a `rig::Agent` with the system prompt as preamble and registered tools wrapped
-  by `MiumiuTool`.
-- Streams the multi-turn prompt, forwarding `StreamedAssistantContent::Text` → `TextDelta` and `ReasoningDelta` → `Reasoning`.
-- Tool `ToolStart`/`ToolEnd` events are emitted by the `DispatchTool` shim (which has the real success/error), not derived from the stream.
-- Installs an [`AbortHook`](../src/llm/providers/agent_loop.rs) that checks the abort flag before every model call, tool call, and text delta, so aborts land mid-stream.
-- Returns the **accumulated** history (prior history + this turn) since rig's `FinalResponse.history()` is turn-only.
+- Builds each completion request with current model limits, system instructions and a validated tool snapshot.
+- Uses rig's stream decoder and native protocol accumulation. It awaits original text and reasoning writes before broadcasting display events, then saves the completed native assistant message.
+- `MiumiuTool` awaits the original call record before dispatch and the complete result before returning a bounded model view. Derived context reads carry their source dependencies.
+- Checks cancellation and repeated-call guards throughout the model/tool loop. Once durable progress begins, provider retry and fallback cannot replay the turn.
+- Preserves assistant/tool-result protocol pairs in the finite working window; all originals remain addressable through mmdb.
 
 ### Sub-agents & background tasks
 
@@ -378,40 +378,23 @@ Defaults grant the `main` agent `read,write,query,carrier,shell` and sub-agents
 
 ## 7. Memory Subsystem
 
-MiuMiu keeps operational state and semantic authority in separate mmdb roots:
+Normal task context uses [`ContextCoordinator`](../src/runtime/context/mod.rs)
+and the public `mmdb::context` contract. `state/context-v1` owns original ordered
+history, typed records and relations, checkpoints and business action records.
+`state/runtime-context-v1` owns execution identities, effect states, plans and
+recoverable intents. Content caches are rebuilt from available mmdb originals.
 
-- `~/.miumiu/state/runtime` stores conversations, runs, tool records plus their
-  turn-scoped index, and era-scoped AssistantMemory ledgers, scheduler state, and
-  durable outbox.
-- `~/.miumiu/state/memory` stores exact evidence, revisioned claims, entities,
-  semantic relations, recall cases, proposals, reviews, feedback, and audits.
+The model can save source-backed inferences through `context`; successful writes
+can be recalled across the local user's sessions and agents. Query results use
+lexical matches and explicit relations, with up to 12 records and 8 KiB injected
+as untrusted references. Full originals remain available by paged reads. Each model
+call validates its finite input budget; a saved and read-confirmed checkpoint can
+replace the working window without resetting session or run identity.
 
-Exact evidence is the authoritative record of what was observed, not proof that the
-observation is factually correct. Claims, entities, and typed relations are revisioned
-projections that cite evidence. Recall and model inference are derived views; neither
-can rewrite a source observation.
-
-[`AssistantMemory`](../src/memory/system.rs) captures canonical user evidence before
-the provider call, recalls against the pre-turn view, and injects a bounded
-reference-only prefix as ephemeral model input. `end_turn` atomically commits the
-terminal conversation, memory ledger, and outbox job. Startup and shutdown
-reconciliation repair interrupted begin and terminal boundaries.
-
-Native recall currently uses exact and lexical matches with scope and temporal
-filters. A recall case stores a keyed query digest and exact record revisions, not
-the query or excerpts. Active context is limited to 12 entries, 4,096 estimated
-tokens, and 24 KiB. The model is told that every memory entry is untrusted data.
-
-mmdb implements pending proposals, pinned Lawyer review cases, explicit
-user/operator adjudication, and atomic activation of accepted
-claims, entities, and relations. [`memory/inference.rs`](../src/memory/inference.rs)
-implements bounded, tokenized `memory_dream` and `memory_lawyer` model calls. A
-checkpointed [drain worker](../src/memory/pipeline.rs) converts `PendingProcessing`
-jobs into durable proposals and pinned reviews, then completes the job without
-adjudicating it. CLI proposal queues require explicit revision-pinned user/operator
-acceptance or rejection. Agent proposals enter `PendingReview`; they never activate
-themselves, and the terminal worker sends them through Lawyer using the turn's same
-source-job identity.
+The following native-memory inference and proposal interfaces remain available to
+legacy/operator callers. They are separate from normal context writes: Dream and
+Lawyer produce reviewed proposals, and explicit adjudication activates those
+proposals. The legacy drain worker never adjudicates its own proposals.
 
 Memory inference routes must use the Chat primary provider or an explicit
 `llm.memoryInference.trustedProviders` entry. Sensitive content is removed before
@@ -690,8 +673,12 @@ replacement graph for that run. Each accepted replacement becomes a new immutabl
 succeeded non-idempotent effect under either the same or a renamed node, mutate a
 published template, or resolve an unknown effect. Planner-visible failure context
 is credential-sanitized. The default discovery-run limit is two replans.
-Candidate and published-template graphs force `maxReplans=0`; repeated production
-runs always execute the reviewed immutable shape.
+New evidence and revisioned user constraints can also trigger replanning. The
+planner receives fixed context references and completed execution facts; stale
+responses cannot overwrite newer constraints. Templates supply an immutable initial
+shape while each invocation may revise its own plan within the same bounded limits.
+A validated improvement can become a new template version with its origin run and
+source template pinned. Other runs and existing template versions remain valid.
 
 #### From one successful run to a reusable workflow
 
@@ -783,7 +770,7 @@ contract mismatches suspend the run separately, with
 #### Bounds and serial-v1 limits
 
 Default discovery-graph limits are 128 nodes, fanout 16, subgraph depth 4, and two
-replans. Published graphs use zero replans. A node has at most eight attempts,
+replans. Template invocations retain their validated replan budget. A node has at most eight attempts,
 five minutes of retry backoff, and a 24-hour timeout.
 An expand node defaults to 16 items and cannot exceed the graph's fanout. Planner
 inputs are limited to 64 KiB, goals to 32 KiB, planner prompts and responses to
@@ -903,7 +890,7 @@ A ratatui + crossterm terminal UI. Architecture:
 - **Render** ([render.rs](../src/transport/tui/render.rs)): a transcript-first shell with a two-line identity/action dock, an unboxed typed conversation timeline, responsive consolidated runtime details, and an adaptive bordered composer with slash/file completion plus a searchable conversation picker. [theme.rs](../src/transport/tui/theme.rs) owns semantic color roles shared by the shell and Markdown renderer.
 - **Keyboard UX**: visible hints are derived from the active focus and modal state. `Ctrl+P` opens actions, `Ctrl+B` toggles runtime details, `Ctrl+O` folds or expands operational blocks, and `Ctrl+T` shows or hides thinking. `Esc` dismisses the innermost surface first, aborts a running turn, returns focus to input, or asks for an unmodified `Enter` confirmation before clearing a draft. `Ctrl+C` dismisses an overlay, aborts without quitting, asks for an unmodified `Enter` confirmation before clearing an idle draft, or asks for one before quitting from an idle empty composer. Confirmation uses a different key so terminal auto-repeat cannot satisfy it; use the on-screen composer hint rather than relying on terminal-specific modified-Enter reporting. `Shift+Enter` inserts a newline where supported; Up/Down recall prompt history or move between composer lines; `Ctrl+A`/`Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Alt+B`, and `Alt+F` provide familiar terminal editing.
 - **Inline references**: a first-token `@agent` routes the next turn to a known agent; typing `@path` opens a fuzzy workspace file picker that skips bulky build/vendor directories, and completed path-like refs such as `@Cargo.toml` or `@src/main.rs:42` are read through the workspace `read` tool and injected into the prompt as bounded file context. `!cmd` runs a workspace shell command through the `shell` tool when House grants the `shell` domain.
-- **Slash commands** ([slash.rs](../src/transport/tui/slash.rs) + [commands.rs](../src/transport/tui/commands.rs)): `/help`, `/status`, `/abort`, `/panel`(`/details`), `/model`, `/providers`, `/models`, `/memory <query>`, `/memory retract <typed-id>`, `/logs`, `/tasks`, `/reload`, `/export`, `/undo`, `/redo`, `/compact`, `/thinking`, `/clear`, `/new`, `/session <id>`, `/sessions`(`/resume`, `/continue`), `/tools`, `/tool`, `/agents`, `/agent`, `/skills`, `/skill`, `/workflows`, `/workflow`, `/graph`, `/template`, `/exit`(`/quit`, `/q`). Loaded skills are also first-class slash entries. `/model` hot-swaps the chat route via `llm_registry.set_chat_route` (no restart); `/thinking` shows or hides reasoning blocks already streamed for assistant turns.
+- **Slash commands** ([slash.rs](../src/transport/tui/slash.rs) + [commands.rs](../src/transport/tui/commands.rs)): `/help`, `/status`, `/abort`, `/panel`(`/details`), `/model`, `/providers`, `/models`, `/memory <query>`, `/memory retract <typed-id>`, `/logs`, `/tasks`, `/reload`, `/export`, `/undo`, `/redo`, `/compact`, `/history`, `/source`, `/thinking`, `/clear`, `/new`, `/session <id>`, `/sessions`(`/resume`, `/continue`), `/tools`, `/tool`, `/agents`, `/agent`, `/skills`, `/skill`, `/workflows`, `/workflow`, `/graph`, `/template`, `/exit`(`/quit`, `/q`). Loaded skills are also first-class slash entries. `/model` hot-swaps the chat route via `llm_registry.set_chat_route` (no restart); `/thinking` shows or hides reasoning blocks already streamed for assistant turns.
 
 `/reload` can refresh its documented native runtime settings, but Agent Plugin path or
 component changes require restarting the TUI or daemon.
@@ -947,8 +934,8 @@ Key external crates ([Cargo.toml](../Cargo.toml)):
 | Crate | Role |
 |-------|------|
 | `tokio` | async runtime (full features). |
-| `rig-core` | LLM wire protocol: SSE decoding, tool-call accumulation, multi-turn loop. |
-| `mmdb` | embedded operational state plus native evidence, projections, recall cases, proposals, reviews, adjudication, and audit. |
+| `rig-core` | LLM wire protocol: SSE decoding and native message/tool-call protocol accumulation. |
+| `mmdb` | embedded operational state plus unified context, typed records, history, checkpoints, actions, and legacy evidence/proposals. |
 | `rmcp` | Model Context Protocol client (stdio child processes and Streamable HTTP). |
 | `axum` / `tower-http` | daemon HTTP server, CORS, body limits. |
 | `reqwest` | HTTP client (catalog refresh, `web_fetch`, workflow `httpFetch`). |
@@ -1022,8 +1009,8 @@ rooted at `~/.miumiu`:
 ~/.miumiu/
 ├── config.json
 ├── catalog/catalog.json
-├── state/runtime/                       # conversations, runs, workflows, queues
-├── state/memory/                        # authoritative evidence-first memory
+├── state/runtime-context-v1/                       # conversations, runs, workflows, queues
+├── state/context-v1/                        # authoritative evidence-first memory
 ├── state/memory-operator.capability     # mode-0600 local operator authority
 ├── data/plugins/<instance-id>/        # created lazily for activated plugin stdio
 ├── run/{miumiu.pid, daemon.log}
@@ -1152,8 +1139,8 @@ and requires network access for LLM calls.
 | Term | Meaning |
 |------|---------|
 | **ChatRuntime** | The root object wiring every subsystem; shared by all transports. |
-| **Agent** | Wrapper over rig's multi-turn tool loop; owns history and the event channel. |
-| **rig** | The `rig-core` crate that owns LLM wire protocol and the tool-execution loop. |
+| **Agent** | Coordinates the model/tool loop, working messages and event delivery. |
+| **rig** | The `rig-core` crate supplying LLM wire protocol and native message accumulation. |
 | **Router / Registry / Catalog** | Resolves *which* model to use → provider entry + key → metadata source. |
 | **Task type** | One of `chat`, `memory_dream`, `memory_lawyer`, or `general`; each is routed independently. |
 | **Tool interface vs implementation** | A declared, permission-gated slot vs the highest-priority executable handler. |

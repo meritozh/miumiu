@@ -32,6 +32,7 @@ pub struct RuntimeGraphExecutor {
     router: Arc<LlmRouter>,
     memory: RuntimeMemoryHandle,
     rhai: RhaiWorkflowEngine,
+    context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
 }
 
 impl RuntimeGraphExecutor {
@@ -46,7 +47,16 @@ impl RuntimeGraphExecutor {
             router,
             memory,
             rhai,
+            context: None,
         }
+    }
+
+    pub fn with_context(
+        mut self,
+        context: Arc<crate::runtime::context::ContextCoordinator>,
+    ) -> Self {
+        self.context = Some(context);
+        self
     }
 
     async fn execute_tool(
@@ -105,7 +115,7 @@ impl RuntimeGraphExecutor {
         let idempotency_key = request
             .idempotency_key
             .clone()
-            .unwrap_or_else(|| request.run_id.clone());
+            .unwrap_or_else(|| request.execution_id.clone());
         let context = ToolInvocationContext::new(AgentKind::Main)
             .with_run(RunContext::external(
                 &request.thread_id,
@@ -119,38 +129,67 @@ impl RuntimeGraphExecutor {
             ));
         let result = self
             .registry
-            .execute(tool_name, &request.input, &context)
+            .execute_snapshot(&tool, &request.input, &context)
             .await
             .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
         if !result.success {
-            return Err(classify_failure(
-                request.node.effect_class,
-                result.error.unwrap_or_else(|| "tool failed".to_string()),
-            ));
+            let message = result.error.unwrap_or_else(|| "tool failed".to_string());
+            return Err(match result.outcome {
+                crate::tools::types::ToolOutcome::RejectedBeforeDispatch => {
+                    NodeExecutionFailure::permanent("tool_rejected", message)
+                }
+                crate::tools::types::ToolOutcome::FailedNoEffect => {
+                    NodeExecutionFailure::post_dispatch_permanent("tool_failed", message)
+                }
+                _ => NodeExecutionFailure::effect_unknown("tool_effect_unknown", message),
+            });
         }
-        validate_tool_output_schema(
-            tool_name,
-            &tool.output_schema,
-            &result.output,
-            request.node.effect_class,
-        )?;
-        bounded_output(result.output, request.node.effect_class)
+        let mut output = unbounded_output(result.output, request.node.effect_class)?;
+        output.context_sources = result.context_sources;
+        Ok(output)
     }
 
     async fn execute_restricted_agent(
         &self,
+        request: &NodeExecutionRequest,
         prompt: &str,
         output_schema: Option<&Value>,
         input: &Value,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         let input_text = serde_json::to_string(input)
             .map_err(|error| NodeExecutionFailure::permanent("invalid_input", error.to_string()))?;
-        let response = self
+        let run = RunContext::external(&request.thread_id, &request.run_id, AgentKind::Main);
+        let (prefix, sources) = if let Some(context) = &self.context {
+            context
+                .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), None)
+                .await
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_read", error.to_string())
+                })?
+        } else {
+            (String::new(), Vec::new())
+        };
+        let messages = vec![ChatMessage::User(format!(
+            "{prompt}\n\nInput:\n{input_text}\n\n{prefix}"
+        ))];
+        if let Some(context) = &self.context {
+            context
+                .append_with_sources(
+                    &run,
+                    format!("{}:model:input", request.execution_id),
+                    mmdb::context::HistoryKind::Notice,
+                    json!({ "model_request": messages, "output_schema": output_schema }),
+                    sources.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_write", error.to_string())
+                })?;
+        }
+        let result = self
             .router
             .chat(ChatRequest {
-                messages: vec![ChatMessage::User(format!(
-                    "{prompt}\n\nInput:\n{input_text}"
-                ))],
+                messages,
                 task_type: TaskType::General,
                 system_prompt: Some(
                     "You are a restricted workflow node. Do not call tools. Return only the \
@@ -161,7 +200,26 @@ impl RuntimeGraphExecutor {
                 temperature: Some(0.0),
                 tools: Vec::new(),
             })
-            .await
+            .await;
+        if let Some(context) = &self.context {
+            let payload = match &result {
+                Ok(response) => json!({ "model_response": response }),
+                Err(error) => json!({ "model_error": error.to_string() }),
+            };
+            context
+                .append_with_sources(
+                    &run,
+                    format!("{}:model:result", request.execution_id),
+                    mmdb::context::HistoryKind::Notice,
+                    payload,
+                    sources.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_write", error.to_string())
+                })?;
+        }
+        let response = result
             .map_err(|error| NodeExecutionFailure::transient("llm_error", error.to_string()))?;
         if !response.tool_calls.is_empty() {
             return Err(NodeExecutionFailure::permanent(
@@ -182,7 +240,9 @@ impl RuntimeGraphExecutor {
         } else {
             json!({ "text": content })
         };
-        bounded_output(output, EffectClass::Pure)
+        let mut output = unbounded_output(output, EffectClass::Pure)?;
+        output.context_sources = sources;
+        Ok(output)
     }
 
     async fn execute_legacy(
@@ -205,12 +265,28 @@ impl RuntimeGraphExecutor {
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("inline");
-            let output = self
-                .rhai
-                .execute_script(script, name)
-                .await
-                .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
-            return bounded_output(output, request.node.effect_class);
+            let output = if let Some(context) = &self.context {
+                let mut run = RunContext::external(
+                    &request.thread_id,
+                    &request.execution_id,
+                    AgentKind::Main,
+                );
+                run.parent_run_id = Some(request.run_id.clone());
+                self.rhai
+                    .execute_script_output(script, name, context.clone(), run)
+                    .await
+            } else {
+                self.rhai.execute_script(script, name).await.map(|value| {
+                    crate::tools::types::DerivedToolOutput {
+                        value,
+                        sources: Vec::new(),
+                    }
+                })
+            }
+            .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
+            let mut result = unbounded_output(output.value, request.node.effect_class)?;
+            result.context_sources = output.sources;
+            return Ok(result);
         }
         let step_value = config.get("step").unwrap_or(config).clone();
         let legacy_agent_kind = match config.get("agentKind").and_then(Value::as_str) {
@@ -239,14 +315,76 @@ impl RuntimeGraphExecutor {
                         ..Default::default()
                     },
                 );
-                let run_context =
-                    RunContext::external(&request.thread_id, &request.run_id, legacy_agent_kind);
-                agent
-                    .prompt_with_context(&prompt, run_context)
-                    .await
-                    .map_err(|error| {
-                        classify_failure(request.node.effect_class, error.to_string())
+                let mut run_context = RunContext::external(
+                    &request.thread_id,
+                    &request.execution_id,
+                    legacy_agent_kind,
+                );
+                run_context.parent_run_id = Some(request.run_id.clone());
+                let mut sources = Vec::new();
+                if let Some(context) = &self.context {
+                    use crate::llm::types::ChatContentPart;
+                    use crate::runtime::conversation::ConversationTurnRecord;
+                    let parts = vec![ChatContentPart::Text {
+                        text: prompt.clone(),
+                    }];
+                    let turn = context
+                        .begin_turn(
+                            run_context.clone(),
+                            parts.clone(),
+                            ConversationTurnRecord::new(
+                                &request.thread_id,
+                                &request.execution_id,
+                                crate::runtime::run::RunKind::Subagent,
+                                &prompt,
+                            ),
+                            None,
+                        )
+                        .await
+                        .map_err(|error| {
+                            NodeExecutionFailure::permanent("context_write", error.to_string())
+                        })?;
+                    let (prefix, selected) = context
+                        .recall_prefix_with_sources(
+                            &run_context,
+                            prompt.chars().take(4096).collect(),
+                            Some(turn.user.pin.clone()),
+                        )
+                        .await
+                        .map_err(|error| {
+                            NodeExecutionFailure::permanent("context_read", error.to_string())
+                        })?;
+                    turn.add_context_sources(selected).await.map_err(|error| {
+                        NodeExecutionFailure::permanent("context_budget", error.to_string())
                     })?;
+                    agent
+                        .prompt_parts_durable(
+                            parts.clone(),
+                            parts,
+                            vec![ChatContentPart::Text { text: prefix }],
+                            run_context,
+                            turn.clone(),
+                        )
+                        .await
+                        .map_err(|error| {
+                            classify_failure(request.node.effect_class, error.to_string())
+                        })?;
+                    sources = turn.context_sources().await;
+                    let (completed, _) = turn.projected_turn().await;
+                    context
+                        .runtime
+                        .cache_conversation_turn(&completed)
+                        .map_err(|error| {
+                            NodeExecutionFailure::permanent("context_projection", error.to_string())
+                        })?;
+                } else {
+                    agent
+                        .prompt_with_context(&prompt, run_context)
+                        .await
+                        .map_err(|error| {
+                            classify_failure(request.node.effect_class, error.to_string())
+                        })?;
+                }
                 let text = agent
                     .messages()
                     .await
@@ -255,7 +393,10 @@ impl RuntimeGraphExecutor {
                     .find(|message| message.role() == "assistant")
                     .map(|message| message.text_for_storage())
                     .unwrap_or_else(|| "(no output)".to_string());
-                bounded_output(json!({ "text": text }), request.node.effect_class)
+                let mut output =
+                    unbounded_output(json!({ "text": text }), request.node.effect_class)?;
+                output.context_sources = sources;
+                Ok(output)
             }
             (
                 "httpFetch",
@@ -282,7 +423,7 @@ impl RuntimeGraphExecutor {
                 let body = response.text().await.map_err(|error| {
                     classify_failure(request.node.effect_class, error.to_string())
                 })?;
-                bounded_output(
+                unbounded_output(
                     json!({
                         "status": status,
                         "body": body,
@@ -301,7 +442,7 @@ impl RuntimeGraphExecutor {
                         NodeExecutionFailure::transient("memory_recall", error.to_string())
                     })?;
                 match response {
-                    MemoryResponse::Recall { batch } => bounded_output(
+                    MemoryResponse::Recall { batch } => unbounded_output(
                         json!(batch
                             .citations
                             .into_iter()
@@ -343,9 +484,8 @@ fn validate_memory_recall_limit(limit: Option<usize>) -> Result<usize, NodeExecu
     Ok(limit)
 }
 
-#[async_trait]
-impl GraphNodeExecutor for RuntimeGraphExecutor {
-    async fn execute(
+impl RuntimeGraphExecutor {
+    async fn execute_leaf(
         &self,
         request: NodeExecutionRequest,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
@@ -368,8 +508,13 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
                         "restricted agent nodes cannot contain tools",
                     ));
                 }
-                self.execute_restricted_agent(prompt, output_schema.as_ref(), &request.input)
-                    .await
+                self.execute_restricted_agent(
+                    &request,
+                    prompt,
+                    output_schema.as_ref(),
+                    &request.input,
+                )
+                .await
             }
             NodeKind::OpaqueLegacy { adapter, config } => {
                 self.execute_legacy(&request, adapter, config).await
@@ -384,6 +529,183 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
             )),
         }
     }
+}
+#[async_trait]
+impl GraphNodeExecutor for RuntimeGraphExecutor {
+    fn effect_identity(
+        &self,
+        node: &super::model::GraphNode,
+        input: &Value,
+    ) -> anyhow::Result<String> {
+        let value = if let NodeKind::Tool { tool_name, .. } = &node.kind {
+            let tool = self
+                .registry
+                .get(tool_name)
+                .ok_or_else(|| anyhow::anyhow!("tool unavailable for effect comparison"))?;
+            json!({"tool":tool_name,"input":tool.handler.effect_input(input)?})
+        } else {
+            json!({"kind":node.kind,"input":input})
+        };
+        super::binding::stable_hash(&value)
+    }
+
+    async fn execute(
+        &self,
+        request: NodeExecutionRequest,
+    ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+        use crate::agent::types::AgentEvent;
+        use crate::tools::types::{MemoryExposureContract, ToolOutcome};
+        use mmdb::context::HistoryKind;
+        let run = RunContext::external(&request.thread_id, &request.run_id, AgentKind::Main);
+        let call_id = request.execution_id.clone();
+        let name = match &request.node.kind {
+            NodeKind::Tool { tool_name, .. } => tool_name.clone(),
+            _ => format!("graph:{}", request.node.node_id),
+        };
+        let effect = ToolEffectContract {
+            effect_class: request.node.effect_class,
+            ..ToolEffectContract::default()
+        };
+        if let Some(context) = &self.context {
+            let event = AgentEvent::ToolStart {
+                tool_call_id: call_id.clone(),
+                tool_name: name.clone(),
+                arguments: request.input.clone(),
+                effect_contract: effect,
+                memory_exposure: MemoryExposureContract::none(),
+            };
+            context
+                .append(
+                    &run,
+                    format!("{call_id}:leaf:call"),
+                    HistoryKind::ToolCall {
+                        message_id: None,
+                        call_id: call_id.clone(),
+                        tool_name: name.clone(),
+                    },
+                    serde_json::to_value(event).map_err(|error| {
+                        NodeExecutionFailure::permanent("context_encode", error.to_string())
+                    })?,
+                )
+                .await
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_write", error.to_string())
+                })?;
+            context
+                .runtime
+                .record_tool_call_start_with_memory_exposure(
+                    &run.thread_id,
+                    &run.run_id,
+                    &call_id,
+                    &name,
+                    &request.input,
+                    effect,
+                    MemoryExposureContract::none(),
+                )
+                .await
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_projection", error.to_string())
+                })?;
+        }
+        let result = self.execute_leaf(request.clone()).await;
+        if let Some(context) = &self.context {
+            let (output, outcome, error) = match &result {
+                Ok(output) => (output.output.clone(), ToolOutcome::Succeeded, None),
+                Err(error) => (
+                    Value::Null,
+                    if error.effect_unknown {
+                        ToolOutcome::EffectUnknown
+                    } else if error.effect_may_have_started {
+                        ToolOutcome::FailedNoEffect
+                    } else {
+                        ToolOutcome::RejectedBeforeDispatch
+                    },
+                    Some(error.to_string()),
+                ),
+            };
+            let history_outcome = match outcome {
+                ToolOutcome::Succeeded => mmdb::context::ToolOutcome::Succeeded,
+                ToolOutcome::EffectUnknown => mmdb::context::ToolOutcome::EffectUnknown,
+                ToolOutcome::FailedNoEffect => mmdb::context::ToolOutcome::FailedNoEffect,
+                ToolOutcome::RejectedBeforeDispatch => {
+                    mmdb::context::ToolOutcome::RejectedBeforeDispatch
+                }
+            };
+            let event = AgentEvent::ToolEnd {
+                tool_call_id: call_id.clone(),
+                tool_name: name,
+                result: output.to_string(),
+                success: outcome == ToolOutcome::Succeeded,
+                outcome,
+                error: error.clone(),
+            };
+            context
+                .append_with_sources(
+                    &run,
+                    format!("{call_id}:leaf:result"),
+                    HistoryKind::ToolResult {
+                        call_id: call_id.clone(),
+                        outcome: history_outcome,
+                    },
+                    serde_json::to_value(event).map_err(|error| {
+                        post_dispatch_failure(
+                            request.node.effect_class,
+                            "context_encode",
+                            error.to_string(),
+                        )
+                    })?,
+                    result
+                        .as_ref()
+                        .map(|output| output.context_sources.clone())
+                        .unwrap_or_default(),
+                )
+                .await
+                .map_err(|error| {
+                    post_dispatch_failure(
+                        request.node.effect_class,
+                        "context_write",
+                        error.to_string(),
+                    )
+                })?;
+            context
+                .runtime
+                .record_tool_call_end(&call_id, &output.to_string(), outcome, error.as_deref())
+                .await
+                .map_err(|error| {
+                    post_dispatch_failure(
+                        request.node.effect_class,
+                        "context_projection",
+                        error.to_string(),
+                    )
+                })?;
+        }
+        let output = result?;
+        if let NodeKind::Tool { tool_name, .. } = &request.node.kind {
+            if let Some(tool) = self.registry.get(tool_name) {
+                validate_tool_output_schema(
+                    tool_name,
+                    &tool.output_schema,
+                    &output.output,
+                    request.node.effect_class,
+                )?;
+            }
+        }
+        let mut bounded = bounded_output(output.output, request.node.effect_class)?;
+        bounded.context_sources = output.context_sources;
+        bounded.external_receipt_id = output.external_receipt_id;
+        Ok(bounded)
+    }
+}
+
+fn unbounded_output(
+    output: Value,
+    _effect: EffectClass,
+) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+    Ok(NodeExecutionOutput {
+        context_sources: Vec::new(),
+        output,
+        external_receipt_id: None,
+    })
 }
 
 fn validate_json_schema(schema: &Value, output: &Value) -> Result<(), NodeExecutionFailure> {
@@ -419,6 +741,7 @@ fn bounded_output(
         ));
     }
     Ok(NodeExecutionOutput {
+        context_sources: Vec::new(),
         output,
         external_receipt_id: None,
     })
@@ -599,7 +922,210 @@ fn ensure_declared_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
+    use crate::agent::types::AgentEvent;
+    use crate::house::broker::House;
+    use crate::llm::registry::Registry;
+    use crate::llm::types::LlmConfig;
+    use crate::memory::system::AssistantMemory;
+    use crate::runtime::context::ContextCoordinator;
+    use crate::runtime::store::RuntimeStore;
+    use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
+    use mmdb::native_memory::{
+        Actor, ClaimId, EvidenceId, MemoryDatabase, OperationId, RecordRef, Scope, TemporalFacts,
+    };
+
+    async fn assert_inspected_graph_copies_follow_source_purge(through_rhai: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let database =
+            Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+        let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
+        let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+        let context = ContextCoordinator::new(database, runtime).unwrap();
+        let registry = Arc::new(ToolRegistry::new(Arc::new(House::new(Vec::new()))));
+        registry.register_shared(context.tool());
+        let config = LlmConfig {
+            providers: Default::default(),
+            routing: Default::default(),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
+        };
+        let router = Arc::new(LlmRouter::new(Arc::new(
+            Registry::build(Vec::new(), &config).unwrap(),
+        )));
+        let executor =
+            RuntimeGraphExecutor::new(registry, router, memory).with_context(context.clone());
+        let run = RunContext::chat("graph-inspect-purge", AgentKind::Main);
+        let seed_payload = json!({"task": "inspect an existing note"});
+        let seed = context
+            .append(
+                &run,
+                "seed".into(),
+                HistoryKind::Notice,
+                seed_payload.clone(),
+            )
+            .await
+            .unwrap();
+        let store = context
+            .database
+            .context(context.access(Some(&run), Actor::System))
+            .unwrap();
+        let type_pin = store
+            .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+            .unwrap()
+            .pin;
+        let text = "private-graph-copy-完整原文;".repeat(2048);
+        let source = store
+            .save_object(
+                OperationId::new(),
+                ObjectInput {
+                    type_pin,
+                    scope: Scope::Personal,
+                    properties: std::collections::BTreeMap::from([("text".into(), json!(text))]),
+                    sources: vec![seed.pin.clone()],
+                    information: InformationKind::Inference,
+                    temporal: TemporalFacts::observed_at(1),
+                },
+            )
+            .unwrap()
+            .pin;
+        let inspected = serde_json::to_value(store.read(&source).unwrap()).unwrap();
+        let input = json!({"command": "inspect", "pin": source});
+        let (node, input, expected) = if through_rhai {
+            // Only the generated pin enters the script; the copied text must come from context.
+            let args = input.to_string().replace('{', "#{");
+            let script = format!(
+                r#"let inspected = tool_call("context", {args}); #{{copied: inspected.body.value.text}}"#
+            );
+            (
+                json!({"nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai",
+                "config": {"script": script}, "effectClass": "idempotentWrite"}),
+                json!({}),
+                json!({"copied": text}),
+            )
+        } else {
+            (
+                json!({"nodeId": "inspect", "kind": "tool", "toolName": "context",
+                "effectClass": "idempotentWrite"}),
+                input,
+                inspected.clone(),
+            )
+        };
+        let execution_id = format!("{}:inspect", run.run_id);
+        let output = executor
+            .execute(NodeExecutionRequest {
+                execution_id: execution_id.clone(),
+                run_id: run.run_id.clone(),
+                thread_id: run.thread_id.clone(),
+                plan_revision: 0,
+                node: serde_json::from_value(node).unwrap(),
+                input,
+                attempt: 1,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.output, expected);
+
+        let originals = context.history(&run.thread_id, 0, 100).await.unwrap();
+        assert!(originals.next_sequence.is_none());
+        let results = originals
+            .entries
+            .iter()
+            .filter(|header| {
+                matches!(
+                    header.history.as_ref().map(|entry| &entry.kind),
+                    Some(HistoryKind::ToolResult { .. })
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), if through_rhai { 2 } else { 1 });
+        let mut outer_count = 0;
+        for header in &results {
+            let event: AgentEvent =
+                serde_json::from_value(context.read_json(header).await.unwrap()).unwrap();
+            let AgentEvent::ToolEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                success,
+                outcome,
+                error,
+            } = event
+            else {
+                panic!("expected the complete tool result original");
+            };
+            assert!(success);
+            assert_eq!(outcome, crate::tools::types::ToolOutcome::Succeeded);
+            assert!(error.is_none());
+            let original: Value = serde_json::from_str(&result).unwrap();
+            if tool_call_id == execution_id {
+                outer_count += 1;
+                assert_eq!(
+                    tool_name,
+                    if through_rhai {
+                        "graph:script"
+                    } else {
+                        "context"
+                    }
+                );
+                assert_eq!(original, expected);
+            } else {
+                assert_eq!(tool_name, "context");
+                assert_eq!(original, inspected);
+            }
+        }
+        assert_eq!(outer_count, 1);
+
+        // Persist the public executor return too, so a dropped dependency at its final
+        // bounded-output step cannot be hidden by correctly pinned internal originals.
+        let returned = context
+            .append_with_sources(
+                &run,
+                "returned-output".into(),
+                HistoryKind::Notice,
+                output.output,
+                output.context_sources,
+            )
+            .await
+            .unwrap();
+        let returned_header = store.inspect_header(&returned.pin).unwrap();
+        assert_eq!(context.read_json(&returned_header).await.unwrap(), expected);
+        context
+            .database
+            .context(context.access(None, Actor::User))
+            .unwrap()
+            .purge(OperationId::new(), source.clone())
+            .unwrap();
+        for pin in std::iter::once(source)
+            .chain(results.iter().map(|header| header.pin.clone()))
+            .chain(std::iter::once(returned.pin))
+        {
+            let error = context.read_payload(pin, 0, 4096).await.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<ContextError>(),
+                    Some(ContextError::Unavailable(_))
+                ),
+                "{error:#}"
+            );
+        }
+        let seed_page = context.read_payload(seed.pin, 0, 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&seed_page.bytes).unwrap(),
+            seed_payload
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_inspect_graph_leaf_original_and_return_follow_source_purge() {
+        assert_inspected_graph_copies_follow_source_purge(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rhai_context_inspect_inner_and_outer_graph_results_follow_source_purge() {
+        assert_inspected_graph_copies_follow_source_purge(true).await;
+    }
 
     #[test]
     fn memory_search_output_preserves_native_identity_and_evidence() {

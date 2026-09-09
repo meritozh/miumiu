@@ -1445,6 +1445,7 @@ mod tests {
     #[test]
     fn tool_activity_renders_collapsed_and_expanded() {
         let item = crate::runtime::conversation::ConversationItemRecord {
+            source: None,
             item_id: "tool:call-1".to_string(),
             sequence: 1,
             revision: 2,
@@ -1771,6 +1772,7 @@ mod tests {
         content: ConversationItemContent,
     ) -> ConversationItemRecord {
         ConversationItemRecord {
+            source: None,
             item_id: id.to_string(),
             sequence,
             revision: 1,

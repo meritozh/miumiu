@@ -180,6 +180,8 @@ pub struct ToolInvocationContext {
     /// legacy workflow calls, preserving their existing invocation contract.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<GraphToolInvocationContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
 }
 
 impl ToolInvocationContext {
@@ -188,11 +190,17 @@ impl ToolInvocationContext {
             agent_type,
             run: None,
             graph: None,
+            invocation_id: None,
         }
     }
 
     pub fn with_run(mut self, run: RunContext) -> Self {
         self.run = Some(run);
+        self
+    }
+
+    pub fn with_invocation_id(mut self, id: impl Into<String>) -> Self {
+        self.invocation_id = Some(id.into());
         self
     }
 
@@ -215,6 +223,7 @@ impl ToolInvocationContext {
         self.graph
             .as_ref()
             .map(|graph| graph.idempotency_key.as_str())
+            .or(self.invocation_id.as_deref())
     }
 
     pub fn graph_attempt(&self) -> Option<u32> {
@@ -363,6 +372,25 @@ impl ToolOutcome {
 /// Async handler trait — the actual logic a tool executes.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
+    /// Arguments that identify an external effect. Implementations normalize
+    /// the same defaults as execution and omit execution-only controls.
+    fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        Ok(input.clone())
+    }
+
+    /// Trusted provenance for copied context content. Ordinary external
+    /// observations have no dependency on previously stored context records.
+    async fn execute_with_sources(
+        &self,
+        input: &serde_json::Value,
+        context: &ToolInvocationContext,
+    ) -> anyhow::Result<DerivedToolOutput> {
+        Ok(DerivedToolOutput {
+            value: self.execute(input, context).await?,
+            sources: Vec::new(),
+        })
+    }
+
     async fn execute(
         &self,
         input: &serde_json::Value,
@@ -408,10 +436,33 @@ impl std::fmt::Debug for Tool {
 /// Result of a tool execution.
 #[derive(Debug, Clone)]
 pub struct ToolResult {
+    pub context_sources: Vec<mmdb::context::RecordPin>,
     pub success: bool,
     pub output: serde_json::Value,
     pub outcome: ToolOutcome,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedToolOutput {
+    pub value: serde_json::Value,
+    pub sources: Vec<mmdb::context::RecordPin>,
+}
+
+pub(crate) fn merge_context_sources(
+    target: &mut Vec<mmdb::context::RecordPin>,
+    sources: impl IntoIterator<Item = mmdb::context::RecordPin>,
+) -> anyhow::Result<()> {
+    for pin in sources {
+        if !target.contains(&pin) {
+            anyhow::ensure!(
+                target.len() < mmdb::context::MAX_CONTEXT_SOURCES - 1,
+                "derived content exceeds the source dependency budget"
+            );
+            target.push(pin);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

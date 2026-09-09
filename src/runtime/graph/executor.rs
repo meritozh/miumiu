@@ -19,6 +19,8 @@ pub struct NodeExecutionRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeExecutionOutput {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_sources: Vec<mmdb::context::RecordPin>,
     #[serde(default)]
     pub output: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +91,10 @@ impl std::error::Error for NodeExecutionFailure {}
 
 #[async_trait]
 pub trait GraphNodeExecutor: Send + Sync {
+    fn effect_identity(&self, node: &GraphNode, input: &Value) -> anyhow::Result<String> {
+        super::binding::stable_hash(&serde_json::json!({"kind":node.kind,"input":input}))
+    }
+
     async fn execute(
         &self,
         request: NodeExecutionRequest,

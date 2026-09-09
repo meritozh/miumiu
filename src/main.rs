@@ -256,14 +256,38 @@ impl From<ArtifactPassageFileEntry> for NewArtifactPassage {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = match parse_args_help() {
         Some(cli) => cli,
         None => return,
     };
 
-    if let Err(error) = run(cli).await {
+    if matches!(cli.command, Commands::Desktop) {
+        #[cfg(feature = "desktop")]
+        {
+            miumiu::transport::desktop::run();
+            return;
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            eprintln!(
+                "error: desktop UI is not in this build. Rebuild with `--features desktop` (or run `miumiu-desktop`)."
+            );
+            std::process::exit(1);
+        }
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = runtime.block_on(run(cli)) {
         eprintln!("error: {error}");
         std::process::exit(1);
     }
@@ -306,9 +330,11 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Chat { plain } => run_chat(plain).await,
         Commands::Setup => Ok(()), // handled above in the TUI early-return block
+        Commands::Desktop => unreachable!("desktop is handled before the tokio runtime starts"),
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
         Commands::Memory { subcommand } => run_memory(subcommand).await,
+        Commands::Context { subcommand } => run_context(subcommand).await,
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
@@ -1120,7 +1146,7 @@ fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {
     let workspace_roots = vec![std::env::current_dir()?];
     let preview = preview_memory_reset(paths, &workspace_roots)?;
 
-    println!("This resets semantic memory only; conversations and runtime state are preserved.");
+    println!("This resets the full context store, including original conversation and tool history. Execution identities and effect states remain in runtime state.");
     println!("target: {}", preview.canonical_root().display());
     println!("old era: {}", preview.old_store_era_id());
     println!("new era: {}", preview.new_store_era_id());
@@ -1222,8 +1248,105 @@ fn ensure_memory_cli_database_available(paths: &RuntimePaths) -> Result<()> {
     Ok(())
 }
 
+async fn run_context(subcommand: miumiu::transport::cli::ContextCommands) -> Result<()> {
+    run_context_at(&resolve_paths(), subcommand).await
+}
+
+async fn run_context_at(
+    paths: &RuntimePaths,
+    subcommand: miumiu::transport::cli::ContextCommands,
+) -> Result<()> {
+    use miumiu::runtime::context::{ContextCoordinator, ContextReadRequest};
+    use miumiu::transport::cli::ContextCommands;
+    let request = match subcommand {
+        ContextCommands::History {
+            session,
+            after,
+            limit,
+        } => ContextReadRequest::History {
+            session,
+            after,
+            limit,
+        },
+        ContextCommands::Source {
+            session,
+            sequence,
+            offset,
+            limit,
+        } => ContextReadRequest::Source {
+            session,
+            sequence,
+            offset,
+            limit,
+        },
+    };
+    let result = if service::service_status(paths).running {
+        let daemon = load_daemon_config(paths)?;
+        let capability =
+            miumiu::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
+        let token = daemon
+            .auth_token
+            .or_else(|| std::env::var("MIUMIU_DAEMON_TOKEN").ok());
+        daemon_client::post_context_read(daemon.port, token.as_deref(), &capability, &request)
+            .await?
+    } else {
+        let database = Arc::new(mmdb::native_memory::MemoryDatabase::open_context(
+            &paths.memory_store_dir,
+        )?);
+        let runtime = Arc::new(miumiu::runtime::store::RuntimeStore::open(
+            &paths.runtime_store_dir,
+        )?);
+        let context = ContextCoordinator::new(database, runtime)?;
+        context.recover_pending().await?;
+        context.read_context(request).await?
+    };
+    if let Ok(source) =
+        serde_json::from_value::<miumiu::runtime::context::ContextSourcePage>(result.clone())
+    {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"source":source.pin,"text":String::from_utf8_lossy(&source.page.bytes),"bytes":source.page.bytes,"nextOffset":source.page.next_offset,"totalBytes":source.page.total_bytes})
+            )?
+        );
+    } else {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    }
+    Ok(())
+}
+
 async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     let paths = resolve_paths();
+    if let WorkflowCommands::Graph {
+        subcommand:
+            GraphCommands::Constraints {
+                run_id,
+                expected_revision,
+                constraints,
+            },
+    } = &subcommand
+    {
+        if service::service_status(&paths).running {
+            anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
+            let constraints: Vec<String> = serde_json::from_str(constraints)?;
+            let daemon = load_daemon_config(&paths)?;
+            let capability =
+                miumiu::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
+            let token = daemon
+                .auth_token
+                .or_else(|| std::env::var("MIUMIU_DAEMON_TOKEN").ok());
+            let run = daemon_client::post_graph_constraints(
+                daemon.port,
+                token.as_deref(),
+                &capability,
+                run_id,
+                *expected_revision,
+                &constraints,
+            )
+            .await?;
+            return print_graph_run_status(&run);
+        }
+    }
     paths.bootstrap_directories()?;
     let runtime = ChatRuntime::start(&paths).await?;
 
@@ -1306,6 +1429,22 @@ async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommand
 async fn run_graph_command(runtime: &ChatRuntime, subcommand: GraphCommands) -> Result<()> {
     let engine = runtime.graph_engine.as_ref();
     match subcommand {
+        GraphCommands::Constraints {
+            run_id,
+            expected_revision,
+            constraints,
+        } => {
+            anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
+            let run = runtime
+                .graph_engine
+                .update_constraints(
+                    &run_id,
+                    expected_revision,
+                    serde_json::from_str(&constraints)?,
+                )
+                .await?;
+            print_graph_run_status(&run)?;
+        }
         GraphCommands::List { limit } => {
             ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
             let runs = engine.store().list_runs(limit)?;
@@ -1707,6 +1846,7 @@ async fn run_template_command(
             });
             let run = engine
                 .run(GraphRunRequest {
+                    context: Default::default(),
                     run_id: None,
                     thread_id,
                     parent_run_id: None,
@@ -2536,6 +2676,87 @@ mod tests {
 
         assert!(error.to_string().contains("owns the memory database"));
         assert!(error.to_string().contains("reset requires stopping"));
+    }
+
+    #[tokio::test]
+    async fn context_cli_reads_reopened_originals_and_rejects_unknown_positions() {
+        use miumiu::transport::cli::ContextCommands;
+        use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};
+        use mmdb::native_memory::{Actor, Scope};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
+        let store = database
+            .context(ContextAccess::new("local-user", Actor::System))
+            .unwrap();
+        let original = "完整原文😀".repeat(1100);
+        store
+            .append_history(
+                OperationId::new(),
+                HistoryInput {
+                    sources: Vec::new(),
+                    session: "cli-source".into(),
+                    event_id: "cli-original".into(),
+                    scope: Scope::Personal,
+                    kind: HistoryKind::Notice,
+                    media_type: "text/plain".into(),
+                    occurred_at_ms: 1,
+                    expected_sequence: None,
+                },
+                original.as_bytes(),
+            )
+            .unwrap();
+        drop(store);
+        drop(database);
+        run_context_at(
+            &paths,
+            ContextCommands::History {
+                session: "cli-source".into(),
+                after: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+        run_context_at(
+            &paths,
+            ContextCommands::Source {
+                session: "cli-source".into(),
+                sequence: 1,
+                offset: 0,
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+        run_context_at(
+            &paths,
+            ContextCommands::Source {
+                session: "cli-source".into(),
+                sequence: 1,
+                offset: 16,
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(run_context_at(
+            &paths,
+            ContextCommands::Source {
+                session: "cli-source".into(),
+                sequence: 2,
+                offset: 0,
+                limit: 16
+            }
+        )
+        .await
+        .is_err());
+        let database = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
+        let store = database
+            .context(ContextAccess::new("local-user", Actor::System))
+            .unwrap();
+        assert_eq!(store.history_position("cli-source").unwrap(), 1);
     }
 
     #[test]

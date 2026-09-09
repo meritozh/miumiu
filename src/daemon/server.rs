@@ -191,6 +191,8 @@ struct AuthState {
 
 fn requires_memory_operator_capability(path: &str) -> bool {
     path.starts_with("/memory/")
+        || path.starts_with("/context/")
+        || (path.starts_with("/graph/runs/") && path.ends_with("/constraints"))
 }
 
 /// Require the per-install capability for privileged memory routes, then apply
@@ -1459,6 +1461,58 @@ async fn workflow_runs_handler(
     }
 }
 
+async fn context_read_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(request): Json<crate::runtime::context::ContextReadRequest>,
+) -> Response {
+    match runtime.context.read_context(request).await {
+        Ok(value) => Json(json!({"ok":true,"value":value})).into_response(),
+        Err(error) => graph_operation_error("readContext", &error),
+    }
+}
+
+async fn context_bind_action_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Json(binding): Json<crate::runtime::context::ActionBinding>,
+) -> Response {
+    match runtime
+        .context
+        .bind_action(&runtime.tool_registry, binding)
+        .await
+    {
+        Ok(name) => {
+            match runtime.tool_contracts().await {
+                Ok(contracts) => runtime.graph_engine.set_tool_contracts(contracts).await,
+                Err(error) => return graph_operation_error("refreshActionContracts", &error),
+            }
+            Json(json!({"ok":true,"tool":name})).into_response()
+        }
+        Err(error) => graph_operation_error("bindAction", &error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GraphConstraintsBody {
+    expected_revision: u64,
+    constraints: Vec<String>,
+}
+
+async fn graph_constraints_handler(
+    State(runtime): State<Arc<ChatRuntime>>,
+    Path(run_id): Path<String>,
+    Json(body): Json<GraphConstraintsBody>,
+) -> Response {
+    match runtime
+        .graph_engine
+        .update_constraints(&run_id, body.expected_revision, body.constraints)
+        .await
+    {
+        Ok(run) => Json(json!({"ok":true,"run":run})).into_response(),
+        Err(error) => graph_operation_error("updateConstraints", &error),
+    }
+}
+
 async fn graph_dynamic_run_handler(
     State(runtime): State<Arc<ChatRuntime>>,
     Json(body): Json<DynamicGraphRunRequest>,
@@ -2558,6 +2612,12 @@ impl ChatServer {
                 "/chat",
                 post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
             )
+            .route("/context/read", post(context_read_handler))
+            .route("/context/actions/bind", post(context_bind_action_handler))
+            .route(
+                "/graph/runs/{run_id}/constraints",
+                post(graph_constraints_handler),
+            )
             .route("/memory/search", get(memory_search_handler))
             .route("/memory/{id}/retract", post(memory_retract_handler))
             .route(
@@ -2849,6 +2909,110 @@ mod tests {
             .unwrap();
         let client = reqwest::Client::new();
         let operator_url = format!("http://127.0.0.1:{}/memory/operator", server.port);
+
+        for route in [
+            "/context/read",
+            "/context/actions/bind",
+            "/graph/runs/unknown/constraints",
+        ] {
+            let denied = client
+                .post(format!("http://127.0.0.1:{}{route}", server.port))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "{route}"
+            );
+        }
+        let context_run = crate::runtime::run::RunContext::chat(
+            "http-history",
+            crate::tools::types::AgentKind::Main,
+        );
+        let payload = serde_json::json!({"text":"完整原文".repeat(6000)});
+        let original = runtime
+            .context
+            .append(
+                &context_run,
+                "http-original".into(),
+                mmdb::context::HistoryKind::Notice,
+                payload.clone(),
+            )
+            .await
+            .unwrap();
+        let expected = serde_json::to_vec(&payload).unwrap();
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = crate::daemon::client::post_context_read(
+                server.port,
+                None,
+                &capability,
+                &crate::runtime::context::ContextReadRequest::Source {
+                    session: "http-history".into(),
+                    sequence: original.history_sequence.unwrap(),
+                    offset,
+                    limit: 8192,
+                },
+            )
+            .await
+            .unwrap();
+            let page: crate::runtime::context::ContextSourcePage =
+                serde_json::from_value(page).unwrap();
+            assert_eq!(page.pin, original.pin);
+            bytes.extend(page.page.bytes);
+            match page.page.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(bytes, expected);
+
+        let graph: crate::runtime::graph::model::GraphDefinition = serde_json::from_value(json!({
+            "graphId":"http-constraint-plan", "entryNodeId":"ready", "terminalNodeIds":["ready"],
+            "nodes":[{"nodeId":"ready", "kind":"guard", "predicate":{"op":"truthy", "value":{"source":"literal","value":true}}}]
+        })).unwrap();
+        let run = runtime
+            .graph_engine
+            .create_run(crate::runtime::graph::GraphRunRequest::new(
+                "http-constraints",
+                graph,
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        let updated = crate::daemon::client::post_graph_constraints(
+            server.port,
+            None,
+            &capability,
+            &run.run_id,
+            0,
+            &["read only".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.context.constraint_revision, 1);
+        assert_eq!(updated.context.constraints, vec!["read only"]);
+        assert!(crate::daemon::client::post_graph_constraints(
+            server.port,
+            None,
+            &capability,
+            &run.run_id,
+            0,
+            &["stale replacement".into()]
+        )
+        .await
+        .is_err());
+        let retained = runtime
+            .graph_engine
+            .store()
+            .get_run(&run.run_id)
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(retained.context.constraints, vec!["read only"]);
 
         // Send only the headers for a declared-oversized body. Authentication
         // must answer before waiting for or buffering any of those bytes.
@@ -3205,6 +3369,8 @@ mod tests {
     #[test]
     fn template_input_validation_never_echoes_instance_values() {
         let template = WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
             schema_version: 1,
             template_id: "safe-template".to_string(),
             version: 1,

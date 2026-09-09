@@ -30,11 +30,14 @@ use super::store::{CasWrite, GraphStore, Stored};
 use super::templates::{candidate_content_hash, template_content_hash};
 use super::validator::{validate_graph, validate_plan_revision};
 
+mod context_changes;
+
 const MAX_RUN_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_RUN_STATE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct GraphRunRequest {
+    pub context: super::model::GraphContextState,
     pub run_id: Option<String>,
     pub thread_id: String,
     pub parent_run_id: Option<String>,
@@ -48,6 +51,10 @@ pub struct GraphRunRequest {
 impl GraphRunRequest {
     pub fn new(thread_id: impl Into<String>, graph: GraphDefinition, inputs: Value) -> Self {
         Self {
+            context: super::model::GraphContextState {
+                goal: graph.graph_id.clone(),
+                ..Default::default()
+            },
             run_id: None,
             thread_id: thread_id.into(),
             parent_run_id: None,
@@ -98,6 +105,7 @@ pub struct GraphEngine {
     drivers_idle: Arc<Notify>,
     planner: Option<Arc<dyn GraphPlanner>>,
     tool_contracts: Arc<RwLock<Vec<ToolContract>>>,
+    context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
 }
 
 impl GraphEngine {
@@ -112,6 +120,7 @@ impl GraphEngine {
             drivers_idle: Arc::new(Notify::new()),
             planner: None,
             tool_contracts: Arc::new(RwLock::new(Vec::new())),
+            context: None,
         }
     }
 
@@ -120,15 +129,32 @@ impl GraphEngine {
         self
     }
 
+    pub fn with_context(
+        mut self,
+        context: Arc<crate::runtime::context::ContextCoordinator>,
+    ) -> Self {
+        self.context = Some(context);
+        self
+    }
+
     pub async fn set_tool_contracts(&self, contracts: Vec<ToolContract>) {
         *self.tool_contracts.write().await = contracts;
+    }
+
+    async fn available_tools(&self) -> anyhow::Result<Vec<ToolContract>> {
+        let mut tools = self.tool_contracts.read().await.clone();
+        if let Some(context) = &self.context {
+            let (all, available, _) = context.action_availability().await?;
+            tools.retain(|tool| !all.contains(&tool.name) || available.contains(&tool.name));
+        }
+        Ok(tools)
     }
 
     pub fn store(&self) -> &GraphStore {
         &self.store
     }
 
-    pub async fn create_run(&self, request: GraphRunRequest) -> anyhow::Result<GraphRun> {
+    pub async fn create_run(&self, mut request: GraphRunRequest) -> anyhow::Result<GraphRun> {
         self.validate_template_request(&request)?;
         self.validate_candidate_test_request(&request)?;
         validate_graph(&request.graph)?;
@@ -161,9 +187,34 @@ impl GraphEngine {
             request.parent_execution_id.as_deref(),
             &request.thread_id,
         )?;
+        if request.context.goal.is_empty() {
+            request.context.goal = request.graph.graph_id.clone();
+        }
+        if self.context.is_some() && request.context.references.is_empty() {
+            let run_context = crate::runtime::run::RunContext::external(
+                &request.thread_id,
+                &run_id,
+                crate::tools::types::AgentKind::Main,
+            );
+            let selected = self.planner_context(&run_context, &request.context).await?;
+            request.context.references = selected
+                .records
+                .into_iter()
+                .map(|record| record.header.pin)
+                .collect();
+        }
+        let context_run = crate::runtime::run::RunContext::external(
+            &request.thread_id,
+            &run_id,
+            crate::tools::types::AgentKind::Main,
+        );
+        self.validate_references(&context_run, request.context.references.clone())
+            .await?;
         let now = now_u64();
         let graph_value = serde_json::to_value(&request.graph)?;
         let plan = PlanRevision {
+            context_refs: request.context.references.clone(),
+            constraint_revision: request.context.constraint_revision,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.clone(),
             revision: 1,
@@ -176,6 +227,7 @@ impl GraphEngine {
         validate_plan_revision(&plan)?;
 
         let run = GraphRun {
+            context: request.context,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.clone(),
             thread_id: request.thread_id,
@@ -250,15 +302,41 @@ impl GraphEngine {
             .planner
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("dynamic graph planner is not configured"))?;
+        let thread_id = thread_id.into();
+        let goal = goal.into();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let run_context = crate::runtime::run::RunContext::external(
+            &thread_id,
+            &run_id,
+            crate::tools::types::AgentKind::Main,
+        );
+        let selected = self
+            .planner_context(
+                &run_context,
+                &super::model::GraphContextState {
+                    goal: goal.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
         let graph = planner
             .plan(InitialPlanRequest {
-                goal: goal.into(),
+                run: Some(run_context),
+                context: selected.clone(),
+                goal: goal.clone(),
                 inputs: inputs.clone(),
-                available_tools: self.tool_contracts.read().await.clone(),
+                available_tools: self.available_tools().await?,
             })
             .await?;
-        self.run(GraphRunRequest::new(thread_id, graph, inputs))
-            .await
+        let mut request = GraphRunRequest::new(thread_id, graph, inputs);
+        request.run_id = Some(run_id);
+        request.context.goal = goal;
+        request.context.references = selected
+            .records
+            .iter()
+            .map(|record| record.header.pin.clone())
+            .collect();
+        self.run(request).await
     }
 
     pub fn run_to_completion(
@@ -333,6 +411,22 @@ impl GraphEngine {
 
     /// Execute at most one durable graph node.
     pub async fn step(&self, run_id: &str) -> anyhow::Result<GraphRun> {
+        if let Some(snapshot) = self.store.get_run(run_id)? {
+            if snapshot.value.running_node_id.is_none() {
+                if let Some(cause) = snapshot.value.context.pending_change.clone() {
+                    if let Some(changed) = self.replan_change(run_id, cause).await? {
+                        return Ok(changed);
+                    }
+                } else if let Some(execution_id) = snapshot.value.context.pending_evidence.clone() {
+                    if let Some(changed) = self
+                        .consider_evidence(&snapshot.value, &execution_id)
+                        .await?
+                    {
+                        return Ok(changed);
+                    }
+                }
+            }
+        }
         let run_lock = self.run_lock(run_id).await;
         let attempt = {
             let _guard = run_lock.lock().await;
@@ -393,8 +487,8 @@ impl GraphEngine {
         drop(guard);
 
         if result.status == GraphRunStatus::Failed {
-            if let Some(failure) = replan_failure {
-                match self.try_replan(&result.run_id, &failure).await {
+            if let Some(failure) = &replan_failure {
+                match self.try_replan(&result.run_id, failure).await {
                     Ok(Some(replanned)) => return Ok(replanned),
                     Ok(None) => {}
                     Err(error) => {
@@ -404,6 +498,24 @@ impl GraphEngine {
                         );
                     }
                 }
+            }
+        }
+        if matches!(
+            result.status,
+            GraphRunStatus::Running | GraphRunStatus::Completed
+        ) && replan_failure.is_none()
+            && matches!(
+                attempt.node.kind,
+                NodeKind::Tool { .. }
+                    | NodeKind::RestrictedAgent { .. }
+                    | NodeKind::OpaqueLegacy { .. }
+            )
+        {
+            if let Some(replanned) = self
+                .consider_evidence(&result, &attempt.execution.execution_id)
+                .await?
+            {
+                return Ok(replanned);
             }
         }
         Ok(result)
@@ -675,6 +787,7 @@ impl GraphEngine {
             prior_effect_uncertain: false,
         };
         let output = NodeExecutionOutput {
+            context_sources: Vec::new(),
             output: json!({
                 "approved": approved,
                 "payload": payload,
@@ -750,6 +863,7 @@ impl GraphEngine {
                     stored,
                     &attempt,
                     NodeExecutionOutput {
+                        context_sources: Vec::new(),
                         output,
                         external_receipt_id,
                     },
@@ -960,31 +1074,16 @@ impl GraphEngine {
         run_id: &str,
         failure: &NodeExecutionFailure,
     ) -> anyhow::Result<Option<GraphRun>> {
-        let Some(planner) = self.planner.as_ref().cloned() else {
-            return Ok(None);
-        };
         if failure.effect_unknown || failure.code == "cancelled" {
             return Ok(None);
         }
-
-        let cancellation = self.cancellation_token(run_id).await;
-        let snapshot = self
-            .store
-            .get_run(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
+        let Some(snapshot) = self.store.get_run(run_id)? else {
+            return Ok(None);
+        };
         if snapshot.value.status != GraphRunStatus::Failed {
             return Ok(None);
         }
-        // Published template versions are immutable workflows. A failed
-        // invocation must never activate an unreviewed planner revision.
-        if snapshot.value.template.is_some() {
-            return Ok(None);
-        }
-        let current_plan = self.active_plan(&snapshot.value)?;
-        if snapshot.value.replan_count >= current_plan.value.graph.limits.max_replans {
-            return Ok(None);
-        }
-        let failed_execution = self
+        let failed = self
             .store
             .list_node_executions(run_id)?
             .into_iter()
@@ -993,182 +1092,16 @@ impl GraphEngine {
                     && execution.value.status == NodeExecutionStatus::Failed
             })
             .max_by_key(|execution| execution.value.completed_at_ts)
-            .ok_or_else(|| anyhow::anyhow!("failed graph run has no failed node execution"))?
+            .ok_or_else(|| anyhow::anyhow!("failed graph run has no failed execution"))?
             .value;
-        let mut events = self.store.list_events(run_id, None, usize::MAX)?;
-        events.reverse();
-        events.truncate(32);
-        events.reverse();
-        let observations =
-            events
-                .into_iter()
-                .map(|event| {
-                    let kind = format!("{:?}", event.value.kind);
-                    let message = event
-                        .value
-                        .payload
-                        .get("error")
-                        .or_else(|| event.value.payload.get("message"))
-                        .and_then(Value::as_str)
-                        .filter(|message| !message.trim().is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| kind.clone());
-                    PlannerObservation {
-                        kind,
-                        node_id: event.value.node_execution_id.as_deref().and_then(
-                            |execution_id| {
-                                self.store
-                                    .get_node_execution(run_id, execution_id)
-                                    .ok()
-                                    .flatten()
-                                    .map(|execution| execution.value.node_id)
-                            },
-                        ),
-                        message,
-                        data: event.value.payload,
-                    }
-                })
-                .collect();
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        {
-            let run_lock = self.run_lock(run_id).await;
-            let _guard = run_lock.lock().await;
-            let stored = self
-                .store
-                .get_run(run_id)?
-                .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
-            if stored.value.status != GraphRunStatus::Failed
-                || stored.value.active_plan_revision != current_plan.value.revision
-                || cancellation.is_cancelled()
-            {
-                return Ok(None);
-            }
-            let mut run = stored.value;
-            let from_revision = run.active_plan_revision;
-            run.status = GraphRunStatus::Replanning;
-            run.completed_at_ts = None;
-            run.updated_at_ts = now_u64();
-            let events = append_events(
-                &mut run,
-                vec![EventSpec::run(
-                    RunEventKind::ReplanStarted,
-                    json!({"fromRevision": from_revision}),
-                )],
-            )?;
-            self.store
-                .commit_run_events(CasWrite::update(run, stored.revision), events)?;
-        }
-        let replan = planner.replan(ReplanRequest {
-            current_plan: current_plan.value.clone(),
-            failed_execution,
-            observations,
-            available_tools: self.tool_contracts.read().await.clone(),
-            source_inputs: snapshot.value.inputs.clone(),
-            replan_count: snapshot.value.replan_count,
-        });
-        let replanned = tokio::select! {
-            _ = cancellation.cancelled() => return Ok(None),
-            result = replan => match result {
-                Ok(replanned) => replanned,
-                Err(error) => {
-                    self.restore_failed_replan(run_id, &error.to_string()).await?;
-                    return Err(error.into());
-                }
+        self.replan_change(
+            run_id,
+            super::model::ReplanCause::ExecutionFailure {
+                execution_id: failed.execution_id,
+                node_id: failed.node_id,
             },
-        };
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        if let Err(error) = validate_graph(&replanned.graph) {
-            self.restore_failed_replan(run_id, &error.to_string())
-                .await?;
-            return Err(error.into());
-        }
-        if let Err(error) =
-            reject_replayed_write_nodes(&replanned.graph, &self.store.list_node_executions(run_id)?)
-        {
-            self.restore_failed_replan(run_id, &error.to_string())
-                .await?;
-            return Err(error);
-        }
-
-        let run_lock = self.run_lock(run_id).await;
-        let _guard = run_lock.lock().await;
-        let stored = self
-            .store
-            .get_run(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
-        if stored.value.status != GraphRunStatus::Replanning
-            || stored.value.active_plan_revision != current_plan.value.revision
-            || cancellation.is_cancelled()
-        {
-            return Ok(None);
-        }
-        let revision = stored
-            .value
-            .active_plan_revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("graph plan revision overflow"))?;
-        let now = now_u64();
-        let plan = PlanRevision {
-            schema_version: GRAPH_SCHEMA_VERSION,
-            run_id: run_id.to_string(),
-            revision,
-            parent_revision: Some(stored.value.active_plan_revision),
-            reason: PlanRevisionReason::Replan {
-                failed_node_id: self
-                    .store
-                    .list_node_executions(run_id)?
-                    .into_iter()
-                    .filter(|execution| {
-                        execution.value.plan_revision == stored.value.active_plan_revision
-                            && execution.value.status == NodeExecutionStatus::Failed
-                    })
-                    .max_by_key(|execution| execution.value.completed_at_ts)
-                    .map(|execution| execution.value.node_id)
-                    .unwrap_or_else(|| "<unknown>".to_string()),
-                explanation: replanned.explanation.clone(),
-            },
-            content_hash: stable_hash(&serde_json::to_value(&replanned.graph)?)?,
-            graph: replanned.graph,
-            created_at_ts: now,
-        };
-        validate_plan_revision(&plan)?;
-        let mut run = stored.value;
-        let previous_revision = run.active_plan_revision;
-        run.active_plan_revision = revision;
-        run.status = GraphRunStatus::Running;
-        run.ready_node_ids = vec![plan.graph.entry_node_id.clone()];
-        run.running_node_id = None;
-        run.replan_count = run.replan_count.saturating_add(1);
-        run.suspension = None;
-        run.error = None;
-        run.completed_at_ts = None;
-        run.updated_at_ts = now;
-        clear_graph_scheduler_state(&mut run.state);
-        run.state_revision = run.state_revision.saturating_add(1);
-        let events = append_events(
-            &mut run,
-            vec![
-                EventSpec::run(
-                    RunEventKind::Replanned,
-                    json!({
-                        "fromRevision": previous_revision,
-                        "toRevision": revision,
-                        "explanation": replanned.explanation,
-                    }),
-                ),
-                EventSpec::run(RunEventKind::PlanActivated, json!({"revision": revision})),
-            ],
-        )?;
-        let activated = self.store.create_plan_and_activate(
-            CasWrite::update(run, stored.revision),
-            plan,
-            events,
-        )?;
-        Ok(Some(activated.value))
+        )
+        .await
     }
 
     async fn restore_failed_replan(&self, run_id: &str, error: &str) -> anyhow::Result<()> {
@@ -1198,7 +1131,7 @@ impl GraphEngine {
     }
 
     fn failed_run_has_replan_budget(&self, run: &GraphRun) -> anyhow::Result<bool> {
-        if self.planner.is_none() || run.template.is_some() {
+        if self.planner.is_none() {
             return Ok(false);
         }
         let plan = self.active_plan(run)?;
@@ -1218,6 +1151,11 @@ impl GraphEngine {
         }
         if stored.value.running_node_id.is_some() {
             anyhow::bail!("graph run already has a running node");
+        }
+        if stored.value.context.pending_change.is_some()
+            || stored.value.context.pending_evidence.is_some()
+        {
+            return Ok(None);
         }
         if stored.value.status == GraphRunStatus::Planned {
             let mut run = stored.value;
@@ -1328,6 +1266,16 @@ impl GraphEngine {
             }
         }
         let input_hash = stable_hash(&input)?;
+        if preflight_failure.is_none() {
+            if let Err(error) =
+                self.reject_duplicate_effect(&stored.value, &node, &input, expansion.as_ref())
+            {
+                preflight_failure = Some(NodeExecutionFailure::permanent(
+                    "completed_effect_replay",
+                    error.to_string(),
+                ));
+            }
+        }
         let effect_identity = expansion.as_ref().map_or_else(
             || node_id.clone(),
             |work| format!("{node_id}#{}", work.index),
@@ -1554,6 +1502,20 @@ impl GraphEngine {
     }
 
     async fn dispatch(&self, attempt: &StartedAttempt) -> DispatchResult {
+        let run_context = crate::runtime::run::RunContext::external(
+            &attempt.run.thread_id,
+            &attempt.run.run_id,
+            crate::tools::types::AgentKind::Main,
+        );
+        if let Err(error) = self
+            .validate_references(&run_context, attempt.run.context.references.clone())
+            .await
+        {
+            return DispatchResult::Failed(NodeExecutionFailure::permanent(
+                "stale_context",
+                error.to_string(),
+            ));
+        }
         match &attempt.node.kind {
             NodeKind::Guard { predicate } => {
                 let context = BindingContext {
@@ -1563,6 +1525,7 @@ impl GraphEngine {
                 };
                 match evaluate_predicate(predicate, &context) {
                     Ok(matched) => DispatchResult::Completed(NodeExecutionOutput {
+                        context_sources: Vec::new(),
                         output: json!({"matched": matched}),
                         external_receipt_id: None,
                     }),
@@ -1586,6 +1549,7 @@ impl GraphEngine {
                 match resolve_value(items, &context) {
                     Ok(Value::Array(items)) if items.len() <= *max_items => {
                         DispatchResult::Completed(NodeExecutionOutput {
+                            context_sources: Vec::new(),
                             output: json!({
                                 "itemName": item_name,
                                 "items": items,
@@ -1613,6 +1577,7 @@ impl GraphEngine {
                 }
             }
             NodeKind::Join { mode } => DispatchResult::Completed(NodeExecutionOutput {
+                context_sources: Vec::new(),
                 output: json!({
                     "joined": true,
                     "mode": match mode {
@@ -1786,6 +1751,7 @@ impl GraphEngine {
         }
 
         let request = GraphRunRequest {
+            context: Default::default(),
             run_id: None,
             thread_id: attempt.run.thread_id.clone(),
             parent_run_id: Some(attempt.run.run_id.clone()),
@@ -1875,10 +1841,29 @@ impl GraphEngine {
         };
         match child_result {
             Ok(completed) if completed.status == GraphRunStatus::Completed => {
-                let public_output = graph_output(&template.value.graph, &completed.state);
+                let active = match self
+                    .store
+                    .get_plan(&completed.run_id, completed.active_plan_revision)
+                {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => {
+                        return DispatchResult::Failed(NodeExecutionFailure::effect_unknown(
+                            "subgraph_plan_missing",
+                            "completed child active plan is missing",
+                        ))
+                    }
+                    Err(error) => {
+                        return DispatchResult::Failed(NodeExecutionFailure::effect_unknown(
+                            "subgraph_plan_read",
+                            error.to_string(),
+                        ))
+                    }
+                };
+                let public_output = graph_output(&active.value.graph, &completed.state);
                 match serde_json::to_vec(&public_output) {
                     Ok(encoded) if encoded.len() <= MAX_NODE_OUTPUT_BYTES => {
                         DispatchResult::Completed(NodeExecutionOutput {
+                            context_sources: Vec::new(),
                             output: public_output,
                             external_receipt_id: Some(completed.run_id),
                         })
@@ -2211,16 +2196,31 @@ impl GraphEngine {
             ));
         }
 
+        let assess_evidence = self.failed_run_has_replan_budget(&run)?
+            && matches!(
+                attempt.node.kind,
+                NodeKind::Tool { .. }
+                    | NodeKind::RestrictedAgent { .. }
+                    | NodeKind::OpaqueLegacy { .. }
+            );
+        if assess_evidence {
+            run.context.pending_evidence = Some(execution.execution_id.clone());
+        }
         if run.ready_node_ids.is_empty() {
             if completed_terminal(&plan.value.graph, &completed) {
                 run.completed_at_ts = Some(run.updated_at_ts);
                 match self.validate_template_completion(&run, &plan.value.graph) {
                     Ok(()) => {
-                        run.status = GraphRunStatus::Completed;
-                        specs.push(EventSpec::run(
-                            RunEventKind::RunCompleted,
-                            json!({"terminalNodeId": attempt.node.node_id}),
-                        ));
+                        if assess_evidence || run.context.pending_change.is_some() {
+                            run.context.pending_evidence = Some(execution.execution_id.clone());
+                            run.completed_at_ts = None;
+                        } else {
+                            run.status = GraphRunStatus::Completed;
+                            specs.push(EventSpec::run(
+                                RunEventKind::RunCompleted,
+                                json!({"terminalNodeId": attempt.node.node_id}),
+                            ));
+                        }
                     }
                     Err(error) => {
                         run.status = GraphRunStatus::Failed;
@@ -3969,32 +3969,6 @@ fn clear_graph_scheduler_state(state: &mut Value) {
     }
 }
 
-fn reject_replayed_write_nodes(
-    graph: &GraphDefinition,
-    executions: &[Stored<NodeExecution>],
-) -> anyhow::Result<()> {
-    let completed_effects = executions
-        .iter()
-        .filter(|execution| {
-            execution.value.status == NodeExecutionStatus::Succeeded
-                && execution.value.effect_class.is_write()
-        })
-        .map(|execution| execution.value.node_id.clone())
-        .collect::<Vec<_>>();
-    if !completed_effects.is_empty() {
-        if let Some(node) = graph.nodes.iter().find(|node| node.effect_class.is_write()) {
-            anyhow::bail!(
-                "replanned graph contains write node '{}' after prior write effects already \
-                 succeeded ({}); activating it could replay an effect with a changed key or \
-                 frontier",
-                node.node_id,
-                completed_effects.join(", ")
-            );
-        }
-    }
-    Ok(())
-}
-
 fn post_dispatch_graph_failure(
     effect_class: EffectClass,
     code: impl Into<String>,
@@ -4037,6 +4011,15 @@ fn completed_node_ids(
         .map(|execution| execution.value.node_id.clone())
         .collect::<HashSet<_>>();
     completed.extend(vacuously_completed_nodes(state));
+    completed.extend(
+        state
+            .pointer("/_graph/retainedNodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
     completed
 }
 
@@ -4165,7 +4148,7 @@ mod tests {
 
     use super::*;
     use crate::runtime::graph::model::{
-        GraphEdge, GraphLimits, GraphNode, NodeInputBinding, Predicate, RetryPolicy,
+        GraphEdge, GraphLimits, GraphNode, NodeInputBinding, Predicate, ReplanCause, RetryPolicy,
         TemplateCandidate, TemplateCandidateStatus, ValueBinding, WorkflowTemplateVersion,
     };
     use crate::runtime::graph::planner::{
@@ -4264,6 +4247,7 @@ mod tests {
 
     fn output(value: Value) -> NodeExecutionOutput {
         NodeExecutionOutput {
+            context_sources: Vec::new(),
             output: value,
             external_receipt_id: None,
         }
@@ -4274,6 +4258,7 @@ mod tests {
         let (_tmp, engine) = setup(Arc::new(QueueExecutor::new([])));
         let definition = graph(vec![restricted_node("candidate")], Vec::new());
         let candidate = TemplateCandidate {
+            origin_template: None,
             schema_version: GRAPH_SCHEMA_VERSION,
             candidate_id: "candidate-one".to_string(),
             revision: 1,
@@ -5171,6 +5156,7 @@ mod tests {
         let safe_graph = graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new());
         let child = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(parent.run_id.clone()),
@@ -5188,6 +5174,7 @@ mod tests {
         drop(child_guard);
         let grandchild = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(child.run_id.clone()),
@@ -5245,6 +5232,7 @@ mod tests {
         assert_eq!(parent.status, GraphRunStatus::Completed);
         let error = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(parent.run_id),
@@ -5552,6 +5540,7 @@ mod tests {
         let first_attempt = start_attempt(&engine, &parent.run_id).await;
         let old_child = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(parent.run_id.clone()),
@@ -5584,6 +5573,7 @@ mod tests {
         let second_attempt = start_attempt(&engine, &parent.run_id).await;
         let current_child = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(parent.run_id.clone()),
@@ -5641,6 +5631,7 @@ mod tests {
         let attempt = start_attempt(&engine, &parent.run_id).await;
         let child = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(parent.run_id.clone()),
@@ -5695,6 +5686,7 @@ mod tests {
         let parent_attempt = start_attempt(&engine, &parent.run_id).await;
         let child = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(parent.run_id.clone()),
@@ -5721,6 +5713,7 @@ mod tests {
         let child_attempt = start_attempt(&engine, &child.run_id).await;
         let grandchild = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(child.run_id),
@@ -5924,6 +5917,7 @@ mod tests {
         drop(parent_guard);
         let child = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: Some(parent.run_id.clone()),
@@ -5957,6 +5951,8 @@ mod tests {
         let mut definition = graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new());
         definition.limits.max_replans = 0;
         let mut template = WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
             schema_version: GRAPH_SCHEMA_VERSION,
             template_id: "reusable".to_string(),
             version: 1,
@@ -5992,6 +5988,7 @@ mod tests {
 
         let invalid_input = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: None,
@@ -6014,6 +6011,7 @@ mod tests {
         mismatched.graph_id = "tampered".to_string();
         let graph_error = engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: None,
                 thread_id: "thread".to_string(),
                 parent_run_id: None,
@@ -6057,6 +6055,8 @@ mod tests {
         );
         child_graph.limits.max_replans = 0;
         let mut template = WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
             schema_version: GRAPH_SCHEMA_VERSION,
             template_id: "child".to_string(),
             version: 1,
@@ -6241,6 +6241,7 @@ mod tests {
 
     fn template_request(template: &WorkflowTemplateVersion, inputs: Value) -> GraphRunRequest {
         GraphRunRequest {
+            context: Default::default(),
             run_id: None,
             thread_id: "thread".to_string(),
             parent_run_id: None,
@@ -6253,5 +6254,929 @@ mod tests {
             graph: template.graph.clone(),
             inputs,
         }
+    }
+    struct ContextPlannerFixture {
+        initial: GraphDefinition,
+        replacement: GraphDefinition,
+        evidence_node: String,
+        only_run: Option<String>,
+        seen: StdMutex<Vec<ReplanRequest>>,
+    }
+
+    #[async_trait]
+    impl GraphPlanner for ContextPlannerFixture {
+        async fn plan(&self, _: InitialPlanRequest) -> Result<GraphDefinition, GraphPlannerError> {
+            Ok(self.initial.clone())
+        }
+        async fn replan(&self, request: ReplanRequest) -> Result<ReplanResult, GraphPlannerError> {
+            self.seen.lock().unwrap().push(request);
+            Ok(ReplanResult {
+                graph: self.replacement.clone(),
+                explanation: "adjust remaining work for the changed context".into(),
+            })
+        }
+        async fn consider_update(
+            &self,
+            request: ReplanRequest,
+        ) -> Result<Option<ReplanResult>, GraphPlannerError> {
+            let selected_run = self
+                .only_run
+                .as_ref()
+                .is_none_or(|run| request.current_plan.run_id == *run);
+            let change = request.current_plan.revision == 1
+                && selected_run
+                && request.completed_executions.iter().any(|execution| {
+                    execution.node_id == self.evidence_node
+                        && execution.status == NodeExecutionStatus::Succeeded
+                });
+            self.seen.lock().unwrap().push(request);
+            Ok(change.then(|| ReplanResult {
+                graph: self.replacement.clone(),
+                explanation: "new evidence requires an extra validation step".into(),
+            }))
+        }
+    }
+
+    struct RecordingExecutor(StdMutex<Vec<String>>);
+    #[async_trait]
+    impl GraphNodeExecutor for RecordingExecutor {
+        async fn execute(
+            &self,
+            request: NodeExecutionRequest,
+        ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+            self.0.lock().unwrap().push(request.node.node_id);
+            Ok(output(json!({"observed":true})))
+        }
+    }
+
+    fn fixture_planner(
+        initial: GraphDefinition,
+        replacement: GraphDefinition,
+        evidence_node: &str,
+        only_run: Option<&str>,
+    ) -> Arc<ContextPlannerFixture> {
+        Arc::new(ContextPlannerFixture {
+            initial,
+            replacement,
+            evidence_node: evidence_node.into(),
+            only_run: only_run.map(str::to_owned),
+            seen: StdMutex::new(Vec::new()),
+        })
+    }
+
+    async fn fake_write_contract(engine: &GraphEngine) {
+        engine
+            .set_tool_contracts(vec![ToolContract {
+                name: "fake".into(),
+                description: "test write".into(),
+                input_schema: json!({"type":"object"}),
+                output_schema: json!({}),
+                schema_hash: None,
+                effect_class: EffectClass::NonIdempotentWrite,
+                required_permissions: Vec::new(),
+                supports_idempotency: false,
+            }])
+            .await;
+    }
+
+    async fn fake_read_contract(engine: &GraphEngine) {
+        engine
+            .set_tool_contracts(vec![ToolContract {
+                name: "fake".into(),
+                description: "test read".into(),
+                input_schema: json!({}),
+                output_schema: json!({}),
+                schema_hash: None,
+                effect_class: EffectClass::ReadOnly,
+                required_permissions: Vec::new(),
+                supports_idempotency: false,
+            }])
+            .await;
+    }
+
+    #[tokio::test]
+    async fn replan_regression_reopen_assesses_success_before_downstream_write() {
+        let observe = restricted_node("observe");
+        let write = tool_node("write", EffectClass::NonIdempotentWrite);
+        let initial = graph(
+            vec![observe.clone(), write.clone()],
+            vec![edge("observe-write", "observe", "write")],
+        );
+        let replacement = graph(
+            vec![observe, restricted_node("validate"), write],
+            vec![
+                edge("observe-validate", "observe", "validate"),
+                edge("validate-write", "validate", "write"),
+            ],
+        );
+        let planner = fixture_planner(initial.clone(), replacement, "observe", None);
+        let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("store");
+        let (run_id, execution_id) = {
+            let engine = engine_at(&path, executor.clone()).with_planner(planner.clone());
+            fake_write_contract(&engine).await;
+            let run = engine
+                .create_run(GraphRunRequest::new("thread", initial, json!({})))
+                .await
+                .unwrap();
+            let attempt = start_attempt(&engine, &run.run_id).await;
+            let DispatchResult::Completed(observation) = engine.dispatch(&attempt).await else {
+                panic!("observation must succeed before the restart");
+            };
+            let current = engine.store().get_run(&run.run_id).unwrap().unwrap();
+            // Stop at the durable success checkpoint, before step assesses evidence.
+            let pending = engine
+                .finish_success(current, &attempt, observation, None, false)
+                .unwrap();
+            assert_eq!(pending.status, GraphRunStatus::Running);
+            assert_eq!(pending.ready_node_ids, vec!["write"]);
+            assert!(pending.running_node_id.is_none());
+            assert!(planner.seen.lock().unwrap().is_empty());
+            (run.run_id, attempt.execution.execution_id)
+        };
+
+        // The first engine and every GraphStore handle are dropped before reopening.
+        let engine = engine_at(&path, executor.clone()).with_planner(planner.clone());
+        fake_write_contract(&engine).await;
+        let persisted = engine.store().get_run(&run_id).unwrap().unwrap().value;
+        assert_eq!(
+            persisted.context.pending_evidence.as_deref(),
+            Some(execution_id.as_str())
+        );
+        let executions = engine.store().list_node_executions(&run_id).unwrap();
+        assert_eq!(executions.len(), 1);
+        assert_eq!(executions[0].value.execution_id, execution_id);
+        assert_eq!(executions[0].value.status, NodeExecutionStatus::Succeeded);
+        let recovery = engine.recover_incomplete().await.unwrap();
+        assert_eq!(recovery.resumable_run_ids, vec![run_id.clone()]);
+        {
+            let lock = engine.run_lock(&run_id).await;
+            let _guard = lock.lock().await;
+            assert!(engine.start_next_attempt(&run_id).unwrap().is_none());
+        }
+        assert!(engine.store().list_effects(&run_id).unwrap().is_empty());
+        let assessed = engine.step(&run_id).await.unwrap();
+        assert_eq!(assessed.active_plan_revision, 2);
+        assert_eq!(assessed.ready_node_ids, vec!["validate"]);
+        assert!(assessed.context.pending_evidence.is_none());
+        assert_eq!(*executor.0.lock().unwrap(), vec!["observe"]);
+        {
+            let seen = planner.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(
+                seen[0].cause,
+                ReplanCause::NewEvidence {
+                    execution_id: execution_id.clone(),
+                    sources: Vec::new(),
+                }
+            );
+            assert_eq!(
+                seen[0].completed_executions,
+                vec![executions[0].value.clone()]
+            );
+            assert!(seen[0].observations.iter().any(|observation| {
+                observation.kind == "newEvidence"
+                    && observation.node_id.as_deref() == Some("observe")
+                    && observation.data == json!({"observed": true})
+            }));
+        }
+
+        let completed = engine.run_to_completion(&run_id).await.unwrap();
+        assert_eq!(completed.status, GraphRunStatus::Completed);
+        assert_eq!(
+            *executor.0.lock().unwrap(),
+            vec!["observe", "validate", "write"]
+        );
+        let events = engine
+            .store()
+            .list_events(&run_id, None, usize::MAX)
+            .unwrap();
+        let replanned = events
+            .iter()
+            .find(|event| event.value.kind == RunEventKind::Replanned)
+            .unwrap();
+        let write_started = events
+            .iter()
+            .find(|event| {
+                event.value.kind == RunEventKind::NodeStarted
+                    && event.value.payload["nodeId"] == "write"
+            })
+            .unwrap();
+        assert!(replanned.value.sequence < write_started.value.sequence);
+        let effects = engine.store().list_effects(&run_id).unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].value.status, EffectReceiptStatus::Committed);
+    }
+
+    #[tokio::test]
+    async fn replan_regression_subgraph_returns_active_child_terminal_output() {
+        let initial_node = restricted_node("child-initial");
+        let initial = graph(vec![initial_node.clone()], Vec::new());
+        let replacement = graph(
+            vec![initial_node, restricted_node("child-active")],
+            vec![edge("new-terminal", "child-initial", "child-active")],
+        );
+        let planner = fixture_planner(initial.clone(), replacement.clone(), "child-initial", None);
+        let executor = Arc::new(QueueExecutor::new([
+            Ok(output(json!({"value": 7}))),
+            Ok(output(json!({"value": 99}))),
+        ]));
+        let (_tmp, base) = setup(executor);
+        let engine = base.with_planner(planner.clone());
+        let mut template = WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
+            schema_version: GRAPH_SCHEMA_VERSION,
+            template_id: "evolving-child".into(),
+            version: 1,
+            name: "Evolving child".into(),
+            description: String::new(),
+            intent: "return the result after assessing evidence".into(),
+            input_schema: json!({"type": "object"}),
+            state_schema: json!({"type": "object"}),
+            output_schema: json!({
+                "type": "object",
+                "properties": {"value": {"type": "integer"}},
+                "required": ["value"],
+                "additionalProperties": false
+            }),
+            graph: initial,
+            required_permissions: Vec::new(),
+            tool_schema_hashes: BTreeMap::new(),
+            origin_candidate_id: "seed".into(),
+            origin_run_ids: vec!["seed-run".into()],
+            content_hash: String::new(),
+            created_at_ts: 1,
+            published_at_ts: 2,
+        };
+        template.content_hash = template_content_hash(&template).unwrap();
+        engine
+            .store()
+            .create_template_version(template.clone())
+            .unwrap();
+        let mut subgraph = restricted_node("invoke-child");
+        subgraph.kind = NodeKind::Subgraph {
+            template_id: template.template_id.clone(),
+            version: template.version,
+        };
+        subgraph.effect_class = EffectClass::NonIdempotentWrite;
+        let parent = engine
+            .run(GraphRunRequest::new(
+                "thread",
+                graph(vec![subgraph], Vec::new()),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(parent.status, GraphRunStatus::Completed);
+        assert_eq!(parent.active_plan_revision, 1);
+        let executions = engine.store().list_node_executions(&parent.run_id).unwrap();
+        assert_eq!(executions.len(), 1);
+        let parent_execution = &executions[0].value;
+        assert_eq!(parent_execution.child_run_ids.len(), 1);
+        let child = engine
+            .store()
+            .get_run(&parent_execution.child_run_ids[0])
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(child.status, GraphRunStatus::Completed);
+        assert_eq!(
+            child.parent_execution_id.as_deref(),
+            Some(parent_execution.execution_id.as_str())
+        );
+        assert_eq!(child.active_plan_revision, 2);
+        assert_eq!(child.replan_count, 1);
+        assert_eq!(child.context.constraint_revision, 0);
+        assert_eq!(child.state["nodes"]["child-initial"], json!({"value": 7}));
+        assert_eq!(child.state["nodes"]["child-active"], json!({"value": 99}));
+        let plans = engine.store().list_plans(&child.run_id).unwrap();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[1].value.graph, replacement);
+        let child_executions = engine.store().list_node_executions(&child.run_id).unwrap();
+        assert_eq!(child_executions.len(), 2);
+        let observed = child_executions
+            .iter()
+            .find(|entry| entry.value.node_id == "child-initial")
+            .unwrap();
+        assert!(
+            matches!(&plans[1].value.reason, PlanRevisionReason::ContextChange {
+            cause: ReplanCause::NewEvidence { execution_id, .. }, ..
+        } if execution_id == &observed.value.execution_id)
+        );
+        assert!(planner.seen.lock().unwrap().iter().any(|request| {
+            request.current_plan.run_id == child.run_id
+                && request.current_plan.revision == 1
+                && request.failed_execution.is_none()
+                && matches!(request.cause, ReplanCause::NewEvidence { .. })
+        }));
+        assert_eq!(parent_execution.output, Some(json!({"value": 99})));
+        assert_eq!(parent.state["nodes"]["invoke-child"], json!({"value": 99}));
+        assert_eq!(
+            engine
+                .store()
+                .get_template_version(&template.template_id, 1)
+                .unwrap()
+                .unwrap()
+                .value,
+            template
+        );
+    }
+
+    #[tokio::test]
+    async fn replan_regression_equal_write_expand_items_each_commit_once() {
+        let mut initial = expansion_graph();
+        initial
+            .nodes
+            .iter_mut()
+            .find(|node| node.node_id == "worker")
+            .unwrap()
+            .effect_class = EffectClass::NonIdempotentWrite;
+        let planner = fixture_planner(initial.clone(), initial.clone(), "worker", None);
+        let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
+        let (_tmp, base) = setup(executor.clone());
+        let engine = base.with_planner(planner);
+        fake_write_contract(&engine).await;
+        let item = json!({"destination": "same", "amount": 5});
+        let run = engine
+            .create_run(GraphRunRequest::new(
+                "thread",
+                initial,
+                json!({"items": [item.clone(), item.clone()]}),
+            ))
+            .await
+            .unwrap();
+        engine.step(&run.run_id).await.unwrap();
+        let replanned = engine.step(&run.run_id).await.unwrap();
+        assert_eq!(replanned.status, GraphRunStatus::Running);
+        assert_eq!(replanned.active_plan_revision, 2);
+        assert_eq!(replanned.replan_count, 1);
+        assert_eq!(*executor.0.lock().unwrap(), vec!["worker"]);
+        let remaining = peek_expansion_work(&replanned.state, "worker")
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining.index, 1);
+        assert_eq!(remaining.item, item);
+        let completed = engine.run_to_completion(&run.run_id).await.unwrap();
+        assert_eq!(completed.status, GraphRunStatus::Completed);
+        assert_eq!(completed.active_plan_revision, 2);
+        assert_eq!(
+            completed.state["nodes"]["worker"],
+            json!([{"observed": true}, {"observed": true}])
+        );
+        assert_eq!(*executor.0.lock().unwrap(), vec!["worker", "worker"]);
+        let executions = engine.store().list_node_executions(&run.run_id).unwrap();
+        assert_eq!(
+            executions
+                .iter()
+                .filter(|entry| entry.value.node_id == "expand")
+                .count(),
+            1
+        );
+        let mut writes = executions
+            .iter()
+            .filter(|entry| entry.value.node_id == "worker")
+            .collect::<Vec<_>>();
+        writes.sort_by_key(|entry| entry.value.expansion.as_ref().unwrap().index);
+        assert_eq!(writes.len(), 2);
+        for (index, entry) in writes.iter().enumerate() {
+            let execution = &entry.value;
+            assert_eq!(execution.status, NodeExecutionStatus::Succeeded);
+            assert_eq!(execution.plan_revision, index as u32 + 1);
+            assert_eq!(execution.attempt, 1);
+            assert_eq!(execution.input, item);
+            assert_eq!(
+                execution.expansion,
+                Some(ExpansionExecution {
+                    source_node_id: "expand".into(),
+                    item_name: "item".into(),
+                    index,
+                    total: 2,
+                    item: item.clone(),
+                    attempt: 1,
+                })
+            );
+            let effect = engine
+                .store()
+                .get_effect(&run.run_id, execution.effect_key.as_deref().unwrap())
+                .unwrap()
+                .unwrap()
+                .value;
+            assert_eq!(effect.status, EffectReceiptStatus::Committed);
+            assert_eq!(effect.plan_revision, execution.plan_revision);
+        }
+        assert_eq!(writes[0].value.input_hash, writes[1].value.input_hash);
+        assert_ne!(writes[0].value.effect_key, writes[1].value.effect_key);
+        assert_eq!(engine.store().list_effects(&run.run_id).unwrap().len(), 2);
+        let plan = engine
+            .store()
+            .get_plan(&run.run_id, 2)
+            .unwrap()
+            .unwrap()
+            .value;
+        assert!(matches!(plan.reason, PlanRevisionReason::ContextChange {
+            cause: ReplanCause::NewEvidence { execution_id, .. }, ..
+        } if execution_id == writes[0].value.execution_id));
+        let again = engine.run_to_completion(&run.run_id).await.unwrap();
+        assert_eq!(again.status, GraphRunStatus::Completed);
+        assert_eq!(*executor.0.lock().unwrap(), vec!["worker", "worker"]);
+        assert_eq!(
+            engine.store().list_node_executions(&run.run_id).unwrap(),
+            executions
+        );
+    }
+
+    #[tokio::test]
+    async fn replan_regression_partial_expand_preserves_success_and_runs_missing_items() {
+        let initial = expansion_graph();
+        let executor = Arc::new(QueueExecutor::new([
+            Ok(output(json!("A"))),
+            Err(NodeExecutionFailure::permanent(
+                "missing",
+                "retry remaining items",
+            )),
+            Ok(output(json!("B"))),
+            Ok(output(json!("C"))),
+        ]));
+        let (_tmp, base) = setup(executor);
+        let engine = base.with_planner(fixture_planner(
+            initial.clone(),
+            initial.clone(),
+            "never",
+            None,
+        ));
+        fake_read_contract(&engine).await;
+        let run = engine
+            .run(GraphRunRequest::new(
+                "thread",
+                initial,
+                json!({"items":["a","b","c"]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(run.status, GraphRunStatus::Completed);
+        assert_eq!(run.state["nodes"]["worker"], json!(["A", "B", "C"]));
+        let executions = engine.store().list_node_executions(&run.run_id).unwrap();
+        assert_eq!(
+            executions
+                .iter()
+                .filter(|entry| entry.value.node_id == "worker")
+                .count(),
+            4
+        );
+        assert_eq!(
+            executions
+                .iter()
+                .filter(|entry| entry.value.node_id == "worker"
+                    && entry
+                        .value
+                        .expansion
+                        .as_ref()
+                        .is_some_and(|item| item.index == 0))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn replan_regression_constraints_replace_a_partial_batch_frontier() {
+        let initial = expansion_graph();
+        let executor = Arc::new(QueueExecutor::new([
+            Ok(output(json!("A"))),
+            Ok(output(json!("B"))),
+            Ok(output(json!("C"))),
+        ]));
+        let (_tmp, base) = setup(executor);
+        let engine = base.with_planner(fixture_planner(
+            initial.clone(),
+            initial.clone(),
+            "never",
+            None,
+        ));
+        fake_read_contract(&engine).await;
+        let run = engine
+            .create_run(GraphRunRequest::new(
+                "thread",
+                initial,
+                json!({"items":["a","b","c"]}),
+            ))
+            .await
+            .unwrap();
+        engine.step(&run.run_id).await.unwrap();
+        engine.step(&run.run_id).await.unwrap();
+        engine
+            .update_constraints(&run.run_id, 0, vec!["use the available evidence".into()])
+            .await
+            .unwrap();
+        let run = engine.run_to_completion(&run.run_id).await.unwrap();
+        assert_eq!(run.status, GraphRunStatus::Completed);
+        assert_eq!(run.active_plan_revision, 2);
+        assert_eq!(run.state["nodes"]["worker"], json!(["A", "B", "C"]));
+    }
+
+    #[tokio::test]
+    async fn replan_regression_shortening_to_a_retained_terminal_completes() {
+        let done = restricted_node("done");
+        let initial = graph(
+            vec![done.clone(), restricted_node("unnecessary")],
+            vec![edge("old", "done", "unnecessary")],
+        );
+        let replacement = graph(vec![done], vec![]);
+        let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
+        let (_tmp, base) = setup(executor.clone());
+        let engine = base.with_planner(fixture_planner(initial.clone(), replacement, "done", None));
+        let run = engine
+            .run(GraphRunRequest::new("thread", initial, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(run.status, GraphRunStatus::Completed);
+        assert_eq!(run.active_plan_revision, 2);
+        assert_eq!(*executor.0.lock().unwrap(), vec!["done"]);
+    }
+
+    #[tokio::test]
+    async fn replan_regression_cancel_before_evidence_read_prevents_new_actions() {
+        let initial = graph(vec![restricted_node("observe")], vec![]);
+        let replacement = graph(
+            vec![restricted_node("observe"), restricted_node("extra")],
+            vec![edge("more", "observe", "extra")],
+        );
+        let planner = fixture_planner(initial.clone(), replacement, "observe", None);
+        let (_tmp, base) = setup(Arc::new(QueueExecutor::new([])));
+        let engine = base.with_planner(planner.clone());
+        let run = engine
+            .create_run(GraphRunRequest::new("thread", initial, json!({})))
+            .await
+            .unwrap();
+        let attempt = start_attempt(&engine, &run.run_id).await;
+        let current = engine.store().get_run(&run.run_id).unwrap().unwrap();
+        let pending = engine
+            .finish_success(
+                current,
+                &attempt,
+                output(json!({"observed":true})),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(pending.status, GraphRunStatus::Running);
+        assert!(pending.context.pending_evidence.is_some());
+        let cancelled = engine.cancel(&run.run_id).await.unwrap();
+        assert_eq!(cancelled.status, GraphRunStatus::Cancelled);
+        assert!(engine
+            .consider_evidence(&pending, &attempt.execution.execution_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(engine.store().list_plans(&run.run_id).unwrap().len(), 1);
+        assert!(planner.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replan_regression_stale_transitive_context_blocks_activation_and_dispatch() {
+        use mmdb::context::{InformationKind, ObjectInput, TypeDefinition};
+        use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
+        let temp = tempfile::tempdir().unwrap();
+        let database =
+            Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+        let runtime = Arc::new(
+            crate::runtime::store::RuntimeStore::open(temp.path().join("runtime")).unwrap(),
+        );
+        let context =
+            crate::runtime::context::ContextCoordinator::new(database.clone(), runtime.clone())
+                .unwrap();
+        let access_run = crate::runtime::run::RunContext::chat(
+            "planning-context",
+            crate::tools::types::AgentKind::Main,
+        );
+        let original = context
+            .append(
+                &access_run,
+                "initial-evidence".into(),
+                mmdb::context::HistoryKind::UserMessage,
+                json!("original evidence"),
+            )
+            .await
+            .unwrap();
+        let store = database
+            .context(context.access(Some(&access_run), Actor::System))
+            .unwrap();
+        let kind = store
+            .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+            .unwrap()
+            .pin;
+        let make = |source, text: &str| ObjectInput {
+            type_pin: kind.clone(),
+            scope: Scope::Personal,
+            properties: BTreeMap::from([("text".into(), json!(text))]),
+            sources: vec![source],
+            information: InformationKind::Observation,
+            temporal: TemporalFacts::observed_at(1),
+        };
+        let upstream = store
+            .save_object(OperationId::new(), make(original.pin.clone(), "upstream"))
+            .unwrap()
+            .pin;
+        let dependent = store
+            .save_object(OperationId::new(), make(upstream.clone(), "dependent"))
+            .unwrap()
+            .pin;
+        let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
+        let engine =
+            GraphEngine::new(GraphStore::new(runtime), executor.clone()).with_context(context);
+        let mut request = GraphRunRequest::new(
+            "planning-context",
+            graph(vec![restricted_node("work")], vec![]),
+            json!({}),
+        );
+        request.context.references = vec![dependent.clone()];
+        let run = engine.create_run(request.clone()).await.unwrap();
+        store
+            .revise_object(OperationId::new(), upstream, make(original.pin, "changed"))
+            .unwrap();
+        assert!(
+            store.read(&dependent).is_ok(),
+            "historical reads stay available"
+        );
+        assert!(
+            engine.create_run(request).await.is_err(),
+            "stale initial plans cannot activate"
+        );
+        let failed = engine.step(&run.run_id).await.unwrap();
+        assert_eq!(failed.status, GraphRunStatus::Failed);
+        assert!(
+            executor.0.lock().unwrap().is_empty(),
+            "stale context must fail before executor dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_replan_retains_completed_write_and_allows_a_distinct_new_action() {
+        let write = tool_node("write", EffectClass::NonIdempotentWrite);
+        let initial = graph(
+            vec![write.clone(), restricted_node("finish")],
+            vec![edge("first", "write", "finish")],
+        );
+        let replacement = graph(
+            vec![
+                write,
+                tool_node("different-write", EffectClass::NonIdempotentWrite),
+                restricted_node("finish"),
+            ],
+            vec![
+                edge("extra", "write", "different-write"),
+                edge("finish", "different-write", "finish"),
+            ],
+        );
+        let planner = fixture_planner(initial.clone(), replacement, "write", None);
+        let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
+        let (tmp, base) = setup(executor.clone());
+        let engine = base.with_planner(planner.clone());
+        fake_write_contract(&engine).await;
+        let run = engine
+            .run(GraphRunRequest::new("thread", initial, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(run.status, GraphRunStatus::Completed);
+        assert_eq!(run.active_plan_revision, 2);
+        assert_eq!(
+            *executor.0.lock().unwrap(),
+            vec!["write", "different-write", "finish"]
+        );
+        let plans = engine.store().list_plans(&run.run_id).unwrap();
+        assert!(matches!(
+            plans[1].value.reason,
+            PlanRevisionReason::ContextChange {
+                cause: super::super::model::ReplanCause::NewEvidence { .. },
+                ..
+            }
+        ));
+        let executions = engine.store().list_node_executions(&run.run_id).unwrap();
+        assert_eq!(
+            executions
+                .iter()
+                .filter(|execution| execution.value.node_id == "write")
+                .count(),
+            1
+        );
+        assert_eq!(
+            planner.seen.lock().unwrap()[0].completed_executions[0].plan_revision,
+            1
+        );
+        assert!(tmp.path().exists());
+    }
+
+    #[tokio::test]
+    async fn renaming_a_completed_write_cannot_replay_its_same_tool_and_input() {
+        let write = tool_node("write", EffectClass::NonIdempotentWrite);
+        let initial = graph(
+            vec![write.clone(), restricted_node("finish")],
+            vec![edge("first", "write", "finish")],
+        );
+        let mut renamed = write;
+        renamed.node_id = "renamed".into();
+        let replacement = graph(
+            vec![renamed, restricted_node("finish")],
+            vec![edge("renamed", "renamed", "finish")],
+        );
+        let planner = fixture_planner(initial.clone(), replacement, "write", None);
+        let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
+        let (_tmp, base) = setup(executor.clone());
+        let engine = base.with_planner(planner);
+        fake_write_contract(&engine).await;
+        let run = engine
+            .run(GraphRunRequest::new("thread", initial, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(run.status, GraphRunStatus::Failed);
+        assert_eq!(*executor.0.lock().unwrap(), vec!["write"]);
+        assert!(engine
+            .store()
+            .list_node_executions(&run.run_id)
+            .unwrap()
+            .iter()
+            .any(|execution| execution.value.error_code.as_deref()
+                == Some("completed_effect_replay")));
+    }
+
+    #[tokio::test]
+    async fn a_new_user_constraint_discards_the_in_flight_planner_reply() {
+        let initial = graph(vec![restricted_node("initial")], vec![]);
+        let replacement = graph(vec![restricted_node("changed")], vec![]);
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (_tmp, base) = setup(Arc::new(QueueExecutor::new([])));
+        let engine = base.with_planner(Arc::new(GatePlanner {
+            initial: initial.clone(),
+            replacement,
+            started: started.clone(),
+            release: release.clone(),
+        }));
+        let run = engine
+            .create_run(GraphRunRequest::new("thread", initial, json!({})))
+            .await
+            .unwrap();
+        engine
+            .update_constraints(&run.run_id, 0, vec!["first constraint".into()])
+            .await
+            .unwrap();
+        let pending = tokio::spawn({
+            let engine = engine.clone();
+            let id = run.run_id.clone();
+            async move { engine.step(&id).await }
+        });
+        started.notified().await;
+        engine
+            .update_constraints(&run.run_id, 1, vec!["latest constraint".into()])
+            .await
+            .unwrap();
+        assert!(engine
+            .update_constraints(&run.run_id, 1, vec!["stale overwrite".into()])
+            .await
+            .is_err());
+        release.notify_one();
+        let stale = pending.await.unwrap().unwrap();
+        assert_eq!(stale.active_plan_revision, 1);
+        assert_eq!(stale.replan_count, 0);
+        assert_eq!(stale.context.constraints, vec!["latest constraint"]);
+        release.notify_one();
+        let activated = engine.step(&run.run_id).await.unwrap();
+        assert_eq!(activated.active_plan_revision, 2);
+        assert_eq!(activated.context.constraint_revision, 2);
+        assert!(activated.context.pending_change.is_none());
+        let plan = engine
+            .store()
+            .get_plan(&run.run_id, 2)
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(plan.constraint_revision, 2);
+        assert!(matches!(
+            plan.reason,
+            PlanRevisionReason::ContextChange {
+                cause: super::super::model::ReplanCause::UserConstraints { revision: 2 },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn template_invocations_evolve_independently_and_save_validated_new_version() {
+        use super::super::templates::{DraftCandidateRequest, PromotionRequest, TemplateManager};
+        let initial = graph(vec![restricted_node("observe")], vec![]);
+        let replacement = graph(
+            vec![restricted_node("observe"), restricted_node("validate")],
+            vec![edge("validation", "observe", "validate")],
+        );
+        let planner = fixture_planner(
+            initial.clone(),
+            replacement.clone(),
+            "observe",
+            Some("improved-run"),
+        );
+        let (_tmp, base) = setup(Arc::new(QueueExecutor::new([])));
+        let engine = base.with_planner(planner);
+        let mut template = WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
+            schema_version: GRAPH_SCHEMA_VERSION,
+            template_id: "research-template".into(),
+            version: 1,
+            name: "Research".into(),
+            description: "Initial workflow".into(),
+            intent: "research".into(),
+            input_schema: json!({"type":"object"}),
+            state_schema: json!({}),
+            output_schema: json!({}),
+            graph: initial.clone(),
+            required_permissions: Vec::new(),
+            tool_schema_hashes: BTreeMap::new(),
+            origin_candidate_id: "seed".into(),
+            origin_run_ids: vec!["seed-run".into()],
+            content_hash: String::new(),
+            created_at_ts: 1,
+            published_at_ts: 1,
+        };
+        template.content_hash = template_content_hash(&template).unwrap();
+        engine
+            .store()
+            .create_template_version(template.clone())
+            .unwrap();
+        let reference = TemplateRef {
+            template_id: template.template_id.clone(),
+            version: 1,
+        };
+        let mut request = GraphRunRequest::new("thread", initial.clone(), json!({}));
+        request.run_id = Some("improved-run".into());
+        request.template = Some(reference.clone());
+        let first = engine.create_run(request).await.unwrap();
+        let mut second = GraphRunRequest::new("other-thread", initial, json!({}));
+        second.template = Some(reference.clone());
+        let second = engine.create_run(second).await.unwrap();
+        let improved = engine.run_to_completion(&first.run_id).await.unwrap();
+        assert_eq!(improved.status, GraphRunStatus::Completed);
+        assert_eq!(improved.active_plan_revision, 2);
+        assert_eq!(
+            engine
+                .store()
+                .get_run(&second.run_id)
+                .unwrap()
+                .unwrap()
+                .value
+                .active_plan_revision,
+            1
+        );
+        let manager = TemplateManager::new(engine.store().clone());
+        let draft = manager
+            .create_draft_from_successful_run(DraftCandidateRequest::new(
+                "improvement",
+                &improved.run_id,
+                "validate contradictory evidence",
+                10,
+            ))
+            .unwrap();
+        assert_eq!(draft.value.origin_template, Some(reference.clone()));
+        let prepared = manager
+            .prepare_candidate_test_run("improvement", &json!({}))
+            .unwrap();
+        let mut test_request = GraphRunRequest::new("validation-thread", prepared.graph, json!({}));
+        test_request.candidate_test = Some(prepared.provenance);
+        let tested = engine.run(test_request).await.unwrap();
+        assert_eq!(tested.status, GraphRunStatus::Completed);
+        let validated = manager
+            .validate_candidate("improvement", draft.revision, vec![tested.run_id], 20)
+            .unwrap();
+        let promoted = manager
+            .promote_candidate(PromotionRequest {
+                candidate_id: "improvement".into(),
+                expected_candidate_revision: validated.revision,
+                template_id: reference.template_id.clone(),
+                name: "Research".into(),
+                description: "Validated improvement".into(),
+                now_ts: 30,
+            })
+            .unwrap();
+        assert_eq!(promoted.version.value.version, 2);
+        assert_eq!(promoted.version.value.origin_template, Some(reference));
+        assert!(!promoted.version.value.validation_reports.is_empty());
+        assert_eq!(
+            engine
+                .store()
+                .get_template_version("research-template", 1)
+                .unwrap()
+                .unwrap()
+                .value,
+            template
+        );
+        assert_eq!(
+            engine
+                .run_to_completion(&second.run_id)
+                .await
+                .unwrap()
+                .active_plan_revision,
+            1
+        );
+        assert_eq!(promoted.version.value.graph, replacement);
     }
 }

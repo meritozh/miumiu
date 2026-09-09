@@ -93,6 +93,7 @@ impl ToolRegistry {
             Some(t) => t,
             None => {
                 return Ok(ToolResult {
+                    context_sources: Vec::new(),
                     success: false,
                     output: serde_json::Value::Null,
                     outcome: ToolOutcome::RejectedBeforeDispatch,
@@ -118,6 +119,7 @@ impl ToolRegistry {
 
         if !tool.allowed_agent_types.is_empty() && !tool.allowed_agent_types.contains(&agent_kind) {
             return Ok(ToolResult {
+                context_sources: Vec::new(),
                 success: false,
                 output: serde_json::Value::Null,
                 outcome: ToolOutcome::RejectedBeforeDispatch,
@@ -145,6 +147,7 @@ impl ToolRegistry {
                         "tool permission denied: {reason}"
                     );
                     return Ok(ToolResult {
+                        context_sources: Vec::new(),
                         success: false,
                         output: serde_json::Value::Null,
                         outcome: ToolOutcome::RejectedBeforeDispatch,
@@ -159,15 +162,17 @@ impl ToolRegistry {
         // agent turn. The AssertUnwindSafe wrapper is acceptable here: we
         // treat the tool handler as a black box and don't rely on any
         // invariants being preserved across a panic.
-        let handler_future = AssertUnwindSafe(tool.handler.execute(input, context));
+        let handler_future = AssertUnwindSafe(tool.handler.execute_with_sources(input, context));
         match handler_future.catch_unwind().await {
             Ok(Ok(output)) => Ok(ToolResult {
+                context_sources: output.sources,
                 success: true,
-                output,
+                output: output.value,
                 outcome: ToolOutcome::Succeeded,
                 error: None,
             }),
             Ok(Err(err)) => Ok(ToolResult {
+                context_sources: Vec::new(),
                 success: false,
                 output: serde_json::Value::Null,
                 outcome: ToolOutcome::dispatched_failure(tool.effect),
@@ -184,6 +189,7 @@ impl ToolRegistry {
                     "tool handler panicked: {panic_msg}"
                 );
                 Ok(ToolResult {
+                    context_sources: Vec::new(),
                     success: false,
                     output: serde_json::Value::Null,
                     outcome: ToolOutcome::dispatched_failure(tool.effect),

@@ -17,22 +17,17 @@ struct ShellHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for ShellHandler {
+    fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        let (command, _) = shell_arguments(input)?;
+        Ok(serde_json::json!({"command":command,"workspace":self.sandbox.root()}))
+    }
+
     async fn execute(
         &self,
         input: &serde_json::Value,
         _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        let command = input["command"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing command"))?
-            .trim();
-        if command.is_empty() {
-            anyhow::bail!("command is empty");
-        }
-        let timeout_secs = input["timeoutSecs"]
-            .as_u64()
-            .unwrap_or(DEFAULT_TIMEOUT_SECS)
-            .clamp(1, MAX_TIMEOUT_SECS);
+        let (command, timeout_secs) = shell_arguments(input)?;
 
         let started = Instant::now();
         let output = tokio::time::timeout(Duration::from_secs(timeout_secs), {
@@ -62,6 +57,19 @@ impl ToolHandler for ShellHandler {
             "duration_ms": started.elapsed().as_millis(),
         }))
     }
+}
+
+fn shell_arguments(input: &serde_json::Value) -> anyhow::Result<(&str, u64)> {
+    let command = input["command"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing command"))?
+        .trim();
+    anyhow::ensure!(!command.is_empty(), "command is empty");
+    let timeout = input["timeoutSecs"]
+        .as_u64()
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(1, MAX_TIMEOUT_SECS);
+    Ok((command, timeout))
 }
 
 fn capped_output(bytes: &[u8]) -> (String, bool) {
@@ -136,6 +144,33 @@ mod tests {
         let mut registry = ToolRegistry::new(house);
         register_shell_tools(&mut registry, sandbox);
         registry
+    }
+
+    #[test]
+    fn shell_effect_identity_normalizes_execution_defaults_and_command_whitespace() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = shell_registry(temp.path(), &["shell"]);
+        let tool = registry.get("shell").unwrap();
+        let plain = serde_json::json!({"command":"printf x >> audit.log"});
+        let defaulted = serde_json::json!({"command":" printf x >> audit.log  ","timeoutSecs":30});
+        assert_eq!(
+            shell_arguments(&plain).unwrap(),
+            shell_arguments(&defaulted).unwrap()
+        );
+        assert_eq!(
+            tool.handler.effect_input(&plain).unwrap(),
+            tool.handler.effect_input(&defaulted).unwrap()
+        );
+        assert_eq!(
+            tool.handler.effect_input(&defaulted).unwrap(),
+            tool.handler.effect_input(&plain).unwrap()
+        );
+        assert_ne!(
+            tool.handler.effect_input(&plain).unwrap(),
+            tool.handler
+                .effect_input(&serde_json::json!({"command":"printf y >> different.log"}))
+                .unwrap()
+        );
     }
 
     #[tokio::test]

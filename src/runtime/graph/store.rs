@@ -1302,6 +1302,7 @@ mod tests {
 
     fn initial_records(run_id: &str) -> (GraphRun, PlanRevision, RunEvent) {
         let run = GraphRun {
+            context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             thread_id: "thread-1".to_string(),
@@ -1325,6 +1326,8 @@ mod tests {
             error: None,
         };
         let plan = PlanRevision {
+            context_refs: Vec::new(),
+            constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             revision: 1,
@@ -1591,6 +1594,8 @@ mod tests {
         second_run.active_plan_revision = 2;
         second_run.next_event_seq = 2;
         let second_plan = PlanRevision {
+            context_refs: Vec::new(),
+            constraint_revision: 0,
             run_id: "same".to_string(),
             revision: 2,
             parent_revision: Some(1),
@@ -1801,6 +1806,8 @@ mod tests {
         store.create_run(run.clone(), plan, event).unwrap();
 
         let plan_v2 = PlanRevision {
+            context_refs: Vec::new(),
+            constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: "replan".to_string(),
             revision: 2,
@@ -1860,6 +1867,7 @@ mod tests {
 
     fn candidate(candidate_id: &str, revision: u64) -> TemplateCandidate {
         TemplateCandidate {
+            origin_template: None,
             schema_version: GRAPH_SCHEMA_VERSION,
             candidate_id: candidate_id.to_string(),
             revision,
@@ -1880,6 +1888,8 @@ mod tests {
 
     fn template_version(template_id: &str, version: u64) -> WorkflowTemplateVersion {
         WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
             schema_version: GRAPH_SCHEMA_VERSION,
             template_id: template_id.to_string(),
             version,

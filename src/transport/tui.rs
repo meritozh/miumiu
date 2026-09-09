@@ -2,16 +2,16 @@ use anyhow::Result;
 
 use crate::memory::paths::RuntimePaths;
 
-mod app;
-mod commands;
-mod launchboard;
+pub(crate) mod app;
+pub(crate) mod commands;
+pub(crate) mod launchboard;
 mod markdown;
 mod render;
-mod slash;
-mod state;
-mod support;
+pub(crate) mod slash;
+pub(crate) mod state;
+pub(crate) mod support;
 mod theme;
-mod timeline;
+pub(crate) mod timeline;
 
 pub use launchboard::run_setup;
 

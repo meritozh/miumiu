@@ -12,6 +12,20 @@ path = "src/main.rs"
 name = "miumiu"
 path = "src/lib.rs"
 
+[[bin]]
+name = "miumiu-desktop"
+path = "src/bin/miumiu-desktop.rs"
+required-features = ["desktop"]
+
+[features]
+default = []
+desktop = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:gpui-component",
+    "dep:gpui-component-assets",
+]
+
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -81,6 +95,12 @@ base64 = "0.22"
 
 # Workflow scripting
 rhai = { version = "1", features = ["sync"] }
+
+# Native desktop (optional; enabled by `--features desktop`)
+gpui = { git = "https://github.com/zed-industries/zed", optional = true }
+gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"], optional = true }
+gpui-component = { git = "https://github.com/longbridge/gpui-component", optional = true }
+gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

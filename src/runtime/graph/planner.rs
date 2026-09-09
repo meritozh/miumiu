@@ -11,7 +11,7 @@ use crate::llm::types::{ChatMessage, ChatRequest, StopReason, TaskType};
 
 use super::model::{
     EffectClass, GraphDefinition, GraphLimits, NodeExecution, NodeExecutionStatus, NodeKind,
-    PlanRevision, GRAPH_SCHEMA_VERSION,
+    PlanRevision, PlannerContext, ReplanCause, GRAPH_SCHEMA_VERSION,
 };
 use super::validator::{validate_plan_revision, GraphValidationErrors, GraphValidator};
 
@@ -33,7 +33,7 @@ The replacement graph must keep the existing graphId, remain a bounded acyclic g
 
 Every node must explicitly include effectClass, inputBindings, retryPolicy, and requiredPermissions. A tool node's effectClass, toolSchemaHash, and requiredPermissions must exactly match its supplied contract. Inputs must be wired with typed ValueBinding objects and RFC 6901 JSON pointers. A nodeOutput binding is valid only when its producer appears on every path from the entry to the consumer, and the consumer is not reachable from that producer's onFailure edge. State bindings must not read /nodes or /_graph. Non-idempotent writes get maxAttempts=1. Idempotent writes require an idempotencyKey binding from immutable data.
 
-Prefer an explicit failure edge already present in the graph. If replanning is necessary, account for the failed execution and observations. Never replay a succeeded non-idempotent effect. Do not reinterpret an effect-unknown result as a normal failure."#;
+For failures, prefer an existing explicit failure edge. For new evidence or changed user constraints, adjust only the remaining work. Account for all completed executions. Completed nodes retained in the graph must keep exactly their original definitions; their outputs will be reused. Never rename a completed action to repeat its effect. Do not reinterpret an effect-unknown result as a normal failure."#;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +64,8 @@ pub struct PlannerObservation {
 
 #[derive(Debug, Clone)]
 pub struct InitialPlanRequest {
+    pub run: Option<crate::runtime::run::RunContext>,
+    pub context: PlannerContext,
     pub goal: String,
     pub inputs: Value,
     pub available_tools: Vec<ToolContract>,
@@ -71,8 +73,12 @@ pub struct InitialPlanRequest {
 
 #[derive(Debug, Clone)]
 pub struct ReplanRequest {
+    pub run: Option<crate::runtime::run::RunContext>,
+    pub context: PlannerContext,
+    pub cause: ReplanCause,
+    pub completed_executions: Vec<NodeExecution>,
     pub current_plan: PlanRevision,
-    pub failed_execution: NodeExecution,
+    pub failed_execution: Option<NodeExecution>,
     pub observations: Vec<PlannerObservation>,
     pub available_tools: Vec<ToolContract>,
     /// Original run inputs are executor-only context used to identify values
@@ -154,11 +160,21 @@ pub trait GraphPlanner: Send + Sync {
         -> Result<GraphDefinition, GraphPlannerError>;
 
     async fn replan(&self, request: ReplanRequest) -> Result<ReplanResult, GraphPlannerError>;
+
+    /// New evidence need not change a valid plan. Implementations may keep the
+    /// current frontier without spending a replan revision or budget.
+    async fn consider_update(
+        &self,
+        _request: ReplanRequest,
+    ) -> Result<Option<ReplanResult>, GraphPlannerError> {
+        Ok(None)
+    }
 }
 
 pub struct LlmGraphPlanner {
     router: Arc<LlmRouter>,
     policy: PlannerPolicy,
+    context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
 }
 
 impl LlmGraphPlanner {
@@ -166,17 +182,32 @@ impl LlmGraphPlanner {
         Self {
             router,
             policy: PlannerPolicy::default(),
+            context: None,
         }
     }
 
     pub fn with_policy(router: Arc<LlmRouter>, policy: PlannerPolicy) -> Self {
-        Self { router, policy }
+        Self {
+            router,
+            policy,
+            context: None,
+        }
+    }
+
+    pub fn with_context(
+        mut self,
+        context: Arc<crate::runtime::context::ContextCoordinator>,
+    ) -> Self {
+        self.context = Some(context);
+        self
     }
 
     async fn complete(
         &self,
         system_prompt: &str,
         prompt: String,
+        run: Option<&crate::runtime::run::RunContext>,
+        sources: Vec<mmdb::context::RecordPin>,
     ) -> Result<String, GraphPlannerError> {
         if prompt.len() > self.policy.max_prompt_bytes {
             return Err(GraphPlannerError::LimitExceeded(format!(
@@ -186,7 +217,13 @@ impl LlmGraphPlanner {
             )));
         }
 
-        let message = self
+        let history_id = uuid::Uuid::new_v4().to_string();
+        if let (Some(context), Some(run)) = (&self.context, run) {
+            context.append_with_sources(run, format!("{history_id}:planner:input"), mmdb::context::HistoryKind::Notice,
+                serde_json::json!({ "model_request": { "system": system_prompt, "user": prompt, "max_tokens": self.policy.max_output_tokens, "task": "general" } }), sources.clone())
+                .await.map_err(GraphPlannerError::Llm)?;
+        }
+        let result = self
             .router
             .chat(ChatRequest {
                 messages: vec![ChatMessage::User(prompt)],
@@ -196,8 +233,24 @@ impl LlmGraphPlanner {
                 temperature: Some(0.0),
                 tools: Vec::new(),
             })
-            .await
-            .map_err(GraphPlannerError::Llm)?;
+            .await;
+        if let (Some(context), Some(run)) = (&self.context, run) {
+            let payload = match &result {
+                Ok(message) => serde_json::json!({ "model_response": message }),
+                Err(error) => serde_json::json!({ "model_error": error.to_string() }),
+            };
+            context
+                .append_with_sources(
+                    run,
+                    format!("{history_id}:planner:response"),
+                    mmdb::context::HistoryKind::Notice,
+                    payload,
+                    sources,
+                )
+                .await
+                .map_err(GraphPlannerError::Llm)?;
+        }
+        let message = result.map_err(GraphPlannerError::Llm)?;
 
         if !message.tool_calls.is_empty() {
             return Err(GraphPlannerError::UnexpectedToolCall);
@@ -227,7 +280,19 @@ impl GraphPlanner for LlmGraphPlanner {
         validate_policy(&self.policy)?;
         validate_initial_request(&request, &self.policy)?;
         let prompt = build_initial_prompt(&request, &self.policy)?;
-        let response = self.complete(INITIAL_SYSTEM_PROMPT, prompt).await?;
+        let response = self
+            .complete(
+                INITIAL_SYSTEM_PROMPT,
+                prompt,
+                request.run.as_ref(),
+                request
+                    .context
+                    .records
+                    .iter()
+                    .map(|record| record.header.pin.clone())
+                    .collect(),
+            )
+            .await?;
         parse_initial_response(&response, &request.available_tools, &self.policy)
     }
 
@@ -235,13 +300,66 @@ impl GraphPlanner for LlmGraphPlanner {
         validate_policy(&self.policy)?;
         validate_replan_request(&request, &self.policy)?;
         let prompt = build_replan_prompt(&request, &self.policy)?;
-        let response = self.complete(REPLAN_SYSTEM_PROMPT, prompt).await?;
+        let response = self
+            .complete(
+                REPLAN_SYSTEM_PROMPT,
+                prompt,
+                request.run.as_ref(),
+                replan_sources(&request),
+            )
+            .await?;
         parse_replan_response(
             &response,
             &request.available_tools,
             &self.policy,
             &request.current_plan,
         )
+    }
+
+    async fn consider_update(
+        &self,
+        request: ReplanRequest,
+    ) -> Result<Option<ReplanResult>, GraphPlannerError> {
+        validate_policy(&self.policy)?;
+        validate_replan_request(&request, &self.policy)?;
+        let prompt = build_replan_prompt(&request, &self.policy)?;
+        let system = format!("{REPLAN_SYSTEM_PROMPT}\nFor new evidence, decide whether the remaining plan needs to change. If the plan is still suitable, return exactly {{\"graph\":null,\"explanation\":\"reason\"}}. Keep completed nodes and results unchanged. Changes to future steps may add validation, replace, remove or reorder them.");
+        let response = self
+            .complete(
+                &system,
+                prompt,
+                request.run.as_ref(),
+                replan_sources(&request),
+            )
+            .await?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Decision {
+            graph: Option<Value>,
+            explanation: String,
+        }
+        let decision: Decision = serde_json::from_str(&response)
+            .map_err(|error| GraphPlannerError::InvalidJson(error.to_string()))?;
+        ensure_bytes(
+            "explanation",
+            decision.explanation.len(),
+            self.policy.max_explanation_bytes,
+        )?;
+        if decision.explanation.trim().is_empty() {
+            return Err(GraphPlannerError::InvalidRequest(
+                "missing decision reason".into(),
+            ));
+        }
+        if decision.graph.is_none() {
+            return Ok(None);
+        }
+        parse_replan_response(
+            &response,
+            &request.available_tools,
+            &self.policy,
+            &request.current_plan,
+        )
+        .map(Some)
     }
 }
 
@@ -312,6 +430,7 @@ struct InitialPrompt<'a> {
     operation: &'static str,
     goal: &'a str,
     inputs: &'a Value,
+    context: &'a PlannerContext,
     available_tool_contracts: &'a [ToolContract],
     planner_ceiling: GraphLimits,
 }
@@ -321,11 +440,25 @@ struct InitialPrompt<'a> {
 struct ReplanPrompt<'a> {
     operation: &'static str,
     current_plan: &'a PlanRevision,
-    failed_execution: FailedExecutionContext<'a>,
+    failed_execution: Option<FailedExecutionContext<'a>>,
+    cause: &'a ReplanCause,
+    context: &'a PlannerContext,
+    completed: Vec<CompletedExecutionContext<'a>>,
     observations: &'a [PlannerObservation],
     available_tool_contracts: &'a [ToolContract],
     planner_ceiling: GraphLimits,
     replans_already_used: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompletedExecutionContext<'a> {
+    execution_id: &'a str,
+    node_id: &'a str,
+    plan_revision: u32,
+    status: NodeExecutionStatus,
+    effect_class: EffectClass,
+    output_hash: &'a Option<String>,
 }
 
 #[derive(Serialize)]
@@ -377,6 +510,7 @@ fn build_initial_prompt(
         operation: "initialPlan",
         goal: &request.goal,
         inputs: &request.inputs,
+        context: &request.context,
         available_tool_contracts: &request.available_tools,
         planner_ceiling: policy.graph_limits,
     };
@@ -403,7 +537,21 @@ fn build_replan_prompt(
     let prompt = ReplanPrompt {
         operation: "replan",
         current_plan: &request.current_plan,
-        failed_execution: (&request.failed_execution).into(),
+        failed_execution: request.failed_execution.as_ref().map(Into::into),
+        cause: &request.cause,
+        context: &request.context,
+        completed: request
+            .completed_executions
+            .iter()
+            .map(|execution| CompletedExecutionContext {
+                execution_id: &execution.execution_id,
+                node_id: &execution.node_id,
+                plan_revision: execution.plan_revision,
+                status: execution.status,
+                effect_class: execution.effect_class,
+                output_hash: &execution.output_hash,
+            })
+            .collect(),
         observations: &request.observations,
         available_tool_contracts: &request.available_tools,
         planner_ceiling: policy.graph_limits,
@@ -602,7 +750,20 @@ fn validate_initial_request(
         .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))?
         .len();
     ensure_bytes("serialized inputs", input_bytes, policy.max_inputs_bytes)?;
+    validate_planner_context(&request.context)?;
     validate_tool_contracts(&request.available_tools, policy)
+}
+
+fn validate_planner_context(context: &PlannerContext) -> Result<(), GraphPlannerError> {
+    if context.records.len() > 12 || context.constraints.len() > 32 {
+        return Err(GraphPlannerError::LimitExceeded(
+            "selected context count is too large".into(),
+        ));
+    }
+    let bytes = serde_json::to_vec(context)
+        .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))?
+        .len();
+    ensure_bytes("selected context", bytes, 64 * 1024)
 }
 
 fn validate_replan_request(
@@ -627,43 +788,68 @@ fn validate_replan_request(
         )));
     }
 
-    let failed = &request.failed_execution;
-    if failed.status != NodeExecutionStatus::Failed {
-        return Err(GraphPlannerError::InvalidRequest(format!(
-            "replanning requires a failed node execution, got {:?}",
-            failed.status
-        )));
-    }
-    if failed.run_id != request.current_plan.run_id {
-        return Err(GraphPlannerError::InvalidRequest(
-            "failed execution belongs to a different run".to_string(),
+    validate_planner_context(&request.context)?;
+    if request.completed_executions.len() > policy.graph_limits.max_nodes * 8 {
+        return Err(GraphPlannerError::LimitExceeded(
+            "completed execution context is too large".into(),
         ));
     }
-    if failed.plan_revision != request.current_plan.revision {
+    if request.completed_executions.iter().any(|execution| {
+        execution.run_id != request.current_plan.run_id
+            || matches!(
+                execution.status,
+                NodeExecutionStatus::Running | NodeExecutionStatus::EffectUnknown
+            )
+    }) {
         return Err(GraphPlannerError::InvalidRequest(
-            "failed execution does not belong to the active plan revision".to_string(),
+            "unsettled or foreign execution in replanning context".into(),
         ));
     }
-    if !request
-        .current_plan
-        .graph
-        .nodes
-        .iter()
-        .any(|node| node.node_id == failed.node_id)
+    if matches!(request.cause, ReplanCause::ExecutionFailure { .. })
+        != request.failed_execution.is_some()
     {
         return Err(GraphPlannerError::InvalidRequest(
-            "failed execution node is absent from the current plan".to_string(),
+            "failure trigger and execution do not agree".into(),
         ));
     }
+    if let Some(failed) = &request.failed_execution {
+        if failed.status != NodeExecutionStatus::Failed {
+            return Err(GraphPlannerError::InvalidRequest(format!(
+                "replanning requires a failed node execution, got {:?}",
+                failed.status
+            )));
+        }
+        if failed.run_id != request.current_plan.run_id {
+            return Err(GraphPlannerError::InvalidRequest(
+                "failed execution belongs to a different run".to_string(),
+            ));
+        }
+        if failed.plan_revision != request.current_plan.revision {
+            return Err(GraphPlannerError::InvalidRequest(
+                "failed execution does not belong to the active plan revision".to_string(),
+            ));
+        }
+        if !request
+            .current_plan
+            .graph
+            .nodes
+            .iter()
+            .any(|node| node.node_id == failed.node_id)
+        {
+            return Err(GraphPlannerError::InvalidRequest(
+                "failed execution node is absent from the current plan".to_string(),
+            ));
+        }
 
-    let failed_bytes = serde_json::to_vec(&FailedExecutionContext::from(failed))
-        .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))?
-        .len();
-    ensure_bytes(
-        "failed execution context",
-        failed_bytes,
-        policy.max_failed_execution_bytes,
-    )?;
+        let failed_bytes = serde_json::to_vec(&FailedExecutionContext::from(failed))
+            .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))?
+            .len();
+        ensure_bytes(
+            "failed execution context",
+            failed_bytes,
+            policy.max_failed_execution_bytes,
+        )?;
+    }
 
     if request.observations.len() > policy.max_observations {
         return Err(GraphPlannerError::LimitExceeded(format!(
@@ -801,7 +987,7 @@ fn validate_tool_contracts(
     Ok(())
 }
 
-fn validate_generated_graph(
+pub(crate) fn validate_generated_graph(
     graph: &GraphDefinition,
     tools: &[ToolContract],
     policy: &PlannerPolicy,
@@ -1215,6 +1401,37 @@ fn reject_unknown_fields(
     }
 }
 
+fn replan_sources(request: &ReplanRequest) -> Vec<mmdb::context::RecordPin> {
+    let mut sources = request
+        .context
+        .records
+        .iter()
+        .map(|record| record.header.pin.clone())
+        .collect::<Vec<_>>();
+    if let super::model::ReplanCause::NewEvidence {
+        sources: evidence, ..
+    } = &request.cause
+    {
+        sources.extend(evidence.clone());
+    }
+    sources.sort_by(|a, b| {
+        a.record
+            .id
+            .cmp(&b.record.id)
+            .then(a.revision.cmp(&b.revision))
+    });
+    sources.dedup();
+    sources
+}
+
+pub(crate) fn sanitized_observation(mut value: Value, source_inputs: &Value) -> Value {
+    let mut secrets = HashSet::new();
+    collect_sensitive_strings(source_inputs, false, &mut secrets);
+    collect_sensitive_strings(&value, false, &mut secrets);
+    sanitize_planner_value(&mut value, false, &secrets);
+    value
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1263,6 +1480,8 @@ mod tests {
 
     fn revision(graph: GraphDefinition) -> PlanRevision {
         PlanRevision {
+            context_refs: Vec::new(),
+            constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: "run-1".to_string(),
             revision: 1,
@@ -1383,6 +1602,8 @@ mod tests {
     #[test]
     fn planner_prompts_redact_source_credentials_and_derived_values() {
         let initial = InitialPlanRequest {
+            run: None,
+            context: PlannerContext::default(),
             goal: "Use Bearer top-secret-token to fetch data".to_string(),
             inputs: json!({
                 "password": "plain-credential",
@@ -1410,8 +1631,15 @@ mod tests {
         let mut failed = failed_execution();
         failed.input = json!({"value": "plain-credential"});
         let replan = ReplanRequest {
+            run: None,
+            context: PlannerContext::default(),
+            completed_executions: Vec::new(),
+            cause: ReplanCause::ExecutionFailure {
+                execution_id: failed.execution_id.clone(),
+                node_id: failed.node_id.clone(),
+            },
             current_plan: revision(current_graph),
-            failed_execution: failed,
+            failed_execution: Some(failed),
             observations: vec![PlannerObservation {
                 kind: "NodeFailed".to_string(),
                 node_id: Some("read".to_string()),
@@ -1453,8 +1681,15 @@ mod tests {
         let mut failed = failed_execution();
         failed.status = NodeExecutionStatus::EffectUnknown;
         let request = ReplanRequest {
+            run: None,
+            context: PlannerContext::default(),
+            completed_executions: Vec::new(),
+            cause: ReplanCause::ExecutionFailure {
+                execution_id: failed.execution_id.clone(),
+                node_id: failed.node_id.clone(),
+            },
             current_plan: current,
-            failed_execution: failed,
+            failed_execution: Some(failed),
             observations: Vec::new(),
             available_tools: vec![contract("read")],
             source_inputs: serde_json::json!({}),

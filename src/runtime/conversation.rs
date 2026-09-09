@@ -92,6 +92,9 @@ impl ConversationItemContent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationItemRecord {
+    /// Exact original that created this item; readers can expand it in mmdb.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<mmdb::context::RecordPin>,
     pub item_id: String,
     pub sequence: u64,
     pub revision: u64,
@@ -137,6 +140,7 @@ impl ConversationTurnRecord {
             completed_at_ts: None,
             error: None,
             items: vec![ConversationItemRecord {
+                source: None,
                 item_id: format!("{run_id}:0"),
                 sequence: 0,
                 revision: 1,
@@ -319,6 +323,8 @@ pub struct ConversationProjector {
     active_assistant: Option<ActiveItem>,
     active_reasoning: Option<ActiveItem>,
     active_tools: HashMap<String, ActiveTool>,
+    source: Option<mmdb::context::RecordPin>,
+    message_id: Option<String>,
 }
 
 impl ConversationProjector {
@@ -336,11 +342,26 @@ impl ConversationProjector {
             active_assistant: None,
             active_reasoning: None,
             active_tools: HashMap::new(),
+            source: None,
+            message_id: None,
         }
     }
 
     pub fn turn(&self) -> &ConversationTurnRecord {
         self.projection.turn()
+    }
+
+    pub fn apply_saved_event(
+        &mut self,
+        event: AgentEvent,
+        source: mmdb::context::RecordPin,
+        message_id: Option<String>,
+    ) -> Vec<ConversationEvent> {
+        self.source = Some(source);
+        if matches!(event, AgentEvent::TurnStart { .. }) {
+            self.message_id = message_id;
+        }
+        self.apply_agent_event(event)
     }
 
     pub fn apply_agent_event(&mut self, event: AgentEvent) -> Vec<ConversationEvent> {
@@ -650,7 +671,11 @@ impl ConversationProjector {
     }
 
     fn next_item_id(&mut self) -> String {
-        let id = format!("{}:{}", self.turn().run_id, self.next_sequence);
+        let id = format!(
+            "{}:{}",
+            self.message_id.as_deref().unwrap_or(&self.turn().run_id),
+            self.next_sequence
+        );
         id
     }
 
@@ -662,6 +687,7 @@ impl ConversationProjector {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         ConversationItemRecord {
+            source: self.source.clone(),
             item_id,
             sequence,
             revision: 1,
@@ -829,6 +855,7 @@ mod tests {
         let turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
         let mut projection = ConversationProjection::new(turn);
         let item = ConversationItemRecord {
+            source: None,
             item_id: "answer".into(),
             sequence: 1,
             revision: 1,

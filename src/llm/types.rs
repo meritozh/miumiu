@@ -440,7 +440,7 @@ pub(crate) fn content_parts_text(parts: &[ChatContentPart]) -> String {
 
 // ── Response types ───────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantMessage {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
@@ -497,7 +497,7 @@ impl std::fmt::Display for StopReason {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,

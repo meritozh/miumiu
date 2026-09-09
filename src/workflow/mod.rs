@@ -751,6 +751,7 @@ impl WorkflowRunner {
             }
         };
         let request = GraphRunRequest {
+            context: Default::default(),
             run_id: Some(run_id.clone()),
             thread_id: format!("workflow:{}", definition.id),
             parent_run_id: None,
@@ -2026,6 +2027,7 @@ mod tests {
         let graph_run = runner
             .graph_engine
             .run(GraphRunRequest {
+                context: Default::default(),
                 run_id: Some(run_id.to_string()),
                 thread_id: format!("workflow:{}", definition.id),
                 parent_run_id: None,
@@ -2116,6 +2118,7 @@ mod tests {
         let graph_run = runner
             .graph_engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: Some(run_id.to_string()),
                 thread_id: format!("workflow:{}", definition.id),
                 parent_run_id: None,
@@ -2191,6 +2194,7 @@ mod tests {
         let graph_run = runner
             .graph_engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: Some(run_id.to_string()),
                 thread_id: format!("workflow:{}", definition.id),
                 parent_run_id: None,
@@ -2276,6 +2280,7 @@ mod tests {
         runner
             .graph_engine
             .create_run(GraphRunRequest {
+                context: Default::default(),
                 run_id: Some(run_id.to_string()),
                 thread_id: format!("workflow:{}", definition.id),
                 parent_run_id: None,
@@ -2326,6 +2331,7 @@ mod tests {
         ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
             match self.mode {
                 FakeExecutorMode::Succeed => Ok(NodeExecutionOutput {
+                    context_sources: Vec::new(),
                     output: json!({ "nodeId": request.node.node_id }),
                     external_receipt_id: None,
                 }),
@@ -2351,6 +2357,7 @@ mod tests {
             self.started.notify_one();
             self.release.notified().await;
             Ok(NodeExecutionOutput {
+                context_sources: Vec::new(),
                 output: json!({ "nodeId": request.node.node_id }),
                 external_receipt_id: None,
             })
@@ -2418,6 +2425,7 @@ mod tests {
 
     fn graph_run(run_id: &str, status: GraphRunStatus, error: Option<String>) -> GraphRun {
         GraphRun {
+            context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             thread_id: "workflow:test".to_string(),

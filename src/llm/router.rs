@@ -146,6 +146,9 @@ impl LlmRouter {
 // ── Transient error detection ─────────────────────────────────────────
 
 fn is_transient_error(err: &anyhow::Error) -> bool {
+    if err.is::<crate::llm::providers::agent_loop::NonReplayableAgentError>() {
+        return false;
+    }
     let msg = err.to_string().to_lowercase();
     msg.contains("timeout")
         || msg.contains("timed out")
@@ -287,6 +290,8 @@ impl LlmRouterTrait for LlmRouter {
 
         // Set model output limit for stop_reason detection.
         params.model_output_limit = routed.model.info.limit.output;
+        params.model_context_limit = routed.model.info.limit.context;
+        params.model_input_limit = routed.model.info.limit.input;
         let params = Arc::new(params);
 
         // Try primary with retry.
@@ -305,6 +310,14 @@ impl LlmRouterTrait for LlmRouter {
         match primary_result {
             Ok(val) => Ok(val),
             Err(primary_err) => {
+                if params
+                    .replay_guard
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || params.aborted.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(primary_err);
+                }
+
                 let Some(fb) = fallback_cfg else {
                     return Err(primary_err);
                 };
@@ -388,6 +401,8 @@ impl LlmRouter {
 
         let mut p = clone_agent_params(params);
         p.model_output_limit = fb_routed.model.info.limit.output;
+        p.model_context_limit = fb_routed.model.info.limit.context;
+        p.model_input_limit = fb_routed.model.info.limit.input;
         let kind = ProviderKind::from(fb_routed.provider.id);
         match dispatch_run_agent(kind, &fb_routed, &fb_key, p).await {
             Ok(val) => {
@@ -418,6 +433,11 @@ fn clone_agent_params(p: &AgentRunParams) -> AgentRunParams {
         model_output_limit: p.model_output_limit,
         agent_kind: p.agent_kind,
         run_context: p.run_context.clone(),
+        context: p.context.clone(),
+        replay_guard: p.replay_guard.clone(),
+        model_context_limit: p.model_context_limit,
+        model_input_limit: p.model_input_limit,
+        explicit_context_budget: p.explicit_context_budget,
     }
 }
 

@@ -31,7 +31,7 @@ use super::support::{
 };
 use super::timeline::{build_timeline, notice_turn, TimelineBlockKind};
 
-pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
+pub(crate) async fn run(paths: RuntimePaths) -> Result<()> {
     let runtime = Arc::new(ChatRuntime::start(&paths).await?);
     let mut app = ChatTuiApp::new(runtime.clone(), paths);
     app.restore_initial_session().await;
@@ -41,7 +41,7 @@ pub(super) async fn run(paths: RuntimePaths) -> Result<()> {
 }
 
 impl ChatTuiApp {
-    pub(super) fn new(runtime: Arc<ChatRuntime>, paths: RuntimePaths) -> Self {
+    pub(crate) fn new(runtime: Arc<ChatRuntime>, paths: RuntimePaths) -> Self {
         let (events_tx, events_rx) = mpsc::channel(256);
         let skills = load_skill_entries(runtime.skills.as_ref());
         let agents = load_agents(Path::new(&paths.agents_dir));
@@ -211,14 +211,14 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    fn next_confirmation_deadline(&self) -> Option<std::time::Instant> {
+    pub(crate) fn next_confirmation_deadline(&self) -> Option<std::time::Instant> {
         self.clear_armed_until
             .into_iter()
             .chain(self.quit_armed_until)
             .min()
     }
 
-    fn expire_confirmations(&mut self, now: std::time::Instant) {
+    pub(crate) fn expire_confirmations(&mut self, now: std::time::Instant) {
         if self
             .clear_armed_until
             .is_some_and(|deadline| deadline <= now)
@@ -233,7 +233,7 @@ impl ChatTuiApp {
         }
     }
 
-    pub(super) async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
+    pub(crate) async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
         match event {
             AppEvent::Conversation(event) => self.handle_conversation_event(event),
             AppEvent::ConversationSnapshot(turn) => self.replace_conversation_turn(turn),
@@ -486,7 +486,7 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    fn clear_input_draft(&mut self) {
+    pub(crate) fn clear_input_draft(&mut self) {
         self.input.clear();
         self.cursor = 0;
         self.reset_history_navigation();
@@ -755,7 +755,7 @@ impl ChatTuiApp {
         trim_vec(&mut self.input_history, MAX_INPUT_HISTORY_ENTRIES);
     }
 
-    fn history_previous(&mut self) {
+    pub(crate) fn history_previous(&mut self) {
         if self.input_history.is_empty() {
             return;
         }
@@ -772,7 +772,7 @@ impl ChatTuiApp {
         self.refresh_slash_matches();
     }
 
-    fn history_next(&mut self) {
+    pub(crate) fn history_next(&mut self) {
         let Some(index) = self.history_index else {
             return;
         };
@@ -1020,7 +1020,7 @@ impl ChatTuiApp {
 
     /// Toggle the right-hand panel. When collapsing, move focus back to the
     /// input pane so the user isn't left navigating an invisible panel.
-    pub(super) fn toggle_panel(&mut self) {
+    pub(crate) fn toggle_panel(&mut self) {
         self.panel_visible = !self.panel_visible;
         if !self.panel_visible && self.focus == FocusPane::RightPanel {
             self.focus = FocusPane::Input;
@@ -1036,7 +1036,7 @@ impl ChatTuiApp {
         self.refresh_slash_matches();
     }
 
-    async fn submit_input(&mut self) -> Result<()> {
+    pub(crate) async fn submit_input(&mut self) -> Result<()> {
         if self.pending {
             self.push_system_message("A turn is already running. Wait for the stream to finish.");
             return Ok(());
@@ -1067,11 +1067,11 @@ impl ChatTuiApp {
         self.start_turn(input).await
     }
 
-    pub(super) async fn start_turn(&mut self, original_input: String) -> Result<()> {
+    pub(crate) async fn start_turn(&mut self, original_input: String) -> Result<()> {
         self.start_turn_inner(original_input, true).await
     }
 
-    pub(super) async fn replay_turn(&mut self, original_input: String) -> Result<()> {
+    pub(crate) async fn replay_turn(&mut self, original_input: String) -> Result<()> {
         self.start_turn_inner(original_input, false).await
     }
 
@@ -1204,7 +1204,7 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    pub(super) fn handle_conversation_event(&mut self, event: ConversationEvent) {
+    pub(crate) fn handle_conversation_event(&mut self, event: ConversationEvent) {
         if event.session_id() != self.active_session.session_id() {
             let turns = self
                 .session_conversations
@@ -1322,7 +1322,7 @@ impl ChatTuiApp {
         }
     }
 
-    pub(super) fn push_system_message(&mut self, body: &str) {
+    pub(crate) fn push_system_message(&mut self, body: &str) {
         let session_id = self.active_session.session_id().to_string();
         self.conversation
             .push(notice_turn(&session_id, body, NoticeLevel::Info));
@@ -1330,7 +1330,7 @@ impl ChatTuiApp {
         self.select_last_conversation_block();
     }
 
-    pub(super) fn finish_streaming_assistant(&mut self) {
+    pub(crate) fn finish_streaming_assistant(&mut self) {
         let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
         if let Some(turn) = self
             .conversation
@@ -1350,7 +1350,7 @@ impl ChatTuiApp {
         }
     }
 
-    fn select_conversation_block(&mut self, direction: i8) {
+    pub(crate) fn select_conversation_block(&mut self, direction: i8) {
         let blocks = build_timeline(&self.conversation);
         if blocks.is_empty() {
             self.selected_block = None;
@@ -1378,7 +1378,7 @@ impl ChatTuiApp {
         self.selection_needs_reveal = true;
     }
 
-    fn toggle_selected_block(&mut self) {
+    pub(crate) fn toggle_selected_block(&mut self) {
         let Some(selected) = self.selected_block.clone() else {
             return;
         };
@@ -1401,7 +1401,7 @@ impl ChatTuiApp {
         self.selection_needs_reveal = true;
     }
 
-    async fn open_selected_detail(&mut self) {
+    pub(crate) async fn open_selected_detail(&mut self) {
         let Some(selected) = self.selected_block.clone() else {
             return;
         };
@@ -1519,6 +1519,147 @@ impl ChatTuiApp {
     }
 }
 
+#[cfg(feature = "desktop")]
+impl ChatTuiApp {
+    /// Dismiss the innermost overlay, abort work, or arm draft-clear.
+    /// Mirrors the TUI Esc ladder without depending on crossterm key events.
+    pub(crate) fn handle_escape(&mut self) {
+        if self.detail_overlay.is_some() {
+            self.detail_overlay = None;
+            return;
+        }
+        if self.session_picker_open {
+            self.close_session_picker();
+            return;
+        }
+        if self.focus == FocusPane::Input
+            && (self.slash_popup_visible() || self.file_popup_visible())
+        {
+            self.slash_matches.clear();
+            self.clear_file_matches();
+            self.clear_armed_until = None;
+            return;
+        }
+        if self.pending {
+            self.handle_abort_command();
+            self.clear_armed_until = None;
+            return;
+        }
+        if self.focus != FocusPane::Input {
+            self.focus = FocusPane::Input;
+            self.clear_armed_until = None;
+            return;
+        }
+        if self.input.is_empty() {
+            self.clear_armed_until = None;
+        } else {
+            self.clear_armed_until = Some(std::time::Instant::now() + CONFIRMATION_WINDOW);
+        }
+    }
+
+    /// Interrupt ladder matching TUI Ctrl+C.
+    pub(crate) fn handle_interrupt(&mut self) {
+        if self.detail_overlay.is_some() {
+            self.detail_overlay = None;
+            return;
+        }
+        if self.session_picker_open {
+            self.close_session_picker();
+            return;
+        }
+        if self.focus == FocusPane::Input
+            && (self.slash_popup_visible() || self.file_popup_visible())
+        {
+            self.slash_matches.clear();
+            self.clear_file_matches();
+            return;
+        }
+        if self.pending {
+            self.handle_abort_command();
+            self.quit_armed_until = None;
+            return;
+        }
+        if !self.input.is_empty() {
+            self.clear_armed_until = Some(std::time::Instant::now() + CONFIRMATION_WINDOW);
+            self.quit_armed_until = None;
+            return;
+        }
+        self.quit_armed_until = Some(std::time::Instant::now() + CONFIRMATION_WINDOW);
+    }
+
+    /// Confirm a previously armed quit or draft-clear. Returns true if the
+    /// application should exit.
+    pub(crate) fn confirm_armed(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .quit_armed_until
+            .is_some_and(|deadline| deadline >= now)
+        {
+            self.quit_armed_until = None;
+            self.should_quit = true;
+            return true;
+        }
+        if self
+            .clear_armed_until
+            .is_some_and(|deadline| deadline >= now)
+        {
+            self.clear_input_draft();
+            self.clear_armed_until = None;
+        }
+        false
+    }
+
+    pub(crate) fn disarm_confirmations(&mut self) {
+        self.quit_armed_until = None;
+        self.clear_armed_until = None;
+    }
+
+    pub(crate) fn toggle_thinking(&mut self) {
+        self.thinking_visible = !self.thinking_visible;
+        let state = if self.thinking_visible {
+            "shown"
+        } else {
+            "hidden"
+        };
+        self.push_system_message(&format!("Reasoning blocks are now {state}."));
+    }
+
+    pub(crate) fn toggle_operations(&mut self) {
+        self.all_operational_expanded = !self.all_operational_expanded;
+    }
+
+    pub(crate) fn close_detail(&mut self) {
+        self.detail_overlay = None;
+    }
+
+    pub(crate) fn scroll_detail(&mut self, delta: i32) {
+        let Some(detail) = self.detail_overlay.as_mut() else {
+            return;
+        };
+        if delta < 0 {
+            detail.scroll = detail.scroll.saturating_sub((-delta) as usize);
+        } else {
+            detail.scroll = (detail.scroll + delta as usize).min(detail.max_scroll);
+        }
+    }
+
+    pub(crate) fn toggle_block(&mut self, key: &str) {
+        self.selected_block = Some(key.to_string());
+        self.toggle_selected_block();
+    }
+
+    pub(crate) async fn inspect_block(&mut self, key: &str) {
+        self.selected_block = Some(key.to_string());
+        self.open_selected_detail().await;
+    }
+
+    pub(crate) fn set_composer_text(&mut self, text: String, cursor: usize) {
+        self.input = text;
+        self.cursor = cursor.min(self.input.chars().count());
+        self.refresh_slash_matches();
+    }
+}
+
 fn apply_conversation_event(
     turns: &mut Vec<ConversationTurnRecord>,
     event: &ConversationEvent,
@@ -1615,7 +1756,7 @@ fn truncate_tail(s: &str, max: usize) -> String {
     s.chars().skip(skip).collect()
 }
 
-pub(super) fn tool_result_summary(
+pub(crate) fn tool_result_summary(
     tool_name: &str,
     result: &str,
     success: bool,
@@ -1790,6 +1931,7 @@ mod tests {
         let turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
         let mut turns = vec![turn];
         let item = ConversationItemRecord {
+            source: None,
             item_id: "answer".to_string(),
             sequence: 1,
             revision: 1,

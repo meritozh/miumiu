@@ -182,6 +182,7 @@ struct StoredMessage {
 #[derive(Clone)]
 pub struct RuntimeStore {
     state: Arc<StateStore>,
+    context: Arc<std::sync::RwLock<std::sync::Weak<crate::runtime::context::ContextCoordinator>>>,
 }
 
 impl RuntimeStore {
@@ -194,7 +195,27 @@ impl RuntimeStore {
     }
 
     pub fn new(state: Arc<StateStore>) -> Self {
-        Self { state }
+        Self {
+            state,
+            context: Arc::new(std::sync::RwLock::new(std::sync::Weak::new())),
+        }
+    }
+
+    pub(crate) fn attach_context(
+        &self,
+        context: &Arc<crate::runtime::context::ContextCoordinator>,
+    ) {
+        *self
+            .context
+            .write()
+            .expect("context attachment lock poisoned") = Arc::downgrade(context);
+    }
+
+    fn context(&self) -> Option<Arc<crate::runtime::context::ContextCoordinator>> {
+        self.context
+            .read()
+            .expect("context attachment lock poisoned")
+            .upgrade()
     }
 
     pub(crate) fn state(&self) -> &StateStore {
@@ -203,6 +224,21 @@ impl RuntimeStore {
 
     pub(crate) fn shared_state(&self) -> Arc<StateStore> {
         Arc::clone(&self.state)
+    }
+
+    /// Content projections cannot survive a reset of their original authority.
+    /// Run identities, effects and execution outcomes remain traceable.
+    pub(crate) fn invalidate_context_projections(&self) -> anyhow::Result<()> {
+        for namespace in [NS_CHAT_MESSAGES, NS_CONVERSATION_TURNS, NS_CHAT_SESSIONS] {
+            self.state.replace_prefix(namespace, [], Vec::new())?;
+        }
+        for mut call in self.scan_state::<ToolCallEntry>(NS_TOOL_CALLS)? {
+            call.arguments_json = None;
+            call.result_json = None;
+            call.error = Some("original context store was reset".into());
+            self.put_state(NS_TOOL_CALLS, call.tool_call_id.as_bytes(), &call)?;
+        }
+        Ok(())
     }
 
     /// Seal the exact persisted running conversation revision for an atomic
@@ -911,10 +947,35 @@ impl RuntimeStore {
         let mut sessions = sessions.into_values().collect::<Vec<_>>();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ts));
         sessions.truncate(limit);
+        if let Some(context) = self.context() {
+            for session in &mut sessions {
+                let turns = context.conversation(&session.session_id).await?;
+                let visible = turns
+                    .iter()
+                    .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+                    .collect::<Vec<_>>();
+                session.title = visible
+                    .iter()
+                    .find_map(|turn| conversation_user_text(turn))
+                    .map_or_else(|| session.session_id.clone(), str::to_owned);
+                session.preview = visible
+                    .iter()
+                    .rev()
+                    .find_map(|turn| conversation_preview(turn))
+                    .unwrap_or_default()
+                    .to_owned();
+                session.turn_count = visible.len();
+            }
+        }
         Ok(sessions)
     }
 
     pub async fn load_chat_messages(&self, session_id: &str) -> anyhow::Result<Vec<ChatMessage>> {
+        if let Some(context) = self.context() {
+            return Ok(crate::llm::providers::convert::rig_messages_to_chat(
+                &context.restore_window(session_id).await?,
+            ));
+        }
         Ok(self
             .state
             .scan_prefix(NS_CHAT_MESSAGES, scoped_prefix(session_id), usize::MAX)?
@@ -930,11 +991,22 @@ impl RuntimeStore {
         let mut calls = self.scan_state(NS_TOOL_CALLS)?;
         calls.sort_by_key(|call: &ToolCallEntry| std::cmp::Reverse(call.started_at_ts));
         calls.truncate(limit);
+        if let Some(context) = self.context() {
+            let mut originals = Vec::with_capacity(calls.len());
+            for call in calls {
+                originals.push(context.tool_view(call).await?);
+            }
+            return Ok(originals);
+        }
         Ok(calls)
     }
 
     pub async fn get_tool_call(&self, tool_call_id: &str) -> anyhow::Result<Option<ToolCallEntry>> {
-        self.get_state(NS_TOOL_CALLS, tool_call_id.as_bytes())
+        let call: Option<ToolCallEntry> = self.get_state(NS_TOOL_CALLS, tool_call_id.as_bytes())?;
+        if let (Some(context), Some(call)) = (self.context(), call.as_ref()) {
+            return Ok(Some(context.tool_view(call.clone()).await?));
+        }
+        Ok(call)
     }
 
     /// Stable identifiers for terminal tool receipts belonging to one turn.
@@ -948,10 +1020,32 @@ impl RuntimeStore {
         &self,
         turn: &ConversationTurnRecord,
     ) -> anyhow::Result<()> {
+        if turn.run_kind != crate::runtime::run::RunKind::Chat {
+            if let Some(context) = self.context() {
+                context.record_presentation(turn).await?;
+            }
+        }
+        self.cache_conversation_turn(turn)
+    }
+
+    pub(crate) fn cache_conversation_turn(
+        &self,
+        turn: &ConversationTurnRecord,
+    ) -> anyhow::Result<()> {
         self.put_state(NS_CONVERSATION_TURNS, &conversation_turn_key(turn), turn)
     }
 
     pub async fn load_conversation_turns(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<ConversationTurnRecord>> {
+        if let Some(context) = self.context() {
+            return context.conversation(session_id).await;
+        }
+        self.cached_conversation_turns(session_id).await
+    }
+
+    pub(crate) async fn cached_conversation_turns(
         &self,
         session_id: &str,
     ) -> anyhow::Result<Vec<ConversationTurnRecord>> {
@@ -961,6 +1055,21 @@ impl RuntimeStore {
     }
 
     pub async fn get_conversation_turn(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<ConversationTurnRecord>> {
+        if let Some(context) = self.context() {
+            return Ok(context
+                .conversation(session_id)
+                .await?
+                .into_iter()
+                .find(|turn| turn.run_id == run_id));
+        }
+        self.cached_conversation_turn(session_id, run_id).await
+    }
+
+    pub(crate) async fn cached_conversation_turn(
         &self,
         session_id: &str,
         run_id: &str,
@@ -980,12 +1089,20 @@ impl RuntimeStore {
         let Some(mut turn) = self.get_conversation_turn(session_id, run_id).await? else {
             return Ok(false);
         };
+        if let Some(context) = self.context() {
+            context
+                .set_disposition(session_id, run_id, disposition)
+                .await?;
+        }
         turn.disposition = disposition;
         self.upsert_conversation_turn(&turn).await?;
         Ok(true)
     }
 
     pub async fn clear_conversation_turns(&self, session_id: &str) -> anyhow::Result<()> {
+        if let Some(context) = self.context() {
+            context.clear_session_view(session_id).await?;
+        }
         self.state
             .replace_prefix(NS_CONVERSATION_TURNS, scoped_prefix(session_id), Vec::new())?;
         Ok(())
@@ -997,6 +1114,9 @@ impl RuntimeStore {
         &self,
         session_id: &str,
     ) -> anyhow::Result<()> {
+        if let Some(context) = self.context() {
+            context.clear_session_view(session_id).await?;
+        }
         let prefix = scoped_prefix(session_id);
         self.state
             .replace_prefix(NS_CHAT_MESSAGES, &prefix, Vec::new())?;
@@ -1557,6 +1677,7 @@ mod tests {
         turn.status = ConversationStatus::Interrupted;
         turn.completed_at_ts = Some(42);
         turn.items.push(ConversationItemRecord {
+            source: None,
             item_id: "assistant-1".to_string(),
             sequence: 1,
             revision: 1,

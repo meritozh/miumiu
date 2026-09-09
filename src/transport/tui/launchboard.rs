@@ -27,7 +27,7 @@ use crate::memory::paths::RuntimePaths;
 use super::support::{display_width, restore_terminal, setup_terminal, truncate, wrap_text};
 
 /// Outcome of the launchboard, returned to the caller in `tui.rs`.
-pub(super) enum LaunchboardAction {
+pub(crate) enum LaunchboardAction {
     /// User finished (or skipped) the wizard — proceed to the chat UI.
     Continue,
     /// User aborted — exit the process without starting chat.
@@ -1359,9 +1359,73 @@ fn delete_at(s: &mut String, cursor: &mut usize, offset: i32) {
 
 // ── Public entry points ───────────────────────────────────────────────
 
+/// Desktop and TUI share this check so first-run setup cannot drift.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn config_needs_setup(paths: &RuntimePaths) -> bool {
+    needs_setup(&load_config_value(paths))
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn default_model_for_provider(provider: ProviderId) -> &'static str {
+    default_model_for(provider)
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn detect_computer_use_driver() -> Option<PathBuf> {
+    detect_cua_driver()
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) struct SetupChoices {
+    pub provider: ProviderId,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub add_cua_mcp: bool,
+    pub cua_path: Option<PathBuf>,
+}
+
+/// Persist first-run wizard choices using the same merge rules as the TUI.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn persist_setup_choices(paths: &RuntimePaths, choices: &SetupChoices) -> Result<()> {
+    let board = Launchboard {
+        paths: paths.clone(),
+        step: Step::Ready,
+        config: load_config_value(paths),
+        selected_provider: ProviderId::ALL
+            .iter()
+            .position(|&provider| provider == choices.provider)
+            .unwrap_or(0),
+        custom_base_url: choices.base_url.clone(),
+        base_url_cursor: choices.base_url.chars().count(),
+        base_url_editing: false,
+        api_key: choices.api_key.clone(),
+        api_key_cursor: 0,
+        show_key: false,
+        codex_status: CodexStatus {
+            binary: None,
+            chatgpt_logged_in: false,
+            detail: String::new(),
+        },
+        codex_login_requested: false,
+        codex_login_error: None,
+        models: Vec::new(),
+        selected_model: 0,
+        custom_model_id: choices.model.clone(),
+        model_cursor: 0,
+        model_editing: false,
+        cua_detected: choices.cua_path.is_some(),
+        cua_path: choices.cua_path.clone(),
+        add_cua_mcp: choices.add_cua_mcp,
+        should_quit: false,
+        finished: true,
+    };
+    board.write_config()
+}
+
 /// Run the setup wizard only if the config has no usable API key (first run).
 /// Returns `Continue` if the chat should start, `Quit` if the user aborted.
-pub(super) async fn run_if_needed(paths: &RuntimePaths) -> Result<LaunchboardAction> {
+pub(crate) async fn run_if_needed(paths: &RuntimePaths) -> Result<LaunchboardAction> {
     let cfg = load_config_value(paths);
     if !needs_setup(&cfg) {
         return Ok(LaunchboardAction::Continue);

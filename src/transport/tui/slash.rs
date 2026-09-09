@@ -1,7 +1,7 @@
 use super::state::SkillEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SlashCommand {
+pub(crate) enum SlashCommand {
     Help,
     Model,
     Abort,
@@ -31,38 +31,40 @@ pub(super) enum SlashCommand {
     Models,
     Workflows,
     Workflow,
+    History,
+    Source,
     Graph,
     Template,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SlashEntryKind {
+pub(crate) enum SlashEntryKind {
     Command(SlashCommand),
     Skill { skill_name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SlashEntry {
-    pub(super) name: String,
-    pub(super) description: String,
-    pub(super) kind: SlashEntryKind,
-    pub(super) accepts_argument: bool,
-    pub(super) source: &'static str,
+pub(crate) struct SlashEntry {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) kind: SlashEntryKind,
+    pub(crate) accepts_argument: bool,
+    pub(crate) source: &'static str,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct SlashRegistry {
+pub(crate) struct SlashRegistry {
     entries: Vec<SlashEntry>,
 }
 
 impl SlashRegistry {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
     }
 
-    pub(super) fn register_command(
+    pub(crate) fn register_command(
         &mut self,
         name: &str,
         description: &str,
@@ -78,7 +80,7 @@ impl SlashRegistry {
         });
     }
 
-    pub(super) fn register_skill(&mut self, skill: &SkillEntry) {
+    pub(crate) fn register_skill(&mut self, skill: &SkillEntry) {
         self.entries.push(SlashEntry {
             name: skill.name.clone(),
             description: skill.preview.clone(),
@@ -90,7 +92,7 @@ impl SlashRegistry {
         });
     }
 
-    pub(super) fn register_defaults(mut self, skills: &[SkillEntry]) -> Self {
+    pub(crate) fn register_defaults(mut self, skills: &[SkillEntry]) -> Self {
         self.register_command("help", "Show slash command help", SlashCommand::Help, false);
         self.register_command("model", "Choose the chat model", SlashCommand::Model, true);
         self.register_command(
@@ -241,6 +243,18 @@ impl SlashRegistry {
             true,
         );
         self.register_command(
+            "history",
+            "List original history positions for this session",
+            SlashCommand::History,
+            true,
+        );
+        self.register_command(
+            "source",
+            "Read an original: /source <sequence> [offset]",
+            SlashCommand::Source,
+            true,
+        );
+        self.register_command(
             "graph",
             "Plan, inspect, and control durable graph runs",
             SlashCommand::Graph,
@@ -262,15 +276,15 @@ impl SlashRegistry {
         self
     }
 
-    pub(super) fn find_exact(&self, name: &str) -> Option<&SlashEntry> {
+    pub(crate) fn find_exact(&self, name: &str) -> Option<&SlashEntry> {
         self.entries.iter().find(|entry| entry.name == name)
     }
 
-    pub(super) fn entries(&self) -> &[SlashEntry] {
+    pub(crate) fn entries(&self) -> &[SlashEntry] {
         &self.entries
     }
 
-    pub(super) fn suggestions(&self, query: &str) -> Vec<SlashEntry> {
+    pub(crate) fn suggestions(&self, query: &str) -> Vec<SlashEntry> {
         let normalized = query.trim();
         let mut results: Vec<SlashEntry> = self
             .entries

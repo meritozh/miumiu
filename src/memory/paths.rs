@@ -7,7 +7,7 @@ pub struct RuntimePaths {
     pub state_dir: String,
     /// Durable operational state: conversations, runs, workflows, and queues.
     pub runtime_store_dir: String,
-    /// Authoritative semantic memory. This store may be reset independently.
+    /// Authoritative context, including original history and reusable records.
     pub memory_store_dir: String,
     pub data_dir: String,
     pub plugins_data_dir: String,
@@ -34,8 +34,11 @@ impl RuntimePaths {
             root: root.to_string(),
             config: root_path.join("config.json").to_string_lossy().to_string(),
             state_dir: state_dir.to_string_lossy().to_string(),
-            runtime_store_dir: state_dir.join("runtime").to_string_lossy().to_string(),
-            memory_store_dir: state_dir.join("memory").to_string_lossy().to_string(),
+            runtime_store_dir: state_dir
+                .join("runtime-context-v1")
+                .to_string_lossy()
+                .to_string(),
+            memory_store_dir: state_dir.join("context-v1").to_string_lossy().to_string(),
             data_dir: data_dir.to_string_lossy().to_string(),
             plugins_data_dir: data_dir.join("plugins").to_string_lossy().to_string(),
             agents_dir: root_path.join("agents").to_string_lossy().to_string(),
@@ -91,8 +94,11 @@ mod tests {
         assert_eq!(paths.root, "/tmp/miumiu");
         assert_eq!(paths.config, "/tmp/miumiu/config.json");
         assert_eq!(paths.state_dir, "/tmp/miumiu/state");
-        assert_eq!(paths.runtime_store_dir, "/tmp/miumiu/state/runtime");
-        assert_eq!(paths.memory_store_dir, "/tmp/miumiu/state/memory");
+        assert_eq!(
+            paths.runtime_store_dir,
+            "/tmp/miumiu/state/runtime-context-v1"
+        );
+        assert_eq!(paths.memory_store_dir, "/tmp/miumiu/state/context-v1");
         assert_eq!(
             paths.memory_operator_capability(),
             Path::new("/tmp/miumiu/state/memory-operator.capability")

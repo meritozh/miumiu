@@ -419,6 +419,16 @@ pub fn validate_plan_revision(revision: &PlanRevision) -> Result<(), GraphValida
         } => {
             validate_derived_revision(revision, failed_node_id, Some(explanation), &mut errors);
         }
+        PlanRevisionReason::ContextChange { cause, explanation } => {
+            let identity = match cause {
+                super::model::ReplanCause::ExecutionFailure { node_id, .. } => node_id.as_str(),
+                super::model::ReplanCause::NewEvidence { execution_id, .. } => {
+                    execution_id.as_str()
+                }
+                super::model::ReplanCause::UserConstraints { .. } => "user constraints",
+            };
+            validate_derived_revision(revision, identity, Some(explanation), &mut errors);
+        }
     }
     finish(errors)
 }
@@ -458,14 +468,7 @@ pub fn validate_template_candidate(
             "candidate must cite at least one originating run",
         );
     }
-    if candidate.proposed_graph.limits.max_replans != 0 {
-        push(
-            &mut errors,
-            GraphValidationCode::InvalidLimit,
-            "proposedGraph.limits.maxReplans",
-            "reusable workflow candidates must disable dynamic replanning",
-        );
-    }
+
     finish(errors)
 }
 
@@ -501,14 +504,7 @@ pub fn validate_template_version(
         &template.content_hash,
         "content hash",
     );
-    if template.graph.limits.max_replans != 0 {
-        push(
-            &mut errors,
-            GraphValidationCode::InvalidLimit,
-            "graph.limits.maxReplans",
-            "published workflow templates must disable dynamic replanning",
-        );
-    }
+
     if template.version == 0 {
         push(
             &mut errors,
@@ -2252,6 +2248,8 @@ mod tests {
         assert!(depth_errors.contains_code(GraphValidationCode::LimitExceeded));
 
         let revision = PlanRevision {
+            context_refs: Vec::new(),
+            constraint_revision: 0,
             schema_version: 1,
             run_id: "run".to_string(),
             revision: 2,

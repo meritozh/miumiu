@@ -1,5 +1,12 @@
 # Evidence-First Memory
 
+> Current normal task context uses [CONTEXT-DESIGN.md](CONTEXT-DESIGN.md):
+> `mmdb::context` owns original history, source-backed inferences, relationships,
+> checkpoints and business actions. Agent context writes become recallable after
+> validation; they do not wait for Dream/Lawyer adjudication. The proposal and
+> evidence APIs described below remain a separate legacy/operator capability.
+
+
 MiuMiu treats exact observations as evidence and everything inferred from them as a
 revisioned projection. An inferred claim, entity, or relation may improve recall, but
 it never replaces its source evidence.
@@ -33,8 +40,8 @@ MiuMiu opens two independently leased stores under `~/.miumiu/state`:
 
 | Path | Authority |
 |------|-----------|
-| `state/runtime` | Conversations, runs, workflow state, tool-call records, and era-scoped AssistantMemory ledgers, indexes, and outbox jobs |
-| `state/memory` | Exact evidence, revisioned semantic projections, recall cases, proposal cases, feedback, and content-free audit records |
+| `state/runtime-context-v1` | Runs, workflow state, effect records, content projections and era-scoped legacy AssistantMemory ledgers and jobs |
+| `state/context-v1` | Unified original history, ontology records, checkpoints and actions, plus legacy evidence/proposal namespaces |
 
 The paths are fixed by [`RuntimePaths`](../src/memory/paths.rs). They are not selected
 through a database path setting. Each root has its own format marker and lease, so an
@@ -46,7 +53,10 @@ format identity.
 The semantic store also has an era ID. Every outbox job pins the era in which it was
 created. The runtime store retains an AssistantMemory era marker. On an era change,
 MiuMiu atomically retires only memory-owned ledgers, scheduler indexes, previews,
-receipts, and source pins; conversations, runs, tool receipts, and workflows remain.
+receipts, and source pins. The context coordinator also invalidates content
+projections and old pending context intents; execution identities and effect states
+remain. An explicit full context reset covers original history as well as reusable
+context records.
 Startup repeats this reconciliation, so a process stop between semantic reset and
 eager runtime cleanup is self-healing.
 
@@ -316,14 +326,16 @@ database API while preserving content-free structural and audit records. The
 underlying LSM engine writes tombstones, so this contract does not claim immediate
 physical byte erasure from storage media. Purging evidence also revokes and removes
 its runtime source pin, so source export cannot rematerialize the purged payload.
-The original chat record remains governed by runtime-history retention until it is
-separately cleared.
+This legacy evidence purge does not select the separate original context record.
+Original context records and their dependent copies are governed by `mmdb::context`
+availability; clearing a conversation view does not remove those originals.
 
 ### Reset
 
-`miumiu memory reset` replaces the entire closed `state/memory` store. It preserves
-the physical `state/runtime` store, including conversations, runs, tool receipts,
-and workflows, while retiring all projections owned by the previous memory era. The
+`miumiu memory reset` replaces the entire closed `state/context-v1` store, including
+original history, ontology records, checkpoints and actions. It preserves the
+physical `state/runtime-context-v1` execution store, including run and effect
+identities, while invalidating old content projections and pending context writes. The
 command refuses to run
 while the service owns the stores, then displays:
 

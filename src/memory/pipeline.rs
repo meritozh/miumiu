@@ -1930,6 +1930,7 @@ mod tests {
         );
         turn.status = ConversationStatus::Completed;
         turn.items.push(ConversationItemRecord {
+            source: None,
             item_id: "assistant-1".into(),
             sequence: 1,
             revision: 1,

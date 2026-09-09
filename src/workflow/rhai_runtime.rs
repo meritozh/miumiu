@@ -1,6 +1,6 @@
 //! Rhai-based workflow engine.
 //!
-//! Workflows are Rhai scripts that can call `agent()`, `call()`,
+//! Workflows are Rhai scripts that can call `agent()`, `tool_call()`,
 //! `memory_search()`, `memory_write()`, `sleep()`, `trigger()`, `emit()`,
 //! `log()`, and run tasks in parallel via `parallel([...]).all() / .any() /
 //! .stream(cb)`. Scripts live in `.miumiu/workflows/` and are triggered by
@@ -14,7 +14,7 @@
 //!
 //! ```rhai
 //! let reply = agent("what is the capital of France?");
-//! let result = call("web_search", #{ query: "rust lang" });
+//! let result = tool_call("web_search", #{ query: "rust lang" });
 //! let facts = memory_search("rust", 5);
 //! let id = memory_write("rust is a systems language", "note");
 //!
@@ -40,8 +40,27 @@ use crate::agent::core::Agent;
 use crate::agent::types::{AgentConfig, AgentEvent};
 use crate::llm::router::LlmRouter;
 use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
+use crate::runtime::context::ContextCoordinator;
+use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{AgentKind, ToolInvocationContext};
+
+#[derive(Clone)]
+struct ScriptContext {
+    context: Arc<ContextCoordinator>,
+    run: RunContext,
+    sources: Arc<std::sync::Mutex<Vec<mmdb::context::RecordPin>>>,
+}
+
+impl ScriptContext {
+    fn child_run(&self) -> RunContext {
+        let mut run = self.run.clone();
+        run.parent_run_id = Some(run.run_id.clone());
+        run.run_id = format!("{}:rhai:{}", run.run_id, uuid::Uuid::new_v4());
+        run.agent_kind = AgentKind::Subagent;
+        run
+    }
+}
 
 // ── ParallelTasks ────────────────────────────────────────────────────
 
@@ -77,6 +96,15 @@ impl RhaiWorkflowEngine {
         memory: RuntimeMemoryHandle,
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
+    ) -> Self {
+        Self::build(memory, registry, router, None)
+    }
+
+    fn build(
+        memory: RuntimeMemoryHandle,
+        registry: Arc<ToolRegistry>,
+        router: Arc<LlmRouter>,
+        context: Option<ScriptContext>,
     ) -> Self {
         let mut engine = Engine::new();
 
@@ -115,6 +143,7 @@ impl RhaiWorkflowEngine {
             let registry = registry.clone();
             let router = router.clone();
             let max_depth = Self::MAX_AGENT_RECURSION;
+            let context = context.clone();
             engine.register_fn(
                 "agent",
                 move |prompt: String| -> Result<Dynamic, Box<EvalAltResult>> {
@@ -134,8 +163,10 @@ impl RhaiWorkflowEngine {
                     let rt = tokio::runtime::Handle::current();
                     let registry = registry.clone();
                     let router = router.clone();
-                    let result =
-                        rt.block_on(async move { run_agent_turn(router, registry, &prompt).await });
+                    let context = context.clone();
+                    let result = rt.block_on(async move {
+                        run_agent_turn(router, registry, &prompt, context).await
+                    });
 
                     // Restore depth on return.
                     AGENT_DEPTH.with(|c| c.set(current_depth));
@@ -145,18 +176,21 @@ impl RhaiWorkflowEngine {
             );
         }
 
-        // ── call(tool, args) ────────────────────────────────────────
+        // Rhai reserves call() for FnPtr invocation; use a distinct tool name.
+        // ── tool_call(tool, args) ────────────────────────────────────────
         {
             let registry = registry.clone();
+            let context = context.clone();
             engine.register_fn(
-                "call",
+                "tool_call",
                 move |tool: String, args: Map| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
                     let registry = registry.clone();
+                    let context = context.clone();
                     rt.block_on(async move {
-                        run_tool_call(registry, &tool, &rhai_map_to_json(&args)).await
+                        run_tool_call(registry, &tool, &rhai_map_to_json(&args), context).await
                     })
-                    .map_err(|e| format!("call() failed: {e}").into())
+                    .map_err(|e| format!("tool_call() failed: {e}").into())
                 },
             );
         }
@@ -164,14 +198,24 @@ impl RhaiWorkflowEngine {
         // ── memory_search(query, limit) ──────────────────────────────
         {
             let memory = memory.clone();
+            let context = context.clone();
+            let registry = registry.clone();
             engine.register_fn(
                 "memory_search",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
-                    rt.block_on(
-                        async move { run_memory_search(memory, &query, limit as usize).await },
-                    )
+                    let context = context.clone();
+                    let registry = registry.clone();
+                    rt.block_on(async move {
+                        if context.is_some() {
+                            anyhow::ensure!((1..=12).contains(&limit), "context recall limit must be 1..=12");
+                            run_tool_call(registry, "context", &json!({"command":"recall", "query": {
+                                "text": query, "seeds": [], "valid_at_ms": chrono::Utc::now().timestamp_millis(),
+                                "budget": {"max_candidates":4096,"max_edges":512,"max_depth":2,"max_results":limit}
+                            }}), context).await
+                        } else { run_memory_search(memory, &query, limit as usize).await }
+                    })
                     .map_err(|e| format!("memory_search() failed: {e}").into())
                 },
             );
@@ -180,14 +224,24 @@ impl RhaiWorkflowEngine {
         // memory_query as alias
         {
             let memory = memory.clone();
+            let context = context.clone();
+            let registry = registry.clone();
             engine.register_fn(
                 "memory_query",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
-                    rt.block_on(
-                        async move { run_memory_search(memory, &query, limit as usize).await },
-                    )
+                    let context = context.clone();
+                    let registry = registry.clone();
+                    rt.block_on(async move {
+                        if context.is_some() {
+                            anyhow::ensure!((1..=12).contains(&limit), "context recall limit must be 1..=12");
+                            run_tool_call(registry, "context", &json!({"command":"recall", "query": {
+                                "text": query, "seeds": [], "valid_at_ms": chrono::Utc::now().timestamp_millis(),
+                                "budget": {"max_candidates":4096,"max_edges":512,"max_depth":2,"max_results":limit}
+                            }}), context).await
+                        } else { run_memory_search(memory, &query, limit as usize).await }
+                    })
                     .map_err(|e| format!("memory_query() failed: {e}").into())
                 },
             );
@@ -285,7 +339,7 @@ impl RhaiWorkflowEngine {
 
         // ── ParallelTasks.all() ──────────────────────────────────────
         // Each closure runs on its own OS thread (via std::thread::scope).
-        // FnPtr closures call agent()/call() which internally block_on
+        // FnPtr closures call agent()/tool_call() which internally block_on
         // async work, so real threads give genuine parallelism.
         engine.register_fn(
             "all",
@@ -416,6 +470,49 @@ impl RhaiWorkflowEngine {
         }
     }
 
+    /// A per-execution engine captures trusted identity in every nested call,
+    /// including parallel closures. No mutable global session is shared.
+    #[cfg(test)]
+    pub(crate) async fn execute_script_with_context(
+        &self,
+        script: &str,
+        name: &str,
+        context: Arc<ContextCoordinator>,
+        run: RunContext,
+    ) -> anyhow::Result<Value> {
+        Ok(self
+            .execute_script_output(script, name, context, run)
+            .await?
+            .value)
+    }
+
+    pub(crate) async fn execute_script_output(
+        &self,
+        script: &str,
+        name: &str,
+        context: Arc<ContextCoordinator>,
+        run: RunContext,
+    ) -> anyhow::Result<crate::tools::types::DerivedToolOutput> {
+        let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let value = Self::build(
+            self.memory.clone(),
+            self.registry.clone(),
+            self.router.clone(),
+            Some(ScriptContext {
+                context,
+                run,
+                sources: sources.clone(),
+            }),
+        )
+        .execute_script(script, name)
+        .await?;
+        let sources = sources
+            .lock()
+            .map_err(|_| anyhow::anyhow!("script source collector failed"))?
+            .clone();
+        Ok(crate::tools::types::DerivedToolOutput { value, sources })
+    }
+
     /// Execute a Rhai workflow script in a blocking thread.
     pub async fn execute_script(&self, script: &str, script_name: &str) -> anyhow::Result<Value> {
         let script = script.to_string();
@@ -517,10 +614,70 @@ async fn run_agent_turn(
     router: Arc<LlmRouter>,
     registry: Arc<ToolRegistry>,
     prompt: &str,
+    context: Option<ScriptContext>,
 ) -> anyhow::Result<Dynamic> {
-    let agent = Agent::new(router, registry, AgentConfig::default());
+    let agent = Agent::new(
+        router,
+        registry,
+        AgentConfig {
+            agent_kind: if context.is_some() {
+                AgentKind::Subagent
+            } else {
+                AgentKind::Main
+            },
+            ..Default::default()
+        },
+    );
     let mut rx = agent.subscribe();
-    agent.prompt(prompt).await?;
+    if let Some(context) = context {
+        use crate::llm::types::ChatContentPart;
+        use crate::runtime::conversation::ConversationTurnRecord;
+        let run = context.child_run();
+        let parts = vec![ChatContentPart::text(prompt)];
+        let turn = context
+            .context
+            .begin_turn(
+                run.clone(),
+                parts.clone(),
+                ConversationTurnRecord::new(
+                    &run.thread_id,
+                    &run.run_id,
+                    crate::runtime::run::RunKind::Subagent,
+                    prompt,
+                ),
+                None,
+            )
+            .await?;
+        let (prefix, sources) = context
+            .context
+            .recall_prefix_with_sources(&run, prompt.to_owned(), Some(turn.user.pin.clone()))
+            .await?;
+        turn.add_context_sources(sources).await?;
+        agent
+            .prompt_parts_durable(
+                parts.clone(),
+                parts,
+                vec![ChatContentPart::text(prefix)],
+                run,
+                turn.clone(),
+            )
+            .await?;
+        let sources = turn.context_sources().await;
+        {
+            let mut collected = context
+                .sources
+                .lock()
+                .map_err(|_| anyhow::anyhow!("script source collector failed"))?;
+            crate::tools::types::merge_context_sources(&mut collected, sources)?;
+        }
+        let (completed, _) = turn.projected_turn().await;
+        context
+            .context
+            .runtime
+            .cache_conversation_turn(&completed)?;
+    } else {
+        agent.prompt(prompt).await?;
+    }
 
     let mut text = String::new();
     let mut usage = json!({});
@@ -545,20 +702,152 @@ async fn run_agent_turn(
         }
     }
 
-    Ok(json_to_dynamic(&json!({
-        "text": text,
-        "usage": usage,
-    })))
+    if let Some(message) = agent
+        .messages()
+        .await
+        .into_iter()
+        .rev()
+        .find(|message| message.role() == "assistant")
+    {
+        text = message.text_for_storage();
+    }
+    Ok(json_to_dynamic(&json!({ "text": text, "usage": usage })))
 }
 
 async fn run_tool_call(
     registry: Arc<ToolRegistry>,
     tool: &str,
     args: &Value,
+    context: Option<ScriptContext>,
 ) -> anyhow::Result<Dynamic> {
-    let result = registry
-        .execute(tool, args, &ToolInvocationContext::new(AgentKind::Main))
-        .await?;
+    let result = if let Some(context) = context {
+        use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+        use mmdb::context::{HistoryKind, ToolOutcome as SavedOutcome};
+        let run = context.child_run();
+        let call_id = format!("{}:tool", run.run_id);
+        let definition = registry.get(tool);
+        let effect = definition
+            .as_ref()
+            .map_or_else(ToolEffectContract::pure, |tool| tool.effect);
+        let exposure = definition
+            .as_ref()
+            .map_or_else(MemoryExposureContract::none, |tool| {
+                tool.memory_exposure.clone()
+            });
+        let start = AgentEvent::ToolStart {
+            tool_name: tool.into(),
+            tool_call_id: call_id.clone(),
+            arguments: args.clone(),
+            effect_contract: effect,
+            memory_exposure: exposure.clone(),
+        };
+        context
+            .context
+            .append(
+                &run,
+                format!("{}:tool:{call_id}:call", run.run_id),
+                HistoryKind::ToolCall {
+                    message_id: None,
+                    call_id: call_id.clone(),
+                    tool_name: tool.into(),
+                },
+                serde_json::to_value(start)?,
+            )
+            .await?;
+        context
+            .context
+            .runtime
+            .record_tool_call_start_with_memory_exposure(
+                &run.thread_id,
+                &run.run_id,
+                &call_id,
+                tool,
+                args,
+                effect,
+                exposure,
+            )
+            .await?;
+        let invocation = ToolInvocationContext::new(run.agent_kind)
+            .with_run(run.clone())
+            .with_invocation_id(call_id.clone());
+        let dispatched = if let Some(definition) = definition {
+            registry
+                .execute_snapshot(&definition, args, &invocation)
+                .await
+        } else {
+            Ok(crate::tools::types::ToolResult {
+                context_sources: Vec::new(),
+                success: false,
+                output: Value::Null,
+                error: Some(format!("unknown tool: {tool}")),
+                outcome: ToolOutcome::RejectedBeforeDispatch,
+            })
+        };
+        let (output, success, outcome, error) = match &dispatched {
+            Ok(result) => (
+                result.output.to_string(),
+                result.success,
+                result.outcome,
+                result.error.clone(),
+            ),
+            Err(error) => (
+                String::new(),
+                false,
+                ToolOutcome::EffectUnknown,
+                Some(error.to_string()),
+            ),
+        };
+        let saved = match outcome {
+            ToolOutcome::Succeeded => SavedOutcome::Succeeded,
+            ToolOutcome::RejectedBeforeDispatch => SavedOutcome::RejectedBeforeDispatch,
+            ToolOutcome::FailedNoEffect => SavedOutcome::FailedNoEffect,
+            ToolOutcome::EffectUnknown => SavedOutcome::EffectUnknown,
+        };
+        let end = AgentEvent::ToolEnd {
+            tool_name: tool.into(),
+            tool_call_id: call_id.clone(),
+            result: output.clone(),
+            success,
+            outcome,
+            error: error.clone(),
+        };
+        context
+            .context
+            .append_with_sources(
+                &run,
+                format!("{}:tool:{call_id}:result", run.run_id),
+                HistoryKind::ToolResult {
+                    call_id: call_id.clone(),
+                    outcome: saved,
+                },
+                serde_json::to_value(end)?,
+                dispatched
+                    .as_ref()
+                    .map(|result| result.context_sources.clone())
+                    .unwrap_or_default(),
+            )
+            .await?;
+        if let Ok(result) = &dispatched {
+            let mut sources = context
+                .sources
+                .lock()
+                .map_err(|_| anyhow::anyhow!("script source collector failed"))?;
+            crate::tools::types::merge_context_sources(
+                &mut sources,
+                result.context_sources.iter().cloned(),
+            )?;
+        }
+        context
+            .context
+            .runtime
+            .record_tool_call_end(&call_id, &output, outcome, error.as_deref())
+            .await?;
+        dispatched?
+    } else {
+        registry
+            .execute(tool, args, &ToolInvocationContext::new(AgentKind::Main))
+            .await?
+    };
 
     if result.success {
         Ok(json_to_dynamic(&result.output))
@@ -694,7 +983,154 @@ fn dynamic_to_json(d: Dynamic) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
+    use crate::house::broker::House;
+    use crate::llm::registry::Registry;
+    use crate::llm::types::LlmConfig;
+    use crate::memory::system::AssistantMemory;
+    use crate::runtime::store::RuntimeStore;
+    use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
+    use mmdb::native_memory::{
+        Actor, ClaimId, EvidenceId, MemoryDatabase, OperationId, RecordRef, Scope, TemporalFacts,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_inspect_tool_call_original_and_script_output_follow_source_purge() {
+        let temp = tempfile::tempdir().unwrap();
+        let database =
+            Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+        let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
+        let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+        let context = ContextCoordinator::new(database, runtime).unwrap();
+        let registry = Arc::new(ToolRegistry::new(Arc::new(House::new(Vec::new()))));
+        registry.register_shared(context.tool());
+        let config = LlmConfig {
+            providers: Default::default(),
+            routing: Default::default(),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
+        };
+        let router = Arc::new(LlmRouter::new(Arc::new(
+            Registry::build(Vec::new(), &config).unwrap(),
+        )));
+        let engine = RhaiWorkflowEngine::new(memory, registry, router);
+        let run = RunContext::chat("rhai-inspect-purge", AgentKind::Main);
+        let seed_payload = json!({"task": "copy an existing note from a script"});
+        let seed = context
+            .append(
+                &run,
+                "seed".into(),
+                HistoryKind::Notice,
+                seed_payload.clone(),
+            )
+            .await
+            .unwrap();
+        let store = context
+            .database
+            .context(context.access(Some(&run), Actor::System))
+            .unwrap();
+        let type_pin = store
+            .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+            .unwrap()
+            .pin;
+        let text = "private-script-copy-完整原文;".repeat(2048);
+        let source = store
+            .save_object(
+                OperationId::new(),
+                ObjectInput {
+                    type_pin,
+                    scope: Scope::Personal,
+                    properties: std::collections::BTreeMap::from([("text".into(), json!(text))]),
+                    sources: vec![seed.pin.clone()],
+                    information: InformationKind::Inference,
+                    temporal: TemporalFacts::observed_at(1),
+                },
+            )
+            .unwrap()
+            .pin;
+        let inspected = serde_json::to_value(store.read(&source).unwrap()).unwrap();
+        let args = json!({"command": "inspect", "pin": source})
+            .to_string()
+            .replace('{', "#{");
+        let script = format!(
+            r#"let inspected = tool_call("context", {args}); #{{copied: inspected.body.value.text}}"#
+        );
+        let output = engine
+            .execute_script_output(&script, "inspect-note", context.clone(), run.clone())
+            .await
+            .unwrap();
+        let expected = json!({"copied": text});
+        assert_eq!(output.value, expected);
+
+        let originals = context.history(&run.thread_id, 0, 100).await.unwrap();
+        assert!(originals.next_sequence.is_none());
+        let results = originals
+            .entries
+            .iter()
+            .filter(|header| {
+                matches!(
+                    header.history.as_ref().map(|entry| &entry.kind),
+                    Some(HistoryKind::ToolResult { .. })
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 1);
+        let original = results[0];
+        let event: AgentEvent =
+            serde_json::from_value(context.read_json(original).await.unwrap()).unwrap();
+        let AgentEvent::ToolEnd {
+            tool_name,
+            result,
+            success,
+            outcome,
+            error,
+            ..
+        } = event
+        else {
+            panic!("expected the complete tool_call result original");
+        };
+        assert_eq!(tool_name, "context");
+        assert!(success);
+        assert_eq!(outcome, crate::tools::types::ToolOutcome::Succeeded);
+        assert!(error.is_none());
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), inspected);
+
+        // The script returns a copy without a pin in its value. Its real source
+        // collector must still make the coordinator's durable copy purge-aware.
+        let returned = context
+            .append_with_sources(
+                &run,
+                "script-output".into(),
+                HistoryKind::Notice,
+                output.value,
+                output.sources,
+            )
+            .await
+            .unwrap();
+        let returned_header = store.inspect_header(&returned.pin).unwrap();
+        assert_eq!(context.read_json(&returned_header).await.unwrap(), expected);
+        context
+            .database
+            .context(context.access(None, Actor::User))
+            .unwrap()
+            .purge(OperationId::new(), source.clone())
+            .unwrap();
+        for pin in [source, original.pin.clone(), returned.pin] {
+            let error = context.read_payload(pin, 0, 4096).await.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<ContextError>(),
+                    Some(ContextError::Unavailable(_))
+                ),
+                "{error:#}"
+            );
+        }
+        let seed_page = context.read_payload(seed.pin, 0, 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&seed_page.bytes).unwrap(),
+            seed_payload
+        );
+    }
 
     #[test]
     fn memory_search_output_preserves_native_identity_and_evidence() {

@@ -65,6 +65,7 @@ impl ToolHandler for DelegateToolHandler {
             .map(|run| run.thread_id.clone())
             .unwrap_or_else(|| format!("delegate:{agent_id}"));
         let request = GraphRunRequest {
+            context: Default::default(),
             run_id: None,
             thread_id,
             parent_run_id: if context.graph.is_some() {

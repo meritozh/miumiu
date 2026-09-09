@@ -15,14 +15,14 @@ use ratatui::Terminal;
 
 use super::state::{SkillEntry, TuiTerminal};
 
-pub(super) fn setup_terminal() -> Result<TuiTerminal> {
+pub(crate) fn setup_terminal() -> Result<TuiTerminal> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     Ok(Terminal::new(CrosstermBackend::new(stdout))?)
 }
 
-pub(super) fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
+pub(crate) fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -33,7 +33,7 @@ pub(super) fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn rect_contains(rect: Rect, position: (u16, u16)) -> bool {
+pub(crate) fn rect_contains(rect: Rect, position: (u16, u16)) -> bool {
     let (x, y) = position;
     x >= rect.x
         && x < rect.x.saturating_add(rect.width)
@@ -41,7 +41,7 @@ pub(super) fn rect_contains(rect: Rect, position: (u16, u16)) -> bool {
         && y < rect.y.saturating_add(rect.height)
 }
 
-pub(super) fn truncate(text: &str, width: usize) -> String {
+pub(crate) fn truncate(text: &str, width: usize) -> String {
     let mut chars = text.chars();
     let truncated: String = chars.by_ref().take(width).collect();
     if chars.next().is_some() {
@@ -52,14 +52,14 @@ pub(super) fn truncate(text: &str, width: usize) -> String {
 }
 
 /// Terminal-cell width used by wrapping, truncation, and cursor placement.
-pub(super) fn display_width(text: &str) -> usize {
+pub(crate) fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
 }
 
 /// Word-aware text wrapping: break at spaces when possible so words aren't
 /// split mid-character. Falls back to hard-breaking only when a single word
 /// is wider than `max_width`. Returns one string per visual line.
-pub(super) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+pub(crate) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {
         return text.split('\n').map(|s| s.to_string()).collect();
     }
@@ -110,14 +110,14 @@ pub(super) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
-pub(super) fn trim_vec<T>(items: &mut Vec<T>, max_len: usize) {
+pub(crate) fn trim_vec<T>(items: &mut Vec<T>, max_len: usize) {
     if items.len() > max_len {
         let extra = items.len() - max_len;
         items.drain(0..extra);
     }
 }
 
-pub(super) fn load_skill_entries(packages: &[SkillPackage]) -> Vec<SkillEntry> {
+pub(crate) fn load_skill_entries(packages: &[SkillPackage]) -> Vec<SkillEntry> {
     let mut skills = packages
         .iter()
         .filter_map(|package| {
@@ -166,7 +166,7 @@ fn skill_preview(package: &SkillPackage, content: &str) -> String {
         .to_string()
 }
 
-pub(super) fn load_agents(agents_dir: &Path) -> Vec<String> {
+pub(crate) fn load_agents(agents_dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(agents_dir) else {
         return vec!["main".to_string()];
     };
@@ -185,7 +185,7 @@ pub(super) fn load_agents(agents_dir: &Path) -> Vec<String> {
     agents
 }
 
-pub(super) fn extract_agent_mention(input: &str, agents: &[String]) -> (Option<String>, String) {
+pub(crate) fn extract_agent_mention(input: &str, agents: &[String]) -> (Option<String>, String) {
     let trimmed = input.trim();
     let Some(first_token) = trimmed.split_whitespace().next() else {
         return (None, String::new());

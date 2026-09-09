@@ -1,4 +1,4 @@
-//! Explicit, recoverable reset of the authoritative semantic-memory store.
+//! Explicit, recoverable reset of the authoritative context store, including original history.
 //!
 //! A preview is intentionally an in-memory capability: callers must display
 //! its exact target and digest, collect the digest from the operator, and
@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use mmdb::native_memory::MEMORY_STORE_FORMAT_ID;
+use mmdb::context::CONTEXT_STORE_FORMAT_ID;
 use mmdb::store_format::{commit_reset, ResetCommitReceipt, ResetPlan, ResetSafety, StoreEraId};
 
 use crate::memory::paths::RuntimePaths;
@@ -55,7 +55,7 @@ impl MemoryResetPreview {
     }
 }
 
-/// Inspect the exact semantic-memory root without opening or changing it.
+/// Inspect the exact context root without opening or changing it.
 pub fn preview_memory_reset(
     paths: &RuntimePaths,
     workspace_roots: &[PathBuf],
@@ -63,7 +63,7 @@ pub fn preview_memory_reset(
     let safety = ResetSafety::for_current_process(workspace_roots.to_vec())?;
     let plan = ResetPlan::build(
         &[PathBuf::from(&paths.memory_store_dir)],
-        MEMORY_STORE_FORMAT_ID,
+        CONTEXT_STORE_FORMAT_ID,
         SystemTime::now(),
         RESET_PREVIEW_TTL,
         &safety,
@@ -77,7 +77,7 @@ pub fn preview_memory_reset(
 }
 
 /// Commit a previewed reset. The caller must have closed every handle to the
-/// semantic-memory store before calling this function.
+/// context store before calling this function.
 pub fn commit_memory_reset(
     preview: &MemoryResetPreview,
     presented_digest: &str,
@@ -112,7 +112,7 @@ pub fn commit_memory_reset(
             tracing::warn!(
                 error = %error,
                 memory_era_id = %receipt.new_store_era_id(),
-                "semantic memory reset committed; runtime projection cleanup is deferred to bootstrap"
+                "context reset committed; runtime projection cleanup is deferred to bootstrap"
             );
         }
     }
@@ -131,7 +131,7 @@ mod tests {
         let canonical_temp = std::fs::canonicalize(temp.path()).unwrap();
         let paths = RuntimePaths::resolve(canonical_temp.join("client").to_str().unwrap());
         std::fs::create_dir_all(&paths.state_dir).unwrap();
-        let database = MemoryDatabase::create(&paths.memory_store_dir).unwrap();
+        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
         let old_era = database.era_id().to_string();
         drop(database);
 
@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(receipt.new_store_era_id(), preview.new_store_era_id());
         assert!(receipt.quarantine_path().is_dir());
 
-        let reopened = MemoryDatabase::open(&paths.memory_store_dir).unwrap();
+        let reopened = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
         assert_eq!(
             reopened.era_id().to_string(),
             preview.new_store_era_id().as_str()
@@ -159,13 +159,13 @@ mod tests {
         let canonical_temp = std::fs::canonicalize(temp.path()).unwrap();
         let paths = RuntimePaths::resolve(canonical_temp.join("client").to_str().unwrap());
         std::fs::create_dir_all(&paths.state_dir).unwrap();
-        let database = MemoryDatabase::create(&paths.memory_store_dir).unwrap();
+        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
         let old_era = database.era_id();
         drop(database);
 
         let preview = preview_memory_reset(&paths, &[]).unwrap();
         assert!(commit_memory_reset(&preview, "not-the-digest", &[]).is_err());
-        let reopened = MemoryDatabase::open(&paths.memory_store_dir).unwrap();
+        let reopened = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
         assert_eq!(reopened.era_id(), old_era);
     }
 
@@ -176,7 +176,7 @@ mod tests {
         let paths = RuntimePaths::resolve(canonical_temp.join("client").to_str().unwrap());
         std::fs::create_dir_all(&paths.state_dir).unwrap();
 
-        let database = MemoryDatabase::create(&paths.memory_store_dir).unwrap();
+        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
         drop(database);
         let runtime =
             StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();

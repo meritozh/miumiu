@@ -287,6 +287,10 @@ pub enum EdgeWhen {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanRevision {
+    #[serde(default)]
+    pub context_refs: Vec<mmdb::context::RecordPin>,
+    #[serde(default)]
+    pub constraint_revision: u64,
     #[serde(default = "graph_schema_version")]
     pub schema_version: u32,
     pub run_id: String,
@@ -314,6 +318,55 @@ pub enum PlanRevisionReason {
         failed_node_id: String,
         explanation: String,
     },
+    ContextChange {
+        cause: ReplanCause,
+        explanation: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ReplanCause {
+    ExecutionFailure {
+        execution_id: String,
+        node_id: String,
+    },
+    NewEvidence {
+        execution_id: String,
+        sources: Vec<mmdb::context::RecordPin>,
+    },
+    UserConstraints {
+        revision: u64,
+    },
+}
+
+/// Run-owned constraints and recovery pointers, independent of a template.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GraphContextState {
+    pub goal: String,
+    pub constraints: Vec<String>,
+    pub constraint_revision: u64,
+    pub constraint_sources: Vec<mmdb::context::RecordPin>,
+    pub references: Vec<mmdb::context::RecordPin>,
+    pub pending_change: Option<ReplanCause>,
+    pub evidence_checked: Option<String>,
+    /// A successful terminal leaf is not complete until this assessment settles.
+    pub pending_evidence: Option<String>,
+}
+
+/// Only selected, bounded reference data is supplied to the planner.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PlannerContext {
+    pub goal: String,
+    pub constraints: Vec<String>,
+    pub constraint_revision: u64,
+    pub records: Vec<mmdb::context::ContextRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +426,8 @@ pub struct CandidateTestRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphRun {
+    #[serde(default)]
+    pub context: GraphContextState,
     #[serde(default = "graph_schema_version")]
     pub schema_version: u32,
     pub run_id: String,
@@ -517,6 +572,9 @@ pub enum RunEventKind {
     EffectCommitted,
     EffectUnknown,
     EffectResolved,
+    ConstraintsChanged,
+    EvidenceConsidered,
+    ReplanDiscarded,
     ReplanStarted,
     Replanned,
     ReplanFailed,
@@ -569,6 +627,8 @@ pub struct TemplateValidationReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateCandidate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_template: Option<TemplateRef>,
     #[serde(default = "graph_schema_version")]
     pub schema_version: u32,
     pub candidate_id: String,
@@ -594,6 +654,10 @@ pub struct TemplateCandidate {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowTemplateVersion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_template: Option<TemplateRef>,
+    #[serde(default)]
+    pub validation_reports: Vec<TemplateValidationReport>,
     #[serde(default = "graph_schema_version")]
     pub schema_version: u32,
     pub template_id: String,

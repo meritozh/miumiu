@@ -7,13 +7,13 @@ use crate::runtime::conversation::{
 use crate::runtime::run::RunKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MessageRole {
+pub(crate) enum MessageRole {
     User,
     Assistant,
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum TimelineBlockKind {
+pub(crate) enum TimelineBlockKind {
     Message {
         role: MessageRole,
         text: String,
@@ -40,14 +40,14 @@ pub(super) enum TimelineBlockKind {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TimelineBlock {
-    pub(super) key: String,
-    pub(super) status: ConversationStatus,
-    pub(super) kind: TimelineBlockKind,
+pub(crate) struct TimelineBlock {
+    pub(crate) key: String,
+    pub(crate) status: ConversationStatus,
+    pub(crate) kind: TimelineBlockKind,
 }
 
 impl TimelineBlock {
-    pub(super) fn is_operational(&self) -> bool {
+    pub(crate) fn is_operational(&self) -> bool {
         matches!(
             self.kind,
             TimelineBlockKind::Activity { .. }
@@ -56,7 +56,7 @@ impl TimelineBlock {
         )
     }
 
-    pub(super) fn is_reasoning_only(&self) -> bool {
+    pub(crate) fn is_reasoning_only(&self) -> bool {
         matches!(
             &self.kind,
             TimelineBlockKind::Activity { items }
@@ -66,7 +66,7 @@ impl TimelineBlock {
         )
     }
 
-    pub(super) fn is_collapsible(&self) -> bool {
+    pub(crate) fn is_collapsible(&self) -> bool {
         match &self.kind {
             TimelineBlockKind::Message { .. } | TimelineBlockKind::TurnError { .. } => false,
             TimelineBlockKind::Notice { text, .. } => text.lines().count() > 1,
@@ -76,7 +76,7 @@ impl TimelineBlock {
         }
     }
 
-    pub(super) fn default_expanded(&self, thinking_visible: bool) -> bool {
+    pub(crate) fn default_expanded(&self, thinking_visible: bool) -> bool {
         match &self.kind {
             TimelineBlockKind::Message { .. } | TimelineBlockKind::TurnError { .. } => true,
             TimelineBlockKind::Command { .. } | TimelineBlockKind::Workflow { .. } => true,
@@ -96,7 +96,7 @@ impl TimelineBlock {
         }
     }
 
-    pub(super) fn expanded(
+    pub(crate) fn expanded(
         &self,
         overrides: &HashMap<String, bool>,
         all_operational_expanded: bool,
@@ -108,7 +108,7 @@ impl TimelineBlock {
         })
     }
 
-    pub(super) fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         match &self.kind {
             TimelineBlockKind::Message { role, .. } => match role {
                 MessageRole::User => "You".to_string(),
@@ -139,7 +139,7 @@ impl TimelineBlock {
     }
 }
 
-pub(super) fn build_timeline(turns: &[ConversationTurnRecord]) -> Vec<TimelineBlock> {
+pub(crate) fn build_timeline(turns: &[ConversationTurnRecord]) -> Vec<TimelineBlock> {
     let mut blocks = Vec::new();
     for turn in turns
         .iter()
@@ -192,7 +192,7 @@ pub(super) fn build_timeline(turns: &[ConversationTurnRecord]) -> Vec<TimelineBl
     blocks
 }
 
-pub(super) fn notice_turn(
+pub(crate) fn notice_turn(
     session_id: &str,
     text: impl Into<String>,
     level: NoticeLevel,
@@ -210,6 +210,7 @@ pub(super) fn notice_turn(
         completed_at_ts: Some(now),
         error: None,
         items: vec![ConversationItemRecord {
+            source: None,
             item_id: format!("{run_id}:notice"),
             sequence: 0,
             revision: 1,
@@ -379,6 +380,7 @@ mod tests {
         content: ConversationItemContent,
     ) -> ConversationItemRecord {
         ConversationItemRecord {
+            source: None,
             item_id: id.to_string(),
             sequence,
             revision: 1,

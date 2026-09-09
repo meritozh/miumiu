@@ -125,7 +125,14 @@ struct FileReferenceQuery {
 }
 
 impl ChatTuiApp {
-    pub(super) async fn handle_command(&mut self, input: &str) -> Result<()> {
+    fn show_context_page(&mut self, text: &str) {
+        self.push_system_message(text);
+        if let Some(block) = super::timeline::build_timeline(&self.conversation).last() {
+            self.expansion_overrides.insert(block.key.clone(), true);
+        }
+    }
+
+    pub(crate) async fn handle_command(&mut self, input: &str) -> Result<()> {
         let (token, tail) = split_command_head(input);
         let command = token.trim_start_matches('/');
 
@@ -314,6 +321,65 @@ impl ChatTuiApp {
                 } else {
                     self.start_workflow_run(name.to_string()).await?;
                 }
+            }
+            SlashEntryKind::Command(SlashCommand::History) => {
+                let result = async {
+                    let after = if tail.trim().is_empty() {
+                        0
+                    } else {
+                        tail.trim().parse::<u64>()?
+                    };
+                    let page = self
+                        .runtime
+                        .context
+                        .history(self.active_session.session_id(), after, 20)
+                        .await?;
+                    let rows = page
+                        .entries
+                        .iter()
+                        .filter_map(|header| {
+                            header.history.as_ref().map(|history| {
+                                format!(
+                                    "{}  {:?}  {} bytes",
+                                    history.sequence, history.kind, header.payload.bytes
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Ok::<_, anyhow::Error>(format!(
+                        "{}\nRead: /source <sequence> [offset]\nNext history position: {:?}",
+                        rows.join("\n"),
+                        page.next_sequence
+                    ))
+                }
+                .await;
+                self.show_context_page(
+                    &result.unwrap_or_else(|error| format!("History read failed: {error}")),
+                );
+            }
+            SlashEntryKind::Command(SlashCommand::Source) => {
+                let result = async {
+                    let mut args = tail.split_whitespace();
+                    let sequence = args
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("Usage: /source <sequence> [offset]"))?
+                        .parse::<u64>()?;
+                    let offset = args.next().map(str::parse::<u64>).transpose()?.unwrap_or(0);
+                    anyhow::ensure!(args.next().is_none(), "Usage: /source <sequence> [offset]");
+                    let source = self
+                        .runtime
+                        .context
+                        .read_source_text(self.active_session.session_id(), sequence, offset, 8192)
+                        .await?;
+                    Ok::<_, anyhow::Error>(format!(
+                        "Source {sequence} at byte {offset}:\n{}\nNext offset: {:?}",
+                        source.text, source.next_offset
+                    ))
+                }
+                .await;
+                self.show_context_page(
+                    &result.unwrap_or_else(|error| format!("Source read failed: {error}")),
+                );
             }
             SlashEntryKind::Command(SlashCommand::Graph) => {
                 self.handle_graph_workflow_command(tail).await;
@@ -535,6 +601,7 @@ impl ChatTuiApp {
                             let version = template.value.version;
                             engine
                                 .run(GraphRunRequest {
+                                    context: Default::default(),
                                     run_id: None,
                                     thread_id: session_id,
                                     parent_run_id: None,
@@ -715,7 +782,7 @@ impl ChatTuiApp {
         Ok(())
     }
 
-    pub(super) fn handle_abort_command(&mut self) {
+    pub(crate) fn handle_abort_command(&mut self) {
         if !self.pending && self.runtime.metrics.active_turns() == 0 {
             self.push_system_message("No turn is currently running.");
             return;
@@ -987,7 +1054,7 @@ impl ChatTuiApp {
         self.push_system_message(&format!("Background tasks:\n{body}"));
     }
 
-    async fn handle_sessions_command(&mut self) {
+    pub(crate) async fn handle_sessions_command(&mut self) {
         if self.pending {
             self.push_system_message("Wait for the current turn before switching conversations.");
             return;
@@ -1099,7 +1166,7 @@ impl ChatTuiApp {
         self.switch_to_session(id, false).await;
     }
 
-    async fn switch_to_session(&mut self, id: &str, fresh: bool) {
+    pub(crate) async fn switch_to_session(&mut self, id: &str, fresh: bool) {
         if self.pending {
             self.push_system_message("A turn is already running. Wait for the stream to finish.");
             return;
@@ -1126,9 +1193,10 @@ impl ChatTuiApp {
         self.ensure_known_session(id);
         self.redo_inputs.clear();
         self.activity.clear();
-        if let Some(conversation) = self.session_conversations.get(id).cloned() {
-            self.conversation = conversation;
-        } else if fresh {
+        // Re-read current source availability even when this session was
+        // previously displayed; a cached turn may have been withdrawn.
+        self.session_conversations.remove(id);
+        if fresh {
             self.conversation.clear();
         } else {
             match self.runtime.store.load_chat_messages(id).await {
@@ -1180,7 +1248,7 @@ impl ChatTuiApp {
         }
     }
 
-    pub(super) async fn restore_initial_session(&mut self) {
+    pub(crate) async fn restore_initial_session(&mut self) {
         let id = self.active_session.session_id().to_string();
         let Ok(messages) = self.runtime.store.load_chat_messages(&id).await else {
             return;
@@ -1204,7 +1272,7 @@ impl ChatTuiApp {
         self.ensure_known_session(&id);
     }
 
-    pub(super) fn close_session_picker(&mut self) {
+    pub(crate) fn close_session_picker(&mut self) {
         self.session_picker_open = false;
         self.session_picker_query.clear();
         self.session_picker_matches.clear();
@@ -1212,7 +1280,7 @@ impl ChatTuiApp {
         self.session_picker_scroll = 0;
     }
 
-    pub(super) fn refresh_session_picker_matches(&mut self) {
+    pub(crate) fn refresh_session_picker_matches(&mut self) {
         let query = self.session_picker_query.trim().to_lowercase();
         self.session_picker_matches = self
             .session_picker_entries
@@ -1231,7 +1299,7 @@ impl ChatTuiApp {
         self.session_picker_scroll = 0;
     }
 
-    pub(super) fn select_next_session(&mut self) {
+    pub(crate) fn select_next_session(&mut self) {
         if self.session_picker_matches.is_empty() {
             return;
         }
@@ -1239,7 +1307,7 @@ impl ChatTuiApp {
             (self.session_picker_selected + 1) % self.session_picker_matches.len();
     }
 
-    pub(super) fn select_previous_session(&mut self) {
+    pub(crate) fn select_previous_session(&mut self) {
         if self.session_picker_matches.is_empty() {
             return;
         }
@@ -1249,7 +1317,7 @@ impl ChatTuiApp {
         };
     }
 
-    pub(super) async fn activate_selected_session(&mut self) {
+    pub(crate) async fn activate_selected_session(&mut self) {
         let Some(entry) = self
             .session_picker_matches
             .get(self.session_picker_selected)
@@ -1393,39 +1461,14 @@ impl ChatTuiApp {
             return;
         }
 
-        let history_removed = self.active_session.agent.compact_history(6).await;
-        if history_removed == 0 {
-            self.push_system_message("Nothing to compact yet.");
-            return;
+        match self.runtime.context.request_compaction(self.active_session.session_id()).await {
+            Ok(true) => self.push_durable_notice(
+                "A checkpoint will be saved before the next model call. The visible timeline is unchanged.",
+                NoticeLevel::Info,
+            ).await,
+            Ok(false) => self.push_system_message("Nothing to compact yet."),
+            Err(error) => self.push_system_message(&format!("Could not request a checkpoint: {error}")),
         }
-
-        let session_id = self.active_session.session_id().to_string();
-        let run_id = self
-            .conversation
-            .iter()
-            .rev()
-            .find(|turn| turn.disposition == ConversationDisposition::Visible)
-            .map(|turn| turn.run_id.clone())
-            .unwrap_or_else(|| format!("compact-{}", uuid::Uuid::new_v4()));
-        let messages = self.active_session.agent.messages().await;
-        if let Err(error) = self
-            .runtime
-            .store
-            .persist_session_messages(&session_id, &run_id, &messages)
-            .await
-        {
-            self.push_system_message(&format!(
-                "Model context compacted in memory, but persistence failed: {error}"
-            ));
-            return;
-        }
-        self.push_durable_notice(
-            &format!(
-                "Compacted {history_removed} model-history message(s). The visible timeline is unchanged."
-            ),
-            NoticeLevel::Info,
-        )
-        .await;
     }
 
     async fn push_durable_notice(&mut self, text: &str, level: NoticeLevel) {
@@ -1450,7 +1493,7 @@ impl ChatTuiApp {
         Some((input, turn.run_id.clone(), turn.run_kind))
     }
 
-    pub(super) async fn start_shell_command(&mut self, original_input: String) -> Result<()> {
+    pub(crate) async fn start_shell_command(&mut self, original_input: String) -> Result<()> {
         self.start_shell_command_inner(original_input, true).await
     }
 
@@ -2062,14 +2105,14 @@ impl ChatTuiApp {
     }
 
     /// Active chat model label for the status bar, e.g. "anthropic/claude-…".
-    pub(super) fn active_chat_model(&self) -> Option<String> {
+    pub(crate) fn active_chat_model(&self) -> Option<String> {
         self.runtime
             .llm_registry
             .route_for(crate::llm::types::TaskType::Chat)
             .map(|r| format!("{}/{}", r.provider, r.model))
     }
 
-    pub(super) fn apply_agent_target(&mut self, target: Option<String>) {
+    pub(crate) fn apply_agent_target(&mut self, target: Option<String>) {
         self.active_agent = target;
         match self.active_agent.as_deref() {
             Some(agent) => self.push_system_message(&format!("Active agent set to @{agent}")),
@@ -2077,7 +2120,7 @@ impl ChatTuiApp {
         }
     }
 
-    pub(super) fn refresh_slash_matches(&mut self) {
+    pub(crate) fn refresh_slash_matches(&mut self) {
         if let Some(query) = self.current_model_query().map(str::to_string) {
             self.slash_matches = self.configured_model_matches(&query);
             self.slash_scroll = 0;
@@ -2173,17 +2216,17 @@ impl ChatTuiApp {
             .collect()
     }
 
-    pub(super) fn current_model_query(&self) -> Option<&str> {
+    pub(crate) fn current_model_query(&self) -> Option<&str> {
         self.input.strip_prefix("/model ").map(str::trim_start)
     }
 
-    pub(super) fn model_popup_visible(&self) -> bool {
+    pub(crate) fn model_popup_visible(&self) -> bool {
         self.focus == FocusPane::Input
             && self.current_model_query().is_some()
             && !self.slash_matches.is_empty()
     }
 
-    pub(super) fn current_slash_query(&self) -> Option<&str> {
+    pub(crate) fn current_slash_query(&self) -> Option<&str> {
         let query = self.input.strip_prefix('/')?;
         if query.contains(char::is_whitespace) {
             return None;
@@ -2191,18 +2234,18 @@ impl ChatTuiApp {
         Some(query)
     }
 
-    pub(super) fn slash_popup_visible(&self) -> bool {
+    pub(crate) fn slash_popup_visible(&self) -> bool {
         self.focus == FocusPane::Input && !self.slash_matches.is_empty()
     }
 
-    pub(super) fn select_next_slash(&mut self) {
+    pub(crate) fn select_next_slash(&mut self) {
         if self.slash_matches.is_empty() {
             return;
         }
         self.slash_selected = (self.slash_selected + 1) % self.slash_matches.len();
     }
 
-    pub(super) fn select_previous_slash(&mut self) {
+    pub(crate) fn select_previous_slash(&mut self) {
         if self.slash_matches.is_empty() {
             return;
         }
@@ -2212,7 +2255,7 @@ impl ChatTuiApp {
         };
     }
 
-    pub(super) fn should_complete_slash_on_enter(&self) -> bool {
+    pub(crate) fn should_complete_slash_on_enter(&self) -> bool {
         let Some(query) = self.current_slash_query() else {
             return false;
         };
@@ -2228,7 +2271,7 @@ impl ChatTuiApp {
         }
     }
 
-    pub(super) fn apply_selected_slash_completion(&mut self) -> bool {
+    pub(crate) fn apply_selected_slash_completion(&mut self) -> bool {
         let Some(selected) = self.slash_matches.get(self.slash_selected).cloned() else {
             return false;
         };
@@ -2242,7 +2285,7 @@ impl ChatTuiApp {
         true
     }
 
-    pub(super) fn complete_slash_at_index(&mut self, index: usize) -> bool {
+    pub(crate) fn complete_slash_at_index(&mut self, index: usize) -> bool {
         if index >= self.slash_matches.len() {
             return false;
         }
@@ -2250,7 +2293,7 @@ impl ChatTuiApp {
         self.apply_selected_slash_completion()
     }
 
-    pub(super) async fn refresh_file_matches(&mut self) {
+    pub(crate) async fn refresh_file_matches(&mut self) {
         let Some(query) = detect_file_reference_query(&self.input, self.cursor, &self.agents)
         else {
             self.clear_file_matches();
@@ -2272,26 +2315,26 @@ impl ChatTuiApp {
         }
     }
 
-    pub(super) fn clear_file_matches(&mut self) {
+    pub(crate) fn clear_file_matches(&mut self) {
         self.file_matches.clear();
         self.file_selected = 0;
         self.file_scroll = 0;
     }
 
-    pub(super) fn file_popup_visible(&self) -> bool {
+    pub(crate) fn file_popup_visible(&self) -> bool {
         self.focus == FocusPane::Input
             && self.slash_matches.is_empty()
             && !self.file_matches.is_empty()
     }
 
-    pub(super) fn select_next_file(&mut self) {
+    pub(crate) fn select_next_file(&mut self) {
         if self.file_matches.is_empty() {
             return;
         }
         self.file_selected = (self.file_selected + 1) % self.file_matches.len();
     }
 
-    pub(super) fn select_previous_file(&mut self) {
+    pub(crate) fn select_previous_file(&mut self) {
         if self.file_matches.is_empty() {
             return;
         }
@@ -2301,7 +2344,7 @@ impl ChatTuiApp {
         };
     }
 
-    pub(super) fn should_complete_file_on_enter(&self) -> bool {
+    pub(crate) fn should_complete_file_on_enter(&self) -> bool {
         let Some(query) = detect_file_reference_query(&self.input, self.cursor, &self.agents)
         else {
             return false;
@@ -2312,7 +2355,7 @@ impl ChatTuiApp {
         selected != &query.query || self.file_matches.len() > 1
     }
 
-    pub(super) fn apply_selected_file_completion(&mut self) -> bool {
+    pub(crate) fn apply_selected_file_completion(&mut self) -> bool {
         let Some(selected) = self.file_matches.get(self.file_selected).cloned() else {
             return false;
         };
@@ -2331,7 +2374,7 @@ impl ChatTuiApp {
         true
     }
 
-    pub(super) fn complete_file_at_index(&mut self, index: usize) -> bool {
+    pub(crate) fn complete_file_at_index(&mut self, index: usize) -> bool {
         if index >= self.file_matches.len() {
             return false;
         }
@@ -2840,6 +2883,7 @@ fn legacy_item(
     content: ConversationItemContent,
 ) -> ConversationItemRecord {
     ConversationItemRecord {
+        source: None,
         item_id: format!("{run_id}:{sequence}"),
         sequence,
         revision: 1,
@@ -3567,6 +3611,7 @@ fn conversation_item(
 ) -> ConversationItemRecord {
     let now = now_u64();
     ConversationItemRecord {
+        source: None,
         item_id: format!("{run_id}:{sequence}"),
         sequence,
         revision: 1,
@@ -3641,7 +3686,7 @@ fn shell_exit_label(output: &serde_json::Value) -> String {
     }
 }
 
-pub(super) async fn build_prompt(
+pub(crate) async fn build_prompt(
     runtime: &ChatRuntime,
     user_input: &str,
     active_skill: Option<(String, String)>,
@@ -4258,54 +4303,138 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compact_persists_model_history_without_removing_timeline() {
+    async fn compact_queues_a_checkpoint_without_removing_original_history() {
+        use crate::agent::types::AgentEvent;
         let (_tmp, runtime, mut app) = command_test_app().await;
-        let mut turn =
+        let run = crate::runtime::run::RunContext::external(
+            "default",
+            "visible-run",
+            crate::tools::types::AgentKind::Main,
+        );
+        let record =
             ConversationTurnRecord::new("default", "visible-run", RunKind::Chat, "keep me");
-        turn.status = ConversationStatus::Completed;
-        turn.completed_at_ts = Some(turn.started_at_ts);
-        runtime.store.upsert_conversation_turn(&turn).await.unwrap();
-        app.conversation = vec![turn.clone()];
-
-        let mut messages = Vec::new();
-        for index in 0..8 {
-            messages.push(ChatMessage::User(format!("user {index}")));
-            messages.push(ChatMessage::Assistant(format!("assistant {index}")));
-        }
-        app.active_session
-            .restore_messages(&messages)
+        let context = runtime
+            .context
+            .begin_turn(run, vec![ChatContentPart::text("keep me")], record, None)
             .await
             .unwrap();
-
-        app.handle_compact_command().await;
-
-        assert_eq!(app.conversation[0], turn);
-        assert!(app.conversation.iter().any(|turn| {
-            turn.items.iter().any(|item| {
-                matches!(
-                    &item.content,
-                    ConversationItemContent::Notice { text, .. }
-                        if text.contains("visible timeline is unchanged")
-                )
+        context
+            .emit(AgentEvent::TextDelta {
+                delta: "retained answer".into(),
             })
-        }));
-        assert!(runtime
+            .await
+            .unwrap();
+        context
+            .finish_model(&rig_core::completion::Message::assistant("retained answer"))
+            .await
+            .unwrap();
+        context
+            .emit(AgentEvent::Done {
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: crate::agent::types::TokenUsage::default(),
+            })
+            .await
+            .unwrap();
+        let (record, _) = context.projected_turn().await;
+        runtime
+            .store
+            .upsert_conversation_turn(&record)
+            .await
+            .unwrap();
+        app.conversation = runtime
             .store
             .load_conversation_turns("default")
             .await
+            .unwrap();
+        let original = app.conversation[0].clone();
+        let before = runtime.context.history("default", 0, 100).await.unwrap();
+        app.handle_compact_command().await;
+        assert_eq!(app.conversation[0], original);
+        assert!(app.conversation.iter().any(|turn| turn.items.iter().any(|item|
+            matches!(&item.content, ConversationItemContent::Notice { text, .. } if text.contains("checkpoint will be saved")))));
+        let after = runtime.context.history("default", 0, 100).await.unwrap();
+        assert_eq!(&after.entries[..before.entries.len()], before.entries);
+        let loaded = runtime
+            .store
+            .load_conversation_turns("default")
+            .await
+            .unwrap();
+        assert_eq!(loaded[0].run_id, "visible-run");
+        assert!(serde_json::to_string(&loaded)
             .unwrap()
-            .iter()
-            .any(|stored| stored.run_id == "visible-run"));
-        assert!(
+            .contains("retained answer"));
+        runtime
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn original_history_commands_render_populated_pages_without_copying_history() {
+        let (_tmp, runtime, mut app) = command_test_app().await;
+        let run = RunContext::chat("default", AgentKind::Main);
+        let original = runtime.context.append(&run, "tui-original".into(), mmdb::context::HistoryKind::Notice,
+            serde_json::json!({"a_text":"可展开的原文 Original source","detail":"page two".repeat(1300)})).await.unwrap();
+        let sequence = original.history_sequence.unwrap();
+        let initial_count = runtime
+            .context
+            .history("default", 0, 100)
+            .await
+            .unwrap()
+            .entries
+            .len();
+        app.handle_command("/history").await.unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if std::env::var_os("MIUMIU_TUI_DUMP").is_some() {
+            eprintln!("HISTORY VIEW\n{rendered}");
+        }
+        assert!(rendered.contains("Read: /source"), "{rendered}");
+        assert!(rendered.contains("Notice"));
+        app.handle_command(&format!("/source {sequence}"))
+            .await
+            .unwrap();
+        assert!(serde_json::to_string(&app.conversation)
+            .unwrap()
+            .contains("Original source"));
+        app.handle_command(&format!("/source {sequence} 8192"))
+            .await
+            .unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("page two"));
+        assert!(rendered.contains("Next offset"));
+        if std::env::var_os("MIUMIU_TUI_DUMP").is_some() {
+            eprintln!("SOURCE VIEW\n{rendered}");
+        }
+        assert_eq!(
             runtime
-                .store
-                .load_chat_messages("default")
+                .context
+                .history("default", 0, 100)
                 .await
                 .unwrap()
-                .len()
-                <= 7
+                .entries
+                .len(),
+            initial_count
         );
-
         runtime
             .shutdown(std::time::Duration::from_secs(1))
             .await

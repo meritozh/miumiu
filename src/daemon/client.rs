@@ -488,6 +488,64 @@ fn optional_header(
         .transpose()
 }
 
+pub async fn post_context_read(
+    port: u16,
+    auth_token: Option<&str>,
+    capability: &str,
+    command: &crate::runtime::context::ContextReadRequest,
+) -> anyhow::Result<serde_json::Value> {
+    let request = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/context/read"))
+        .json(command);
+    let response = authenticated(request, auth_token, capability)
+        .send()
+        .await?;
+    let status = response.status();
+    let value: serde_json::Value = collect_json_response(response, 8 * 1024 * 1024).await?;
+    anyhow::ensure!(
+        status.is_success() && value.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
+        "context read failed: HTTP {status}"
+    );
+    value
+        .get("value")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("context response has no value"))
+}
+
+pub async fn post_graph_constraints(
+    port: u16,
+    auth_token: Option<&str>,
+    capability: &str,
+    run_id: &str,
+    expected_revision: u64,
+    constraints: &[String],
+) -> anyhow::Result<crate::runtime::graph::model::GraphRun> {
+    let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/graph/runs/"))?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("invalid local graph URL"))?
+        .pop_if_empty()
+        .push(run_id)
+        .push("constraints");
+    let request = reqwest::Client::new()
+        .post(url)
+        .json(&serde_json::json!({"expectedRevision":expected_revision,"constraints":constraints}));
+    let response = authenticated(request, auth_token, capability)
+        .send()
+        .await?;
+    let status = response.status();
+    let value: serde_json::Value = collect_json_response(response, 8 * 1024 * 1024).await?;
+    anyhow::ensure!(
+        status.is_success() && value.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
+        "constraint update failed: HTTP {status}"
+    );
+    Ok(serde_json::from_value(
+        value
+            .get("run")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("constraint response has no run"))?,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -79,13 +79,13 @@ impl Agent {
     /// and store the resulting history.
     pub async fn prompt(&self, user_input: &str) -> anyhow::Result<()> {
         let user_message = ChatMessage::User(user_input.to_string());
-        self.prompt_message(user_message.clone(), user_message, None)
+        self.prompt_message(user_message.clone(), user_message, None, None)
             .await
     }
 
     pub async fn prompt_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
         let user_message = ChatMessage::UserParts(user_parts);
-        self.prompt_message(user_message.clone(), user_message, None)
+        self.prompt_message(user_message.clone(), user_message, None, None)
             .await
     }
 
@@ -95,7 +95,7 @@ impl Agent {
         run_context: RunContext,
     ) -> anyhow::Result<()> {
         let user_message = ChatMessage::User(user_input.to_string());
-        self.prompt_message(user_message.clone(), user_message, Some(run_context))
+        self.prompt_message(user_message.clone(), user_message, Some(run_context), None)
             .await
     }
 
@@ -105,7 +105,7 @@ impl Agent {
         run_context: RunContext,
     ) -> anyhow::Result<()> {
         let user_message = ChatMessage::UserParts(user_parts);
-        self.prompt_message(user_message.clone(), user_message, Some(run_context))
+        self.prompt_message(user_message.clone(), user_message, Some(run_context), None)
             .await
     }
 
@@ -146,8 +146,35 @@ impl Agent {
             ChatMessage::UserParts(model_parts),
             canonical_user_message,
             Some(run_context),
+            None,
         )
         .await
+    }
+
+    /// Durable session entry point. Full history is in mmdb; the returned model
+    /// messages are only the current working window.
+    pub async fn prompt_parts_durable(
+        &self,
+        canonical_parts: Vec<ChatContentPart>,
+        model_parts: Vec<ChatContentPart>,
+        prefix: Vec<ChatContentPart>,
+        run: RunContext,
+        context: Arc<crate::runtime::context::ContextTurn>,
+    ) -> anyhow::Result<()> {
+        let mut input = prefix;
+        input.extend(model_parts);
+        self.prompt_message(
+            ChatMessage::UserParts(input),
+            ChatMessage::UserParts(canonical_parts),
+            Some(run),
+            Some(context),
+        )
+        .await
+    }
+
+    pub async fn restore_model_window(&self, messages: Vec<rig_core::completion::Message>) {
+        *self.history.write().await = messages;
+        *self.conversation_summary.write().await = None;
     }
 
     async fn prompt_message(
@@ -155,6 +182,7 @@ impl Agent {
         model_user_message: ChatMessage,
         canonical_user_message: ChatMessage,
         run_context: Option<RunContext>,
+        context: Option<Arc<crate::runtime::context::ContextTurn>>,
     ) -> anyhow::Result<()> {
         self.aborted.store(false, Ordering::SeqCst);
 
@@ -199,6 +227,7 @@ impl Agent {
             }
         };
 
+        let model_prompt_value = serde_json::to_value(&prompt)?;
         let params = AgentRunParams {
             system_prompt,
             history,
@@ -210,6 +239,11 @@ impl Agent {
             model_output_limit: 0, // Set by LlmRouter::run_agent after resolving the route
             agent_kind: self.config.agent_kind,
             run_context,
+            context: context.clone(),
+            replay_guard: Arc::new(AtomicBool::new(false)),
+            model_context_limit: 0,
+            model_input_limit: None,
+            explicit_context_budget: self.config.max_context_tokens,
         };
 
         match self.router.run_agent(params).await {
@@ -219,120 +253,142 @@ impl Agent {
                     // (prior history + this turn).
                     let mut history = self.history.write().await;
                     *history = output.history;
-                    restore_canonical_turn_prompt(
-                        &mut history,
-                        prior_history_len,
-                        canonical_prompt,
-                    );
-
-                    // Capture messages that will be dropped so we can
-                    // summarize them instead of losing context. We clone
-                    // before trimming because both trim functions drop
-                    // from the front (oldest first).
-                    let pre_trim = history.clone();
-                    let pre_trim_len = history.len();
-                    let pre_trim_tokens = total_estimated_tokens(&history);
-
-                    trim_history(&mut history, MAX_CONTEXT_MESSAGES);
-                    if let Some(max_tokens) = self.config.max_context_tokens {
-                        trim_history_by_tokens(&mut history, max_tokens);
+                    if context.is_some() {
+                        // A checkpoint may have changed the original index.
+                        // Replace only the matching current request message.
+                        if let Some(message) = history.iter_mut().rev().find(|message| {
+                            serde_json::to_value(&**message).ok().as_ref()
+                                == Some(&model_prompt_value)
+                        }) {
+                            *message = canonical_prompt.clone();
+                        }
                     }
+                    if context.is_none() {
+                        restore_canonical_turn_prompt(
+                            &mut history,
+                            prior_history_len,
+                            canonical_prompt,
+                        );
 
-                    // How many messages were actually dropped (count-based +
-                    // token-based + orphan tool-result cleanup).
-                    let dropped = pre_trim_len - history.len();
-                    if dropped > 0 && pre_trim_tokens > 0 {
-                        // Extract text from the messages that were removed.
-                        // Since both trims drop from index 0, the dropped
-                        // messages are exactly the first `dropped` entries
-                        // in the pre-trim clone.
-                        let dropped_msgs: Vec<String> = pre_trim
-                            .iter()
-                            .take(dropped)
-                            .map(|m| {
-                                let role = match m {
-                                    rig_core::completion::Message::User { .. } => "User",
-                                    rig_core::completion::Message::Assistant { .. } => "Assistant",
-                                    rig_core::completion::Message::System { .. } => "System",
-                                };
-                                format!("{role}: {}", message_text_estimate(m))
-                            })
-                            .collect();
-                        let dropped_text = dropped_msgs.join("\n");
-                        let dropped_tokens_est: usize = pre_trim
-                            .iter()
-                            .take(dropped)
-                            .map(|m| estimate_tokens(&message_text_estimate(m)))
-                            .sum();
+                        // Capture messages that will be dropped so we can
+                        // summarize them instead of losing context. We clone
+                        // before trimming because both trim functions drop
+                        // from the front (oldest first).
+                        let pre_trim = history.clone();
+                        let pre_trim_len = history.len();
+                        let pre_trim_tokens = total_estimated_tokens(&history);
 
-                        // Trigger summarization in the background so it
-                        // doesn't block the response.
-                        let summary_store = self.conversation_summary.clone();
-                        let router = self.router.clone();
-                        let existing_summary = self.conversation_summary.read().await.clone();
-                        tokio::spawn(async move {
-                            let new_summary = summarize_dropped_messages(
-                                &router,
-                                &dropped_text,
-                                existing_summary.as_deref(),
-                            )
-                            .await;
+                        trim_history(&mut history, MAX_CONTEXT_MESSAGES);
+                        if let Some(max_tokens) = self.config.max_context_tokens {
+                            trim_history_by_tokens(&mut history, max_tokens);
+                        }
 
-                            let mut summary = summary_store.write().await;
-                            match new_summary {
-                                Ok(text) if !text.is_empty() => {
-                                    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M");
-                                    let entry = format!(
-                                        "[{timestamp}] Summary of condensed messages:\n{text}"
-                                    );
-                                    match summary.as_ref() {
-                                        Some(existing) if !existing.is_empty() => {
-                                            *summary = Some(format!("{existing}\n\n{entry}"));
+                        // How many messages were actually dropped (count-based +
+                        // token-based + orphan tool-result cleanup).
+                        let dropped = pre_trim_len - history.len();
+                        if dropped > 0 && pre_trim_tokens > 0 {
+                            // Extract text from the messages that were removed.
+                            // Since both trims drop from index 0, the dropped
+                            // messages are exactly the first `dropped` entries
+                            // in the pre-trim clone.
+                            let dropped_msgs: Vec<String> = pre_trim
+                                .iter()
+                                .take(dropped)
+                                .map(|m| {
+                                    let role = match m {
+                                        rig_core::completion::Message::User { .. } => "User",
+                                        rig_core::completion::Message::Assistant { .. } => {
+                                            "Assistant"
                                         }
-                                        _ => {
-                                            *summary = Some(entry);
+                                        rig_core::completion::Message::System { .. } => "System",
+                                    };
+                                    format!("{role}: {}", message_text_estimate(m))
+                                })
+                                .collect();
+                            let dropped_text = dropped_msgs.join("\n");
+                            let dropped_tokens_est: usize = pre_trim
+                                .iter()
+                                .take(dropped)
+                                .map(|m| estimate_tokens(&message_text_estimate(m)))
+                                .sum();
+
+                            // Trigger summarization in the background so it
+                            // doesn't block the response.
+                            let summary_store = self.conversation_summary.clone();
+                            let router = self.router.clone();
+                            let existing_summary = self.conversation_summary.read().await.clone();
+                            tokio::spawn(async move {
+                                let new_summary = summarize_dropped_messages(
+                                    &router,
+                                    &dropped_text,
+                                    existing_summary.as_deref(),
+                                )
+                                .await;
+
+                                let mut summary = summary_store.write().await;
+                                match new_summary {
+                                    Ok(text) if !text.is_empty() => {
+                                        let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M");
+                                        let entry = format!(
+                                            "[{timestamp}] Summary of condensed messages:\n{text}"
+                                        );
+                                        match summary.as_ref() {
+                                            Some(existing) if !existing.is_empty() => {
+                                                *summary = Some(format!("{existing}\n\n{entry}"));
+                                            }
+                                            _ => {
+                                                *summary = Some(entry);
+                                            }
                                         }
                                     }
-                                }
-                                _ => {
-                                    // Fallback: text-note heuristic if LLM
-                                    // summarization fails or returns empty.
-                                    let note = format!(
+                                    _ => {
+                                        // Fallback: text-note heuristic if LLM
+                                        // summarization fails or returns empty.
+                                        let note = format!(
                                         "{} messages (est. {} tokens) were condensed from the earlier conversation.",
                                         dropped, dropped_tokens_est
                                     );
-                                    let existing = summary.take().unwrap_or_default();
-                                    let new_entry = format!(
-                                        "{} {} condensed from earlier turns.",
-                                        chrono::Utc::now().format("%Y-%m-%d %H:%M"),
-                                        note
-                                    );
-                                    *summary = if existing.is_empty() {
-                                        Some(new_entry)
-                                    } else {
-                                        Some(format!("{existing}\n{new_entry}"))
-                                    };
+                                        let existing = summary.take().unwrap_or_default();
+                                        let new_entry = format!(
+                                            "{} {} condensed from earlier turns.",
+                                            chrono::Utc::now().format("%Y-%m-%d %H:%M"),
+                                            note
+                                        );
+                                        *summary = if existing.is_empty() {
+                                            Some(new_entry)
+                                        } else {
+                                            Some(format!("{existing}\n{new_entry}"))
+                                        };
+                                    }
                                 }
-                            }
-                            // Keep the summary bounded.
-                            if let Some(s) = summary.as_mut() {
-                                if s.len() > 4000 {
-                                    *s = s[s.len() - 4000..].to_string();
+                                // Keep the summary bounded.
+                                if let Some(s) = summary.as_mut() {
+                                    if s.len() > 4000 {
+                                        *s = s[s.len() - 4000..].to_string();
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
                 }
-                let _ = self.event_sender.send(AgentEvent::Done {
+                let event = AgentEvent::Done {
                     stop_reason: output.stop_reason,
                     usage: output.usage,
-                });
+                };
+                if let Some(context) = &context {
+                    context.emit(event.clone()).await?;
+                }
+                let _ = self.event_sender.send(event);
                 Ok(())
             }
             Err(error) => {
-                let _ = self.event_sender.send(AgentEvent::Error {
-                    message: error.to_string(),
-                });
+                let event = AgentEvent::Error {
+                    message: format!("{error:#}"),
+                };
+                if let Some(context) = &context {
+                    context.emit(event.clone()).await?;
+                }
+                let _ = self.event_sender.send(event);
                 Err(error)
             }
         }
