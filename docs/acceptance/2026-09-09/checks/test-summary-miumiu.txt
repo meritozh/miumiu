@@ -1,0 +1,6 @@
+     Running unittests src/lib.rs (/Users/gaowanqiu/Develop/miumiu/target/debug/deps/miumiu-9824af760348491d)
+test result: ok. 593 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 179.84s
+     Running unittests src/main.rs (/Users/gaowanqiu/Develop/miumiu/target/debug/deps/miumiu-6c34a0cda355588a)
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.41s
+   Doc-tests miumiu
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

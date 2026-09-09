@@ -371,6 +371,20 @@ impl Agent {
                         }
                     }
                 }
+                if output.stop_reason == crate::llm::types::StopReason::ToolCalls {
+                    let error = anyhow::anyhow!(
+                        "agent iteration limit ({}) reached before a final answer; completed tool results were retained for continuation",
+                        self.config.max_iterations
+                    );
+                    let event = AgentEvent::Error {
+                        message: error.to_string(),
+                    };
+                    if let Some(context) = &context {
+                        context.emit(event.clone()).await?;
+                    }
+                    let _ = self.event_sender.send(event);
+                    return Err(error);
+                }
                 let event = AgentEvent::Done {
                     stop_reason: output.stop_reason,
                     usage: output.usage,
@@ -711,6 +725,7 @@ mod tests {
         turn_messages: Vec<RigMessage>,
         observed_prompts: Option<Arc<StdMutex<Vec<RigMessage>>>>,
         fail: bool,
+        stop_reason: StopReason,
     }
 
     impl MockRouter {
@@ -723,6 +738,7 @@ mod tests {
                     .collect(),
                 observed_prompts: None,
                 fail: false,
+                stop_reason: StopReason::Stop,
             }
         }
 
@@ -738,6 +754,7 @@ mod tests {
                     .collect(),
                 observed_prompts: Some(observed_prompts),
                 fail: false,
+                stop_reason: StopReason::Stop,
             }
         }
 
@@ -747,6 +764,7 @@ mod tests {
                 turn_messages: Vec::new(),
                 observed_prompts: None,
                 fail: true,
+                stop_reason: StopReason::Stop,
             }
         }
     }
@@ -774,7 +792,7 @@ mod tests {
             history.extend(self.turn_messages.iter().cloned());
             Ok(AgentRunOutput {
                 history,
-                stop_reason: StopReason::Stop,
+                stop_reason: self.stop_reason.clone(),
                 usage: TokenUsage::default(),
             })
         }
@@ -790,6 +808,38 @@ mod tests {
             events.push(e);
         }
         events
+    }
+
+    #[tokio::test]
+    async fn live_quality_exhausted_tool_loop_is_not_reported_as_completed() {
+        let mut router = MockRouter::new(
+            vec![],
+            vec![
+                ChatMessage::User("finish the research".into()),
+                ChatMessage::Tool {
+                    tool_call_id: "already-run".into(),
+                    content: "durable tool result".into(),
+                },
+            ],
+        );
+        router.stop_reason = StopReason::ToolCalls;
+        let agent = Agent::new(Arc::new(router), empty_registry(), AgentConfig::default());
+        let mut events = agent.subscribe();
+        let result = agent.prompt("finish the research").await;
+        assert!(
+            result.is_err(),
+            "a tool-only exhausted turn cannot claim success"
+        );
+        let events = drain_events(&mut events);
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::Error { message } if message.contains("iteration limit"))));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Done { .. })));
+        assert!(agent
+            .messages()
+            .await
+            .iter()
+            .any(|message| message.text_for_storage().contains("durable tool result")));
     }
 
     #[tokio::test]

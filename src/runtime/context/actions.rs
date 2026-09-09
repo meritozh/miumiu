@@ -54,6 +54,7 @@ struct BoundAction {
     coordinator: Arc<ContextCoordinator>,
     registry: Weak<ToolRegistry>,
     binding: StoredBinding,
+    optional_inputs: std::collections::BTreeSet<String>,
     /// Serialize duplicate delivery, including before the mmdb prepare receipt.
     dispatch: Mutex<()>,
 }
@@ -353,17 +354,23 @@ impl ContextCoordinator {
             })
             .await?;
         let input_schema = action_inputs_schema(&definition.inputs);
+        let optional_inputs = definition
+            .inputs
+            .iter()
+            .filter(|(_, property)| !property.required)
+            .map(|(name, _)| name.clone())
+            .collect();
         Ok(Tool {
             name: format!("action_{}", binding.binding.action.record.id),
             description: format!("Business action {}: {}. Target must be an exact current object RecordPin. Inputs follow the action contract. Execution checks target and action versions and preconditions, and records the actual result. Bound tool: {}.", definition.name, definition.description, binding.binding.tool_name),
             input_schema: serde_json::json!({"type":"object","required":["target","inputs"],"additionalProperties":false,"properties":{
-                "target":{"type":"object","required":["record","revision"]},"inputs":input_schema}}),
+                "target":super::tool::schema::record_pin_schema(),"inputs":input_schema}}),
             output_schema: serde_json::json!({}),
             required_tickets: tool.required_tickets,
             allowed_agent_types: tool.allowed_agent_types,
             effect: tool.effect,
             memory_exposure: MemoryExposureContract::none(),
-            handler: Arc::new(BoundAction { coordinator: self.clone(), registry: Arc::downgrade(registry), binding, dispatch: Mutex::new(()) }),
+            handler: Arc::new(BoundAction { coordinator: self.clone(), registry: Arc::downgrade(registry), binding, optional_inputs, dispatch: Mutex::new(()) }),
         })
     }
 }
@@ -392,7 +399,12 @@ impl ToolHandler for BoundAction {
         invocation: &ToolInvocationContext,
     ) -> anyhow::Result<Value> {
         let _guard = self.dispatch.lock().await;
-        let request: InvokeAction = serde_json::from_value(input.clone())?;
+        let mut request: InvokeAction = serde_json::from_value(input.clone())?;
+        // Strict providers spell omitted optional properties as null. Native
+        // ontology values retain the original absent-property semantics.
+        request
+            .inputs
+            .retain(|name, value| !value.is_null() || !self.optional_inputs.contains(name));
         let run = invocation
             .run
             .as_ref()
@@ -597,7 +609,17 @@ fn replay_action(record: ContextRecord) -> anyhow::Result<Value> {
 fn action_inputs_schema(properties: &BTreeMap<String, PropertyDefinition>) -> Value {
     let fields = properties
         .iter()
-        .map(|(name, property)| (name.clone(), property_schema(&property.value_type)))
+        .map(|(name, property)| {
+            let schema = property_schema(&property.value_type);
+            (
+                name.clone(),
+                if property.required {
+                    schema
+                } else {
+                    serde_json::json!({"anyOf":[schema,{"type":"null"}]})
+                },
+            )
+        })
         .collect::<serde_json::Map<_, _>>();
     let required = properties
         .iter()
@@ -613,7 +635,7 @@ fn property_schema(property: &PropertyType) -> Value {
         PropertyType::Boolean => serde_json::json!({"type":"boolean"}),
         PropertyType::Integer | PropertyType::Timestamp => serde_json::json!({"type":"integer"}),
         PropertyType::Number => serde_json::json!({"type":"number"}),
-        PropertyType::Reference { .. } => serde_json::json!({"type":"object"}),
+        PropertyType::Reference { .. } => super::tool::schema::record_pin_schema(),
         PropertyType::List { element } => {
             serde_json::json!({"type":"array","items":property_schema(element)})
         }

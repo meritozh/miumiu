@@ -36,6 +36,15 @@ impl ToolHandler for ReadHandler {
         file.take(bytes_to_read as u64)
             .read_to_string(&mut content)?;
 
+        if input["lineNumbers"].as_bool().unwrap_or(false) {
+            use std::fmt::Write;
+            let mut numbered = String::new();
+            for (index, line) in content.split_inclusive('\n').enumerate() {
+                write!(&mut numbered, "{}: {line}", index + 1)?;
+            }
+            content = numbered;
+        }
+
         if truncated {
             content.push_str(&format!(
                 "\n\n... [truncated: file is {file_size} bytes, only first {max} bytes shown]"
@@ -155,19 +164,25 @@ impl ToolHandler for GlobHandler {
             .ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
         let base = input["path"].as_str().unwrap_or(".");
         let base_resolved = self.sandbox.jail(base)?;
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&base_resolved)?.is_dir(),
+            "glob path must be a directory"
+        );
+        let pattern = glob::Pattern::new(pattern)?;
 
         let mut results = Vec::new();
         let limits = self.sandbox.limits();
         let mut walked = WalkBudget::new(limits.max_walk_files, u64::MAX);
-        collect_glob(
+        let complete = collect_glob(
             &base_resolved,
-            pattern,
+            &base_resolved,
+            &pattern,
             &mut results,
             0,
             limits.max_walk_depth,
             &mut walked,
         );
-        Ok(serde_json::json!({ "files": results }))
+        Ok(serde_json::json!({ "files": results, "truncated": !complete }))
     }
 }
 
@@ -190,14 +205,21 @@ impl ToolHandler for GrepHandler {
         let mut results = Vec::new();
         let limits = self.sandbox.limits();
         let mut walked = WalkBudget::new(limits.max_walk_files, limits.max_walk_total_bytes);
-        grep_files(
-            &base_resolved,
-            pattern,
-            &mut results,
-            0,
-            limits.max_walk_depth,
-            &mut walked,
-        );
+        let metadata = std::fs::symlink_metadata(&base_resolved)?;
+        if metadata.is_file() {
+            grep_file(&base_resolved, pattern, &mut results, &mut walked)?;
+        } else if metadata.is_dir() {
+            grep_files(
+                &base_resolved,
+                pattern,
+                &mut results,
+                0,
+                limits.max_walk_depth,
+                &mut walked,
+            );
+        } else {
+            anyhow::bail!("search path is not a regular file or directory");
+        }
         Ok(serde_json::json!({ "matches": results }))
     }
 }
@@ -223,20 +245,33 @@ impl WalkBudget {
 
 fn collect_glob(
     base: &Path,
-    pattern: &str,
+    root: &Path,
+    pattern: &glob::Pattern,
     results: &mut Vec<String>,
     depth: usize,
     max_depth: usize,
     budget: &mut WalkBudget,
-) {
+) -> bool {
     if depth > max_depth || budget.exhausted() {
-        return;
+        return false;
     }
     let entries = match std::fs::read_dir(base) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(_) => return false,
     };
-    for entry in entries.flatten() {
+    let mut complete = true;
+    for entry in entries {
+        if budget.exhausted() {
+            return false;
+        }
+        budget.files_remaining -= 1;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
@@ -244,37 +279,33 @@ fn collect_glob(
         let path = entry.path();
         let ft = match entry.file_type() {
             Ok(t) => t,
-            Err(_) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            collect_glob(&path, pattern, results, depth + 1, max_depth, budget);
-            if budget.exhausted() {
-                return;
-            }
-        } else if ft.is_file() && match_pattern(&name, pattern) {
+            complete &= collect_glob(&path, root, pattern, results, depth + 1, max_depth, budget);
+        } else if ft.is_file()
+            && pattern.matches_path_with(
+                if pattern.as_str().contains('/') {
+                    path.strip_prefix(root).unwrap_or(&path)
+                } else {
+                    Path::new(&name)
+                },
+                glob::MatchOptions {
+                    require_literal_separator: true,
+                    ..Default::default()
+                },
+            )
+        {
             results.push(path.to_string_lossy().to_string());
-            budget.files_remaining = budget.files_remaining.saturating_sub(1);
-            if budget.exhausted() {
-                return;
-            }
         }
     }
-}
-
-fn match_pattern(name: &str, pattern: &str) -> bool {
-    if pattern.contains('*') {
-        let parts: Vec<&str> = pattern.split('*').collect();
-        if parts.len() == 2 {
-            name.starts_with(parts[0]) && name.ends_with(parts[1])
-        } else {
-            name.contains(pattern.trim_matches('*'))
-        }
-    } else {
-        name == pattern
-    }
+    complete
 }
 
 fn grep_files(
@@ -316,45 +347,43 @@ fn grep_files(
             continue;
         }
 
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let size = meta.len();
-        if size > budget.bytes_remaining {
-            continue;
-        }
-        // Stream line-by-line instead of reading the whole file into memory,
-        // so a single large file within the walk budget doesn't cause OOM.
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        let reader = std::io::BufReader::new(file);
-        use std::io::BufRead;
-        budget.bytes_remaining = budget.bytes_remaining.saturating_sub(size);
-        budget.files_remaining = budget.files_remaining.saturating_sub(1);
-
-        for (i, line) in reader.lines().enumerate() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break, // binary/encoding issue, skip rest of file
-            };
-            if line.contains(pattern) {
-                results.push(serde_json::json!({
-                    "file": path.to_string_lossy(),
-                    "line": i + 1,
-                    "content": line,
-                }));
-                if results.len() >= 50 {
-                    return;
-                }
-            }
-        }
-        if budget.exhausted() {
+        let _ = grep_file(&path, pattern, results, budget);
+        if results.len() >= 50 || budget.exhausted() {
             return;
         }
     }
+}
+
+fn grep_file(
+    path: &Path,
+    pattern: &str,
+    results: &mut Vec<serde_json::Value>,
+    budget: &mut WalkBudget,
+) -> std::io::Result<()> {
+    use std::io::BufRead;
+    if budget.exhausted() || results.len() >= 50 {
+        return Ok(());
+    }
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > budget.bytes_remaining {
+        return Err(std::io::Error::other("file exceeds the search byte budget"));
+    }
+    budget.bytes_remaining -= size;
+    budget.files_remaining -= 1;
+    // Cap the read even if the file grows after metadata was inspected.
+    for (index, line) in std::io::BufReader::new(file.take(size)).lines().enumerate() {
+        let line = line?;
+        if line.contains(pattern) {
+            results.push(
+                serde_json::json!({"file":path.to_string_lossy(),"line":index+1,"content":line}),
+            );
+            if results.len() >= 50 {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -373,10 +402,10 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
     let tools: Vec<Tool> = vec![
         Tool {
             name: "read".into(),
-            description: "Read file contents".into(),
+            description: "Read a text file. Set lineNumbers=true when you need precise line citations; omit it or use false/null for unmodified file contents.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": { "path": { "type": "string" } },
+                "properties": { "path": { "type": "string" }, "lineNumbers": { "type":["boolean","null"] } },
                 "required": ["path"],
             }),
             output_schema: serde_json::json!({
@@ -447,7 +476,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
         },
         Tool {
             name: "glob".into(),
-            description: "File pattern matching".into(),
+            description: "Find files by glob pattern below path. Patterns containing / match paths relative to that directory (corpus/*, **/*.txt); other patterns match file names recursively. Hidden files and symlinks are excluded. A truncated result means limits or unreadable entries prevented a complete search; an empty partial result does not prove no matches exist.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -476,7 +505,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
         },
         Tool {
             name: "grep".into(),
-            description: "Content search".into(),
+            description: "Search a regular file or directory recursively for a literal, case-sensitive substring; returns matching text and one-based line numbers. Patterns are not regular expressions.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -527,6 +556,95 @@ mod tests {
 
     fn context() -> ToolInvocationContext {
         ToolInvocationContext::new(AgentKind::Main)
+    }
+
+    #[tokio::test]
+    async fn live_quality_read_can_supply_citable_lines_without_changing_plain_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("source.txt"), "alpha\n证据\n").unwrap();
+        let handler = ReadHandler {
+            sandbox: fresh_sandbox(&tmp),
+        };
+        let plain = handler
+            .execute(&serde_json::json!({"path":"source.txt"}), &context())
+            .await
+            .unwrap();
+        assert_eq!(plain["content"], "alpha\n证据\n");
+        let numbered = handler
+            .execute(
+                &serde_json::json!({"path":"source.txt","lineNumbers":true}),
+                &context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(numbered["content"], "1: alpha\n2: 证据\n");
+        assert_eq!(numbered["file_size_bytes"], plain["file_size_bytes"]);
+    }
+
+    #[tokio::test]
+    async fn live_quality_glob_matches_workspace_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("corpus")).unwrap();
+        std::fs::write(tmp.path().join("corpus/wal.txt"), "public source").unwrap();
+        std::fs::write(tmp.path().join("other.txt"), "unrelated").unwrap();
+        let handler = GlobHandler {
+            sandbox: fresh_sandbox(&tmp),
+        };
+        for (pattern, count) in [("**/*", 2), ("corpus/*", 1), ("*.txt", 2), ("missing/*", 0)] {
+            let found = handler
+                .execute(
+                    &serde_json::json!({"path":".","pattern":pattern}),
+                    &context(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(found["files"].as_array().unwrap().len(), count, "{pattern}");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_quality_glob_reports_incomplete_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("first.bin"), "first").unwrap();
+        std::fs::write(tmp.path().join("second.bin"), "second").unwrap();
+        let handler = GlobHandler {
+            sandbox: Sandbox::new(
+                tmp.path().to_path_buf(),
+                SandboxLimits {
+                    max_walk_files: 1,
+                    ..SandboxLimits::default()
+                },
+            )
+            .unwrap(),
+        };
+        let input = serde_json::json!({"path":".","pattern":"*.txt"});
+        let partial = handler.execute(&input, &context()).await.unwrap();
+        assert_eq!(partial["files"], serde_json::json!([]));
+        assert_eq!(
+            partial["truncated"], true,
+            "budget exhaustion cannot prove that no matching file exists"
+        );
+        std::fs::remove_file(tmp.path().join("second.bin")).unwrap();
+        let complete = handler.execute(&input, &context()).await.unwrap();
+        assert_eq!(
+            complete["truncated"], false,
+            "an exact-budget complete scan is still complete"
+        );
+        std::fs::create_dir(tmp.path().join("nested")).unwrap();
+        let shallow = GlobHandler {
+            sandbox: Sandbox::new(
+                tmp.path().to_path_buf(),
+                SandboxLimits {
+                    max_walk_depth: 0,
+                    ..SandboxLimits::default()
+                },
+            )
+            .unwrap(),
+        };
+        assert_eq!(
+            shallow.execute(&input, &context()).await.unwrap()["truncated"],
+            true
+        );
     }
 
     #[tokio::test]
@@ -586,6 +704,44 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert!(!entries.iter().any(|n| n.ends_with(".tmp")));
+    }
+
+    #[tokio::test]
+    async fn live_quality_grep_accepts_a_file_and_returns_exact_line_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("reference.txt"),
+            "Source: https://www.sqlite.org/wal.html\nreaders and writers\nWAL allows one writer\n",
+        )
+        .unwrap();
+        let handler = GrepHandler {
+            sandbox: fresh_sandbox(&tmp),
+        };
+        let matches = handler
+            .execute(
+                &serde_json::json!({"path":"reference.txt","pattern":"WAL"}),
+                &context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(matches["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(matches["matches"][0]["line"], 3);
+        assert_eq!(matches["matches"][0]["content"], "WAL allows one writer");
+        let absent = handler
+            .execute(
+                &serde_json::json!({"path":"reference.txt","pattern":"NOT_PRESENT"}),
+                &context(),
+            )
+            .await
+            .unwrap();
+        assert!(absent["matches"].as_array().unwrap().is_empty());
+        assert!(handler
+            .execute(
+                &serde_json::json!({"path":"missing.txt","pattern":"WAL"}),
+                &context()
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]

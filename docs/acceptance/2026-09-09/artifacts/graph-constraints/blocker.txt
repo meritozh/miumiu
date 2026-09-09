@@ -1,0 +1,2 @@
+DEFER-RELEASE: restore drill is unexecuted.
+Release is deferred pending an independently verified restore drill. All other pending release gates and final human authorization remain required.

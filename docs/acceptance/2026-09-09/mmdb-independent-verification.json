@@ -1,0 +1,1530 @@
+[
+  {
+    "suite": "continuity",
+    "reader": "native mmdb API without MiuMiu",
+    "events": 2807,
+    "originalBytesVerified": 2872139,
+    "foreignOwnerHits": 0,
+    "knowledgeHits": 2,
+    "knowledge": [
+      {
+        "pin": {
+          "record": {
+            "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+            "id": "01M228A7P4NQBR1JC2QY5AQB4J",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 2
+        },
+        "sources": [
+          {
+            "record": {
+              "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+              "id": "01M22AP2CQ37NP278G23SNDJRA",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+              "id": "01M2285WE46G2BNB3MV7AMCT6D",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+              "id": "01M2285WXAYMHZJ4TTHTZE62W3",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          }
+        ],
+        "information": "inference",
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "db6a286e-bd6f-4d27-bf17-98609a9c8efa",
+          "session": "research-astra"
+        }
+      },
+      {
+        "pin": {
+          "record": {
+            "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+            "id": "01M22DEK8PG69HST9727BPHSRX",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 1
+        },
+        "sources": [
+          {
+            "record": {
+              "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+              "id": "01M22AP2CQ37NP278G23SNDJRA",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+              "id": "01M2285WE46G2BNB3MV7AMCT6D",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+              "id": "01M228A7P4NQBR1JC2QY5AQB4J",
+              "kind": "object",
+              "owner": "local-user"
+            },
+            "revision": 2
+          }
+        ],
+        "information": "inference",
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "221a6432-c94f-45a9-8a9f-897d18420006",
+          "session": "research-astra"
+        }
+      }
+    ],
+    "sessions": [
+      {
+        "session": "research-a",
+        "events": 44,
+        "toolCalls": 11,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "c108445a-d01f-4559-936c-ea82b9b617f0"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "research-b",
+        "events": 84,
+        "toolCalls": 20,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "b6a836ea-f06d-466f-8bfa-375b36e68936",
+          "c392391a-4066-4786-bbcf-bae767a7d037"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "research-c",
+        "events": 52,
+        "toolCalls": 15,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "e083fbc3-a876-41d3-8b0e-323a2d512905"
+        ],
+        "checkpoints": [
+          {
+            "checkpoint": {
+              "availability_epoch": 0,
+              "history_sequence": 47,
+              "previous": null,
+              "run": "e083fbc3-a876-41d3-8b0e-323a2d512905",
+              "scope": "session",
+              "session": "research-c",
+              "window": 1
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 4057,
+              "digest": [
+                41,
+                232,
+                34,
+                211,
+                51,
+                86,
+                95,
+                57,
+                30,
+                245,
+                191,
+                45,
+                0,
+                216,
+                234,
+                20,
+                157,
+                108,
+                166,
+                119,
+                196,
+                124,
+                43,
+                160,
+                122,
+                235,
+                108,
+                169,
+                52,
+                73,
+                214,
+                87
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M226TVGEPW01NBYW4J21QDWY",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "e083fbc3-a876-41d3-8b0e-323a2d512905",
+              "session": "research-c"
+            },
+            "recorded_at_ms": 1788928159246,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M226TMXKXTWW7ZBWC4A4519C",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788928159246,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          }
+        ],
+        "checkpointWindowsByRun": {
+          "e083fbc3-a876-41d3-8b0e-323a2d512905": [
+            1
+          ]
+        }
+      },
+      {
+        "session": "research-d",
+        "events": 98,
+        "toolCalls": 38,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "245c9bf6-e045-4832-bd43-24c3cd0a7217"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "research-e",
+        "events": 102,
+        "toolCalls": 40,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "914c0dff-f4ab-4893-9fce-d150cedb8806"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "pmo-handoff",
+        "events": 143,
+        "toolCalls": 1,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "46eaf202-9046-4584-acfc-879cc5b11be5"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "research-astra",
+        "events": 1514,
+        "toolCalls": 71,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "1b439eaa-b227-4227-802a-8c6736cb0e0f",
+          "221a6432-c94f-45a9-8a9f-897d18420006",
+          "712dac21-4049-4e2d-994c-865b3d678543",
+          "9555d47a-5a87-4e3a-b0cb-daf3ebedf7b1",
+          "b039a717-96fe-44fb-a6ee-0b812cfdad87",
+          "db6a286e-bd6f-4d27-bf17-98609a9c8efa",
+          "db6edafe-d6ec-49c6-a97c-7ba675dd9d69"
+        ],
+        "checkpoints": [
+          {
+            "checkpoint": {
+              "availability_epoch": 1,
+              "history_sequence": 1092,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22CQ6S85ZA1VQN15R75YG1T",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "712dac21-4049-4e2d-994c-865b3d678543",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 9
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 7583,
+              "digest": [
+                72,
+                242,
+                236,
+                75,
+                40,
+                92,
+                61,
+                15,
+                44,
+                145,
+                224,
+                140,
+                120,
+                255,
+                176,
+                135,
+                89,
+                224,
+                190,
+                103,
+                188,
+                116,
+                1,
+                47,
+                209,
+                60,
+                70,
+                49,
+                224,
+                153,
+                32,
+                150
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22CSTTMFMTJN0S403VHG01R",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "712dac21-4049-4e2d-994c-865b3d678543",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788934417236,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22CQP6Q7WEBZ78R87M400Y9",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788934417236,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 1,
+              "history_sequence": 1081,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22CMMXYSR7QT8PP1Y4KT6Y6",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "712dac21-4049-4e2d-994c-865b3d678543",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 8
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 7750,
+              "digest": [
+                8,
+                67,
+                38,
+                84,
+                208,
+                151,
+                197,
+                26,
+                187,
+                29,
+                21,
+                80,
+                153,
+                139,
+                246,
+                151,
+                41,
+                48,
+                213,
+                92,
+                92,
+                165,
+                209,
+                65,
+                169,
+                43,
+                91,
+                131,
+                205,
+                82,
+                200,
+                191
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22CQ6S85ZA1VQN15R75YG1T",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "712dac21-4049-4e2d-994c-865b3d678543",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788934331176,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22CN0SCBSDDN87R35DWMA4V",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788934331176,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 1,
+              "history_sequence": 1072,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22C435YDTN6PWXJ38G89NM8",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "712dac21-4049-4e2d-994c-865b3d678543",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 7
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 7822,
+              "digest": [
+                71,
+                84,
+                230,
+                192,
+                59,
+                12,
+                40,
+                20,
+                174,
+                248,
+                107,
+                43,
+                49,
+                205,
+                153,
+                70,
+                113,
+                8,
+                181,
+                56,
+                140,
+                70,
+                56,
+                15,
+                204,
+                41,
+                116,
+                251,
+                170,
+                10,
+                164,
+                121
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22CMMXYSR7QT8PP1Y4KT6Y6",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "712dac21-4049-4e2d-994c-865b3d678543",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788934247358,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22CJFANGC2ZV8BPZS9WTC9W",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788934247358,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 1,
+              "history_sequence": 1053,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22C1GVMD8XYJDYQXMBVMTAC",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "db6edafe-d6ec-49c6-a97c-7ba675dd9d69",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 6
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 7558,
+              "digest": [
+                205,
+                112,
+                205,
+                22,
+                237,
+                109,
+                189,
+                18,
+                189,
+                4,
+                79,
+                194,
+                216,
+                24,
+                72,
+                139,
+                62,
+                204,
+                183,
+                40,
+                212,
+                71,
+                7,
+                151,
+                106,
+                93,
+                208,
+                202,
+                69,
+                124,
+                114,
+                221
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22C435YDTN6PWXJ38G89NM8",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "db6edafe-d6ec-49c6-a97c-7ba675dd9d69",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788933704894,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22C1Z86VRHWY280MS0MP73D",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788933704894,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 1,
+              "history_sequence": 1042,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22BYRXS5T7AE9RD057K290D",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "db6edafe-d6ec-49c6-a97c-7ba675dd9d69",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 5
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 7856,
+              "digest": [
+                159,
+                240,
+                12,
+                242,
+                3,
+                253,
+                142,
+                112,
+                43,
+                190,
+                49,
+                25,
+                136,
+                228,
+                189,
+                131,
+                194,
+                107,
+                5,
+                127,
+                11,
+                74,
+                239,
+                114,
+                174,
+                120,
+                52,
+                95,
+                30,
+                4,
+                179,
+                171
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22C1GVMD8XYJDYQXMBVMTAC",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "db6edafe-d6ec-49c6-a97c-7ba675dd9d69",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788933620596,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22BZ7SA4MF9RDGQ16WBD2MK",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788933620596,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 1,
+              "history_sequence": 1031,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22BN5VPDEH0Y59G8H0DG2J9",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "db6edafe-d6ec-49c6-a97c-7ba675dd9d69",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 4
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 6669,
+              "digest": [
+                47,
+                170,
+                159,
+                80,
+                63,
+                74,
+                197,
+                93,
+                80,
+                223,
+                81,
+                135,
+                120,
+                44,
+                123,
+                187,
+                62,
+                32,
+                212,
+                138,
+                111,
+                78,
+                70,
+                199,
+                198,
+                227,
+                124,
+                132,
+                39,
+                42,
+                152,
+                75
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22BYRXS5T7AE9RD057K290D",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "db6edafe-d6ec-49c6-a97c-7ba675dd9d69",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788933530553,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22BWXBCSK2G4DNNXJDH29JM",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788933530553,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 1,
+              "history_sequence": 765,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22AQXJAJFAYDRXDY1MKX526",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "9555d47a-5a87-4e3a-b0cb-daf3ebedf7b1",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 3
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 6907,
+              "digest": [
+                71,
+                107,
+                34,
+                183,
+                233,
+                71,
+                240,
+                197,
+                151,
+                181,
+                57,
+                189,
+                196,
+                192,
+                96,
+                27,
+                15,
+                54,
+                203,
+                198,
+                127,
+                165,
+                173,
+                17,
+                136,
+                225,
+                234,
+                88,
+                19,
+                222,
+                225,
+                41
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22BN5VPDEH0Y59G8H0DG2J9",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "9555d47a-5a87-4e3a-b0cb-daf3ebedf7b1",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788933216118,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22BK5JC4TKWVYH2G05BFQFN",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788933216118,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 0,
+              "history_sequence": 466,
+              "previous": {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22AHG2D89QA2CHN9EWVHQPP",
+                  "kind": "checkpoint",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              },
+              "run": "db6a286e-bd6f-4d27-bf17-98609a9c8efa",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 2
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 6546,
+              "digest": [
+                194,
+                251,
+                204,
+                187,
+                230,
+                53,
+                106,
+                107,
+                224,
+                96,
+                156,
+                184,
+                250,
+                42,
+                34,
+                160,
+                178,
+                74,
+                245,
+                202,
+                128,
+                36,
+                190,
+                234,
+                151,
+                142,
+                105,
+                213,
+                87,
+                158,
+                64,
+                105
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22AQXJAJFAYDRXDY1MKX526",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "db6a286e-bd6f-4d27-bf17-98609a9c8efa",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788932257354,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22AP2CQ37NP278G23SNDJRA",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788932257354,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          },
+          {
+            "checkpoint": {
+              "availability_epoch": 0,
+              "history_sequence": 208,
+              "previous": null,
+              "run": "b039a717-96fe-44fb-a6ee-0b812cfdad87",
+              "scope": "session",
+              "session": "research-astra",
+              "window": 1
+            },
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 2966,
+              "digest": [
+                146,
+                92,
+                113,
+                83,
+                94,
+                90,
+                159,
+                157,
+                203,
+                138,
+                237,
+                104,
+                135,
+                192,
+                21,
+                132,
+                212,
+                230,
+                65,
+                149,
+                55,
+                234,
+                254,
+                59,
+                32,
+                213,
+                37,
+                74,
+                108,
+                113,
+                103,
+                92
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                "id": "01M22AHG2D89QA2CHN9EWVHQPP",
+                "kind": "checkpoint",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "b039a717-96fe-44fb-a6ee-0b812cfdad87",
+              "session": "research-astra"
+            },
+            "recorded_at_ms": 1788932046925,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M225C4A9MSCM96VQ3ZN38QN6",
+                  "id": "01M22AGMRRECYF407MFDAXVQTX",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788932046925,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": null
+          }
+        ],
+        "checkpointWindowsByRun": {
+          "712dac21-4049-4e2d-994c-865b3d678543": [
+            9,
+            8,
+            7
+          ],
+          "db6edafe-d6ec-49c6-a97c-7ba675dd9d69": [
+            6,
+            5,
+            4
+          ],
+          "9555d47a-5a87-4e3a-b0cb-daf3ebedf7b1": [
+            3
+          ],
+          "db6a286e-bd6f-4d27-bf17-98609a9c8efa": [
+            2
+          ],
+          "b039a717-96fe-44fb-a6ee-0b812cfdad87": [
+            1
+          ]
+        }
+      },
+      {
+        "session": "pmo-handoff-enabled",
+        "events": 679,
+        "toolCalls": 9,
+        "agents": [
+          "main",
+          "subagent"
+        ],
+        "runs": [
+          "3158c14e-2d81-41c7-96e4-edaeec2db2f7",
+          "962a5352-b622-499b-8d87-4509cd388dfe",
+          "962a5352-b622-499b-8d87-4509cd388dfe:1:delegate:1"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "graph-failure-0ba574c4-e2bd-492e-a7a2-8b96ac691d97",
+        "events": 30,
+        "toolCalls": 6,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "43b800b5-9e64-4c2f-8e20-661d284dfa72"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "graph-evidence-c6a2d1a7-6aff-4adc-b462-3e7517058f07",
+        "events": 29,
+        "toolCalls": 5,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "d873ab96-f5b9-4e83-87b3-eb97178982b4"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "graph-constraints-3fc88cc3-8451-428f-a0ef-56f28c418e81",
+        "events": 32,
+        "toolCalls": 5,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "e423c332-0bbe-4045-9eb9-5f3c79fbcf5d"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      }
+    ],
+    "fullEvidence": "/private/tmp/miumiu-public-continuity-fixed-20260909-j8m9alv5/evidence/mmdb-independent-final.json",
+    "fullEvidenceSha256": "fa3a27a9935a221f29c902ee6dba7ecb375b000378bf14782266f3ca30f60436"
+  },
+  {
+    "suite": "trading",
+    "reader": "native mmdb API without MiuMiu",
+    "events": 942,
+    "originalBytesVerified": 170948,
+    "foreignOwnerHits": 0,
+    "knowledgeHits": 5,
+    "knowledge": [
+      {
+        "pin": {
+          "record": {
+            "era": "01M228XX8FJK1N70B5A8CXHMR3",
+            "id": "01M229H6GDTFJR78FM24ZKB4EB",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 1
+        },
+        "sources": [
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M229GJSQXN2S5SFPAF2KYYPC",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M229B892M71G0KZ90G615CS1",
+              "kind": "object",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M229B8BYA36RE2BHGBHCTKC3",
+              "kind": "object",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M229BM8VT241TBECMP2A11QD",
+              "kind": "relation",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M229C67W23ZERZT56M01N408",
+              "kind": "action",
+              "owner": "local-user"
+            },
+            "revision": 1
+          }
+        ],
+        "information": "inference",
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "1a8cf344-833b-440c-90ea-8238808f20f9",
+          "session": "pmo-fx-model"
+        }
+      },
+      {
+        "pin": {
+          "record": {
+            "era": "01M228XX8FJK1N70B5A8CXHMR3",
+            "id": "01M2290HX3GC2R7YNB8P9KGF98",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 1
+        },
+        "sources": [
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M228Y4K6FNZ8E26V4HJ1X60Q",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M228YKZ1TKX2ETAXYZMJY22J",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M228ZSWADJA9J7CP1V65454F",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M228ZSYMYBHBE5QM8JZPRCYM",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          }
+        ],
+        "information": "inference",
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "170084c5-4427-469a-b748-81c076421c9a",
+          "session": "trading-real"
+        }
+      },
+      {
+        "pin": {
+          "record": {
+            "era": "01M228XX8FJK1N70B5A8CXHMR3",
+            "id": "01M22AJE4RN8SDA93G6R82F6FQ",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 1
+        },
+        "sources": [
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M22AHNJFMMV95WYNWDJY3RT1",
+              "kind": "action_execution",
+              "owner": "local-user"
+            },
+            "revision": 2
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M22AJ03BW61GXP74ZRX0P93S",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          },
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M22AGSWRAN023K0TC1TGMCE4",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          }
+        ],
+        "information": "inference",
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "9a8ca749-c06b-49c8-b3cc-a31179a1e4a1",
+          "session": "pmo-fx-execute"
+        }
+      },
+      {
+        "pin": {
+          "record": {
+            "era": "01M228XX8FJK1N70B5A8CXHMR3",
+            "id": "01M229B892M71G0KZ90G615CS1",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 1
+        },
+        "sources": [
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M228ZSV7114BZK4QD4ATB21P",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          }
+        ],
+        "information": "inference",
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "d177d6d9-081b-4fd6-956b-d6ce14c9d22e",
+          "session": "pmo-fx-model"
+        }
+      },
+      {
+        "pin": {
+          "record": {
+            "era": "01M228XX8FJK1N70B5A8CXHMR3",
+            "id": "01M229B8BYA36RE2BHGBHCTKC3",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 1
+        },
+        "sources": [
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M228ZSV7114BZK4QD4ATB21P",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          }
+        ],
+        "information": "inference",
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "d177d6d9-081b-4fd6-956b-d6ce14c9d22e",
+          "session": "pmo-fx-model"
+        }
+      }
+    ],
+    "sessions": [
+      {
+        "session": "pmo-fx-model",
+        "events": 321,
+        "toolCalls": 23,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "1a8cf344-833b-440c-90ea-8238808f20f9",
+          "d177d6d9-081b-4fd6-956b-d6ce14c9d22e"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "trading-real",
+        "events": 287,
+        "toolCalls": 6,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "170084c5-4427-469a-b748-81c076421c9a"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      },
+      {
+        "session": "pmo-fx-execute",
+        "events": 334,
+        "toolCalls": 8,
+        "agents": [
+          "main"
+        ],
+        "runs": [
+          "9a8ca749-c06b-49c8-b3cc-a31179a1e4a1"
+        ],
+        "checkpoints": [],
+        "checkpointWindowsByRun": {}
+      }
+    ],
+    "fullEvidence": "/private/tmp/miumiu-public-trading-20260909-xmzy2jka/evidence/mmdb-independent-final.json",
+    "fullEvidenceSha256": "6a88b59512181c6159b22acd94de7a278490f7ab329f42704346ba13fbd056b8"
+  }
+]

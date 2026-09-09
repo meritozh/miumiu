@@ -1,0 +1,17 @@
+[
+  {
+    "source": "/private/tmp/miumiu-public-graph-probe.log",
+    "reason": "OpenRouter 401; provider configuration failure",
+    "sha256": "db4b55d99271ee0dade2560a46e10222122c93e1d5923cad4f809bd6e6ab8da8"
+  },
+  {
+    "source": "/private/tmp/miumiu-live-single-run-windows.log",
+    "reason": "300-second harness timeout before final artifact; no terminal summary from old driver",
+    "sha256": "aacd8ac79686cb57efca238ad33a3efd5805a02b2577ef51ff6a9ba95ed43c96"
+  },
+  {
+    "source": "/private/tmp/miumiu-live-original-config.log",
+    "reason": "Original user config schema rejected; configuration was not changed",
+    "sha256": "459490d1c3ad3a1e230da2419429fe4ff317816a99cd74c3c44674edc40ecc9b"
+  }
+]

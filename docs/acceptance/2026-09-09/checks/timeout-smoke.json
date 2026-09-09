@@ -1,0 +1,16 @@
+{
+  "expectedFailureObserved": true,
+  "result": {
+    "elapsedMs": 6025,
+    "error": "acceptance turn exceeded 1 seconds",
+    "eventRecorderError": "acceptance event recorder received no terminal event",
+    "ok": false,
+    "requestedToolTurnCompactions": null,
+    "runId": "9ea2dbe9-f250-4aa9-aab4-62484d9bc43b",
+    "session": "harness-timeout",
+    "timeoutSeconds": 1
+  },
+  "source": "/private/tmp/miumiu-public-graph-20260909-p8sazm3y/evidence/harness-timeout-9ea2dbe9-f250-4aa9-aab4-62484d9bc43b-result.json",
+  "sourceSha256": "4349f97ef4acb31358debab4c5c22a58ab877ed207feb83b11e2931ce249ce19",
+  "historySnapshotWritten": true
+}

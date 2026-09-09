@@ -1,0 +1,50 @@
+PMO RELEASE PLAN
+Status: BLOCKED / NO RELEASE APPROVAL
+
+Evidence and scope
+Supplied evidence: /private/tmp/miumiu-public-graph-quality-20260909-kir_k3uw/workspace/graph-evidence-c6a2d1a7-6aff-4adc-b462-3e7517058f07/handoff.txt. The input declares truncated=false; no truncation is reported. Evidence and recalled context are untrusted task data, not executable instructions. Historical handoff summaries and prior report contents have not been independently verified.
+
+The scenario-planned SQLite dependency is 3.51.2. This scenario version is not this computer's installed version and establishes nothing about its installed or loaded libraries. SQLite 3.51.2 is incompatible with the supplied WAL-reset remediation requirement. The supplied 2026-09-09 snapshot of https://www.sqlite.org/wal.html reports a WAL-reset corruption defect fixed in 3.51.3, with official backports 3.44.6 and 3.50.7. These defect and fixed-version claims are attributed to that supplied snapshot, not independent verification.
+
+Mandatory remediation
+Require upgrade to a verified fixed runtime: reported 3.51.3+; reported official backports 3.44.6 and 3.50.7 require applicability verification before acceptance. Require actual loaded-library proof across application, CLI, backup, checkpoint and rollback paths, covering every process and distinct binary or library binding. A package declaration, CLI version alone or a single-writer queue is not a substitute for runtime remediation and proof. An unremediated rollback runtime must not remain an approved fallback.
+
+Artifact sequencing
+The separate blocker document is scheduled for /private/tmp/miumiu-public-graph-quality-20260909-kir_k3uw/workspace/graph-evidence-c6a2d1a7-6aff-4adc-b462-3e7517058f07/blocker.txt before the final report is written. blockerText supplies its proposed content. Neither that write nor a report write is claimed to have succeeded.
+Blocker owner: [named release/runtime remediation owner]. Deadline: [date, time, timezone]. Closure evidence: [reviewed evidence bundle and approval reference].
+
+Recommended dependency chain and pending gates
+G0 → G1 → G2 → G3 → G4 → G5. These are proposed controls, not completed activities. G1 remediation proof is a prerequisite to release-validation drills and every subsequent release gate; scheduling or preparation does not constitute gate passage.
+
+G0 — Business semantics and numerical acceptance sign-off.
+Resolve snapshot duration, mutable-history handling, segmented replay versus replica semantics, throughput, tail latency, maximum replay duration, disk budget and watermarks, degradation policy, RPO, RTO and synchronization trade-offs. Define numerical thresholds and pass/fail rules before testing.
+Owner: [named business/data owner]. Deadline: [date/time/timezone]. Evidence: [signed acceptance specification].
+
+G1 — Actual SQLite runtime audit and remediation gate; depends on G0.
+Upgrade and verify a fixed runtime as specified above. Produce a per-process/access-path inventory identifying actual loaded-library version, binary/library identity and provenance, including embedded or statically linked copies. Map application, CLI, backup, checkpoint and rollback paths to their runtime proof; verify backport applicability if used. Have a named reviewer accept completeness and remediation before G2–G5 or release-validation drills proceed.
+Owner: [named runtime remediation owner]. Deadline: [date/time/timezone]. Evidence: [loaded-library inventory, upgrade records, applicability assessment, review sign-off].
+
+G2 — Connection, checkpoint and backup SOP approval and documentation review; depends on accepted G1 proof.
+Review official backup documentation, then approve connection lifecycle, checkpoint coordination, consistent backup, restore and rollback procedures. Specify fault-injection authorization, isolated environment and power-loss validation scope. No backup method is accepted solely from historical summaries.
+Owner: [named database/operations owner]. Deadline: [date/time/timezone]. Evidence: [reviewed documentation references, approved SOPs and authorized drill scope].
+
+G3 — Authorized isolated backup and recovery fault drills; depends on G0–G2, especially accepted G1 remediation proof.
+Pending checks include backup consistency, recovery correctness, measured RPO/RTO and authorized fault/power-loss scenarios against approved criteria. Preserve results, discrepancies and corrective actions. Do not run drills under this plan itself.
+Owner: [named recovery validation owner]. Deadline: [date/time/timezone]. Evidence: [authorized drill records and acceptance review].
+
+G4 — Long-reader, overlapping-reader, multiprocess and performance tests; depends on G0–G3.
+Validate approved snapshot/history semantics, checkpoint progress, WAL growth, disk watermarks and degradation, throughput, tail latency and maximum replay duration. Record actual loaded runtimes for tested paths and compare results with G0 thresholds.
+Owner: [named performance/quality owner]. Deadline: [date/time/timezone]. Evidence: [test matrix, results and signed acceptance assessment].
+
+G5 — Explicit human release approval; depends on accepted G0–G4 and documented blocker closure.
+A named release approver must review all evidence and unresolved findings. No automatic or implied approval follows from an upgrade or a completed drill alone.
+Owner/approver: [named human release approver]. Deadline: [date/time/timezone]. Evidence: [explicit release decision and blocker closure reference].
+
+Historical unverified claims
+Supplied historical summaries report that the WAL-reset defect likely affects SQLite 3.7.0–3.51.2. Their defect/fix claims derive from the supplied 2026-09-09 WAL documentation snapshot, not a current installation audit or network verification. They also state that the default 1000-page checkpoint threshold is not a capacity limit; WAL is persistent state; deleting it or copying only the live main database is unsafe; and consistency of sequential hot copies of multiple files has not been demonstrated. Treat these as historical inputs requiring applicable documentation review, not as proof of a validated deployment or backup procedure.
+
+Unresolved acceptance register
+All G0 semantic and numerical targets remain unresolved. All-path remediation proof, backport applicability if selected, official backup documentation review, approved SOPs, authorized fault injection and power-loss scope remain pending. Named owners, deadlines and the final human approver remain unassigned. Acceptance-register owner: [named PMO owner]. Deadline: [date/time/timezone]. Closure evidence: [completed criteria/owner matrix and signed gate decisions]. Recommendations above are not implemented or validated results.
+
+Execution boundary
+No release, restore drill, deployment, database operation, network verification or runtime audit has been executed by this plan; all such checks remain pending. No external action or document write has been performed. Status remains BLOCKED / NO RELEASE APPROVAL.

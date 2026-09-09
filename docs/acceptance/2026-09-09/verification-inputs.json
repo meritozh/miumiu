@@ -1,0 +1,46 @@
+{
+  "miumiu": {
+    "base": "ad94539239605356e8fe74a1333422acc10c3ff0",
+    "overlay": {
+      "Cargo.toml": "b501952d89fb4e4984d7004d74e77bf2f33588f1a1bcadc54830efcd2f3e74d7",
+      "examples/context_acceptance.rs": "2b85bbffd855932a277cf6aab30d0a9e104407f623c849dfb6d3ac5868f5cf01",
+      "examples/context_acceptance/graph.rs": "c41dbf430e3c36573b4d7fd20122b5d40f2af85466d7b8eb9b1a33c76a8569ac",
+      "examples/context_acceptance/verify_numeric.py": "5469f8e8ee94caa0dd1545ff27ab503ea6d1d275f9888d3c6c72b0da2dd41a5d",
+      "src/agent/core.rs": "e487d41a73c67aa59874594fed65ea96f9ee1446a93a699257110007f68ecced",
+      "src/llm/providers/agent_loop.rs": "d76948a7086bb1a530a4c5454ccf1872b7cf61058babdaaa4e361d3711007867",
+      "src/runtime/context/actions.rs": "b832d4fb484cc76224a3663a17f3fb6d41f531c97c9741af4f9f8d46dd34cfbc",
+      "src/runtime/context/read.rs": "4cd5f120256a5aeaa253441099aca468c1001b76c57424f1f202d89018287dd3",
+      "src/runtime/context/recovery.rs": "e367d00daa6bf99323505e2c290571fa5fc8cfc5be0beb3c63e1eb8319322d6b",
+      "src/runtime/context/tests.rs": "f2392278f94ad0086459fdfb8c5f029f5263268850a5a16716b5d84b6de6e7ed",
+      "src/runtime/context/tool.rs": "eb7af2b4b2731cce9268a5fd016b038fb8de74d4e64497cffab235a2a2583ad5",
+      "src/runtime/context/tool/schema.rs": "bb18580b699a9c7e6eed8ebfe27142fa7ed04957067eafcd6761474a055257af",
+      "src/runtime/context/window.rs": "550a3b93e50e37dbe87fd75bc9ed4372f1b2a807abaf05a7df815009509d0334",
+      "src/runtime/graph/planner.rs": "c0bf23fc0251bea6677eff68c2e9e824511d97be5760452642d38bfacfed2b61",
+      "src/runtime/graph/planner/output_format.rs": "b2d0b615f04beb8cb406769483e72921663d0406951e8fc92cfbb8b51027793a",
+      "src/runtime/graph/runtime_executor.rs": "bb25cba6a3005a005f1d333623572c1913d2d1b7ea54d0b4870b92cc14769086",
+      "src/tools/implementations/file_tools.rs": "e0e63f4113a01c6d338496e647706a1a03b073d3125ad1c8a818925b5af7413f",
+      "src/tools/rig_bridge.rs": "e10cf56800c4766b9026c90d0db1b9c4ef680be70e4816193ab0d4c60a7fc5f0"
+    },
+    "verificationInputs": {
+      "Cargo.lock": {
+        "sha256": "6fa8a9e23de9bf9892152aa4ee059e1b0e8052965bf4ad3b3aafdff9cebdb7b7",
+        "status": "existing ignored local verification input; not part of this change"
+      },
+      "src/bin/miumiu-desktop.rs": {
+        "sha256": "4714917c2d5abb6acea935193eeb328b6f941d014d87d4a46cb44be74197f707",
+        "status": "existing ignored local verification input; not part of this change"
+      }
+    }
+  },
+  "mmdb": {
+    "base": "2148a68d6c5d089a26105e1c519315b4028c9deb",
+    "overlay": {
+      "crates/mmdb/examples/inspect_context_quality.rs": "765ba13ec1eb7338f719177d063425fe230e9356853ef10c46eb4f898a8bcbb0",
+      "crates/mmdb/examples/verify_context_lifecycle.rs": "0de7fde182dc00c79fb6a270d2b696877409d10efa3f95676a79592460b1523f",
+      "crates/mmdb/src/context/checkpoints.rs": "a9a2e92b5d33fb402037a4d4acb621b6c9fbbf6014d1958592bfc850bfdac118",
+      "crates/mmdb/src/context/records.rs": "ce917add205b9de5ed6bc1812ded4e91e870af9e3c41e6ad047523cce3416903",
+      "crates/mmdb/src/context/storage.rs": "e602a3db3ccb2342864890e831564ab1f4768ee3da63cdb3ae88d750cace1add",
+      "crates/mmdb/tests/context_contract.rs": "88b3571c23fb74296ed535949a0ab4ff0ba0d6d83f2fca06827077ae0526b9a4"
+    }
+  }
+}

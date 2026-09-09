@@ -292,7 +292,9 @@ impl ToolDyn for MiumiuTool {
                         // Truncate oversized results to protect the model's
                         // context window. Append a note so the model knows
                         // the output was cut.
-                        let result = if raw_result.chars().count() > MAX_TOOL_OUTPUT_CHARS {
+                        let result = if self.context.is_none()
+                            && raw_result.chars().count() > MAX_TOOL_OUTPUT_CHARS
+                        {
                             let truncated: String =
                                 raw_result.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
                             let total = raw_result.chars().count();

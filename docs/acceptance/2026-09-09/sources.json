@@ -1,0 +1,42 @@
+[
+  {
+    "name": "sqlite-wal",
+    "url": "https://www.sqlite.org/wal.html",
+    "originalSha256": "f3467b530b883d4a00574fe1a898b3d121ed72764ae28cf66941080ac0badb9e",
+    "file": "workspace/corpus/sqlite-wal.txt",
+    "bytes": 30813,
+    "sha256": "6c58fd41df43b6e5ad17dd7e445a24061d539fccdb1249013261b746010d44b2"
+  },
+  {
+    "name": "sqlite-isolation",
+    "url": "https://www.sqlite.org/isolation.html",
+    "originalSha256": "23395653f04984e4310b287ed548202d874e06ecd2cba17f32b2714e5b7ebef7",
+    "file": "workspace/corpus/sqlite-isolation.txt",
+    "bytes": 11909,
+    "sha256": "b1b286ab6a231d3c78bd97275c5d27fe31a230bc252675e1fd12a3063c48d87a"
+  },
+  {
+    "name": "sqlite-pragma",
+    "url": "https://www.sqlite.org/pragma.html",
+    "originalSha256": "b9bcb335ae818497f3fa05114a10492f64f35503f275da2264f2d5d436db3f5d",
+    "file": "workspace/corpus/sqlite-pragma.txt",
+    "bytes": 83114,
+    "sha256": "00551015c9e5a19f7169d6eeb5f42dbfbed32e7e3f5a3657cbcdbdb9fc638192"
+  },
+  {
+    "name": "ecb-api",
+    "url": "https://data.ecb.europa.eu/help/api/data-examples",
+    "originalSha256": "cadbee08f8d2f8b5337ff49f6395aa14eadaa62e88f7d83ef134af740bb7a4cf",
+    "file": "workspace/corpus/ecb-api.txt",
+    "bytes": 4244,
+    "sha256": "7f958b49d4dd037c72c072e9e0dbff42dda9287e956825a5d401dae956bc4c6c"
+  },
+  {
+    "name": "ecb-usd-eur-2025",
+    "url": "https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A?startPeriod=2025-01-01&endPeriod=2025-02-28&format=csvdata",
+    "originalSha256": "15800dab453d64b6c65f59b97f1f37be7d9707de2d77e5196a2af2ee3134ff8b",
+    "file": "workspace/corpus/ecb-usd-eur-2025.csv",
+    "bytes": 9055,
+    "sha256": "15800dab453d64b6c65f59b97f1f37be7d9707de2d77e5196a2af2ee3134ff8b"
+  }
+]

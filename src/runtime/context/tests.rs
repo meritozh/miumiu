@@ -27,6 +27,48 @@ fn coordinator() -> (tempfile::TempDir, Arc<ContextCoordinator>) {
     (tmp, ContextCoordinator::new(database, runtime).unwrap())
 }
 
+#[test]
+fn live_quality_context_schema_requires_operation_parameters() {
+    let (_tmp, coordinator) = coordinator();
+    let schema = coordinator.tool().input_schema;
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for command in [
+        "inspect",
+        "read",
+        "save_note",
+        "define_type",
+        "find_type",
+        "list_types",
+        "save",
+        "revise",
+        "relate",
+        "revise_relation",
+        "relations",
+        "recall",
+        "search_history",
+        "history",
+        "define_action",
+        "revise_action",
+        "find_action",
+        "actions_for",
+    ] {
+        assert!(
+            !validator.is_valid(&serde_json::json!({"request":{"command":command}})),
+            "{command} must expose and require its arguments to the model"
+        );
+    }
+    let pin = serde_json::json!({"record":{"era":"01M225C4A9MSCM96VQ3ZN38QN6","owner":"local-user","kind":"history","id":"01M225C64H2AD6P9Z5ZMD9YJ09"},"revision":1});
+    assert!(validator.is_valid(&serde_json::json!({"request":{"command":"inspect","pin":pin}})));
+    assert!(validator.is_valid(&serde_json::json!({"request":{"command":"save_note","text":"Research finding","title":null,"sources":[pin]}})));
+    let operations = schema["properties"]["request"]["anyOf"].as_array().unwrap();
+    assert!(operations
+        .iter()
+        .any(|op| op["properties"]["pin"].is_object()));
+    assert!(operations
+        .iter()
+        .any(|op| op["properties"]["query"].is_object()));
+}
+
 async fn turn(coordinator: &Arc<ContextCoordinator>, session: &str) -> Arc<ContextTurn> {
     let run = RunContext::chat(session, AgentKind::Main);
     let record =
@@ -331,6 +373,72 @@ async fn terminal_source_pages_preserve_cross_page_chinese_characters() {
         }
     }
     assert_eq!(text, value.to_string());
+}
+
+#[tokio::test]
+async fn live_quality_context_read_returns_text_with_exact_utf8_continuation() {
+    let (_tmp, coordinator) = coordinator();
+    let run = RunContext::chat("model-text-pages", AgentKind::Main);
+    let original = serde_json::json!({"text":"证据😀跨页详情".repeat(50)});
+    let receipt = coordinator
+        .append(
+            &run,
+            "raw-source".into(),
+            HistoryKind::Notice,
+            original.clone(),
+        )
+        .await
+        .unwrap();
+    let tool = coordinator.tool();
+    let invocation = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(run)
+        .with_invocation_id("read-original");
+    let mut offset = 0;
+    let mut restored = String::new();
+    loop {
+        let result = tool.handler.execute(&serde_json::json!({"request":{"command":"read","pin":receipt.pin,"offset":offset,"limit":31}}),&invocation).await.unwrap();
+        let text = result["text"]
+            .as_str()
+            .expect("model history reads must return readable text, not numeric bytes");
+        assert!(!text.contains('\u{fffd}'));
+        assert_eq!(result["offset"], offset);
+        restored.push_str(text);
+        match result["next_offset"].as_u64() {
+            Some(next) => {
+                assert_eq!(next, offset + text.len() as u64);
+                offset = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(restored, serde_json::to_string(&original).unwrap());
+}
+
+#[test]
+fn live_quality_budgeted_text_pages_do_not_skip_unseen_source_bytes() {
+    let source = "原始证据😀\n\"quote\"\\".repeat(400);
+    let pin = serde_json::json!({"record":{"era":"01M225C4A9MSCM96VQ3ZN38QN6","owner":"local-user","kind":"history","id":"01M225C64H2AD6P9Z5ZMD9YJ09"},"revision":1});
+    let mut offset = 0;
+    let mut restored = String::new();
+    loop {
+        let page = serde_json::json!({"source":pin,"result":{"pin":pin,"text":&source[offset..],"offset":offset,"next_offset":null,"total_bytes":source.len()}});
+        let bounded = bounded_tool_output(&page.to_string(), 900);
+        assert!(bounded.len() <= 900);
+        let value: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(value["source"], pin);
+        assert_eq!(value["result"]["pin"], pin);
+        let text = value["result"]["text"].as_str().unwrap();
+        restored.push_str(text);
+        match value["result"]["next_offset"].as_u64() {
+            Some(next) => {
+                assert_eq!(next as usize, offset + text.len());
+                assert!(next as usize > offset);
+                offset = next as usize;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(restored, source);
 }
 
 #[tokio::test]
@@ -745,7 +853,7 @@ async fn copied_context_output_and_subsequent_model_text_follow_source_purge() {
             MockStreamEvent::tool_call(
                 "inspect-source",
                 "context",
-                serde_json::json!({"command":"inspect","pin":source}),
+                serde_json::json!({"request":{"command":"inspect","pin":source}}),
             ),
             MockStreamEvent::final_response_with_default_usage(),
         ],
@@ -821,7 +929,7 @@ async fn inspected_context_revision_commits_its_result_and_reopens_without_repla
         .with_run_context(active.run.clone())
         .with_call_id("inspect-old".into());
     inspect
-        .call(serde_json::json!({"command":"inspect","pin":old}).to_string())
+        .call(serde_json::json!({"request":{"command":"inspect","pin":old}}).to_string())
         .await
         .unwrap();
     input
@@ -831,8 +939,19 @@ async fn inspected_context_revision_commits_its_result_and_reopens_without_repla
         .with_context(active.clone())
         .with_run_context(active.run.clone())
         .with_call_id("revise-old".into());
+    let mut model_input = serde_json::to_value(&input).unwrap();
+    model_input["properties"] = Value::Array(
+        input
+            .properties
+            .iter()
+            .map(|(name, value)| serde_json::json!({"name":name,"value":value}))
+            .collect(),
+    );
     let outcome = revise
-        .call(serde_json::json!({"command":"revise","expected":old,"input":input}).to_string())
+        .call(
+            serde_json::json!({"request":{"command":"revise","expected":old,"input":model_input}})
+                .to_string(),
+        )
         .await;
     assert_eq!(
         store.head(&old.record).unwrap().pin.revision,
@@ -1188,6 +1307,22 @@ async fn three_window_switches_keep_one_run_and_restore_without_duplicate_histor
     assert!(model.checkpoints.load(Ordering::SeqCst) >= 3);
     assert_eq!(calls.load(Ordering::SeqCst), 10);
     assert_eq!(result.stop_reason, StopReason::Stop);
+    for (index, request) in model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| !request.tools.is_empty())
+        .enumerate()
+    {
+        // Rig moves the preamble into a canonical System message at build time.
+        let preamble = serde_json::to_string(&request.chat_history).unwrap();
+        assert!(preamble.contains(&format!(
+            "Model responses remaining in this run: {}",
+            16 - index
+        )));
+        assert!(preamble.contains("Do not repeat unknown effects"));
+    }
     finish(&turn).await;
     let originals = history(&coordinator, "continuous").await;
     assert!(originals
@@ -1663,6 +1798,100 @@ async fn checkpoint_invalidation_can_recover_a_history_larger_than_the_model() {
 }
 
 #[tokio::test]
+async fn live_quality_checkpoint_reanchors_a_historically_readable_stale_source() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "revision-checkpoint").await;
+    let owner = coordinator
+        .database
+        .context(coordinator.access(None, Actor::System))
+        .unwrap();
+    let kind = owner
+        .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+        .unwrap()
+        .pin;
+    let input = ObjectInput {
+        type_pin: kind.clone(),
+        scope: Scope::Personal,
+        properties: std::collections::BTreeMap::from([(
+            "text".into(),
+            serde_json::json!("original conclusion"),
+        )]),
+        sources: vec![active.user.pin.clone()],
+        information: InformationKind::Inference,
+        temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+    };
+    let original = owner
+        .save_object(OperationId::new(), input.clone())
+        .unwrap()
+        .pin;
+    let summary = || super::window::CheckpointSummary {
+        goal: "continue study".into(),
+        constraints: vec![],
+        progress: vec!["source reviewed".into()],
+        next_step: "write report".into(),
+    };
+    active
+        .save_checkpoint(summary(), active.checkpoint_anchor().await.unwrap())
+        .await
+        .unwrap();
+    let first = owner
+        .latest_checkpoint("revision-checkpoint")
+        .unwrap()
+        .unwrap()
+        .pin;
+    let derived = owner
+        .save_object(
+            OperationId::new(),
+            ObjectInput {
+                sources: vec![first.clone()],
+                ..input.clone()
+            },
+        )
+        .unwrap()
+        .pin;
+    active.add_context_sources(vec![derived]).await.unwrap();
+    active
+        .emit(AgentEvent::TurnStart { turn: 0 })
+        .await
+        .unwrap();
+    active
+        .emit(AgentEvent::TextDelta {
+            delta: "checkpoint-derived evidence".into(),
+        })
+        .await
+        .unwrap();
+    active
+        .finish_model(&Message::assistant("checkpoint-derived evidence"))
+        .await
+        .unwrap();
+    let old_anchor = active.last_source().await.unwrap();
+    owner
+        .revise_object(OperationId::new(), original, input)
+        .unwrap();
+    assert!(owner.read(&old_anchor).is_ok());
+    assert!(owner
+        .validate_current(std::slice::from_ref(&old_anchor), None)
+        .is_err());
+    let anchor = active.checkpoint_anchor().await.unwrap();
+    active
+        .save_checkpoint(summary(), anchor)
+        .await
+        .expect("a stale historical anchor must be replaced before saving current recovery state");
+    let current = owner
+        .latest_checkpoint("revision-checkpoint")
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.pin, first);
+    owner
+        .validate_current(std::slice::from_ref(&current.pin), None)
+        .unwrap();
+    assert!(
+        owner.read(&old_anchor).is_ok(),
+        "reanchoring does not erase history"
+    );
+}
+
+#[tokio::test]
 async fn clear_and_undo_change_views_without_deleting_originals() {
     let (_tmp, coordinator) = coordinator();
     let first = turn(&coordinator, "views").await;
@@ -1741,6 +1970,90 @@ async fn restart_replays_lost_history_ack_from_disk_once() {
 }
 
 #[tokio::test]
+async fn live_quality_reference_properties_keep_exact_versions_through_the_model_tool() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "reference-properties").await;
+    let store = coordinator
+        .database
+        .context(coordinator.access(Some(&active.run), Actor::System))
+        .unwrap();
+    let kind = store
+        .define_type(
+            OperationId::new(),
+            TypeDefinition {
+                name: "research.reference_bundle".into(),
+                scope: Scope::Personal,
+                kind: TypeKind::Object,
+                properties: std::collections::BTreeMap::from([
+                    (
+                        "evidence".into(),
+                        PropertyDefinition {
+                            value_type: PropertyType::Reference { target_type: None },
+                            required: true,
+                        },
+                    ),
+                    (
+                        "related".into(),
+                        PropertyDefinition {
+                            value_type: PropertyType::List {
+                                element: Box::new(PropertyType::Reference { target_type: None }),
+                            },
+                            required: true,
+                        },
+                    ),
+                ]),
+            },
+        )
+        .unwrap()
+        .pin;
+    let source = active.user.pin.clone();
+    let input = serde_json::json!({"request":{"command":"save","input":{
+        "type_pin":kind,"scope":"Personal","properties":[
+            {"name":"evidence","value":source},{"name":"related","value":[source]}
+        ],"sources":[source],"information":"inference",
+        "temporal":{"observed_at_ms":1,"source_at_ms":null,"valid_from_ms":null,"valid_to_ms":null}
+    }}});
+    let tool = coordinator.tool();
+    let strict = rig_core::providers::openai::responses_api::ResponsesToolDefinition::function(
+        "context",
+        "",
+        tool.input_schema,
+    );
+    let validator = jsonschema::validator_for(&strict.parameters).unwrap();
+    assert!(
+        validator.is_valid(&input),
+        "reference values need exact RecordPins"
+    );
+    let mut unversioned = input.clone();
+    unversioned["request"]["input"]["properties"][0]["value"] = serde_json::json!(source.record);
+    assert!(!validator.is_valid(&unversioned));
+    let invocation = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(active.run.clone())
+        .with_invocation_id("save-reference-bundle");
+    let receipt: WriteReceipt =
+        serde_json::from_value(tool.handler.execute(&input, &invocation).await.unwrap()).unwrap();
+    let record = store.read(&receipt.pin).unwrap();
+    let RecordBody::Object(properties) = record.body else {
+        panic!("expected saved object");
+    };
+    assert_eq!(properties["evidence"], serde_json::json!(source));
+    assert_eq!(properties["related"], serde_json::json!([source]));
+    assert!(record.header.sources.contains(&source));
+    let mut missing_revision = input;
+    missing_revision["request"]["input"]["properties"][0]["value"]["revision"] =
+        serde_json::json!(999);
+    assert!(validator.is_valid(&missing_revision));
+    let rejected = ToolInvocationContext::new(AgentKind::Main)
+        .with_run(active.run.clone())
+        .with_invocation_id("reject-missing-version");
+    assert!(tool
+        .handler
+        .execute(&missing_revision, &rejected)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
     let (_tmp, coordinator) = coordinator();
     let active = turn(&coordinator, "business-action").await;
@@ -1781,14 +2094,43 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
                 name: "pmo.advance".into(),
                 description: "Advance the target milestone".into(),
                 scope: Scope::Personal,
-                target_type: kind,
-                inputs: std::collections::BTreeMap::from([(
-                    "text".into(),
-                    PropertyDefinition {
-                        value_type: PropertyType::Text,
-                        required: true,
-                    },
-                )]),
+                target_type: kind.clone(),
+                inputs: std::collections::BTreeMap::from([
+                    (
+                        "text".into(),
+                        PropertyDefinition {
+                            value_type: PropertyType::Text,
+                            required: true,
+                        },
+                    ),
+                    (
+                        "evidence".into(),
+                        PropertyDefinition {
+                            value_type: PropertyType::Reference {
+                                target_type: Some(kind.record.clone()),
+                            },
+                            required: true,
+                        },
+                    ),
+                    (
+                        "evidence_list".into(),
+                        PropertyDefinition {
+                            value_type: PropertyType::List {
+                                element: Box::new(PropertyType::Reference {
+                                    target_type: Some(kind.record),
+                                }),
+                            },
+                            required: true,
+                        },
+                    ),
+                    (
+                        "comment".into(),
+                        PropertyDefinition {
+                            value_type: PropertyType::Text,
+                            required: false,
+                        },
+                    ),
+                ]),
                 preconditions: vec![ActionCondition::Equals {
                     property: "text".into(),
                     value: serde_json::json!("pending"),
@@ -1824,7 +2166,19 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
     let invocation = ToolInvocationContext::new(AgentKind::Main)
         .with_run(active.run.clone())
         .with_invocation_id("advance-1");
-    let input = serde_json::json!({"target":target,"inputs":{"text":"completed"}});
+    let input = serde_json::json!({"target":target,"inputs":{"text":"completed","evidence":target,"evidence_list":[target],"comment":null}});
+    let action_tool = registry.get(&name).unwrap();
+    let strict = rig_core::providers::openai::responses_api::ResponsesToolDefinition::function(
+        &name,
+        &action_tool.description,
+        action_tool.input_schema,
+    );
+    assert!(
+        jsonschema::validator_for(&strict.parameters)
+            .unwrap()
+            .is_valid(&input),
+        "strict providers must be able to supply a full target pin"
+    );
     let result = registry.execute(&name, &input, &invocation).await.unwrap();
     assert!(result.success, "{:?}", result.error);
     assert!(
@@ -1854,10 +2208,11 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
             ActionInvocation {
                 action: action.clone(),
                 target: target.clone(),
-                inputs: std::collections::BTreeMap::from([(
-                    "text".into(),
-                    serde_json::json!("completed"),
-                )]),
+                inputs: std::collections::BTreeMap::from([
+                    ("text".into(), serde_json::json!("completed")),
+                    ("evidence".into(), serde_json::json!(target)),
+                    ("evidence_list".into(), serde_json::json!([target])),
+                ]),
                 sources: Vec::new(),
             },
         )

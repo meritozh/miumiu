@@ -990,7 +990,7 @@ mod tests {
             .unwrap()
             .pin;
         let inspected = serde_json::to_value(store.read(&source).unwrap()).unwrap();
-        let input = json!({"command": "inspect", "pin": source});
+        let input = json!({"request":{"command": "inspect", "pin": source}});
         let (node, input, expected) = if through_rhai {
             // Only the generated pin enters the script; the copied text must come from context.
             let args = input.to_string().replace('{', "#{");

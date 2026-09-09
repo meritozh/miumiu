@@ -355,7 +355,12 @@ impl ContextCoordinator {
                 let Some(header) = header else {
                     return Ok(None);
                 };
-                match store.read(&header.pin) {
+                // Exact historical checkpoint reads survive a correction.
+                // Recovery additionally requires the current availability epoch.
+                match store
+                    .validate_current(std::slice::from_ref(&header.pin), None)
+                    .and_then(|()| store.read(&header.pin))
+                {
                     Ok(record) => Ok(Some(record)),
                     Err(ContextError::Unavailable(_)) => Ok(None),
                     Err(error) => Err(error),

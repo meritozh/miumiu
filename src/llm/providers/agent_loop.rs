@@ -244,6 +244,11 @@ where
     let mut last_output_tokens = 0;
     for turn in 0..params.max_turns {
         anyhow::ensure!(!hook.aborted(), "aborted by caller");
+        let system = format!(
+            "{}\n\nModel responses remaining in this run: {} (including this response). Reserve the final response for the result or an honest handoff of unfinished work. Complete necessary tools and save reusable context before that response. Batch independent tool calls when possible; stop gathering evidence once it is sufficient.",
+            params.system_prompt.as_deref().unwrap_or_default(),
+            params.max_turns - turn,
+        );
         let mut snapshot_attempt = 0;
         let tools = loop {
             let (registered, epoch) = if let Some(context) = &params.context {
@@ -269,7 +274,7 @@ where
                     .prepare_window(
                         &model,
                         &mut history,
-                        params.system_prompt.as_deref(),
+                        Some(&system),
                         &tools,
                         budget,
                         &params.aborted,
@@ -300,9 +305,7 @@ where
             .completion_request(prompt)
             .messages(history[..history.len() - 1].to_vec())
             .tools(tools.clone());
-        if let Some(system) = &params.system_prompt {
-            request = request.preamble(system.clone());
-        }
+        request = request.preamble(system);
         if let Some(budget) = &budget {
             request = request.max_tokens(budget.output_tokens as u64);
         }

@@ -1,6 +1,6 @@
 # miumiu 持续上下文与动态工作流：技术方案
 
-状态：实现说明 v0.5，2026-09-08。S1 至 S4 已实现，深度 review 与隔离验证完成。旧数据不迁移，新运行使用独立的版本目录。依据见 [Feature Doc v1.0](FEATURES.md)，配套 [mmdb 上下文内核方案](../../mmdb/docs/CONTEXT-DESIGN.md)。
+状态：实现说明 v0.6，2026-09-09。S1 至 S4 已实现；首轮真实任务驱动的修正及验收记录见[质量验收](CONTEXT-ACCEPTANCE.md)。旧数据不迁移，新运行使用独立的版本目录。依据见 [Feature Doc v1.0](FEATURES.md)，配套 [mmdb 上下文内核方案](../../mmdb/docs/CONTEXT-DESIGN.md)。
 
 ## 推荐方向
 
@@ -111,7 +111,9 @@ flowchart TD
 
 预算以实际选择的模型能力为依据，优先使用已经核对的模型目录元数据；未知时需要明确的运行预算，不能把未知值当作无限窗口。当前输出预留不超过 4,096 token 及总窗口的四分之一，另保留总窗口 10% 作为余量；检查点预留为总窗口的八分之一，限制在 256 至 1,536 token。输入计入序列化消息、系统指令、工具定义及协议开销。具体计算见 `WindowBudget`。
 
-`/compact` 排队请求在下一次模型调用前建立检查点。检查点保存、读回确认或空间检查失败时保留原工作上下文并报告失败，不执行清空窗口的步骤。检查点生成前固定父检查点、已消费的历史位置和可用性 epoch，提交时再次验证；生成期间到达的新历史保留在检查点之后。同 owner 的修订、撤回或清除使旧 epoch 检查点失效。恢复只读现有原文，缺少终止结果的调用记为效果未知，不调用工具来“恢复结果”。
+`/compact` 排队请求在下一次模型调用前建立检查点。检查点保存、读回确认或空间检查失败时保留原工作上下文并报告失败，不执行清空窗口的步骤。检查点生成前固定父检查点、已消费的历史位置和可用性 epoch，提交时再次验证；生成期间到达的新历史保留在检查点之后。同 owner 的修订、撤回或清除使旧 epoch 检查点不能作为当前恢复依据。
+
+历史可读与当前有效性分别检查：普通修订不抹去旧检查点派生的原文或已经发生的工具结果；恢复入口先调用 `validate_current`，不只依赖 `read` 或记录自身的 `current_state`。建立新检查点时，最新历史来源若传递依赖已过时，则追加元数据恢复边界并同步 history sequence，再保存当前 anchor。历史来源继续保留，以便后续清除传播；任意清除和历史事件撤回由 MMDB 的脱敏 epoch 保守失效。恢复只读现有原文，缺少终止结果的调用记为效果未知，不调用工具来“恢复结果”。
 
 OpenAI Agents SDK 的 SQLite session 实现按 session 保存消息，并以消息 ID 恢复顺序；这里借鉴会话身份与有序存储的分工。我们增加稳定外部引用和重复写入校验，不照搬其可变历史操作。[SQLiteSession 源码](https://github.com/openai/openai-agents-python/blob/main/src/agents/memory/sqlite_session.py)
 
@@ -164,6 +166,12 @@ LangGraph 的检查点结构分别保存父检查点和 pending writes；这里�
 2026-09-08 隔离验证记录：基线副本只叠加本次改动，`cargo test --offline --locked` 通过 578 项库测试和 17 项 CLI 测试；`cargo fmt --all --check`、`cargo clippy --all-targets --offline --locked -- -D warnings` 和 `git diff --check` 通过。CLI 原文分页与帮助输出已读取，TUI 使用实际命令和 TestBackend 渲染检查历史索引、展开页面及续页提示，HTTP 验证了 capability、完整 UTF-8 字节回读及约束版本冲突。
 
 回归覆盖连续多窗口、完整大载荷、提交回执丢失、真实关闭重开、来源失效及复制内容、业务动作、三类重规划、部分批次恢复、子运行隔离与取消边界。模型与外部工具使用确定性 fixture，这些测试不代表真实领域任务的规划质量评测。
+
+2026-09-09 新增真实模型验收使用公开 SQLite 文档与 ECB 历史数据，并直接重开真实任务产生的 MMDB 数据库。完整证据、失败样本、模型配置、独立数值校验和十四项能力映射见 [CONTEXT-ACCEPTANCE.md](CONTEXT-ACCEPTANCE.md)。
+
+模型工具边界使用封闭的 `request` 对象描述 context 各操作，属性表在该边界采用 `{name,value}` 数组，随后归一化为同一原生类型。属性和动作参数中的引用值必须是含版本号的 `RecordPin`；类型约束、关系端点及查询 seed 仍使用各自定义的 `ContextRef`。`context read` 对模型返回带 byte offset 的 UTF-8 页，裁剪保留来源和正确的 next_offset；MMDB 原始字节不做有损替换。
+
+实际工具循环达到 10 轮后若仍要求调用工具、没有最终回答，则报告错误并保留已完成结果。规划器向模型提供原生图格式；条件边统一为嵌套 `when.condition`，不接受会隐式变为无条件边的旧平铺写法。glob 搜索受条目数和深度约束，不完整扫描通过 `truncated` 明示。
 
 ## 操作入口与恢复边界
 

@@ -1,0 +1,14 @@
+[
+  {
+    "repo": "miumiu",
+    "diffCheckExitCode": 0,
+    "stagedFiles": 0,
+    "head": "ad94539239605356e8fe74a1333422acc10c3ff0"
+  },
+  {
+    "repo": "mmdb",
+    "diffCheckExitCode": 0,
+    "stagedFiles": 0,
+    "head": "2148a68d6c5d089a26105e1c519315b4028c9deb"
+  }
+]

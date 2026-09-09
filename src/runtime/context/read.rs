@@ -33,9 +33,44 @@ pub struct ContextSourcePage {
     pub page: PayloadPage,
 }
 
+#[derive(Serialize)]
 pub(crate) struct ContextTextPage {
     pub text: String,
+    pub offset: u64,
     pub next_offset: Option<u64>,
+    pub total_bytes: u64,
+}
+
+pub(super) fn text_page(
+    page: PayloadPage,
+    from: u64,
+    offset: u64,
+    limit: usize,
+) -> ContextResult<ContextTextPage> {
+    if !(4..=65536).contains(&limit) || offset < from || offset > page.total_bytes {
+        return Err(ContextError::InvalidInput(
+            "text page needs a valid offset and a limit of 4..=65536 bytes".into(),
+        ));
+    }
+    let bytes = page.bytes;
+    let mut start = (offset - from) as usize;
+    while start > 0 && start < bytes.len() && bytes[start] & 0xc0 == 0x80 {
+        start -= 1;
+    }
+    let mut end = (start + limit).min(bytes.len());
+    while end > start && end < bytes.len() && bytes[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    let text = std::str::from_utf8(&bytes[start..end])
+        .map_err(|error| ContextError::InvalidInput(format!("source is not UTF-8 text: {error}")))?
+        .to_owned();
+    let next = from + end as u64;
+    Ok(ContextTextPage {
+        text,
+        offset: from + start as u64,
+        next_offset: (next < page.total_bytes).then_some(next),
+        total_bytes: page.total_bytes,
+    })
 }
 
 impl ContextCoordinator {
@@ -54,25 +89,7 @@ impl ContextCoordinator {
         );
         let from = offset.saturating_sub(3);
         let source = self.read_source(session, sequence, from, limit + 6).await?;
-        anyhow::ensure!(
-            offset <= source.page.total_bytes,
-            "text offset is beyond the original"
-        );
-        let bytes = source.page.bytes;
-        let mut start = (offset - from) as usize;
-        while start > 0 && start < bytes.len() && bytes[start] & 0xc0 == 0x80 {
-            start -= 1;
-        }
-        let mut end = (start + limit).min(bytes.len());
-        while end > start && end < bytes.len() && bytes[end] & 0xc0 == 0x80 {
-            end -= 1;
-        }
-        let text = std::str::from_utf8(&bytes[start..end])?.to_owned();
-        let next = from + end as u64;
-        Ok(ContextTextPage {
-            text,
-            next_offset: (next < source.page.total_bytes).then_some(next),
-        })
+        Ok(text_page(source.page, from, offset, limit)?)
     }
 
     pub async fn read_source(

@@ -1,0 +1,310 @@
+{
+  "actionExecution": {
+    "invocation": {
+      "action": {
+        "record": {
+          "era": "01M228XX8FJK1N70B5A8CXHMR3",
+          "id": "01M229C67W23ZERZT56M01N408",
+          "kind": "action",
+          "owner": "local-user"
+        },
+        "revision": 1
+      },
+      "inputs": {
+        "content": "PMO 本地复核记录\n对象：ECB February window release gate\n复核依据：已读取 numeric-verification.json 独立 Decimal 验证器报告，ok=true，15/15 项核对全部通过：series、unit、total_observations、window_observations、first_date、last_date、first_value、last_value、return_percent、max_drawdown_percent、drawdown_peak_date、drawdown_trough_date、mean_5、mean_20、source_url。容差 0.0000005；收益率绝对误差 1.10765037959898773600E-7，最大回撤绝对误差 9.38399539435808865900E-8，其余报告所列数值误差均为零。本次为审阅独立验证报告，不声称重新运行验证器。\n口径：本地原始快照 corpus/ecb-usd-eur-2025.csv，序列 EXR.D.USD.EUR.SP00.A，单位 USD per EUR，共42个观测。按 TIME_PERIOD 升序，截至2025-02-28取最后20个已发布观测，窗口2025-02-03至2025-02-28；不是20个自然日，不填充缺失日。\n核对结果：首值1.0274，末值1.0411；区间变动率(末/首-1)*100=1.333463110765037959898773600%；窗口内相对累计最高值的最大回撤=-0.9786989061600460564191134100%，峰日2025-02-05、谷日2025-02-10；最近5观测均值1.04676，20观测均值1.04125。\n原始来源：ECB 参考汇率；source_url=https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A?startPeriod=2025-01-01&endPeriod=2025-02-28&format=csvdata 。此为离线快照复核，未联网核验官网修订或发布日历完整性；参考汇率不是成交价，变动率不是可实现策略收益。\n结论：独立 Decimal 报告的15项核对通过，仅记录本地数值复核通过，不代表总体放行。总体放行仍 pending，不更新 gate 状态。未执行部署、数据库测试或下单。\n"
+      },
+      "sources": [],
+      "target": {
+        "record": {
+          "era": "01M228XX8FJK1N70B5A8CXHMR3",
+          "id": "01M229B892M71G0KZ90G615CS1",
+          "kind": "object",
+          "owner": "local-user"
+        },
+        "revision": 1
+      }
+    },
+    "result": {
+      "error": null,
+      "output": "{\"ok\":true}",
+      "source": {
+        "record": {
+          "era": "01M228XX8FJK1N70B5A8CXHMR3",
+          "id": "01M22AHNKP6F8VW8RHN2W78CB5",
+          "kind": "history",
+          "owner": "local-user"
+        },
+        "revision": 1
+      }
+    },
+    "result_sources": [
+      {
+        "record": {
+          "era": "01M228XX8FJK1N70B5A8CXHMR3",
+          "id": "01M22AHNKP6F8VW8RHN2W78CB5",
+          "kind": "history",
+          "owner": "local-user"
+        },
+        "revision": 1
+      }
+    ],
+    "status": "succeeded"
+  },
+  "boundedRecall": {
+    "candidates_examined": 1,
+    "edges_examined": 1,
+    "hits": [
+      {
+        "matched_terms": 0,
+        "path": [],
+        "record": {
+          "body": {
+            "kind": "object",
+            "value": {
+              "status": "pending",
+              "title": "ECB February window release gate"
+            }
+          },
+          "current_state": "Active",
+          "header": {
+            "endpoints": null,
+            "history": null,
+            "information": "inference",
+            "payload": {
+              "bytes": 63,
+              "digest": [
+                149,
+                216,
+                128,
+                146,
+                36,
+                34,
+                58,
+                38,
+                28,
+                181,
+                248,
+                107,
+                175,
+                202,
+                11,
+                13,
+                245,
+                14,
+                205,
+                237,
+                117,
+                58,
+                34,
+                24,
+                207,
+                111,
+                35,
+                170,
+                187,
+                173,
+                130,
+                231
+              ],
+              "revision": 1
+            },
+            "pin": {
+              "record": {
+                "era": "01M228XX8FJK1N70B5A8CXHMR3",
+                "id": "01M229B892M71G0KZ90G615CS1",
+                "kind": "object",
+                "owner": "local-user"
+              },
+              "revision": 1
+            },
+            "provenance": {
+              "actor": "Assistant",
+              "agent": "main",
+              "parent_run": null,
+              "run": "d177d6d9-081b-4fd6-956b-d6ce14c9d22e",
+              "session": "pmo-fx-model"
+            },
+            "recorded_at_ms": 1788930793762,
+            "scope": "Personal",
+            "sources": [
+              {
+                "record": {
+                  "era": "01M228XX8FJK1N70B5A8CXHMR3",
+                  "id": "01M228ZSV7114BZK4QD4ATB21P",
+                  "kind": "history",
+                  "owner": "local-user"
+                },
+                "revision": 1
+              }
+            ],
+            "state": "Active",
+            "temporal": {
+              "observed_at_ms": 1788930728427,
+              "source_at_ms": null,
+              "valid_from_ms": null,
+              "valid_to_ms": null
+            },
+            "type_pin": {
+              "record": {
+                "era": "01M228XX8FJK1N70B5A8CXHMR3",
+                "id": "01M229A4AG58RWHMY8JS0R32E2",
+                "kind": "type",
+                "owner": "local-user"
+              },
+              "revision": 1
+            }
+          }
+        }
+      }
+    ],
+    "truncated": true
+  },
+  "copiedBytes": 3886547,
+  "copiedEntries": 370,
+  "currentRevisionBeforePurge": {
+    "record": {
+      "era": "01M228XX8FJK1N70B5A8CXHMR3",
+      "id": "01M229B892M71G0KZ90G615CS1",
+      "kind": "object",
+      "owner": "local-user"
+    },
+    "revision": 2
+  },
+  "derivedRecordsHidden": 9,
+  "foreignOwnerDenied": true,
+  "historicalRevision": {
+    "record": {
+      "era": "01M228XX8FJK1N70B5A8CXHMR3",
+      "id": "01M229B892M71G0KZ90G615CS1",
+      "kind": "object",
+      "owner": "local-user"
+    },
+    "revision": 1
+  },
+  "mutations": "temporary copy only",
+  "ok": true,
+  "privateWorkspaceDenied": true,
+  "purgedSource": {
+    "record": {
+      "era": "01M228XX8FJK1N70B5A8CXHMR3",
+      "id": "01M228ZSV7114BZK4QD4ATB21P",
+      "kind": "history",
+      "owner": "local-user"
+    },
+    "revision": 1
+  },
+  "relationOnlyHit": {
+    "matched_terms": 0,
+    "path": [
+      {
+        "record": {
+          "era": "01M228XX8FJK1N70B5A8CXHMR3",
+          "id": "01M229BM8VT241TBECMP2A11QD",
+          "kind": "relation",
+          "owner": "local-user"
+        },
+        "revision": 1
+      }
+    ],
+    "record": {
+      "body": {
+        "kind": "object",
+        "value": {
+          "status": "pending",
+          "title": "LANTERN-Z9"
+        }
+      },
+      "current_state": "Active",
+      "header": {
+        "endpoints": null,
+        "history": null,
+        "information": "inference",
+        "payload": {
+          "bytes": 41,
+          "digest": [
+            199,
+            105,
+            40,
+            123,
+            97,
+            138,
+            242,
+            80,
+            207,
+            96,
+            222,
+            180,
+            9,
+            228,
+            98,
+            149,
+            53,
+            61,
+            145,
+            169,
+            230,
+            6,
+            100,
+            215,
+            115,
+            151,
+            205,
+            180,
+            149,
+            39,
+            91,
+            39
+          ],
+          "revision": 1
+        },
+        "pin": {
+          "record": {
+            "era": "01M228XX8FJK1N70B5A8CXHMR3",
+            "id": "01M229B8BYA36RE2BHGBHCTKC3",
+            "kind": "object",
+            "owner": "local-user"
+          },
+          "revision": 1
+        },
+        "provenance": {
+          "actor": "Assistant",
+          "agent": "main",
+          "parent_run": null,
+          "run": "d177d6d9-081b-4fd6-956b-d6ce14c9d22e",
+          "session": "pmo-fx-model"
+        },
+        "recorded_at_ms": 1788930793854,
+        "scope": "Personal",
+        "sources": [
+          {
+            "record": {
+              "era": "01M228XX8FJK1N70B5A8CXHMR3",
+              "id": "01M228ZSV7114BZK4QD4ATB21P",
+              "kind": "history",
+              "owner": "local-user"
+            },
+            "revision": 1
+          }
+        ],
+        "state": "Active",
+        "temporal": {
+          "observed_at_ms": 1788930728427,
+          "source_at_ms": null,
+          "valid_from_ms": null,
+          "valid_to_ms": null
+        },
+        "type_pin": {
+          "record": {
+            "era": "01M228XX8FJK1N70B5A8CXHMR3",
+            "id": "01M229A4AG58RWHMY8JS0R32E2",
+            "kind": "type",
+            "owner": "local-user"
+          },
+          "revision": 1
+        }
+      }
+    }
+  },
+  "sourceStore": "/private/tmp/miumiu-public-trading-20260909-xmzy2jka/state/context-v1",
+  "staleCheckpointRejected": true
+}

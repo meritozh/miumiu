@@ -2,6 +2,7 @@ use super::*;
 use crate::tools::types::{
     AgentKind, MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
 };
+pub(super) mod schema;
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -83,7 +84,7 @@ impl ToolHandler for ContextTool {
         input: &Value,
         invocation: &ToolInvocationContext,
     ) -> anyhow::Result<crate::tools::types::DerivedToolOutput> {
-        let command: Command = serde_json::from_value(input.clone())?;
+        let command: Command = serde_json::from_value(schema::normalize(input)?)?;
         let value = self.execute(input, invocation).await?;
         let sources = match command {
             Command::Inspect { pin } | Command::Read { pin, .. } => vec![pin],
@@ -142,7 +143,7 @@ impl ToolHandler for ContextTool {
             .idempotency_key()
             .ok_or_else(|| anyhow::anyhow!("context requires an invocation identity"))?;
         let operation = operation_id(&format!("context:{identity}"));
-        let command: Command = serde_json::from_value(input.clone())?;
+        let command: Command = serde_json::from_value(schema::normalize(input)?)?;
         let access = self.0.access(Some(run), Actor::Assistant);
         self.0
             .call(access, move |store| {
@@ -197,7 +198,21 @@ impl ToolHandler for ContextTool {
                     } => serde_json::to_value(store.history(&session, after, limit)?),
                     Command::Inspect { pin } => serde_json::to_value(store.read(&pin)?),
                     Command::Read { pin, offset, limit } => {
-                        serde_json::to_value(store.read_payload(&pin, offset, limit)?)
+                        if !(4..=65536).contains(&limit) {
+                            return Err(ContextError::InvalidInput(
+                                "text page limit must be 4..=65536 bytes".into(),
+                            ));
+                        }
+                        let from = offset.saturating_sub(3);
+                        let page = super::read::text_page(
+                            store.read_payload(&pin, from, limit + 6)?,
+                            from,
+                            offset,
+                            limit,
+                        )?;
+                        let mut value = serde_json::to_value(page)?;
+                        value["pin"] = serde_json::to_value(pin)?;
+                        Ok(value)
                     }
                     Command::SaveNote {
                         text,
@@ -261,10 +276,8 @@ impl ContextCoordinator {
     pub fn tool(self: &Arc<Self>) -> Tool {
         Tool {
             name: "context".into(),
-            description: "Save and retrieve reusable task context and full original history. Persist goals, constraints, decisions, observations and unfinished work promptly. Saved inferences are immediately recallable across this user's sessions and agents. Reuse existing types. Business action commands: define_action{definition:{name,description,scope,target_type:RecordPin,inputs:{name:{value_type:{kind:text|boolean|integer|number|timestamp},required:bool}},preconditions:[{kind:equals,property,value}|{kind:exists,property}],sources:[RecordPin]}}; revise_action{expected,definition}; find_action{name}; actions_for{target:RecordPin,limit:1..100,after?}. Definitions alone grant no execution. A harness-bound action appears as an explicit action_ tool if available. Commands: save_note{text,title?,sources:[RecordPin]}; define_type{definition}; find_type{name}; list_types{limit,after?}; save{input:ObjectInput}; revise{expected,input}; relate/revise_relation{input:RelationInput,expected?}; relations{query}; recall{query:{text,seeds:[],valid_at_ms:null,budget:{max_candidates:4096,max_edges:512,max_depth:2,max_results:12}}}; search_history{query:{text,session:null,cursor:null,max_events:100,max_bytes:65536,limit:12}}; history{session,after,limit:1..100}; inspect{pin}; read{pin,offset,limit:1..65536}. RecordPin is the exact JSON reference returned by prior context operations or the request context. Source pins are mandatory for assistant inferences. History read returns UTF-8 bytes with a next_offset. define_type definition={name,scope:\"Personal\",kind:{kind:\"object\"},properties:{field:{value_type:{kind:\"text\"},required:true}}}; relation type kind={kind:\"relation\",from_types:[ContextRef],to_types:[ContextRef]}. Property kinds: text,boolean,integer,number,timestamp,reference{target_type:ContextRef|null},list{element:PropertyType}. ObjectInput={type_pin:RecordPin,scope:\"Personal\",properties:{field:value},sources:[RecordPin],information:\"inference\",temporal:{observed_at_ms:integer,source_at_ms:null,valid_from_ms:null,valid_to_ms:null}}. RelationInput has the same fields plus from:ContextRef,to:ContextRef. Other explicit scopes are {\"Workspace\":\"ULID\"}, {\"Session\":\"ULID\"}, {\"Artifact\":\"ULID\"}; their IDs and accessibility come from the harness. Scope/owner/actor authority comes from the harness, never model input.".into(),
-            input_schema: serde_json::json!({ "type":"object", "required":["command"], "properties":{
-                "command":{"type":"string", "enum":["define_action","revise_action","find_action","actions_for","save_note","define_type","find_type","list_types","save","revise","relate","revise_relation","relations","recall","search_history","history","inspect","read"]}
-            } }),
+            description: "Save and retrieve reusable task context and complete original history. Supply one request with its command and arguments. Persist goals, constraints, decisions, observations and unfinished work promptly; saved inferences are immediately recallable across this user's sessions and agents. Reuse existing types. Use save_note for a simple sourced finding; sources must be exact RecordPins returned by tools or user_source. Never invent pins. A revision needs independent original sources: neither the revised record itself nor a tool result that read it can be a source for that revision. Old versions remain accessible by their exact pins. Use recall for saved knowledge; search_history for a missing raw detail, then read its pin to expand original bytes. read returns UTF-8 text with its byte offset, next_offset and total_bytes; continue using that same pin and returned next_offset. Limits are 4..65536 bytes. For type definitions and object/action inputs, properties and inputs are arrays of {name,value} entries; values must match the type. Use inference for model conclusions. Use Personal scope by default; other scope IDs and accessibility come from the harness. Set unused optional fields to null. Cursors must be copied from the preceding result, never constructed. Action definitions alone grant no execution: a harness-bound action appears as an explicit action_ tool when available. Scope/owner/actor authority is enforced by the harness.".into(),
+            input_schema: schema::input_schema(),
             output_schema: serde_json::json!({}), required_tickets: vec![],
             allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
             effect: ToolEffectContract::idempotent_write().with_idempotency_key_support(),

@@ -1,0 +1,42 @@
+[
+  {
+    "phase": "fmt",
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--check"
+    ],
+    "exitCode": 0,
+    "elapsedSeconds": 0.717,
+    "log": "/private/tmp/miumiu-quality-final-isolated-20260909-jf94b6uh/gates/miumiu/fmt.log"
+  },
+  {
+    "phase": "clippy",
+    "command": [
+      "cargo",
+      "clippy",
+      "--all-targets",
+      "--offline",
+      "--locked",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exitCode": 0,
+    "elapsedSeconds": 5.86,
+    "log": "/private/tmp/miumiu-quality-final-isolated-20260909-jf94b6uh/gates/miumiu/clippy.log"
+  },
+  {
+    "phase": "test",
+    "command": [
+      "cargo",
+      "test",
+      "--offline",
+      "--locked"
+    ],
+    "exitCode": 0,
+    "elapsedSeconds": 202.005,
+    "log": "/private/tmp/miumiu-quality-final-isolated-20260909-jf94b6uh/gates/miumiu/test.log"
+  }
+]

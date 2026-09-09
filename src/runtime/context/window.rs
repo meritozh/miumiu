@@ -72,12 +72,57 @@ pub fn bounded_tool_output(output: &str, max_bytes: usize) -> String {
         return output.to_owned();
     }
     let parsed: Value = serde_json::from_str(output).unwrap_or(Value::Null);
+    if let Some(text_page) = bounded_text_page(&parsed, max_bytes) {
+        return text_page;
+    }
     let mut end = max_bytes.saturating_sub(256).min(output.len());
     while !output.is_char_boundary(end) {
         end -= 1;
     }
     serde_json::json!({ "excerpt": &output[..end], "truncated": true,
         "source": parsed.get("source"), "read": "Use context read with the source pin and a bounded offset/limit." }).to_string()
+}
+
+/// Shorten a decoded context page without losing its original pin or advancing
+/// past text omitted from the model window. The full page is already durable.
+fn bounded_text_page(value: &Value, max_bytes: usize) -> Option<String> {
+    let page = value.get("result")?;
+    let text = page.get("text")?.as_str()?;
+    let offset = page.get("offset")?.as_u64()?;
+    let total = page.get("total_bytes")?.as_u64()?;
+    let _pin: RecordPin = serde_json::from_value(page.get("pin")?.clone()).ok()?;
+    if offset.checked_add(text.len() as u64)? > total {
+        return None;
+    }
+    let mut shortened = value.clone();
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    loop {
+        shortened["result"]["text"] = Value::String(text[..end].to_owned());
+        let next = offset + end as u64;
+        shortened["result"]["next_offset"] =
+            serde_json::to_value((next < total).then_some(next)).ok()?;
+        let encoded = serde_json::to_string(&shortened).ok()?;
+        if encoded.len() <= max_bytes && (end > 0 || text.is_empty()) {
+            return Some(encoded);
+        }
+        if end == 0 {
+            return None;
+        }
+        // JSON escaping can make the excess larger than the raw text. Keep a
+        // smaller nonempty candidate instead of discarding the page metadata.
+        end = end.saturating_sub(
+            encoded
+                .len()
+                .saturating_sub(max_bytes)
+                .clamp(1, end.div_ceil(2)),
+        );
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,10 +286,8 @@ impl ContextTurn {
                 .coordinator
                 .call(
                     self.coordinator.access(Some(&self.run), Actor::System),
-                    move |store| match store.read(&pin) {
-                        Ok(record) => {
-                            Ok(record.current_state == mmdb::native_memory::RecordState::Active)
-                        }
+                    move |store| match store.validate_current(std::slice::from_ref(&pin), None) {
+                        Ok(()) => Ok(true),
                         Err(ContextError::Unavailable(_)) => Ok(false),
                         Err(error) => Err(error),
                     },
