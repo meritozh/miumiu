@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use gpui::{
     div, prelude::FluentBuilder as _, px, App, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, Window,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled,
 };
 use gpui_component::{h_flex, text::TextView, v_flex, ActiveTheme as _, StyledExt as _};
 
@@ -19,7 +19,6 @@ pub fn render_block(
     all_operational_expanded: bool,
     thinking_visible: bool,
     engine: EngineHandle,
-    _window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
     let Some(block) = block else {

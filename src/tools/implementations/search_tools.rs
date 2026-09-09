@@ -1,7 +1,6 @@
-use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{
-    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
-};
+use crate::features::{FeatureId, FeatureScopeId, NETWORK_WEB};
+use crate::tools::registry::{ToolRegistration, ToolRegistry};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use futures::StreamExt;
 use reqwest::{header, StatusCode, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -162,66 +161,74 @@ impl ToolHandler for WebFetchHandler {
 }
 
 /// Register network-backed search and fetch tools.
-pub fn register_search_tools(registry: &mut ToolRegistry) {
-    let main_only = vec![AgentKind::Main];
+pub fn register_search_tools(
+    registry: &ToolRegistry,
+    scope: FeatureScopeId,
+) -> anyhow::Result<Vec<ToolRegistration>> {
+    search_tools()
+        .into_iter()
+        .map(|tool| registry.register_scoped(scope, tool))
+        .collect()
+}
+
+pub fn search_tools() -> Vec<Tool> {
     let http = Arc::new(SafeHttpClient);
 
-    registry.register(Tool {
-        name: "web_search".into(),
-        description: "Search the public web".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": { "query": { "type": "string" } },
-            "required": ["query"],
-        }),
-        output_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string" },
-                "provider": { "type": "string" },
-                "results": { "type": "array" }
-            },
-            "required": ["query", "provider", "results"]
-        }),
-        required_tickets: vec!["carrier".into()],
-        allowed_agent_types: main_only.clone(),
-        effect: ToolEffectContract::read_only(),
-        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-        handler: Arc::new(WebSearchHandler { http: http.clone() }),
-    });
-
-    registry.register(Tool {
-        name: "web_fetch".into(),
-        description: "Fetch text from a public HTTP or HTTPS URL".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "url": { "type": "string" },
-                "maxBytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_BYTES
-                }
-            },
-            "required": ["url"],
-        }),
-        output_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "url": { "type": "string" },
-                "status": { "type": "integer" },
-                "content_type": { "type": ["string", "null"] },
-                "content": { "type": "string" },
-                "truncated": { "type": "boolean" }
-            },
-            "required": ["url", "status", "content_type", "content", "truncated"]
-        }),
-        required_tickets: vec!["carrier".into()],
-        allowed_agent_types: main_only,
-        effect: ToolEffectContract::read_only(),
-        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
-        handler: Arc::new(WebFetchHandler { http }),
-    });
+    vec![
+        Tool {
+            name: "web_search".into(),
+            description: "Search the public web".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"],
+            }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "results": { "type": "array" }
+                },
+                "required": ["query", "provider", "results"]
+            }),
+            feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
+            effect: ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+            handler: Arc::new(WebSearchHandler { http: http.clone() }),
+        },
+        Tool {
+            name: "web_fetch".into(),
+            description: "Fetch text from a public HTTP or HTTPS URL".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "maxBytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_BYTES
+                    }
+                },
+                "required": ["url"],
+            }),
+            output_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "status": { "type": "integer" },
+                    "content_type": { "type": ["string", "null"] },
+                    "content": { "type": "string" },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": ["url", "status", "content_type", "content", "truncated"]
+            }),
+            feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
+            effect: ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+            handler: Arc::new(WebFetchHandler { http }),
+        },
+    ]
 }
 
 async fn resolve_public_address(url: &Url) -> anyhow::Result<(String, SocketAddr)> {

@@ -49,8 +49,6 @@ pub struct WorkflowDefinition {
     pub retry: RetryPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
-    #[serde(default)]
-    pub permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
 }
@@ -245,15 +243,32 @@ pub struct WorkflowRunner {
     rhai_paths: Arc<Vec<String>>,
 }
 
+pub(crate) struct WorkflowRuntimeDependencies {
+    pub store: Arc<RuntimeStore>,
+    pub registry: Arc<ToolRegistry>,
+    pub router: Arc<LlmRouter>,
+    pub graph_engine: Arc<GraphEngine>,
+    pub memory: RuntimeMemoryHandle,
+    pub context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
+    pub feature_scope: crate::features::FeatureScopeId,
+    pub feature_snapshot: Arc<crate::features::FeatureSnapshot>,
+}
+
 impl WorkflowRunner {
-    pub async fn load(
+    pub(crate) async fn load(
         paths: &[String],
-        store: Arc<RuntimeStore>,
-        registry: Arc<ToolRegistry>,
-        router: Arc<LlmRouter>,
-        graph_engine: Arc<GraphEngine>,
-        memory: RuntimeMemoryHandle,
+        dependencies: WorkflowRuntimeDependencies,
     ) -> anyhow::Result<Self> {
+        let WorkflowRuntimeDependencies {
+            store,
+            registry,
+            router,
+            graph_engine,
+            memory,
+            context,
+            feature_scope,
+            feature_snapshot,
+        } = dependencies;
         let report = load_workflows(paths);
         for definition in &report.definitions {
             persist_workflow_definition(store.as_ref(), definition).await?;
@@ -264,11 +279,17 @@ impl WorkflowRunner {
         // bounded history reads never scan all historical workflow runs.
         repair_workflow_run_indexes(store.as_ref(), graph_engine.store())?;
 
-        let rhai = Arc::new(RhaiWorkflowEngine::new(
+        let rhai = RhaiWorkflowEngine::new(
             memory,
             registry.clone(),
             router.clone(),
-        ));
+            feature_scope,
+            feature_snapshot,
+        );
+        let rhai = Arc::new(match context {
+            Some(context) => rhai.with_context(context),
+            None => rhai,
+        });
         let rhai_scripts = Arc::new(RhaiWorkflowEngine::list_scripts(paths));
 
         Ok(Self {
@@ -867,7 +888,6 @@ fn rhai_compatibility_graph(name: &str, script: &str) -> GraphDefinition {
             idempotency_key: None,
             retry_policy: GraphRetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         }],
         edges: Vec::new(),
@@ -895,7 +915,6 @@ fn workflow_graph_inputs(definition: &WorkflowDefinition) -> Value {
             "id": definition.id,
             "enabled": definition.enabled,
             "schedule": definition.schedule,
-            "permissions": definition.permissions,
             "sourcePath": definition.source_path,
         },
         "trigger": definition.trigger,
@@ -1580,7 +1599,6 @@ mod tests {
     use async_trait::async_trait;
     use std::collections::HashMap;
 
-    use crate::house::broker::House;
     use crate::llm::registry::Registry;
     use crate::llm::types::LlmConfig;
     use crate::runtime::graph::executor::{
@@ -1596,7 +1614,6 @@ mod tests {
             "id": "daily",
             "enabled": true,
             "schedule": { "intervalSeconds": 60 },
-            "permissions": ["query"],
             "steps": [
                 { "kind": "memorySearch", "id": "search", "query": "rust", "limit": 3 }
             ]
@@ -1604,7 +1621,6 @@ mod tests {
         let definition: WorkflowDefinition = serde_json::from_str(raw).unwrap();
         assert_eq!(definition.id, "daily");
         assert_eq!(definition.steps[0].kind(), "memorySearch");
-        assert_eq!(definition.permissions, vec!["query"]);
     }
 
     #[test]
@@ -1649,14 +1665,12 @@ mod tests {
                 "id": "contextual",
                 "trigger": {"kind": "timer"},
                 "datasources": [{"id": "feed", "url": "https://example.com"}],
-                "permissions": ["query"],
                 "steps": [{ "kind": "memorySearch", "query": "rust" }]
             }"#,
         )
         .unwrap();
         let inputs = workflow_graph_inputs(&definition);
         assert_eq!(inputs["workflow"]["id"], "contextual");
-        assert_eq!(inputs["workflow"]["permissions"], json!(["query"]));
         assert_eq!(inputs["trigger"]["kind"], "timer");
         assert_eq!(inputs["datasources"][0]["id"], "feed");
     }
@@ -2376,7 +2390,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(RuntimeStore::open(temp.path().join("store")).unwrap());
         let graph_engine = Arc::new(GraphEngine::new(GraphStore::new(store.clone()), executor));
-        let registry = Arc::new(ToolRegistry::new(Arc::new(House::new(Vec::new()))));
+        let registry = Arc::new(ToolRegistry::new());
         let llm_config = LlmConfig {
             providers: HashMap::new(),
             routing: HashMap::new(),
@@ -2391,10 +2405,21 @@ mod tests {
             store.shared_state(),
         )
         .runtime;
-        let runner =
-            WorkflowRunner::load(&[], store.clone(), registry, router, graph_engine, memory)
-                .await
-                .unwrap();
+        let runner = WorkflowRunner::load(
+            &[],
+            WorkflowRuntimeDependencies {
+                store: store.clone(),
+                registry,
+                router,
+                graph_engine,
+                memory,
+                context: None,
+                feature_scope: crate::features::FeatureScopeId::GLOBAL,
+                feature_snapshot: Arc::new(crate::features::standard_snapshot()),
+            },
+        )
+        .await
+        .unwrap();
         (temp, store, runner)
     }
 
@@ -2414,11 +2439,6 @@ mod tests {
             steps: vec![step],
             retry: RetryPolicy::default(),
             timeout: None,
-            permissions: vec![
-                "query".to_string(),
-                "write".to_string(),
-                "carrier".to_string(),
-            ],
             source_path: None,
         }
     }
@@ -2429,6 +2449,10 @@ mod tests {
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             thread_id: "workflow:test".to_string(),
+            profile_id: "default".to_string(),
+            profile_revision: 1,
+            feature_digest: crate::features::FeatureSnapshot::default().digest,
+            tool_snapshot_digest: crate::runtime::graph::engine::tool_snapshot_digest(&[]),
             parent_run_id: None,
             parent_execution_id: None,
             candidate_test: None,

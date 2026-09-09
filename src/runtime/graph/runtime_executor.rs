@@ -4,15 +4,14 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
-use crate::agent::types::AgentConfig;
+use crate::agent::types::{AgentConfig, AgentRunBudget};
+use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY, NETWORK_WEB};
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
 use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
 use crate::runtime::run::RunContext;
-use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{
-    AgentKind, GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext,
-};
+use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
+use crate::tools::types::{GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext};
 use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
 use crate::workflow::{WorkflowStep, MAX_MEMORY_RECALL_LIMIT};
 
@@ -20,6 +19,7 @@ use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
 };
 use super::model::{EffectClass, NodeKind};
+use super::planner::ToolContract;
 
 pub(crate) const MAX_NODE_OUTPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_NODE_INPUT_BYTES: usize = 256 * 1024;
@@ -33,6 +33,9 @@ pub struct RuntimeGraphExecutor {
     memory: RuntimeMemoryHandle,
     rhai: RhaiWorkflowEngine,
     context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
+    feature_scope: FeatureScopeId,
+    feature_snapshot: Arc<FeatureSnapshot>,
+    worker_feature_snapshot: Arc<FeatureSnapshot>,
 }
 
 impl RuntimeGraphExecutor {
@@ -40,14 +43,36 @@ impl RuntimeGraphExecutor {
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
         memory: RuntimeMemoryHandle,
+        feature_scope: FeatureScopeId,
+        feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
-        let rhai = RhaiWorkflowEngine::new(memory.clone(), registry.clone(), router.clone());
+        let rhai = RhaiWorkflowEngine::new(
+            memory.clone(),
+            registry.clone(),
+            router.clone(),
+            feature_scope,
+            feature_snapshot.clone(),
+        );
+        let worker_feature_snapshot = Arc::new(
+            feature_snapshot
+                .attenuate(
+                    "worker",
+                    &[
+                        crate::features::WORKSPACE_READ,
+                        crate::features::WORKSPACE_WRITE,
+                    ],
+                )
+                .expect("worker features are an attenuation of the runtime profile"),
+        );
         Self {
             registry,
             router,
             memory,
             rhai,
             context: None,
+            feature_scope,
+            feature_snapshot,
+            worker_feature_snapshot,
         }
     }
 
@@ -55,17 +80,53 @@ impl RuntimeGraphExecutor {
         mut self,
         context: Arc<crate::runtime::context::ContextCoordinator>,
     ) -> Self {
+        self.rhai = self.rhai.with_context(context.clone());
         self.context = Some(context);
         self
+    }
+
+    async fn current_tool_set(&self) -> anyhow::Result<ToolSetSnapshot> {
+        if let Some(context) = &self.context {
+            let (snapshot, _) = context
+                .model_tools(&self.registry, self.feature_scope, &self.feature_snapshot)
+                .await?;
+            Ok(snapshot)
+        } else {
+            Ok(self
+                .registry
+                .snapshot(self.feature_scope, &self.feature_snapshot))
+        }
     }
 
     async fn execute_tool(
         &self,
         request: &NodeExecutionRequest,
+        tools: &ToolSetSnapshot,
         tool_name: &str,
         expected_schema_hash: Option<&str>,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let tool = self.registry.get(tool_name).ok_or_else(|| {
+        let actual_snapshot_digest = tool_set_snapshot_digest(tools).map_err(|error| {
+            NodeExecutionFailure::permanent(
+                "incompatible_tool_snapshot",
+                format!("cannot identify current tool snapshot: {error}"),
+            )
+        })?;
+        if request.tool_snapshot_digest.is_empty()
+            || request.tool_snapshot_digest != actual_snapshot_digest
+        {
+            return Err(NodeExecutionFailure::permanent(
+                "incompatible_tool_snapshot",
+                format!(
+                    "graph tool snapshot {} does not match current snapshot {actual_snapshot_digest}",
+                    if request.tool_snapshot_digest.is_empty() {
+                        "<legacy-unverifiable>"
+                    } else {
+                        request.tool_snapshot_digest.as_str()
+                    }
+                ),
+            ));
+        }
+        let tool = tools.get(tool_name).ok_or_else(|| {
             NodeExecutionFailure::permanent(
                 "incompatible_tool",
                 format!("unknown tool: {tool_name}"),
@@ -109,34 +170,35 @@ impl RuntimeGraphExecutor {
             &tool.output_schema,
             &request.input,
         )?;
-        for permission in &tool.required_tickets {
-            ensure_declared_permission(&request.node.required_permissions, permission)?;
-        }
         let idempotency_key = request
             .idempotency_key
             .clone()
             .unwrap_or_else(|| request.execution_id.clone());
-        let context = ToolInvocationContext::new(AgentKind::Main)
+        let context = ToolInvocationContext::new(self.feature_scope, &self.feature_snapshot)
             .with_run(RunContext::external(
                 &request.thread_id,
                 &request.run_id,
-                AgentKind::Main,
+                &self.feature_snapshot,
             ))
             .with_graph(GraphToolInvocationContext::new(
                 request.execution_id.clone(),
                 idempotency_key,
                 request.attempt,
             ));
-        let result = self
-            .registry
-            .execute_snapshot(&tool, &request.input, &context)
+        let result = tools
+            .execute(tool_name, &request.input, &context)
             .await
             .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
         if !result.success {
             let message = result.error.unwrap_or_else(|| "tool failed".to_string());
             return Err(match result.outcome {
                 crate::tools::types::ToolOutcome::RejectedBeforeDispatch => {
-                    NodeExecutionFailure::permanent("tool_rejected", message)
+                    let code = if message.contains("feature scope") {
+                        "feature_unavailable"
+                    } else {
+                        "incompatible_tool"
+                    };
+                    NodeExecutionFailure::permanent(code, message)
                 }
                 crate::tools::types::ToolOutcome::FailedNoEffect => {
                     NodeExecutionFailure::post_dispatch_permanent("tool_failed", message)
@@ -158,8 +220,12 @@ impl RuntimeGraphExecutor {
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         let input_text = serde_json::to_string(input)
             .map_err(|error| NodeExecutionFailure::permanent("invalid_input", error.to_string()))?;
-        let run = RunContext::external(&request.thread_id, &request.run_id, AgentKind::Main);
-        let (prefix, sources) = if let Some(context) = &self.context {
+        let run = RunContext::external(&request.thread_id, &request.run_id, &self.feature_snapshot);
+        let (prefix, sources) = if let Some(context) = self
+            .context
+            .as_ref()
+            .filter(|_| self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY))
+        {
             context
                 .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), None)
                 .await
@@ -269,7 +335,7 @@ impl RuntimeGraphExecutor {
                 let mut run = RunContext::external(
                     &request.thread_id,
                     &request.execution_id,
-                    AgentKind::Main,
+                    &self.feature_snapshot,
                 );
                 run.parent_run_id = Some(request.run_id.clone());
                 self.rhai
@@ -289,10 +355,6 @@ impl RuntimeGraphExecutor {
             return Ok(result);
         }
         let step_value = config.get("step").unwrap_or(config).clone();
-        let legacy_agent_kind = match config.get("agentKind").and_then(Value::as_str) {
-            Some("subagent") => AgentKind::Subagent,
-            _ => AgentKind::Main,
-        };
         let legacy_system_prompt = config
             .get("systemPrompt")
             .and_then(Value::as_str)
@@ -310,7 +372,15 @@ impl RuntimeGraphExecutor {
                     self.router.clone(),
                     self.registry.clone(),
                     AgentConfig {
-                        agent_kind: legacy_agent_kind,
+                        run_budget: AgentRunBudget {
+                            max_duration: request
+                                .node
+                                .timeout_ms
+                                .map(std::time::Duration::from_millis),
+                            ..Default::default()
+                        },
+                        feature_scope: self.feature_scope,
+                        feature_snapshot: self.worker_feature_snapshot.clone(),
                         system_prompt: legacy_system_prompt.unwrap_or_default(),
                         ..Default::default()
                     },
@@ -318,7 +388,7 @@ impl RuntimeGraphExecutor {
                 let mut run_context = RunContext::external(
                     &request.thread_id,
                     &request.execution_id,
-                    legacy_agent_kind,
+                    &self.worker_feature_snapshot,
                 );
                 run_context.parent_run_id = Some(request.run_id.clone());
                 let mut sources = Vec::new();
@@ -344,24 +414,36 @@ impl RuntimeGraphExecutor {
                         .map_err(|error| {
                             NodeExecutionFailure::permanent("context_write", error.to_string())
                         })?;
-                    let (prefix, selected) = context
-                        .recall_prefix_with_sources(
-                            &run_context,
-                            prompt.chars().take(4096).collect(),
-                            Some(turn.user.pin.clone()),
-                        )
+                    turn.add_context_sources(vec![turn.user.pin.clone()])
                         .await
                         .map_err(|error| {
-                            NodeExecutionFailure::permanent("context_read", error.to_string())
+                            NodeExecutionFailure::permanent("context_budget", error.to_string())
                         })?;
-                    turn.add_context_sources(selected).await.map_err(|error| {
-                        NodeExecutionFailure::permanent("context_budget", error.to_string())
-                    })?;
+                    let mut prefixes = Vec::new();
+                    if self
+                        .worker_feature_snapshot
+                        .contains_feature_id(KNOWLEDGE_MEMORY)
+                    {
+                        let (prefix, selected) = context
+                            .recall_prefix_with_sources(
+                                &run_context,
+                                prompt.chars().take(4096).collect(),
+                                Some(turn.user.pin.clone()),
+                            )
+                            .await
+                            .map_err(|error| {
+                                NodeExecutionFailure::permanent("context_read", error.to_string())
+                            })?;
+                        turn.add_context_sources(selected).await.map_err(|error| {
+                            NodeExecutionFailure::permanent("context_budget", error.to_string())
+                        })?;
+                        prefixes.push(ChatContentPart::text(prefix));
+                    }
                     agent
                         .prompt_parts_durable(
                             parts.clone(),
                             parts,
-                            vec![ChatContentPart::Text { text: prefix }],
+                            prefixes,
                             run_context,
                             turn.clone(),
                         )
@@ -404,7 +486,7 @@ impl RuntimeGraphExecutor {
                     url, method, body, ..
                 },
             ) => {
-                ensure_declared_permission(&request.node.required_permissions, "carrier")?;
+                self.require_feature(NETWORK_WEB)?;
                 let client = reqwest::Client::new();
                 let outgoing = if method.eq_ignore_ascii_case("POST") {
                     client.post(url)
@@ -432,7 +514,7 @@ impl RuntimeGraphExecutor {
                 )
             }
             ("memorySearch", WorkflowStep::MemorySearch { query, limit, .. }) => {
-                ensure_declared_permission(&request.node.required_permissions, "query")?;
+                self.require_feature(KNOWLEDGE_MEMORY)?;
                 let limit = validate_memory_recall_limit(limit)?;
                 let response = self
                     .memory
@@ -465,6 +547,44 @@ impl RuntimeGraphExecutor {
             )),
         }
     }
+
+    fn require_feature(&self, feature: &str) -> Result<(), NodeExecutionFailure> {
+        if self.feature_snapshot.contains_feature_id(feature) {
+            Ok(())
+        } else {
+            Err(NodeExecutionFailure::permanent(
+                "feature_unavailable",
+                format!("feature `{feature}` is not available in this graph scope"),
+            ))
+        }
+    }
+}
+
+fn tool_set_snapshot_digest(snapshot: &ToolSetSnapshot) -> anyhow::Result<String> {
+    Ok(super::engine::tool_snapshot_digest(&tool_set_contracts(
+        snapshot,
+    )?))
+}
+
+fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<Vec<ToolContract>> {
+    snapshot
+        .list_tools()
+        .into_iter()
+        .map(|tool| {
+            let schema_hash =
+                tool_contract_schema_hash(&tool.input_schema, &tool.output_schema, tool.effect)?;
+            Ok(ToolContract {
+                name: tool.name,
+                feature: tool.feature,
+                description: tool.description,
+                input_schema: tool.input_schema,
+                output_schema: tool.output_schema,
+                schema_hash: Some(schema_hash),
+                effect_class: tool.effect.effect_class,
+                supports_idempotency: tool.effect.supports_idempotency_key,
+            })
+        })
+        .collect()
 }
 
 fn validate_memory_recall_limit(limit: Option<usize>) -> Result<usize, NodeExecutionFailure> {
@@ -488,13 +608,14 @@ impl RuntimeGraphExecutor {
     async fn execute_leaf(
         &self,
         request: NodeExecutionRequest,
+        tools: &ToolSetSnapshot,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         match &request.node.kind {
             NodeKind::Tool {
                 tool_name,
                 tool_schema_hash,
             } => {
-                self.execute_tool(&request, tool_name, tool_schema_hash.as_deref())
+                self.execute_tool(&request, tools, tool_name, tool_schema_hash.as_deref())
                     .await
             }
             NodeKind::RestrictedAgent {
@@ -532,6 +653,10 @@ impl RuntimeGraphExecutor {
 }
 #[async_trait]
 impl GraphNodeExecutor for RuntimeGraphExecutor {
+    async fn current_tool_contracts(&self) -> anyhow::Result<Option<Vec<ToolContract>>> {
+        Ok(Some(tool_set_contracts(&self.current_tool_set().await?)?))
+    }
+
     fn effect_identity(
         &self,
         node: &super::model::GraphNode,
@@ -540,6 +665,7 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
         let value = if let NodeKind::Tool { tool_name, .. } = &node.kind {
             let tool = self
                 .registry
+                .snapshot(self.feature_scope, &self.feature_snapshot)
                 .get(tool_name)
                 .ok_or_else(|| anyhow::anyhow!("tool unavailable for effect comparison"))?;
             json!({"tool":tool_name,"input":tool.handler.effect_input(input)?})
@@ -556,7 +682,7 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
         use crate::agent::types::AgentEvent;
         use crate::tools::types::{MemoryExposureContract, ToolOutcome};
         use mmdb::context::HistoryKind;
-        let run = RunContext::external(&request.thread_id, &request.run_id, AgentKind::Main);
+        let run = RunContext::external(&request.thread_id, &request.run_id, &self.feature_snapshot);
         let call_id = request.execution_id.clone();
         let name = match &request.node.kind {
             NodeKind::Tool { tool_name, .. } => tool_name.clone(),
@@ -607,7 +733,16 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
                     NodeExecutionFailure::permanent("context_projection", error.to_string())
                 })?;
         }
-        let result = self.execute_leaf(request.clone()).await;
+        // Keep the exact handlers and schemas used for dispatch through output
+        // validation, even if registration leases change while the tool runs.
+        let tools = self
+            .current_tool_set()
+            .await
+            .map_err(|error| NodeExecutionFailure::permanent("context_read", error.to_string()));
+        let result = match &tools {
+            Ok(tools) => self.execute_leaf(request.clone(), tools).await,
+            Err(error) => Err(error.clone()),
+        };
         if let Some(context) = &self.context {
             let (output, outcome, error) = match &result {
                 Ok(output) => (output.output.clone(), ToolOutcome::Succeeded, None),
@@ -680,8 +815,9 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
                 })?;
         }
         let output = result?;
+        let tools = tools?;
         if let NodeKind::Tool { tool_name, .. } = &request.node.kind {
-            if let Some(tool) = self.registry.get(tool_name) {
+            if let Some(tool) = tools.get(tool_name) {
                 validate_tool_output_schema(
                     tool_name,
                     &tool.output_schema,
@@ -857,10 +993,7 @@ fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecution
     if effect_class == EffectClass::NonIdempotentWrite {
         return NodeExecutionFailure::effect_unknown("effect_unknown", message);
     }
-    if lower.contains("permission denied") {
-        return NodeExecutionFailure::permanent("permission_denied", message);
-    }
-    if lower.contains("unknown tool") || lower.contains("not allowed for tool") {
+    if lower.contains("unknown tool") || lower.contains("not available in this feature scope") {
         return NodeExecutionFailure::permanent("incompatible_tool", message);
     }
     if lower.contains("timeout")
@@ -905,25 +1038,10 @@ fn graph_memory_search_result_json(record: crate::memory::system::MemoryCitation
     })
 }
 
-fn ensure_declared_permission(
-    declared: &[String],
-    required: &str,
-) -> Result<(), NodeExecutionFailure> {
-    if declared.iter().any(|permission| permission == required) {
-        Ok(())
-    } else {
-        Err(NodeExecutionFailure::permanent(
-            "permission_denied",
-            format!("workflow does not declare required permission '{required}'"),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::types::AgentEvent;
-    use crate::house::broker::House;
     use crate::llm::registry::Registry;
     use crate::llm::types::LlmConfig;
     use crate::memory::system::AssistantMemory;
@@ -941,8 +1059,25 @@ mod tests {
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
         let context = ContextCoordinator::new(database, runtime).unwrap();
-        let registry = Arc::new(ToolRegistry::new(Arc::new(House::new(Vec::new()))));
-        registry.register_shared(context.tool());
+        let registry = Arc::new(ToolRegistry::new());
+        let tool = context.tool();
+        let mut profile = crate::features::standard_profile();
+        if !profile
+            .features
+            .iter()
+            .any(|entry| entry.feature == tool.feature)
+        {
+            profile.features.push(crate::features::FeatureInstance {
+                id: crate::features::FeatureInstanceId::new(tool.feature.as_str()).unwrap(),
+                feature: tool.feature.clone(),
+                config: Value::Null,
+            });
+        }
+        let features = Arc::new(profile.snapshot().unwrap());
+        let scope = FeatureScopeId::GLOBAL;
+        let _registration = registry.register_scoped(scope, tool).unwrap();
+        let tool_snapshot_digest =
+            tool_set_snapshot_digest(&registry.snapshot(scope, &features)).unwrap();
         let config = LlmConfig {
             providers: Default::default(),
             routing: Default::default(),
@@ -953,9 +1088,9 @@ mod tests {
         let router = Arc::new(LlmRouter::new(Arc::new(
             Registry::build(Vec::new(), &config).unwrap(),
         )));
-        let executor =
-            RuntimeGraphExecutor::new(registry, router, memory).with_context(context.clone());
-        let run = RunContext::chat("graph-inspect-purge", AgentKind::Main);
+        let executor = RuntimeGraphExecutor::new(registry, router, memory, scope, features.clone())
+            .with_context(context.clone());
+        let run = RunContext::chat("graph-inspect-purge", &features);
         let seed_payload = json!({"task": "inspect an existing note"});
         let seed = context
             .append(
@@ -1018,6 +1153,7 @@ mod tests {
                 run_id: run.run_id.clone(),
                 thread_id: run.thread_id.clone(),
                 plan_revision: 0,
+                tool_snapshot_digest,
                 node: serde_json::from_value(node).unwrap(),
                 input,
                 attempt: 1,
@@ -1271,5 +1407,716 @@ mod tests {
         .unwrap_err();
         assert_eq!(failure.code, "incompatible_tool");
         assert!(!failure.effect_unknown);
+    }
+}
+
+#[cfg(test)]
+mod integration_boundaries {
+    use super::*;
+    use crate::agent::types::AgentEvent;
+    use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
+    use crate::llm::providers::{LlmAdapter, LlmAdapterRegistration, LlmAdapterRegistry};
+    use crate::llm::registry::{Registry, RoutedModel};
+    use crate::llm::types::{AssistantMessage, LlmConfig, ModelInfo, ProviderId, StopReason};
+    use crate::memory::system::AssistantMemory;
+    use crate::runtime::context::{ActionArgument, ActionBinding, ContextCoordinator};
+    use crate::runtime::graph::model::{
+        EffectReceiptStatus, GraphDefinition, GraphRunStatus, GraphSuspensionReason,
+        NodeExecutionStatus,
+    };
+    use crate::runtime::graph::{GraphEngine, GraphRunRequest, GraphStore, LlmGraphPlanner};
+    use crate::runtime::store::RuntimeStore;
+    use crate::tools::implementations::file_tools::register_file_tools;
+    use crate::tools::sandbox::{Sandbox, SandboxLimits};
+    use mmdb::context::{
+        ActionDefinition, HistoryKind, InformationKind, ObjectInput, PropertyDefinition,
+        PropertyType, RecordPin, TypeDefinition,
+    };
+    use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
+    use rig_core::completion::Message;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    const QUERY: &str = "zircon_project deployment constraint";
+    const KNOWLEDGE: &str = "PERSONAL_KNOWLEDGE_ONLY_7309";
+    const ANSWER: &str = "retained model original";
+
+    struct CapturingAdapter {
+        requests: Mutex<Vec<Value>>,
+        response: Mutex<String>,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for CapturingAdapter {
+        fn provider(&self) -> ProviderId {
+            ProviderId::OpenRouter
+        }
+
+        async fn chat(
+            &self,
+            _routed: &RoutedModel<'_>,
+            _key: &str,
+            request: ChatRequest,
+        ) -> anyhow::Result<AssistantMessage> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(request)?);
+            Ok(AssistantMessage {
+                content: Some(self.response.lock().unwrap().clone()),
+                tool_calls: Vec::new(),
+                stop_reason: StopReason::Stop,
+            })
+        }
+
+        async fn run_agent(
+            &self,
+            _routed: &RoutedModel<'_>,
+            _key: &str,
+            params: AgentRunParams,
+        ) -> anyhow::Result<AgentRunOutput> {
+            self.requests.lock().unwrap().push(json!({
+                "prompt": params.prompt,
+                "history": params.history,
+                "system": params.system_prompt,
+                "memoryEnabled": params.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY)
+            }));
+            let answer = Message::assistant(ANSWER);
+            if let Some(context) = &params.context {
+                context
+                    .emit(AgentEvent::TextDelta {
+                        delta: ANSWER.into(),
+                    })
+                    .await?;
+                context.finish_model(&answer).await?;
+            }
+            let mut history = params.history;
+            history.push(params.prompt);
+            history.push(answer);
+            Ok(AgentRunOutput {
+                history,
+                stop_reason: StopReason::Stop,
+                usage: Default::default(),
+                compaction_summary: None,
+                canonical_prompt_applied: false,
+            })
+        }
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        context: Arc<ContextCoordinator>,
+        registry: Arc<ToolRegistry>,
+        memory: RuntimeMemoryHandle,
+        features: Arc<FeatureSnapshot>,
+        router: Arc<LlmRouter>,
+        adapter: Arc<CapturingAdapter>,
+        _registration: LlmAdapterRegistration,
+        knowledge: RecordPin,
+    }
+
+    impl Fixture {
+        async fn new(features: FeatureSnapshot) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let database =
+                Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+            let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
+            let memory =
+                AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+            let context = ContextCoordinator::new(database, runtime).unwrap();
+            let seed_run =
+                RunContext::chat("knowledge-source", &crate::features::standard_snapshot());
+            let seed = context
+                .append(
+                    &seed_run,
+                    "source".into(),
+                    HistoryKind::Notice,
+                    json!({"evidence": "a saved deployment constraint"}),
+                )
+                .await
+                .unwrap();
+            let native = context
+                .database
+                .context(context.access(Some(&seed_run), Actor::System))
+                .unwrap();
+            let type_pin = native
+                .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+                .unwrap()
+                .pin;
+            let knowledge = native
+                .save_object(
+                    OperationId::new(),
+                    ObjectInput {
+                        type_pin,
+                        scope: Scope::Personal,
+                        properties: BTreeMap::from([(
+                            "text".into(),
+                            json!(format!("{QUERY}: {KNOWLEDGE}")),
+                        )]),
+                        sources: vec![seed.pin],
+                        information: InformationKind::Observation,
+                        temporal: TemporalFacts::observed_at(1),
+                    },
+                )
+                .unwrap()
+                .pin;
+            drop(native);
+            // Prove the negative cases have matching, readable personal knowledge.
+            let recalled = context.recall(&seed_run, QUERY.into()).await.unwrap();
+            assert!(recalled
+                .hits
+                .iter()
+                .any(|hit| hit.record.header.pin == knowledge));
+
+            let config: LlmConfig = serde_json::from_value(json!({
+                "providers": {"openrouter": {"apiKey": "test-only"}},
+                "routing": {
+                    "chat": {"provider": "openrouter", "model": "capture"},
+                    "general": {"provider": "openrouter", "model": "capture"}
+                }
+            }))
+            .unwrap();
+            let model: ModelInfo = serde_json::from_value(json!({
+                "id": "capture", "provider": "openrouter", "name": "Capture",
+                "limit": {"context": 100000, "output": 4096},
+                "capabilities": {
+                    "tools": true, "reasoning": false, "attachment": false,
+                    "modalities": {"input": ["text"], "output": ["text"]}
+                }
+            }))
+            .unwrap();
+            let adapters = Arc::new(LlmAdapterRegistry::new());
+            let adapter = Arc::new(CapturingAdapter {
+                requests: Mutex::new(Vec::new()),
+                response: Mutex::new(ANSWER.into()),
+            });
+            let registration = adapters.register(adapter.clone()).unwrap();
+            let router = Arc::new(LlmRouter::with_adapters(
+                Arc::new(Registry::build(vec![model], &config).unwrap()),
+                adapters,
+            ));
+            Self {
+                _temp: temp,
+                context,
+                registry: Arc::new(ToolRegistry::new()),
+                memory,
+                features: Arc::new(features),
+                router,
+                adapter,
+                _registration: registration,
+                knowledge,
+            }
+        }
+
+        fn executor(&self) -> RuntimeGraphExecutor {
+            RuntimeGraphExecutor::new(
+                self.registry.clone(),
+                self.router.clone(),
+                self.memory.clone(),
+                FeatureScopeId::GLOBAL,
+                self.features.clone(),
+            )
+            .with_context(self.context.clone())
+        }
+
+        async fn assert_leaf_recall(&self, node: Value, recalled: bool) {
+            let request = NodeExecutionRequest {
+                execution_id: "recall-run:node".into(),
+                run_id: "recall-run".into(),
+                thread_id: "recall-session".into(),
+                plan_revision: 1,
+                tool_snapshot_digest: tool_set_snapshot_digest(
+                    &self
+                        .registry
+                        .snapshot(FeatureScopeId::GLOBAL, &self.features),
+                )
+                .unwrap(),
+                node: serde_json::from_value(node).unwrap(),
+                input: json!({}),
+                attempt: 1,
+                idempotency_key: None,
+            };
+            let output = self.executor().execute(request).await.unwrap();
+            let requests = self.adapter.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0].to_string().contains(KNOWLEDGE),
+                recalled,
+                "{requests:?}"
+            );
+            assert_eq!(output.context_sources.contains(&self.knowledge), recalled);
+            if requests[0].get("memoryEnabled").is_some() {
+                assert_eq!(requests[0]["memoryEnabled"], json!(recalled));
+            }
+            let history = self
+                .context
+                .history("recall-session", 0, 100)
+                .await
+                .unwrap();
+            let original = history
+                .entries
+                .iter()
+                .find(|header| {
+                    header.history.as_ref().is_some_and(|history| {
+                        matches!(&history.kind, HistoryKind::ToolResult { call_id, .. }
+                        if call_id == "recall-run:node")
+                    })
+                })
+                .expect("native graph tool original remains available without recall");
+            let event: AgentEvent =
+                serde_json::from_value(self.context.read_json(original).await.unwrap()).unwrap();
+            let AgentEvent::ToolEnd {
+                result, success, ..
+            } = event
+            else {
+                panic!("expected durable graph result");
+            };
+            assert!(success);
+            assert!(result.contains(ANSWER));
+            let mut originals = String::new();
+            for header in &history.entries {
+                originals.push_str(&self.context.read_json(header).await.unwrap().to_string());
+            }
+            assert!(
+                originals.contains(QUERY),
+                "native model/user input was lost"
+            );
+            assert!(originals.contains(ANSWER), "native model output was lost");
+            assert_eq!(originals.contains(KNOWLEDGE), recalled);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn implicit_recall_restricted_agent_requires_memory_feature() {
+        for enabled in [false, true] {
+            let features = if enabled {
+                crate::features::standard_snapshot()
+            } else {
+                crate::features::minimal_profile().snapshot().unwrap()
+            };
+            Fixture::new(features)
+                .await
+                .assert_leaf_recall(
+                    json!({
+                        "nodeId": "reason", "kind": "restrictedAgent", "prompt": QUERY,
+                        "allowedTools": [], "effectClass": "pure"
+                    }),
+                    enabled,
+                )
+                .await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn implicit_recall_legacy_agent_uses_worker_profile() {
+        Fixture::new(crate::features::standard_snapshot()).await.assert_leaf_recall(json!({
+            "nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent",
+            "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"
+        }), false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn implicit_recall_rhai_agent_uses_child_profile() {
+        Fixture::new(crate::features::standard_snapshot()).await.assert_leaf_recall(json!({
+            "nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai",
+            "config": {"script": format!("agent({}).text", serde_json::to_string(QUERY).unwrap())},
+            "effectClass": "nonIdempotentWrite"
+        }), false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn implicit_recall_planner_requires_memory_feature() {
+        for enabled in [false, true] {
+            let features = if enabled {
+                crate::features::standard_snapshot()
+            } else {
+                crate::features::minimal_profile().snapshot().unwrap()
+            };
+            let fixture = Fixture::new(features).await;
+            let graph: GraphDefinition = serde_json::from_value(json!({
+                "graphId": "recall-plan", "entryNodeId": "done", "terminalNodeIds": ["done"],
+                "nodes": [{
+                    "nodeId": "done", "kind": "guard", "effectClass": "pure",
+                    "predicate": {"op": "truthy", "value": {"source": "literal", "value": true}}
+                }],
+                "limits": {"maxReplans": 0}
+            }))
+            .unwrap();
+            *fixture.adapter.response.lock().unwrap() = serde_json::to_string(&graph).unwrap();
+            let engine = GraphEngine::new(
+                GraphStore::new(fixture.context.runtime.clone()),
+                Arc::new(fixture.executor()),
+            )
+            .with_feature_snapshot(fixture.features.clone())
+            .with_context(fixture.context.clone())
+            .with_planner(Arc::new(
+                LlmGraphPlanner::new(fixture.router.clone()).with_context(fixture.context.clone()),
+            ));
+            let run = engine
+                .plan_and_run("planner-recall", QUERY, json!({}))
+                .await
+                .unwrap();
+            assert_eq!(run.status, GraphRunStatus::Completed);
+            let requests = fixture.adapter.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0].to_string().contains(KNOWLEDGE),
+                enabled,
+                "{requests:?}"
+            );
+            assert_eq!(run.context.references.contains(&fixture.knowledge), enabled);
+            let history = fixture
+                .context
+                .history("planner-recall", 0, 100)
+                .await
+                .unwrap();
+            let mut has_request = false;
+            let mut has_response = false;
+            for header in history.entries {
+                let original = fixture.context.read_json(&header).await.unwrap();
+                has_request |= original.get("model_request").is_some();
+                has_response |= original.get("model_response").is_some();
+                if !enabled {
+                    assert!(!original.to_string().contains(KNOWLEDGE));
+                }
+            }
+            assert!(
+                has_request && has_response,
+                "native planner originals must remain durable"
+            );
+        }
+    }
+
+    async fn bind_revocable_write(fixture: &Fixture) -> (RecordPin, String) {
+        let native = fixture
+            .context
+            .database
+            .context(fixture.context.access(None, Actor::System))
+            .unwrap();
+        let type_pin = native
+            .inspect_header(&fixture.knowledge)
+            .unwrap()
+            .type_pin
+            .unwrap();
+        let action = native
+            .define_action(
+                OperationId::new(),
+                ActionDefinition {
+                    name: "test.revocable_write".into(),
+                    description: "REVOKED_BOUND_ACTION_DESCRIPTION_0821".into(),
+                    scope: Scope::Personal,
+                    target_type: type_pin,
+                    inputs: ["path", "content"]
+                        .into_iter()
+                        .map(|name| {
+                            (
+                                name.to_owned(),
+                                PropertyDefinition {
+                                    value_type: PropertyType::Text,
+                                    required: true,
+                                },
+                            )
+                        })
+                        .collect(),
+                    preconditions: Vec::new(),
+                    sources: vec![fixture.knowledge.clone()],
+                },
+            )
+            .unwrap()
+            .pin;
+        drop(native);
+        let name = fixture
+            .context
+            .bind_action(
+                &fixture.registry,
+                FeatureScopeId::GLOBAL,
+                &fixture.features,
+                ActionBinding {
+                    action: action.clone(),
+                    tool_name: "write".into(),
+                    arguments: ["path", "content"]
+                        .into_iter()
+                        .map(|name| {
+                            (
+                                name.to_owned(),
+                                ActionArgument::Input {
+                                    name: name.to_owned(),
+                                },
+                            )
+                        })
+                        .collect(),
+                },
+            )
+            .await
+            .unwrap();
+        (action, name)
+    }
+
+    fn tool_graph(contract: &ToolContract) -> GraphDefinition {
+        serde_json::from_value(json!({
+            "graphId": format!("unrelated-{}", contract.name),
+            "entryNodeId": "tool", "terminalNodeIds": ["tool"],
+            "nodes": [{
+                "nodeId": "tool", "kind": "tool", "toolName": contract.name,
+                "toolSchemaHash": contract.schema_hash, "effectClass": contract.effect_class,
+                "inputBindings": [{"targetPointer": "", "value": {"source": "input", "pointer": ""}}]
+            }],
+            "limits": {"maxReplans": 0}
+        })).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_tool_snapshot_allows_new_reads_after_action_revocation_and_blocks_old_writes() {
+        for chat_refresh in [false, true] {
+            let fixture = Fixture::new(crate::features::standard_snapshot()).await;
+            let sandbox =
+                Sandbox::new(fixture._temp.path().to_path_buf(), SandboxLimits::default()).unwrap();
+            let _tools =
+                register_file_tools(&fixture.registry, FeatureScopeId::GLOBAL, sandbox).unwrap();
+            let (action, action_name) = bind_revocable_write(&fixture).await;
+            let executor = Arc::new(fixture.executor());
+            let original_contracts = executor.current_tool_contracts().await.unwrap().unwrap();
+            assert!(original_contracts
+                .iter()
+                .any(|tool| tool.name == action_name));
+            let read_graph = tool_graph(
+                original_contracts
+                    .iter()
+                    .find(|tool| tool.name == "read")
+                    .unwrap(),
+            );
+            let write_graph = tool_graph(
+                original_contracts
+                    .iter()
+                    .find(|tool| tool.name == "write")
+                    .unwrap(),
+            );
+            let engine = GraphEngine::new(
+                GraphStore::new(fixture.context.runtime.clone()),
+                executor.clone(),
+            )
+            .with_feature_snapshot(fixture.features.clone())
+            .with_context(fixture.context.clone())
+            .with_planner(Arc::new(
+                LlmGraphPlanner::new(fixture.router.clone()).with_context(fixture.context.clone()),
+            ));
+            engine
+                .set_tool_snapshot(fixture.registry.generation(), original_contracts.clone())
+                .await;
+            let forbidden_path = fixture._temp.path().join("old-write-must-not-run.txt");
+            let mut old_request = GraphRunRequest::new(
+                "before-revocation",
+                write_graph,
+                json!({"path": forbidden_path, "content": "must not be written"}),
+            );
+            old_request.context.references = vec![fixture.knowledge.clone()];
+            let old = engine.create_run(old_request).await.unwrap();
+            assert_eq!(
+                old.tool_snapshot_digest,
+                super::super::engine::tool_snapshot_digest(&original_contracts)
+            );
+
+            fixture
+                .context
+                .database
+                .context(fixture.context.access(None, Actor::User))
+                .unwrap()
+                .purge(OperationId::new(), action)
+                .unwrap();
+            if chat_refresh {
+                let (tools, _) = fixture
+                    .context
+                    .model_tools(&fixture.registry, FeatureScopeId::GLOBAL, &fixture.features)
+                    .await
+                    .unwrap();
+                assert!(tools.get(&action_name).is_none());
+            }
+            let readable_path = fixture._temp.path().join("readable.txt");
+            std::fs::write(&readable_path, "unrelated file is still readable").unwrap();
+            let new = engine
+                .run(GraphRunRequest::new(
+                    "after-revocation",
+                    read_graph.clone(),
+                    json!({"path": readable_path}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(new.status, GraphRunStatus::Completed, "{new:?}");
+            let current_contracts = executor.current_tool_contracts().await.unwrap().unwrap();
+            assert!(current_contracts
+                .iter()
+                .all(|tool| tool.name != action_name));
+            let current_digest = super::super::engine::tool_snapshot_digest(&current_contracts);
+            assert_eq!(new.tool_snapshot_digest, current_digest);
+            assert_ne!(new.tool_snapshot_digest, old.tool_snapshot_digest);
+            let executions = engine.store().list_node_executions(&new.run_id).unwrap();
+            assert_eq!(executions.len(), 1);
+            assert_eq!(executions[0].value.status, NodeExecutionStatus::Succeeded);
+            assert_eq!(
+                executions[0].value.output.as_ref().unwrap()["content"],
+                "unrelated file is still readable"
+            );
+            assert!(fixture
+                .registry
+                .snapshot(FeatureScopeId::GLOBAL, &fixture.features)
+                .get(&action_name)
+                .is_none());
+
+            *fixture.adapter.response.lock().unwrap() = serde_json::to_string(&read_graph).unwrap();
+            let planned = engine
+                .plan_and_run(
+                    "plan-after-revocation",
+                    "read the unrelated file",
+                    json!({"path": readable_path}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(planned.status, GraphRunStatus::Completed);
+            assert_eq!(planned.tool_snapshot_digest, current_digest);
+            let requests = fixture.adapter.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1);
+            let prompt = requests[0].to_string();
+            assert!(!prompt.contains(&action_name));
+            assert!(!prompt.contains("REVOKED_BOUND_ACTION_DESCRIPTION_0821"));
+
+            let blocked = engine.run_to_completion(&old.run_id).await.unwrap();
+            assert_eq!(blocked.status, GraphRunStatus::Suspended);
+            assert_eq!(
+                blocked.suspension.as_ref().unwrap().reason,
+                GraphSuspensionReason::IncompatibleTool
+            );
+            assert_eq!(
+                blocked.suspension.as_ref().unwrap().payload["code"],
+                "incompatible_tool_snapshot"
+            );
+            assert_eq!(blocked.tool_snapshot_digest, old.tool_snapshot_digest);
+            assert!(engine
+                .store()
+                .list_node_executions(&old.run_id)
+                .unwrap()
+                .is_empty());
+            assert!(engine.store().list_effects(&old.run_id).unwrap().is_empty());
+            assert!(!forbidden_path.exists());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_tool_snapshot_late_revocation_suspends_before_executor_file_effect() {
+        struct RevokeAtExecutor {
+            inner: RuntimeGraphExecutor,
+            action: RecordPin,
+        }
+
+        #[async_trait]
+        impl GraphNodeExecutor for RevokeAtExecutor {
+            async fn current_tool_contracts(&self) -> anyhow::Result<Option<Vec<ToolContract>>> {
+                self.inner.current_tool_contracts().await
+            }
+
+            fn effect_identity(
+                &self,
+                node: &super::super::model::GraphNode,
+                input: &Value,
+            ) -> anyhow::Result<String> {
+                self.inner.effect_identity(node, input)
+            }
+
+            async fn execute(
+                &self,
+                request: NodeExecutionRequest,
+            ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+                // Deterministically revoke after the engine's last snapshot check.
+                let context = self.inner.context.as_ref().unwrap();
+                context
+                    .database
+                    .context(context.access(None, Actor::User))
+                    .unwrap()
+                    .purge(OperationId::new(), self.action.clone())
+                    .unwrap();
+                let (tools, _) = context
+                    .model_tools(
+                        &self.inner.registry,
+                        self.inner.feature_scope,
+                        &self.inner.feature_snapshot,
+                    )
+                    .await
+                    .unwrap();
+                assert!(tools
+                    .list_tools()
+                    .iter()
+                    .all(|tool| !tool.name.starts_with("action_")));
+                self.inner.execute(request).await
+            }
+        }
+
+        let fixture = Fixture::new(crate::features::standard_snapshot()).await;
+        let sandbox =
+            Sandbox::new(fixture._temp.path().to_path_buf(), SandboxLimits::default()).unwrap();
+        let _tools =
+            register_file_tools(&fixture.registry, FeatureScopeId::GLOBAL, sandbox).unwrap();
+        let (action, _) = bind_revocable_write(&fixture).await;
+        let inner = fixture.executor();
+        let original_contracts = inner.current_tool_contracts().await.unwrap().unwrap();
+        let graph = tool_graph(
+            original_contracts
+                .iter()
+                .find(|tool| tool.name == "write")
+                .unwrap(),
+        );
+        let engine = GraphEngine::new(
+            GraphStore::new(fixture.context.runtime.clone()),
+            Arc::new(RevokeAtExecutor { inner, action }),
+        )
+        .with_feature_snapshot(fixture.features.clone())
+        .with_context(fixture.context.clone());
+        engine.set_tool_contracts(original_contracts).await;
+        let path = fixture._temp.path().join("late-write-must-not-run.txt");
+        let mut request = GraphRunRequest::new(
+            "late-revocation",
+            graph,
+            json!({"path": path, "content": "forbidden"}),
+        );
+        request.context.references = vec![fixture.knowledge.clone()];
+        let run = engine.run(request).await.unwrap();
+        assert_eq!(run.status, GraphRunStatus::Suspended, "{run:?}");
+        assert_eq!(
+            run.suspension.as_ref().unwrap().reason,
+            GraphSuspensionReason::IncompatibleTool
+        );
+        assert_eq!(
+            run.suspension.as_ref().unwrap().payload["code"],
+            "incompatible_tool_snapshot"
+        );
+        let executions = engine.store().list_node_executions(&run.run_id).unwrap();
+        assert_eq!(executions.len(), 1);
+        assert_eq!(executions[0].value.status, NodeExecutionStatus::Suspended);
+        let effects = engine.store().list_effects(&run.run_id).unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].value.status, EffectReceiptStatus::NotCommitted);
+        assert!(!path.exists());
+        let history = fixture
+            .context
+            .history("late-revocation", 0, 100)
+            .await
+            .unwrap();
+        let result = history
+            .entries
+            .iter()
+            .find(|header| {
+                header.history.as_ref().is_some_and(|history| {
+                    matches!(&history.kind, HistoryKind::ToolResult { call_id, .. }
+                    if call_id == &executions[0].value.execution_id)
+                })
+            })
+            .unwrap();
+        let event: AgentEvent =
+            serde_json::from_value(fixture.context.read_json(result).await.unwrap()).unwrap();
+        let AgentEvent::ToolEnd { outcome, .. } = event else {
+            panic!("expected durable rejection");
+        };
+        assert_eq!(
+            outcome,
+            crate::tools::types::ToolOutcome::RejectedBeforeDispatch
+        );
     }
 }

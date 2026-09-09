@@ -8,14 +8,13 @@
 //! parent also recursively cancels its child graph runs.
 
 use crate::agent::subagent::{SubAgentRegistry, SubAgentStatus};
+use crate::features::{FeatureId, ORCHESTRATION_DELEGATE};
 use crate::runtime::graph::engine::{GraphEngine, GraphRunRequest};
 use crate::runtime::graph::model::{
     EffectClass, GraphDefinition, GraphLimits, GraphNode, GraphRunStatus, NodeKind, RetryPolicy,
     GRAPH_SCHEMA_VERSION,
 };
-use crate::tools::types::{
-    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
-};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use crate::workflow::WorkflowStep;
 use serde_json::{json, Value};
 use std::sync::{Arc, Weak};
@@ -177,7 +176,6 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
                         id: Some("delegate".to_string()),
                         prompt: task.to_string(),
                     },
-                    "agentKind": "subagent",
                     "systemPrompt": format!(
                         "{system_prompt}\n\nYou are a focused sub-agent working on one task. \
                          Complete it and return the final result. Do not delegate."
@@ -190,7 +188,6 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         }],
         edges: Vec::new(),
@@ -239,8 +236,7 @@ pub fn build_delegate_tool(
             },
             "required": ["status", "output", "childRunId"]
         }),
-        required_tickets: vec!["carrier".into()],
-        allowed_agent_types: vec![AgentKind::Main],
+        feature: FeatureId::new(ORCHESTRATION_DELEGATE).expect("static feature id is valid"),
         effect: ToolEffectContract::non_idempotent_write(),
         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         handler: Arc::new(handler),

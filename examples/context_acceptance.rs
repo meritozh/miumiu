@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use miumiu::agent::types::AgentEvent;
 use miumiu::memory::paths::RuntimePaths;
-use miumiu::runtime::chat_runtime::ChatRuntime;
+use miumiu::runtime::chat_runtime::Runtime;
 use miumiu::runtime::config::{load_config, LoadConfigResult};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
@@ -87,11 +87,11 @@ fn stored_values<T: serde::Serialize>(
         .collect()
 }
 
-async fn snapshot(runtime: &ChatRuntime, root: &Path, session: &str) -> Result<Value> {
+async fn snapshot(runtime: &Runtime, root: &Path, session: &str) -> Result<Value> {
     let mut after = 0;
     let mut headers = Vec::new();
     loop {
-        let page = runtime.context.history(session, after, 100).await?;
+        let page = runtime.context().history(session, after, 100).await?;
         if page.entries.is_empty() {
             break;
         }
@@ -107,7 +107,7 @@ async fn snapshot(runtime: &ChatRuntime, root: &Path, session: &str) -> Result<V
             "acceptance export exceeded 100000 events"
         );
     }
-    let turns = runtime.context.conversation(session).await?;
+    let turns = runtime.context().conversation(session).await?;
     let result = json!({"session":session,"history":headers,"turns":turns});
     save(root, &format!("{session}.json"), &result)?;
     Ok(result)
@@ -145,22 +145,23 @@ async fn main() -> Result<()> {
             timeout_seconds,
         } => {
             let prompt = std::fs::read_to_string(prompt)?;
-            let runtime = ChatRuntime::start(&paths(&root)?).await?;
+            let runtime =
+                Runtime::start::<miumiu::composition::DefaultBundle>(&paths(&root)?).await?;
             let agent = runtime.create_session(&session).await;
             if compact {
                 anyhow::ensure!(
-                    runtime.context.request_compaction(&session).await?,
+                    runtime.context().request_compaction(&session).await?,
                     "session has no history to compact"
                 );
             }
             let prepared = agent.prepare_turn(&prompt);
             let run_id = prepared.run_id().to_owned();
-            let mut events = agent.agent.subscribe();
+            let mut events = prepared.subscribe();
             let evidence = root.join("evidence");
             std::fs::create_dir_all(&evidence)?;
             let mut file =
                 tokio::fs::File::create(evidence.join(format!("{session}-{run_id}.jsonl"))).await?;
-            let recorder_context = runtime.context.clone();
+            let recorder_context = runtime.context().clone();
             let recorder_session = session.clone();
             let mut recorder = tokio::spawn(async move {
                 let mut requested = 0;
@@ -256,19 +257,20 @@ async fn main() -> Result<()> {
                 .map(|bytes| serde_json::from_slice::<Value>(&bytes))
                 .transpose()?
                 .unwrap_or_else(|| json!({}));
-            let runtime = ChatRuntime::start(&paths(&root)?).await?;
+            let runtime =
+                Runtime::start::<miumiu::composition::DefaultBundle>(&paths(&root)?).await?;
             let started = Instant::now();
             let result = match tokio::time::timeout(
                 Duration::from_secs(300),
-                runtime.graph_engine.plan_and_run(&session, goal, inputs),
+                runtime.graph_engine()?.plan_and_run(&session, goal, inputs),
             )
             .await
             {
                 Ok(result) => result,
                 Err(_) => {
-                    for run in runtime.graph_engine.store().list_runs(100)? {
+                    for run in runtime.graph_engine()?.store().list_runs(100)? {
                         if run.value.thread_id == session {
-                            runtime.graph_engine.cancel(&run.value.run_id).await?;
+                            runtime.graph_engine()?.cancel(&run.value.run_id).await?;
                         }
                     }
                     Err(anyhow::anyhow!("acceptance graph exceeded 300 seconds"))
@@ -276,7 +278,7 @@ async fn main() -> Result<()> {
             };
             match &result {
                 Ok(run) => {
-                    let store = runtime.graph_engine.store();
+                    let store = runtime.graph_engine()?.store();
                     save(
                         &root,
                         &format!("{session}-graph.json"),
@@ -303,7 +305,8 @@ async fn main() -> Result<()> {
             );
         }
         Command::Inspect { root, session } => {
-            let runtime = ChatRuntime::start(&paths(&root)?).await?;
+            let runtime =
+                Runtime::start::<miumiu::composition::DefaultBundle>(&paths(&root)?).await?;
             let data = snapshot(&runtime, &root, &session).await?;
             println!(
                 "{}",
@@ -312,23 +315,31 @@ async fn main() -> Result<()> {
             runtime.dispose().await?;
         }
         Command::GraphExercise { root, scenario } => {
-            let runtime = ChatRuntime::start(&paths(&root)?).await?;
+            let runtime =
+                Runtime::start::<miumiu::composition::DefaultBundle>(&paths(&root)?).await?;
             let result = graph_quality::exercise(&runtime, &root, &scenario).await;
             runtime.dispose().await?;
             result?;
         }
         Command::BindAction { root, binding } => {
             let binding = serde_json::from_slice(&std::fs::read(binding)?)?;
-            let runtime = ChatRuntime::start(&paths(&root)?).await?;
+            let runtime =
+                Runtime::start::<miumiu::composition::DefaultBundle>(&paths(&root)?).await?;
             let result = runtime
-                .context
-                .bind_action(&runtime.tool_registry, binding)
+                .context()
+                .bind_action(
+                    runtime.tool_registry(),
+                    miumiu::features::FeatureScopeId::GLOBAL,
+                    runtime.feature_snapshot(),
+                    binding,
+                )
                 .await;
             runtime.dispose().await?;
             println!("{}", json!({"tool":result?}));
         }
         Command::TemplateExercise { root } => {
-            let runtime = ChatRuntime::start(&paths(&root)?).await?;
+            let runtime =
+                Runtime::start::<miumiu::composition::DefaultBundle>(&paths(&root)?).await?;
             let result = graph_quality::templates(&runtime, &root).await;
             runtime.dispose().await?;
             result?;

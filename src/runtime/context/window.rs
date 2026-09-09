@@ -1,5 +1,7 @@
 //! Bounded working windows backed by immutable, readable checkpoints.
 use super::*;
+use crate::agent::types::TokenUsage;
+use crate::llm::providers::agent_loop::{await_before_deadline, AgentRunControl};
 use futures::StreamExt;
 use rig_core::completion::{
     AssistantContent, CompletionModel, GetTokenUsage, Message, ToolDefinition,
@@ -143,7 +145,7 @@ pub struct CheckpointAnchor {
 
 impl ContextTurn {
     #[allow(clippy::too_many_arguments)]
-    pub async fn prepare_window<M>(
+    pub(crate) async fn prepare_window_with_control<M>(
         &self,
         model: &M,
         history: &mut Vec<Message>,
@@ -152,6 +154,7 @@ impl ContextTurn {
         budget: &WindowBudget,
         aborted: &AtomicBool,
         replay_guard: &AtomicBool,
+        control: &AgentRunControl,
     ) -> anyhow::Result<()>
     where
         M: CompletionModel + 'static,
@@ -219,10 +222,24 @@ impl ContextTurn {
         if let Some(system) = system {
             request = request.preamble(system.to_owned());
         }
-        let mut stream = request.stream().await?;
-        while let Some(item) = stream.next().await {
+        control.before_completion(aborted.load(Ordering::SeqCst))?;
+        let mut stream = await_before_deadline(control, request.stream()).await??;
+        while let Some(item) = await_before_deadline(control, stream.next()).await? {
             item?;
-            anyhow::ensure!(!aborted.load(Ordering::SeqCst), "aborted by caller");
+            if let Some(stop) = control.external_stop(aborted.load(Ordering::SeqCst)) {
+                return Err(stop.into());
+            }
+        }
+        if let Some(usage) = stream
+            .response
+            .as_ref()
+            .and_then(GetTokenUsage::token_usage)
+        {
+            control.record_usage(TokenUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+            });
         }
         let text = stream
             .choice

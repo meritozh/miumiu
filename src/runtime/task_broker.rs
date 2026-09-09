@@ -1,5 +1,5 @@
 //! In-memory broker for background work miumiu kicks off outside the
-//! foreground chat turn. Producers (memory dream cycle, House-permitted shell
+//! foreground chat turn. Producers (memory dream cycle, shell
 //! work, MCP calls, future workflow runs) submit tasks and report progress
 //! through a `TaskHandle`; consumers (the TUI right panel today, future HTTP
 //! endpoints) read snapshots and subscribe to a broadcast stream.
@@ -8,14 +8,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 const SNAPSHOT_CAP: usize = 64;
 const CHANNEL_CAP: usize = 256;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     Shell,
@@ -25,7 +25,7 @@ pub enum TaskKind {
     Other(String),
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Pending,
@@ -34,7 +34,7 @@ pub enum TaskStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskInfo {
     pub id: String,
     pub kind: TaskKind,
@@ -46,7 +46,8 @@ pub struct TaskInfo {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub enum TaskEvent {
     Started(TaskInfo),
     Progress {

@@ -3,14 +3,14 @@
 //! (cua-driver MCP). Runs before the normal chat UI on first run, or on demand
 //! via `miumiu setup`.
 //!
-//! This is a self-contained TUI mini-app: it does not depend on `ChatRuntime`,
-//! the registry, or the agent turn machinery. It only reads/writes the config
-//! file and the model catalog.
+//! This is a self-contained TUI mini-app: it does not depend on `Runtime`
+//! or the agent turn machinery. It updates configuration
+//! through the daemon and reads the model catalog.
 
 use std::io;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -19,6 +19,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Terminal;
 
+use crate::daemon::setup::setup_providers;
 use crate::llm::catalog;
 use crate::llm::codex::{self, CodexStatus};
 use crate::llm::types::{ModelInfo, ProviderId};
@@ -71,12 +72,12 @@ impl Step {
     }
 }
 
-/// The launchboard state machine. Holds all per-step input, the loaded config,
+/// The launchboard state machine. Holds all per-step input,
 /// and the detected cua-driver status.
 struct Launchboard {
     paths: RuntimePaths,
-    step: Step,
     config: serde_json::Value,
+    step: Step,
 
     // Step 2: Provider
     selected_provider: usize,
@@ -118,9 +119,10 @@ impl Launchboard {
         let chat_provider = config
             .pointer("/llm/routing/chat/provider")
             .and_then(|v| v.as_str())
-            .and_then(ProviderId::from_route_name);
+            .and_then(ProviderId::from_route_name)
+            .filter(|provider| setup_providers().contains(provider));
         let selected_provider = chat_provider
-            .and_then(|p| ProviderId::ALL.iter().position(|&pp| pp == p))
+            .and_then(|p| setup_providers().iter().position(|&pp| pp == p))
             .unwrap_or(0);
 
         // Pre-load the API key from the chat provider's config, if any.
@@ -145,8 +147,8 @@ impl Launchboard {
         let base_url_cursor = custom_base_url.chars().count();
 
         // Pre-load the chat model, if any.
-        let chat_model = config
-            .pointer("/llm/routing/chat/model")
+        let chat_model = chat_provider
+            .and_then(|_| config.pointer("/llm/routing/chat/model"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_default();
@@ -157,8 +159,8 @@ impl Launchboard {
 
         Self {
             paths,
-            step: Step::Welcome,
             config,
+            step: Step::Welcome,
             selected_provider,
             custom_base_url,
             base_url_cursor,
@@ -184,16 +186,24 @@ impl Launchboard {
 
     /// The provider chosen in step 2 (or the first one if somehow out of range).
     fn chosen_provider(&self) -> ProviderId {
-        ProviderId::ALL
+        setup_providers()
             .get(self.selected_provider)
             .copied()
-            .unwrap_or(ProviderId::OpenRouter)
+            .unwrap_or_else(|| {
+                // The custom URL row keeps its OpenRouter transport when
+                // available, and can never select an uncompiled provider.
+                setup_providers()
+                    .iter()
+                    .copied()
+                    .find(|provider| *provider == ProviderId::OpenRouter)
+                    .unwrap_or(setup_providers()[0])
+            })
     }
 
     /// Whether the "Custom base URL" pseudo-item is selected in the provider
     /// list (the last slot, after all real providers).
     fn is_custom_base_url_selected(&self) -> bool {
-        self.selected_provider >= ProviderId::ALL.len()
+        self.selected_provider >= setup_providers().len()
     }
 
     /// Load the model catalog filtered by the chosen provider. Best-effort:
@@ -217,7 +227,12 @@ impl Launchboard {
         // Pre-select the chat model if it matches a catalog entry.
         let chat_model = self
             .config
-            .pointer("/llm/routing/chat/model")
+            .pointer("/llm/routing/chat")
+            .filter(|route| {
+                route.get("provider").and_then(|provider| provider.as_str())
+                    == Some(self.chosen_provider().as_route_name())
+            })
+            .and_then(|route| route.get("model"))
             .and_then(|v| v.as_str());
         self.selected_model = chat_model
             .and_then(|id| self.models.iter().position(|m| m.id == id))
@@ -368,7 +383,7 @@ impl Launchboard {
             return;
         }
 
-        let total = ProviderId::ALL.len() + 1; // +1 for "Custom base URL"
+        let total = setup_providers().len() + 1; // +1 for "Custom base URL"
         match key.code {
             KeyCode::Up => {
                 self.selected_provider = self.selected_provider.saturating_sub(1);
@@ -675,7 +690,7 @@ impl Launchboard {
         let mut lines: Vec<Line> = Vec::new();
 
         // Real providers.
-        for (i, provider) in ProviderId::ALL.iter().enumerate() {
+        for (i, provider) in setup_providers().iter().enumerate() {
             let selected = i == self.selected_provider;
             let marker = if selected { "●" } else { "○" };
             let auth = provider.api_key_env_var().unwrap_or("ChatGPT subscription");
@@ -695,7 +710,7 @@ impl Launchboard {
         }
 
         // Custom base URL option.
-        let custom_idx = ProviderId::ALL.len();
+        let custom_idx = setup_providers().len();
         let selected = self.selected_provider == custom_idx;
         let marker = if selected { "●" } else { "○" };
         let custom_label = if self.custom_base_url.is_empty() {
@@ -1088,94 +1103,23 @@ impl Launchboard {
 
     /// Write the accumulated setup choices to `config.json`, preserving all
     /// existing config keys that the wizard didn't touch.
+    fn setup_choices(&self) -> SetupChoices {
+        SetupChoices {
+            provider: self.chosen_provider(),
+            api_key: self.api_key.clone(),
+            base_url: self.custom_base_url.clone(),
+            model: if self.custom_model_id.is_empty() {
+                default_model_for(self.chosen_provider()).to_string()
+            } else {
+                self.custom_model_id.clone()
+            },
+            add_cua_mcp: self.add_cua_mcp,
+            cua_path: self.cua_path.clone(),
+        }
+    }
+
     fn write_config(&self) -> Result<()> {
-        let mut cfg = self.config.clone();
-        let provider = self.chosen_provider();
-        let provider_name = provider.as_route_name();
-
-        // Ensure the llm.providers.<name> subtree exists.
-        {
-            let providers = cfg
-                .pointer_mut("/llm/providers")
-                .and_then(|v| v.as_object_mut());
-            if let Some(providers) = providers {
-                let entry = providers
-                    .entry(provider_name)
-                    .or_insert_with(|| serde_json::json!({}));
-                if let Some(obj) = entry.as_object_mut() {
-                    if !provider.uses_subscription() && !self.api_key.is_empty() {
-                        obj.insert(
-                            "apiKey".to_string(),
-                            serde_json::Value::String(self.api_key.clone()),
-                        );
-                    }
-                    if !provider.uses_subscription() && !self.custom_base_url.is_empty() {
-                        obj.insert(
-                            "baseUrl".to_string(),
-                            serde_json::Value::String(self.custom_base_url.clone()),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Update routing for all task types to use the chosen provider+model.
-        let model = if self.custom_model_id.is_empty() {
-            // Fall back to a sensible default so the config is always valid.
-            default_model_for(provider).to_string()
-        } else {
-            self.custom_model_id.clone()
-        };
-        {
-            let routing = cfg
-                .pointer_mut("/llm/routing")
-                .and_then(|v| v.as_object_mut());
-            if let Some(routing) = routing {
-                for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
-                    let entry = routing.entry(task).or_insert_with(|| serde_json::json!({}));
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert(
-                            "provider".to_string(),
-                            serde_json::Value::String(provider_name.to_string()),
-                        );
-                        obj.insert(
-                            "model".to_string(),
-                            serde_json::Value::String(model.clone()),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Optionally add cua-driver MCP server.
-        if self.add_cua_mcp {
-            if let Some(path) = &self.cua_path {
-                let servers = cfg
-                    .pointer_mut("/mcp/servers")
-                    .and_then(|v| v.as_object_mut());
-                if let Some(servers) = servers {
-                    let home = std::env::var("HOME").unwrap_or_default();
-                    let path_env = std::env::var("PATH").unwrap_or_else(|_| {
-                        "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
-                    });
-                    servers.insert(
-                        "cua-driver".to_string(),
-                        serde_json::json!({
-                            "command": path.to_string_lossy(),
-                            "args": ["mcp"],
-                            "env": {
-                                "HOME": home,
-                                "PATH": path_env,
-                            },
-                        }),
-                    );
-                }
-            }
-        }
-
-        let json = serde_json::to_string_pretty(&cfg).context("serialize config")?;
-        std::fs::write(&self.paths.config, format!("{json}\n")).context("write config file")?;
-        Ok(())
+        persist_setup_choices(&self.paths, &self.setup_choices())
     }
 }
 
@@ -1194,6 +1138,7 @@ fn load_config_value(paths: &RuntimePaths) -> serde_json::Value {
 /// `runtime::config::stub_config_json()` but as a raw `serde_json::Value`.
 fn stub_config_json() -> serde_json::Value {
     serde_json::json!({
+        "agents": crate::runtime::config::AgentProfilesConfig::default(),
         "llm": {
             "providers": {
                 "openrouter": { "apiKey": "" }
@@ -1270,18 +1215,18 @@ fn detect_cua_driver() -> Option<PathBuf> {
     None
 }
 
-/// A sensible default model for each provider, used when the user didn't pick
-/// one (e.g. skipped the model step). Keeps the config valid so the chat can
-/// start.
+/// Canonical model IDs from the bundled catalog (Codex uses local cache slugs).
+/// The shared setup validator checks the user's catalog and overrides before
+/// these defaults can be saved.
 fn default_model_for(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Codex => "gpt-5.4",
-        ProviderId::Anthropic => "anthropic/claude-sonnet-4-5",
-        ProviderId::OpenAi => "openai/gpt-4o",
-        ProviderId::OpenRouter => "nvidia/nemotron-3-super-120b-a12b:free",
-        ProviderId::DeepSeek => "deepseek/deepseek-chat",
-        ProviderId::ZAi => "zai/command-r-plus",
-        ProviderId::ZAiAnthropic => "zai/claude-sonnet-4-5",
+        ProviderId::Anthropic => "claude-sonnet-4-5",
+        ProviderId::OpenAi => "gpt-4o",
+        ProviderId::OpenRouter => "z-ai/glm-4.5-air:free",
+        ProviderId::DeepSeek => "deepseek-chat",
+        ProviderId::ZAi => "glm-4.7",
+        ProviderId::ZAiAnthropic => "glm-4.7",
     }
 }
 
@@ -1363,6 +1308,7 @@ fn delete_at(s: &mut String, cursor: &mut usize, offset: i32) {
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn config_needs_setup(paths: &RuntimePaths) -> bool {
     needs_setup(&load_config_value(paths))
+        || !crate::daemon::setup::runtime_configuration_ready(paths)
 }
 
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
@@ -1375,59 +1321,34 @@ pub(crate) fn detect_computer_use_driver() -> Option<PathBuf> {
     detect_cua_driver()
 }
 
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
-pub(crate) struct SetupChoices {
-    pub provider: ProviderId,
-    pub api_key: String,
-    pub base_url: String,
-    pub model: String,
-    pub add_cua_mcp: bool,
-    pub cua_path: Option<PathBuf>,
-}
+pub(crate) use crate::daemon::protocol::SetupRequest as SetupChoices;
 
-/// Persist first-run wizard choices using the same merge rules as the TUI.
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+/// The daemon merges wizard choices against its current config. A dedicated
+/// thread permits both the terminal and GPUI callers to use this sync boundary.
 pub(crate) fn persist_setup_choices(paths: &RuntimePaths, choices: &SetupChoices) -> Result<()> {
-    let board = Launchboard {
-        paths: paths.clone(),
-        step: Step::Ready,
-        config: load_config_value(paths),
-        selected_provider: ProviderId::ALL
-            .iter()
-            .position(|&provider| provider == choices.provider)
-            .unwrap_or(0),
-        custom_base_url: choices.base_url.clone(),
-        base_url_cursor: choices.base_url.chars().count(),
-        base_url_editing: false,
-        api_key: choices.api_key.clone(),
-        api_key_cursor: 0,
-        show_key: false,
-        codex_status: CodexStatus {
-            binary: None,
-            chatgpt_logged_in: false,
-            detail: String::new(),
-        },
-        codex_login_requested: false,
-        codex_login_error: None,
-        models: Vec::new(),
-        selected_model: 0,
-        custom_model_id: choices.model.clone(),
-        model_cursor: 0,
-        model_editing: false,
-        cua_detected: choices.cua_path.is_some(),
-        cua_path: choices.cua_path.clone(),
-        add_cua_mcp: choices.add_cua_mcp,
-        should_quit: false,
-        finished: true,
-    };
-    board.write_config()
+    let paths = paths.clone();
+    let choices = choices.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let daemon = crate::daemon::client::DaemonClient::connect_for_setup(&paths).await?;
+                let result = daemon.apply_setup(&choices).await?;
+                anyhow::ensure!(result.saved, "daemon did not save setup choices");
+                anyhow::ensure!(!result.restart_required,
+                    "Configuration saved. Run `miumiu service stop` followed by `miumiu service start` to apply provider and model changes.");
+                Ok(())
+            })
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("setup connection thread failed"))?
 }
 
-/// Run the setup wizard only if the config has no usable API key (first run).
+/// Run the setup wizard if authentication or runtime configuration needs repair.
 /// Returns `Continue` if the chat should start, `Quit` if the user aborted.
 pub(crate) async fn run_if_needed(paths: &RuntimePaths) -> Result<LaunchboardAction> {
-    let cfg = load_config_value(paths);
-    if !needs_setup(&cfg) {
+    if !config_needs_setup(paths) {
         return Ok(LaunchboardAction::Continue);
     }
     let mut board = Launchboard::new(paths.clone());
@@ -1446,6 +1367,139 @@ type TuiTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_defaults_resolve_through_the_catalog_and_registry() {
+        let mut models = catalog::parse_and_validate(catalog::BUNDLED_SEED).unwrap();
+        // Codex models are supplied by its local cache, not the bundled seed.
+        models.extend(
+            codex::parse_cached_models(
+                r#"{"models":[{"slug":"gpt-5.4","visibility":"list","context_window":128000}]}"#,
+            )
+            .unwrap(),
+        );
+        for provider in ProviderId::ALL {
+            let model = default_model_for_provider(provider);
+            let config: crate::llm::types::LlmConfig = serde_json::from_value(serde_json::json!({
+                "routing":{"chat":{"provider":provider.as_route_name(),"model":model}}
+            }))
+            .unwrap();
+            let registry = crate::llm::registry::Registry::build(models.clone(), &config).unwrap();
+            let route = registry
+                .resolve_route(crate::llm::types::TaskType::Chat)
+                .unwrap_or_else(|error| panic!("default {provider}/{model} must resolve: {error}"));
+            assert_eq!(route.model.info.provider, provider);
+            assert_eq!(route.model.info.id, model);
+        }
+    }
+
+    #[cfg(feature = "bundle-standard")]
+    #[test]
+    fn authenticated_config_with_invalid_model_enters_repair_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        let mut choices = SetupChoices {
+            provider: ProviderId::OpenAi,
+            api_key: "isolated-test-key".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            model: "openai/gpt-4o".into(),
+            add_cua_mcp: false,
+            cua_path: None,
+        };
+        crate::daemon::setup::persist_choices(&paths, &choices).unwrap();
+        let original = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(!needs_setup(&load_config_value(&paths)));
+        assert!(config_needs_setup(&paths));
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+
+        choices.model = default_model_for_provider(choices.provider).into();
+        crate::daemon::setup::persist_valid_choices(&paths, &choices).unwrap();
+        assert!(!config_needs_setup(&paths));
+        assert!(!std::path::Path::new(&paths.catalog_dir).exists());
+        assert!(!std::path::Path::new(&paths.state_dir).exists());
+    }
+
+    #[test]
+    fn provider_selection_uses_the_compiled_catalog_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        let providers = setup_providers();
+        let selected = providers.len() - 1;
+        let provider = providers[selected];
+        let config = serde_json::json!({"llm": {
+            "providers": {(provider.as_route_name()): {"apiKey":"selected-provider-key","baseUrl":"http://127.0.0.1:1"}},
+            "routing":{"chat":{"provider":provider.as_route_name(),"model":"selected-model"}}
+        }});
+        std::fs::write(&paths.config, config.to_string()).unwrap();
+        let board = Launchboard::new(paths);
+        assert_eq!(board.selected_provider, selected);
+        assert_eq!(board.chosen_provider(), provider);
+        assert_eq!(board.api_key, "selected-provider-key");
+        assert_eq!(board.custom_model_id, "selected-model");
+    }
+
+    #[test]
+    fn provider_navigation_and_rendering_offer_only_compiled_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        let mut board = Launchboard::new(paths);
+        board.selected_provider = 0;
+        for provider in setup_providers() {
+            assert_eq!(board.chosen_provider(), *provider);
+            assert!(!board.is_custom_base_url_selected());
+            board.handle_provider_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(board.is_custom_base_url_selected());
+        assert!(setup_providers().contains(&board.chosen_provider()));
+        board.handle_provider_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(board.selected_provider, setup_providers().len());
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                board.draw_provider_content(frame, area);
+            })
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for provider in ProviderId::ALL {
+            assert_eq!(
+                rendered.contains(&format!(" {}  (", provider.as_route_name())),
+                setup_providers().contains(&provider)
+            );
+        }
+    }
+
+    #[cfg(all(
+        not(feature = "bundle-standard"),
+        any(feature = "bundle-minimal", feature = "bundle-research")
+    ))]
+    #[test]
+    fn unsupported_config_does_not_prefill_another_providers_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        std::fs::write(&paths.config, serde_json::json!({"llm":{
+            "providers":{"openai":{"apiKey":"other-provider-key","baseUrl":"http://127.0.0.1:1"}},
+            "routing":{"chat":{"provider":"openai","model":"other-provider-model"}}
+        }}).to_string()).unwrap();
+        let board = Launchboard::new(paths);
+        assert_eq!(board.chosen_provider(), setup_providers()[0]);
+        assert!(!setup_providers().contains(&ProviderId::OpenAi));
+        assert!(board.api_key.is_empty());
+        assert!(board.custom_base_url.is_empty());
+        assert!(board.custom_model_id.is_empty());
+        assert_eq!(
+            board.setup_choices().model,
+            default_model_for(setup_providers()[0])
+        );
+    }
 
     #[test]
     fn needs_setup_detects_empty_api_key() {
@@ -1538,10 +1592,9 @@ mod tests {
                 "my-server".to_string(),
                 serde_json::json!({ "command": "my-cmd", "args": [], "env": {} }),
             );
-        // Add a house policy.
-        cfg["house"] = serde_json::json!([{ "agent": "main", "domains": ["read"] }]);
+        cfg["customExtensionConfig"] = serde_json::json!({ "preserve": true });
 
-        // Simulate the wizard choosing openai + a key + model.
+        // Simulate choosing a provider available in this bundle.
         let tmp = tempfile::tempdir().unwrap();
         let config_path = tmp.path().join("config.json");
         std::fs::write(&config_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
@@ -1590,14 +1643,19 @@ mod tests {
         };
 
         let mut board = Launchboard::new(paths);
-        board.selected_provider = ProviderId::ALL
+        let provider = if setup_providers().contains(&ProviderId::OpenAi) {
+            ProviderId::OpenAi
+        } else {
+            ProviderId::OpenRouter
+        };
+        board.selected_provider = setup_providers()
             .iter()
-            .position(|&p| p == ProviderId::OpenAi)
+            .position(|&p| p == provider)
             .unwrap();
         board.api_key = "sk-openai-456".to_string();
         board.custom_model_id = "openai/gpt-4o".to_string();
         board.add_cua_mcp = false;
-        board.write_config().unwrap();
+        crate::daemon::setup::persist_choices(&board.paths, &board.setup_choices()).unwrap();
 
         // Read back and verify.
         let written: serde_json::Value =
@@ -1606,7 +1664,10 @@ mod tests {
         // The chosen provider/key/model were written.
         assert_eq!(
             written
-                .pointer("/llm/providers/openai/apiKey")
+                .pointer(&format!(
+                    "/llm/providers/{}/apiKey",
+                    provider.as_route_name()
+                ))
                 .and_then(|v| v.as_str()),
             Some("sk-openai-456")
         );
@@ -1614,7 +1675,7 @@ mod tests {
             written
                 .pointer("/llm/routing/chat/provider")
                 .and_then(|v| v.as_str()),
-            Some("openai")
+            Some(provider.as_route_name())
         );
         assert_eq!(
             written
@@ -1628,7 +1689,7 @@ mod tests {
                 written
                     .pointer(&format!("/llm/routing/{task}/provider"))
                     .and_then(|v| v.as_str()),
-                Some("openai"),
+                Some(provider.as_route_name()),
                 "task route {task} should be updated"
             );
         }
@@ -1648,8 +1709,10 @@ mod tests {
             Some("my-cmd"),
             "unrelated MCP server should be preserved"
         );
-        // The house policy survived.
-        assert!(written.pointer("/house").is_some());
+        assert_eq!(
+            written.pointer("/customExtensionConfig/preserve"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 
     #[test]
@@ -1706,13 +1769,18 @@ mod tests {
         };
 
         let mut board = Launchboard::new(paths);
-        board.selected_provider = ProviderId::ALL
+        let provider = if setup_providers().contains(&ProviderId::Anthropic) {
+            ProviderId::Anthropic
+        } else {
+            ProviderId::OpenRouter
+        };
+        board.selected_provider = setup_providers()
             .iter()
-            .position(|&p| p == ProviderId::Anthropic)
+            .position(|&p| p == provider)
             .unwrap();
         board.api_key = "sk-ant-999".to_string();
         board.custom_model_id = String::new(); // no model chosen
-        board.write_config().unwrap();
+        crate::daemon::setup::persist_choices(&board.paths, &board.setup_choices()).unwrap();
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
@@ -1722,12 +1790,13 @@ mod tests {
             written
                 .pointer("/llm/routing/chat/model")
                 .and_then(|v| v.as_str()),
-            Some(default_model_for(ProviderId::Anthropic)),
+            Some(default_model_for(provider)),
             "default model should be used when none chosen"
         );
     }
 
     #[test]
+    #[cfg(feature = "bundle-standard")]
     fn write_config_routes_codex_without_storing_credentials() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
@@ -1739,13 +1808,13 @@ mod tests {
         .unwrap();
 
         let mut board = Launchboard::new(paths.clone());
-        board.selected_provider = ProviderId::ALL
+        board.selected_provider = setup_providers()
             .iter()
             .position(|&p| p == ProviderId::Codex)
             .unwrap();
         board.api_key = "must-not-be-written".to_string();
         board.custom_model_id = "gpt-5.4".to_string();
-        board.write_config().unwrap();
+        crate::daemon::setup::persist_choices(&board.paths, &board.setup_choices()).unwrap();
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();

@@ -12,9 +12,17 @@ use crate::transport::tui::timeline::{build_timeline, TimelineBlock};
 
 #[derive(Clone)]
 pub(crate) struct ChatSnapshot {
+    #[allow(
+        dead_code,
+        reason = "Revision remains part of the immutable snapshot contract"
+    )]
     pub revision: u64,
     pub input_revision: u64,
     pub composer_text: String,
+    #[allow(
+        dead_code,
+        reason = "Original turns remain available alongside rendered timeline blocks"
+    )]
     pub conversation: Arc<Vec<ConversationTurnRecord>>,
     pub blocks: Arc<Vec<TimelineBlock>>,
     pub activity: Arc<Vec<String>>,
@@ -24,8 +32,11 @@ pub(crate) struct ChatSnapshot {
     pub session_id: String,
     pub session_entries: Arc<Vec<SessionPickerEntry>>,
     pub session_matches: Arc<Vec<SessionPickerEntry>>,
+    #[allow(dead_code, reason = "Retains the full shared session picker snapshot")]
     pub session_picker_open: bool,
+    #[allow(dead_code, reason = "Retains the full shared session picker snapshot")]
     pub session_picker_query: String,
+    #[allow(dead_code, reason = "Retains the full shared session picker snapshot")]
     pub session_picker_selected: usize,
     pub panel_visible: bool,
     pub thinking_visible: bool,
@@ -41,7 +52,15 @@ pub(crate) struct ChatSnapshot {
     pub file_selected: usize,
     pub file_visible: bool,
     pub detail: Option<DetailOverlay>,
+    #[allow(
+        dead_code,
+        reason = "Retains active prompt context in the transport snapshot"
+    )]
     pub active_skill: Option<String>,
+    #[allow(
+        dead_code,
+        reason = "Retains active prompt context in the transport snapshot"
+    )]
     pub active_agent: Option<String>,
     pub active_model: Option<String>,
     pub skills: Arc<Vec<SkillEntry>>,
@@ -65,7 +84,7 @@ impl ChatSnapshot {
             tasks: Arc::new(app.tasks.clone()),
             sub_agents: Arc::new(app.sub_agents.clone()),
             providers: Arc::new(app.providers.clone()),
-            session_id: app.active_session.session_id().to_string(),
+            session_id: app.active_session.clone(),
             session_entries: Arc::new(app.session_picker_entries.clone()),
             session_matches: Arc::new(app.session_picker_matches.clone()),
             session_picker_open: app.session_picker_open,
@@ -137,24 +156,6 @@ impl ChatSnapshot {
             clear_armed: false,
             work_summary: None,
             boot_error: Some(message),
-        }
-    }
-
-    pub fn action_hint(&self) -> &'static str {
-        if self.quit_armed {
-            "Enter confirm quit  ·  any other key cancels"
-        } else if self.clear_armed {
-            "Enter confirm clear  ·  any other key cancels"
-        } else if self.session_picker_open {
-            "↑↓ choose  Enter open  Esc close"
-        } else if self.detail.is_some() {
-            "↑↓ scroll  Esc close"
-        } else if self.slash_visible || self.file_visible {
-            "↑↓ choose  Tab complete  Enter apply  Esc close"
-        } else if self.pending {
-            "Esc abort  Shift+Enter newline  ⌘P actions  ⌘B runtime"
-        } else {
-            "Enter send  Shift+Enter newline  ⌘P actions  ⌘B runtime"
         }
     }
 }

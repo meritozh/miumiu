@@ -737,26 +737,6 @@ fn validate_node(
         );
     }
 
-    let mut permissions = HashSet::new();
-    for (permission_index, permission) in node.required_permissions.iter().enumerate() {
-        let path = format!("{base}.requiredPermissions[{permission_index}]");
-        if permission.trim().is_empty() {
-            push(
-                errors,
-                GraphValidationCode::Empty,
-                path,
-                "permission must not be empty",
-            );
-        } else if !permissions.insert(permission) {
-            push(
-                errors,
-                GraphValidationCode::Duplicate,
-                path,
-                format!("duplicate permission '{permission}'"),
-            );
-        }
-    }
-
     match &node.kind {
         NodeKind::Tool {
             tool_name,
@@ -1865,7 +1845,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: vec!["read".to_string()],
             postcondition: None,
         }
     }
@@ -1882,7 +1861,7 @@ mod tests {
 
     fn linear_graph() -> GraphDefinition {
         GraphDefinition {
-            schema_version: 1,
+            schema_version: GRAPH_SCHEMA_VERSION,
             graph_id: "linear".to_string(),
             entry_node_id: "start".to_string(),
             terminal_node_ids: vec!["finish".to_string()],
@@ -1935,7 +1914,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         });
         graph.edges.clear();
@@ -1989,7 +1967,7 @@ mod tests {
     #[test]
     fn rejects_node_output_that_does_not_dominate_or_can_arrive_on_failure() {
         let mut alternate = GraphDefinition {
-            schema_version: 1,
+            schema_version: GRAPH_SCHEMA_VERSION,
             graph_id: "alternate-data-path".to_string(),
             entry_node_id: "entry".to_string(),
             terminal_node_ids: vec!["consumer".to_string()],
@@ -2030,7 +2008,7 @@ mod tests {
             .contains("must appear on every path from the entry node")));
 
         let mut failure_path = GraphDefinition {
-            schema_version: 1,
+            schema_version: GRAPH_SCHEMA_VERSION,
             graph_id: "failure-data-path".to_string(),
             entry_node_id: "entry".to_string(),
             terminal_node_ids: vec!["consumer".to_string()],
@@ -2155,7 +2133,6 @@ mod tests {
             max_items: 16,
         };
         graph.nodes[0].effect_class = EffectClass::Pure;
-        graph.nodes[0].required_permissions.clear();
         graph.nodes[0].output_pointer = None;
         validate_graph(&graph).unwrap();
 
@@ -2250,7 +2227,7 @@ mod tests {
         let revision = PlanRevision {
             context_refs: Vec::new(),
             constraint_revision: 0,
-            schema_version: 1,
+            schema_version: GRAPH_SCHEMA_VERSION,
             run_id: "run".to_string(),
             revision: 2,
             parent_revision: None,

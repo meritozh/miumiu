@@ -64,10 +64,8 @@ impl Workspace {
                     let cursor = text.chars().count();
                     this.engine.send(DesktopCommand::SetInput { text, cursor });
                 }
-                InputEvent::PressEnter { shift, .. } => {
-                    if !*shift {
-                        this.engine.send(DesktopCommand::Submit);
-                    }
+                InputEvent::PressEnter { shift, .. } if !*shift => {
+                    this.engine.send(DesktopCommand::Submit);
                 }
                 _ => {}
             },
@@ -849,7 +847,7 @@ impl Render for Workspace {
                                                 let expansion = expansion.clone();
                                                 let selected = selected.clone();
                                                 let engine = engine.clone();
-                                                move |ix, window, cx| {
+                                                move |ix, _window, cx| {
                                                     transcript::render_block(
                                                         blocks.get(ix),
                                                         selected.as_deref(),
@@ -857,7 +855,6 @@ impl Render for Workspace {
                                                         all_ops,
                                                         thinking,
                                                         engine.clone(),
-                                                        window,
                                                         cx,
                                                     )
                                                 }

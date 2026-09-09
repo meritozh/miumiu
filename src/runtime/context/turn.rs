@@ -163,6 +163,14 @@ impl ContextTurn {
                 self.close_message(&mut state, status, Value::Null).await?;
                 (format!("{}:terminal", self.run.run_id), HistoryKind::Notice)
             }
+            AgentEvent::Progress { .. } => (
+                format!(
+                    "{}:progress:{}",
+                    self.run.run_id,
+                    blake3::hash(&serde_json::to_vec(&event)?).to_hex()
+                ),
+                HistoryKind::Notice,
+            ),
         };
         let dependencies = if matches!(
             event,
@@ -221,6 +229,21 @@ impl ContextTurn {
                     .runtime
                     .record_tool_call_end(tool_call_id, result, *outcome, error.as_deref())
                     .await?;
+            }
+            AgentEvent::Progress {
+                epoch,
+                model_iterations,
+                compacted_messages,
+                usage,
+            } => {
+                crate::runtime::run::RunEngine::new(self.coordinator.runtime.clone())
+                    .record_agent_progress(
+                        &self.run.run_id,
+                        *epoch,
+                        *model_iterations,
+                        *compacted_messages,
+                        usage,
+                    )?;
             }
             _ => {}
         }

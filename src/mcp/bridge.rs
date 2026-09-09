@@ -1,14 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::features::{FeatureId, FeatureInstanceId, FeatureScopeId, EXTENSION_MCP};
 use crate::mcp::client::{McpClientManager, McpToolInfo};
-use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{
-    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
-};
+use crate::tools::registry::{ToolRegistration, ToolRegistry};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 
 struct McpToolHandler {
     server_name: String,
@@ -32,23 +31,24 @@ impl McpToolReconciliation {
 #[derive(Default)]
 struct BridgeState {
     registered: HashMap<String, McpToolInfo>,
-    shadowed: HashMap<String, Tool>,
+    registrations: HashMap<String, ToolRegistration>,
 }
 
 /// Owns the MCP-to-tool-registry lifecycle. Reconciliation is exact: tools
 /// removed by a disconnected server are unregistered, changed schemas replace
-/// their prior definitions, and any non-MCP tool shadowed by a name collision
-/// is restored when the MCP tool disappears.
+/// their prior definitions, and same-scope name collisions fail closed.
 pub struct McpToolBridge {
     manager: Arc<McpClientManager>,
+    scope: FeatureScopeId,
     reconcile_lock: tokio::sync::Mutex<()>,
     state: Mutex<BridgeState>,
 }
 
 impl McpToolBridge {
-    pub fn new(manager: Arc<McpClientManager>) -> Self {
+    pub fn new(manager: Arc<McpClientManager>, scope: FeatureScopeId) -> Self {
         Self {
             manager,
+            scope,
             reconcile_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(BridgeState::default()),
         }
@@ -60,55 +60,67 @@ impl McpToolBridge {
         // an older discovery snapshot can finish last and overwrite the newer registry.
         let _reconcile = self.reconcile_lock.lock().await;
         let discovered = self.manager.list_tools().await;
-        Ok(self.reconcile_discovered(registry, discovered))
+        self.reconcile_discovered(registry, discovered)
     }
 
     fn reconcile_discovered(
         &self,
         registry: &ToolRegistry,
         discovered: Vec<McpToolInfo>,
-    ) -> McpToolReconciliation {
-        let desired = discovered
-            .iter()
-            .cloned()
-            .map(|tool| (tool.qualified_name.clone(), tool))
-            .collect::<HashMap<_, _>>();
+    ) -> Result<McpToolReconciliation> {
+        let mut desired = BTreeMap::new();
+        for tool in discovered {
+            let name = tool.qualified_name.clone();
+            anyhow::ensure!(
+                desired.insert(name.clone(), tool).is_none(),
+                "duplicate discovered MCP tool `{name}`"
+            );
+        }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let mut result = McpToolReconciliation::default();
-
-        let removed = state
-            .registered
-            .keys()
-            .filter(|name| !desired.contains_key(*name))
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in removed {
-            registry.unregister_shared(&name);
-            if let Some(tool) = state.shadowed.remove(&name) {
-                registry.register_shared(tool);
-            }
-            result.removed += 1;
+        let result = McpToolReconciliation {
+            removed: state
+                .registered
+                .keys()
+                .filter(|name| !desired.contains_key(*name))
+                .count(),
+            added: desired
+                .keys()
+                .filter(|name| !state.registered.contains_key(*name))
+                .count(),
+            updated: desired
+                .iter()
+                .filter(|(name, tool)| state.registered.get(*name) != Some(*tool))
+                .filter(|(name, _)| state.registered.contains_key(*name))
+                .count(),
+        };
+        if !result.changed() {
+            return Ok(result);
         }
 
-        for tool in &discovered {
-            match state.registered.get(&tool.qualified_name) {
-                None => {
-                    let prior = registry.replace_shared(imported_tool(self.manager.clone(), tool));
-                    if let Some(prior) = prior {
-                        state.shadowed.insert(tool.qualified_name.clone(), prior);
-                    }
-                    result.added += 1;
-                }
-                Some(previous) if previous != tool => {
-                    registry.register_shared(imported_tool(self.manager.clone(), tool));
-                    result.updated += 1;
-                }
-                Some(_) => {}
-            }
-        }
+        let desired_tools = desired
+            .iter()
+            .map(|(name, tool)| (name.clone(), imported_tool(self.manager.clone(), tool)))
+            .collect::<BTreeMap<_, _>>();
+        let registrations = registry.replace_scoped_set(
+            self.scope,
+            FeatureInstanceId::new(EXTENSION_MCP).expect("static feature instance id is valid"),
+            &state.registrations,
+            desired_tools,
+        )?;
 
-        state.registered = desired;
-        result
+        state.registered = desired.into_iter().collect();
+        state.registrations = registrations;
+        debug_assert_eq!(
+            state
+                .registered
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+            state
+                .registrations
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        Ok(result)
     }
 }
 
@@ -138,8 +150,7 @@ fn imported_tool(manager: Arc<McpClientManager>, tool: &McpToolInfo) -> Tool {
         input_schema: tool.input_schema.clone(),
         // MCP currently exposes no portable successful-result schema.
         output_schema: serde_json::json!({}),
-        required_tickets: vec!["carrier".to_string()],
-        allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
+        feature: FeatureId::new(EXTENSION_MCP).expect("static feature id is valid"),
         // MCP does not expose a standard effect or recovery contract.
         // Treat every imported tool as an arbitrary write until the
         // protocol metadata can make a narrower declaration.
@@ -152,7 +163,6 @@ fn imported_tool(manager: Arc<McpClientManager>, tool: &McpToolInfo) -> Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::house::broker::House;
 
     fn tool(name: &str, description: &str) -> McpToolInfo {
         McpToolInfo {
@@ -182,8 +192,7 @@ mod tests {
             description: "local".to_string(),
             input_schema: serde_json::json!({}),
             output_schema: serde_json::json!({}),
-            required_tickets: Vec::new(),
-            allowed_agent_types: vec![AgentKind::Main],
+            feature: FeatureId::new(EXTENSION_MCP).unwrap(),
             effect: ToolEffectContract::pure(),
             memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(Handler),
@@ -191,22 +200,91 @@ mod tests {
     }
 
     #[test]
-    fn reconciliation_adds_updates_removes_and_restores_shadowed_tools() {
+    fn reconciliation_adds_updates_and_removes_owned_tools() {
         let manager = Arc::new(McpClientManager::new());
-        let bridge = McpToolBridge::new(manager);
-        let registry = ToolRegistry::new(Arc::new(House::new(Vec::new())));
-        registry.register_shared(local_tool("server:alpha"));
+        let scope = FeatureScopeId::new(7);
+        let bridge = McpToolBridge::new(manager, scope);
+        let registry = ToolRegistry::new();
 
-        let added = bridge.reconcile_discovered(&registry, vec![tool("alpha", "first")]);
+        let added = bridge
+            .reconcile_discovered(&registry, vec![tool("alpha", "first")])
+            .unwrap();
         assert_eq!(added.added, 1);
-        assert_eq!(registry.get("server:alpha").unwrap().description, "first");
+        assert_eq!(
+            registry
+                .snapshot(scope, &crate::features::standard_snapshot())
+                .get("server:alpha")
+                .unwrap()
+                .description,
+            "first"
+        );
 
-        let updated = bridge.reconcile_discovered(&registry, vec![tool("alpha", "second")]);
+        let updated = bridge
+            .reconcile_discovered(&registry, vec![tool("alpha", "second")])
+            .unwrap();
         assert_eq!(updated.updated, 1);
-        assert_eq!(registry.get("server:alpha").unwrap().description, "second");
+        assert_eq!(
+            registry
+                .snapshot(scope, &crate::features::standard_snapshot())
+                .get("server:alpha")
+                .unwrap()
+                .description,
+            "second"
+        );
 
-        let removed = bridge.reconcile_discovered(&registry, Vec::new());
+        let removed = bridge.reconcile_discovered(&registry, Vec::new()).unwrap();
         assert_eq!(removed.removed, 1);
-        assert_eq!(registry.get("server:alpha").unwrap().description, "local");
+        assert!(registry
+            .snapshot(scope, &crate::features::standard_snapshot())
+            .get("server:alpha")
+            .is_none());
+    }
+
+    #[test]
+    fn reconciliation_rejects_same_scope_name_collisions() {
+        let manager = Arc::new(McpClientManager::new());
+        let scope = FeatureScopeId::new(7);
+        let bridge = McpToolBridge::new(manager, scope);
+        let registry = ToolRegistry::new();
+        let _local = registry
+            .register_scoped(scope, local_tool("server:alpha"))
+            .unwrap();
+
+        assert!(bridge
+            .reconcile_discovered(&registry, vec![tool("alpha", "first")])
+            .is_err());
+    }
+
+    #[test]
+    fn failed_reconciliation_leaves_registry_and_bridge_state_unchanged() {
+        let manager = Arc::new(McpClientManager::new());
+        let scope = FeatureScopeId::new(7);
+        let bridge = McpToolBridge::new(manager, scope);
+        let registry = ToolRegistry::new();
+        bridge
+            .reconcile_discovered(&registry, vec![tool("alpha", "first")])
+            .unwrap();
+        let _collision = registry
+            .register_scoped(scope, local_tool("server:beta"))
+            .unwrap();
+        let generation_before = registry.generation();
+
+        assert!(bridge
+            .reconcile_discovered(
+                &registry,
+                vec![tool("gamma", "new"), tool("beta", "collision")],
+            )
+            .is_err());
+
+        let snapshot = registry.snapshot(scope, &crate::features::standard_snapshot());
+        assert_eq!(registry.generation(), generation_before);
+        assert!(snapshot.get("server:alpha").is_some());
+        assert!(snapshot.get("server:gamma").is_none());
+        assert_eq!(
+            bridge
+                .reconcile_discovered(&registry, vec![tool("alpha", "first")])
+                .unwrap(),
+            McpToolReconciliation::default()
+        );
     }
 }

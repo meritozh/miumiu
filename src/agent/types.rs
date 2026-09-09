@@ -1,3 +1,7 @@
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +19,12 @@ pub enum AgentEvent {
     /// Fired at the start of each model turn (before a completion request).
     TurnStart {
         turn: usize,
+    },
+    Progress {
+        epoch: u64,
+        model_iterations: u64,
+        compacted_messages: u64,
+        usage: TokenUsage,
     },
     ToolStart {
         tool_name: String,
@@ -61,24 +71,34 @@ pub struct AgentTool {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub system_prompt: String,
-    pub max_iterations: usize,
+    pub run_budget: AgentRunBudget,
     /// Soft cap on estimated tokens in the conversation history before old
     /// messages are trimmed. `None` falls back to message-count trimming only.
     /// Estimation uses a simple 4-chars-per-token heuristic.
     pub max_context_tokens: Option<usize>,
-    /// Agent kind used for tool permission filtering. `Main` agents can use
-    /// all tools including `delegate`; `Subagent` agents are blocked from
-    /// delegating to prevent infinite recursion.
-    pub agent_kind: crate::tools::types::AgentKind,
+    /// Process-local feature scope used to resolve this agent's capabilities.
+    pub feature_scope: crate::features::FeatureScopeId,
+    /// Immutable durable identity of the feature set used by this agent.
+    pub feature_snapshot: Arc<crate::features::FeatureSnapshot>,
+}
+
+/// Optional run-level resource ceilings. `None` means that resource does not
+/// terminate the run; completion, cancellation, and stall detection still do.
+#[derive(Debug, Clone, Default)]
+pub struct AgentRunBudget {
+    pub max_model_iterations: Option<NonZeroUsize>,
+    pub max_total_tokens: Option<NonZeroU64>,
+    pub max_duration: Option<Duration>,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             system_prompt: String::new(),
-            max_iterations: 10,
+            run_budget: AgentRunBudget::default(),
             max_context_tokens: None,
-            agent_kind: crate::tools::types::AgentKind::Main,
+            feature_scope: crate::features::FeatureScopeId::GLOBAL,
+            feature_snapshot: Arc::new(crate::features::FeatureSnapshot::default()),
         }
     }
 }
@@ -88,9 +108,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_config_default_uses_max_iterations_10() {
+    fn agent_config_default_has_no_iteration_budget() {
         let cfg = AgentConfig::default();
-        assert_eq!(cfg.max_iterations, 10);
+        assert!(cfg.run_budget.max_model_iterations.is_none());
+        assert!(cfg.run_budget.max_total_tokens.is_none());
+        assert!(cfg.run_budget.max_duration.is_none());
         assert!(cfg.system_prompt.is_empty());
+    }
+    #[test]
+    fn legacy_iteration_ceiling_can_be_requested_explicitly() {
+        let config = AgentConfig {
+            run_budget: AgentRunBudget {
+                max_model_iterations: NonZeroUsize::new(10),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .run_budget
+                .max_model_iterations
+                .map(NonZeroUsize::get),
+            Some(10)
+        );
+        assert!(config.system_prompt.is_empty());
+    }
+
+    #[test]
+    fn events_keep_the_persisted_kind_tag_including_progress() {
+        let old = serde_json::json!({"kind":"text_delta", "delta":"saved text"});
+        let event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), old);
+        let progress = AgentEvent::Progress {
+            epoch: 2,
+            model_iterations: 33,
+            compacted_messages: 20,
+            usage: TokenUsage::default(),
+        };
+        let encoded = serde_json::to_value(progress).unwrap();
+        assert_eq!(encoded["kind"], "progress");
+        assert!(matches!(
+            serde_json::from_value::<AgentEvent>(encoded).unwrap(),
+            AgentEvent::Progress {
+                epoch: 2,
+                model_iterations: 33,
+                ..
+            }
+        ));
     }
 }

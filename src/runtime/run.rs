@@ -2,23 +2,15 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::house::broker::House;
+#[cfg(test)]
+use crate::features::FeatureSnapshot;
 use crate::runtime::store::RuntimeStore;
-use crate::tools::types::AgentKind;
+pub use miumiu_core::{RunContext, RunKind, RunPhase};
 
 const NS_RUNS: &str = "runtime.runs";
 const NS_RUN_STEPS: &str = "runtime.run_steps";
-const RUN_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunKind {
-    Chat,
-    Subagent,
-    Workflow,
-    Memory,
-    Task,
-}
+const NS_AGENT_PROGRESS: &str = "runtime.agent_progress";
+const RUN_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,86 +36,12 @@ impl RunStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RunPhase {
-    Prepare,
-    AgentLoop,
-    Commit,
-    PostProcess,
-    Complete,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     Running,
     Completed,
     Failed,
     Cancelled,
     Interrupted,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RunContext {
-    pub run_id: String,
-    pub thread_id: String,
-    pub parent_run_id: Option<String>,
-    pub step_id: u64,
-    pub agent_kind: AgentKind,
-    pub attempt: u32,
-    pub kind: RunKind,
-}
-
-impl RunContext {
-    pub fn root(thread_id: impl Into<String>, kind: RunKind, agent_kind: AgentKind) -> Self {
-        Self {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            thread_id: thread_id.into(),
-            parent_run_id: None,
-            step_id: 0,
-            agent_kind,
-            attempt: 1,
-            kind,
-        }
-    }
-
-    pub fn chat(thread_id: impl Into<String>, agent_kind: AgentKind) -> Self {
-        Self::root(thread_id, RunKind::Chat, agent_kind)
-    }
-
-    pub fn external(
-        thread_id: impl Into<String>,
-        run_id: impl Into<String>,
-        agent_kind: AgentKind,
-    ) -> Self {
-        Self {
-            run_id: run_id.into(),
-            thread_id: thread_id.into(),
-            parent_run_id: None,
-            step_id: 0,
-            agent_kind,
-            attempt: 1,
-            kind: RunKind::Task,
-        }
-    }
-
-    pub fn child(&self, kind: RunKind, agent_kind: AgentKind) -> Self {
-        Self {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            thread_id: self.thread_id.clone(),
-            parent_run_id: Some(self.run_id.clone()),
-            step_id: 0,
-            agent_kind,
-            attempt: 1,
-            kind,
-        }
-    }
-
-    pub fn with_step(&self, step_id: u64) -> Self {
-        let mut context = self.clone();
-        context.step_id = step_id;
-        context
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,7 +52,9 @@ pub struct RunRecord {
     pub thread_id: String,
     pub parent_run_id: Option<String>,
     pub kind: RunKind,
-    pub agent_kind: AgentKind,
+    pub profile_id: String,
+    pub profile_revision: u64,
+    pub feature_digest: String,
     pub status: RunStatus,
     pub phase: RunPhase,
     pub attempt: u32,
@@ -158,6 +78,20 @@ pub struct StepRecord {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProgressRecord {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub epoch: u64,
+    pub model_iterations: u64,
+    pub compacted_messages: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub updated_at_ts: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub runs: usize,
@@ -169,12 +103,11 @@ pub struct RecoveryReport {
 #[derive(Clone)]
 pub struct RunEngine {
     store: Arc<RuntimeStore>,
-    house: Arc<House>,
 }
 
 impl RunEngine {
-    pub fn new(store: Arc<RuntimeStore>, house: Arc<House>) -> Self {
-        Self { store, house }
+    pub fn new(store: Arc<RuntimeStore>) -> Self {
+        Self { store }
     }
 
     pub async fn begin(&self, context: RunContext) -> anyhow::Result<RunGuard> {
@@ -185,7 +118,9 @@ impl RunEngine {
             thread_id: context.thread_id.clone(),
             parent_run_id: context.parent_run_id.clone(),
             kind: context.kind,
-            agent_kind: context.agent_kind,
+            profile_id: context.profile_id.clone(),
+            profile_revision: context.profile_revision,
+            feature_digest: context.feature_digest.clone(),
             status: RunStatus::Running,
             phase: RunPhase::Prepare,
             attempt: context.attempt,
@@ -240,6 +175,35 @@ impl RunEngine {
             .scan_state_prefix::<StepRecord>(NS_RUN_STEPS, prefix.as_bytes())?;
         steps.sort_by_key(|step| step.step_id);
         Ok(steps)
+    }
+
+    pub fn record_agent_progress(
+        &self,
+        run_id: &str,
+        epoch: u64,
+        model_iterations: u64,
+        compacted_messages: u64,
+        usage: &crate::agent::types::TokenUsage,
+    ) -> anyhow::Result<()> {
+        self.store.put_state(
+            NS_AGENT_PROGRESS,
+            run_id.as_bytes(),
+            &AgentProgressRecord {
+                schema_version: RUN_SCHEMA_VERSION,
+                run_id: run_id.to_string(),
+                epoch,
+                model_iterations,
+                compacted_messages,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+                updated_at_ts: now_u64(),
+            },
+        )
+    }
+
+    pub fn get_agent_progress(&self, run_id: &str) -> anyhow::Result<Option<AgentProgressRecord>> {
+        self.store.get_state(NS_AGENT_PROGRESS, run_id.as_bytes())
     }
 
     pub async fn recover_incomplete(&self) -> anyhow::Result<RecoveryReport> {
@@ -431,10 +395,6 @@ impl RunGuard {
         } else {
             Ok(())
         };
-        self.engine
-            .house
-            .end_turn(self.context.agent_kind.as_str(), &self.context.run_id)
-            .await;
         legacy_result
     }
 }
@@ -461,7 +421,6 @@ impl Drop for RunGuard {
         }
 
         let store = self.engine.store.clone();
-        let house = self.engine.house.clone();
         let context = self.context.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -470,9 +429,6 @@ impl Drop for RunGuard {
                         .finish_chat_turn(&context.run_id, "cancelled", Some(error))
                         .await;
                 }
-                house
-                    .end_turn(context.agent_kind.as_str(), &context.run_id)
-                    .await;
             });
         }
     }
@@ -489,20 +445,22 @@ fn now_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::house::types::{HousePolicy, TicketRequest, TicketResult};
+
+    fn features() -> FeatureSnapshot {
+        FeatureSnapshot::default()
+    }
 
     fn setup() -> (tempfile::TempDir, Arc<RuntimeStore>, Arc<RunEngine>) {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(RuntimeStore::open(tmp.path().join("store")).unwrap());
-        let house = Arc::new(House::new(vec![]));
-        let engine = Arc::new(RunEngine::new(store.clone(), house));
+        let engine = Arc::new(RunEngine::new(store.clone()));
         (tmp, store, engine)
     }
 
     #[tokio::test]
     async fn run_and_steps_persist_through_completion() {
         let (_tmp, store, engine) = setup();
-        let context = RunContext::chat("thread-1", AgentKind::Main);
+        let context = RunContext::chat("thread-1", &features());
         let run_id = context.run_id.clone();
         let mut guard = engine.begin(context).await.unwrap();
 
@@ -525,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_guard_cancels_run_and_chat_turn() {
         let (_tmp, store, engine) = setup();
-        let context = RunContext::chat("thread-1", AgentKind::Main);
+        let context = RunContext::chat("thread-1", &features());
         let run_id = context.run_id.clone();
         {
             let mut guard = engine.begin(context).await.unwrap();
@@ -547,10 +505,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agent_progress_is_persisted_independently_from_run_updates() {
+        let (_tmp, _store, engine) = setup();
+        let usage = crate::agent::types::TokenUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+            total_tokens: 150,
+        };
+
+        engine
+            .record_agent_progress("run-progress", 2, 41, 18, &usage)
+            .unwrap();
+        let progress = engine.get_agent_progress("run-progress").unwrap().unwrap();
+
+        assert_eq!(progress.epoch, 2);
+        assert_eq!(progress.model_iterations, 41);
+        assert_eq!(progress.compacted_messages, 18);
+        assert_eq!(progress.total_tokens, 150);
+    }
+
     #[tokio::test]
     async fn startup_recovery_interrupts_unfinished_runs() {
         let (_tmp, store, engine) = setup();
-        let context = RunContext::chat("thread-1", AgentKind::Main);
+        let context = RunContext::chat("thread-1", &features());
         let run_id = context.run_id.clone();
         let guard = engine.begin(context).await.unwrap();
         std::mem::forget(guard);
@@ -572,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn startup_recovery_interrupts_active_steps() {
         let (_tmp, _store, engine) = setup();
-        let context = RunContext::chat("thread-1", AgentKind::Main);
+        let context = RunContext::chat("thread-1", &features());
         let run_id = context.run_id.clone();
         let mut guard = engine.begin(context).await.unwrap();
         guard.begin_step(RunPhase::AgentLoop).unwrap();
@@ -593,7 +571,7 @@ mod tests {
     #[tokio::test]
     async fn failed_run_closes_active_step_and_legacy_turn() {
         let (_tmp, store, engine) = setup();
-        let context = RunContext::chat("thread-1", AgentKind::Main);
+        let context = RunContext::chat("thread-1", &features());
         let run_id = context.run_id.clone();
         let mut guard = engine.begin(context).await.unwrap();
         guard.begin_step(RunPhase::AgentLoop).unwrap();
@@ -610,47 +588,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn finalization_releases_house_counter_for_canonical_run_id() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(RuntimeStore::open(tmp.path().join("store")).unwrap());
-        let house = Arc::new(House::new(vec![HousePolicy {
-            agent_type: "main".to_string(),
-            allowed_domains: vec!["read".to_string()],
-            max_tickets_per_turn: Some(1),
-        }]));
-        let engine = RunEngine::new(store, house.clone());
-        let context = RunContext::chat("thread-1", AgentKind::Main);
-        let request = TicketRequest {
-            agent_type: "main".to_string(),
-            domain: "read".to_string(),
-            scope: None,
-            turn_id: Some(context.run_id.clone()),
-        };
-        let mut guard = engine.begin(context).await.unwrap();
-
-        assert!(matches!(
-            house.request_ticket(&request).await,
-            TicketResult::Granted { .. }
-        ));
-        assert!(matches!(
-            house.request_ticket(&request).await,
-            TicketResult::Denied { .. }
-        ));
-
-        guard.complete().await.unwrap();
-        assert!(matches!(
-            house.request_ticket(&request).await,
-            TicketResult::Granted { .. }
-        ));
-    }
-
     #[test]
     fn child_context_preserves_thread_and_parent_lineage() {
-        let parent = RunContext::chat("thread-1", AgentKind::Main);
-        let child = parent.child(RunKind::Subagent, AgentKind::Subagent);
+        let parent_features = features();
+        let child_features = FeatureSnapshot {
+            profile_id: "worker".to_string(),
+            ..FeatureSnapshot::default()
+        };
+        let parent = RunContext::chat("thread-1", &parent_features);
+        let child = parent.child(RunKind::Subagent, &child_features);
         assert_eq!(child.thread_id, parent.thread_id);
         assert_eq!(child.parent_run_id.as_deref(), Some(parent.run_id.as_str()));
         assert_ne!(child.run_id, parent.run_id);
+        assert_eq!(child.profile_id, "worker");
     }
 }

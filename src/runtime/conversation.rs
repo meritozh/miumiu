@@ -377,7 +377,7 @@ impl ConversationProjector {
                 let item_id = self.ensure_reasoning(&mut events);
                 self.push_delta(&item_id, delta, &mut events);
             }
-            AgentEvent::TurnStart { .. } => {
+            AgentEvent::TurnStart { .. } | AgentEvent::Progress { .. } => {
                 self.finish_assistant(ConversationStatus::Completed, &mut events);
                 self.finish_reasoning(ConversationStatus::Completed, &mut events);
             }

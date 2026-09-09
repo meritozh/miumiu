@@ -40,8 +40,8 @@ MiuMiu opens two independently leased stores under `~/.miumiu/state`:
 
 | Path | Authority |
 |------|-----------|
-| `state/runtime-context-v1` | Runs, workflow state, effect records, content projections and era-scoped legacy AssistantMemory ledgers and jobs |
-| `state/context-v1` | Unified original history, ontology records, checkpoints and actions, plus legacy evidence/proposal namespaces |
+| `state-v2/runtime-context-v1` | Runs, workflow state, effect records, content projections and era-scoped legacy AssistantMemory ledgers and jobs |
+| `state-v2/context-v1` | Unified original history, ontology records, checkpoints and actions, plus legacy evidence/proposal namespaces |
 
 The paths are fixed by [`RuntimePaths`](../src/memory/paths.rs). They are not selected
 through a database path setting. Each root has its own format marker and lease, so an
@@ -195,7 +195,7 @@ Tool execution records both its declared effect contract and one terminal outcom
 An effect contract declares `Pure`, `ReadOnly`, `IdempotentWrite`, or
 `NonIdempotentWrite`, plus explicit support for idempotency keys, reconciliation, and
 compensation. The terminal memory job stores tool outcome IDs, not duplicate tool
-payloads. The canonical tool records remain in `state/runtime`.
+payloads. The canonical tool records remain in `state-v2/runtime-context-v1`.
 
 Tools expose no argument, result, or error values to Dream or Lawyer by default. A
 tool may declare a versioned `MemoryExposureContract` with exact RFC 6901 pointers
@@ -332,9 +332,9 @@ availability; clearing a conversation view does not remove those originals.
 
 ### Reset
 
-`miumiu memory reset` replaces the entire closed `state/context-v1` store, including
+`miumiu memory reset` replaces the entire closed `state-v2/context-v1` store, including
 original history, ontology records, checkpoints and actions. It preserves the
-physical `state/runtime-context-v1` execution store, including run and effect
+physical `state-v2/runtime-context-v1` execution store, including run and effect
 identities, while invalidating old content projections and pending context writes. The
 command refuses to run
 while the service owns the stores, then displays:
@@ -415,7 +415,7 @@ bounded; `--json` emits the complete structured batch and artifact provenance.
 When the service is running, the CLI forwards metadata-only memory commands through
 the versioned `POST /memory/operator` protocol instead of reopening leased stores.
 Every privileged memory route requires the per-install capability stored at
-`state/memory-operator.capability`; the file is created without following symlinks,
+`state-v2/memory-operator.capability`; the file is created without following symlinks,
 has mode `0600`, and is required even when general daemon bearer authentication is
 disabled. `daemon.authToken`, when configured, is an additional requirement.
 

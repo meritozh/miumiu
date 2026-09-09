@@ -398,7 +398,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         }
     }

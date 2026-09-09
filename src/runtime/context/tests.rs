@@ -1,15 +1,17 @@
 use super::*;
 use crate::agent::types::{AgentEvent, TokenUsage};
-use crate::house::broker::House;
+use crate::features::{
+    standard_snapshot, worker_snapshot, FeatureId, FeatureScopeId, WORKSPACE_READ,
+};
 use crate::llm::providers::agent_loop::{
-    run_agent_with_model, AgentRunParams, NonReplayableAgentError,
+    run_agent_with_model, AgentRunControl, AgentRunParams, NonReplayableAgentError,
 };
 use crate::llm::types::StopReason;
 use crate::runtime::conversation::{ConversationItemContent, ConversationStatus};
 use crate::runtime::run::RunKind;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{
-    AgentKind, MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
+    MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
 };
 use rig_core::completion::{
     AssistantContent, CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
@@ -70,7 +72,7 @@ fn live_quality_context_schema_requires_operation_parameters() {
 }
 
 async fn turn(coordinator: &Arc<ContextCoordinator>, session: &str) -> Arc<ContextTurn> {
-    let run = RunContext::chat(session, AgentKind::Main);
+    let run = RunContext::chat(session, &standard_snapshot());
     let record =
         ConversationTurnRecord::new(session, &run.run_id, RunKind::Chat, "complete the research");
     coordinator
@@ -114,25 +116,67 @@ impl ToolHandler for Echo {
     }
 }
 
-fn registry(bytes: usize, calls: Arc<AtomicUsize>) -> Arc<ToolRegistry> {
-    let mut registry = ToolRegistry::new(Arc::new(House::new(vec![])));
-    registry.register(Tool {
+struct TestRegistry {
+    registry: Arc<ToolRegistry>,
+    registrations: std::sync::Mutex<
+        std::collections::HashMap<String, crate::tools::registry::ToolRegistration>,
+    >,
+}
+
+impl std::ops::Deref for TestRegistry {
+    type Target = Arc<ToolRegistry>;
+    fn deref(&self) -> &Self::Target {
+        &self.registry
+    }
+}
+
+impl TestRegistry {
+    fn get(&self, name: &str) -> Option<Tool> {
+        self.registry
+            .snapshot(FeatureScopeId::GLOBAL, &standard_snapshot())
+            .get(name)
+    }
+
+    fn register_shared(&self, tool: Tool) {
+        let name = tool.name.clone();
+        let lease = self.registry.replace_scoped(FeatureScopeId::GLOBAL, tool);
+        self.registrations.lock().unwrap().insert(name, lease);
+    }
+
+    async fn execute(
+        &self,
+        name: &str,
+        input: &Value,
+        invocation: &ToolInvocationContext,
+    ) -> anyhow::Result<crate::tools::types::ToolResult> {
+        self.registry
+            .snapshot(FeatureScopeId::GLOBAL, &standard_snapshot())
+            .execute(name, input, invocation)
+            .await
+    }
+}
+
+fn registry(bytes: usize, calls: Arc<AtomicUsize>) -> TestRegistry {
+    let registry = TestRegistry {
+        registry: Arc::new(ToolRegistry::new()),
+        registrations: Default::default(),
+    };
+    registry.register_shared(Tool {
         name: "echo".into(),
         description: "return the evidence".into(),
         input_schema: serde_json::json!({ "type": "object" }),
         output_schema: serde_json::json!({}),
-        required_tickets: vec![],
-        allowed_agent_types: vec![AgentKind::Main],
+        feature: FeatureId::new(WORKSPACE_READ).unwrap(),
         effect: ToolEffectContract::read_only(),
         memory_exposure: MemoryExposureContract::none(),
         handler: Arc::new(Echo { calls, bytes }),
     });
-    Arc::new(registry)
+    registry
 }
 
 fn params(
     turn: Arc<ContextTurn>,
-    registry: Arc<ToolRegistry>,
+    registry: &TestRegistry,
     events: broadcast::Sender<AgentEvent>,
     budget: u32,
 ) -> AgentRunParams {
@@ -140,12 +184,19 @@ fn params(
         system_prompt: Some("Complete the research task. Do not repeat unknown effects.".into()),
         history: Vec::new(),
         prompt: Message::user("complete the research"),
-        registry,
-        max_turns: 16,
+        canonical_prompt: Message::user("complete the research"),
+        registry: registry.registry.clone(),
+        control: Arc::new(AgentRunControl::new(crate::agent::types::AgentRunBudget {
+            max_model_iterations: std::num::NonZeroUsize::new(16),
+            ..Default::default()
+        })),
+        max_context_messages: 48,
+        max_context_tokens: None,
         aborted: Arc::new(AtomicBool::new(false)),
         events,
         model_output_limit: 2048,
-        agent_kind: AgentKind::Main,
+        feature_scope: FeatureScopeId::GLOBAL,
+        feature_snapshot: Arc::new(standard_snapshot()),
         run_context: Some(turn.run.clone()),
         context: Some(turn),
         replay_guard: Arc::new(AtomicBool::new(false)),
@@ -173,7 +224,7 @@ async fn finish(turn: &ContextTurn) {
 #[tokio::test]
 async fn lost_ack_replays_one_original_and_does_not_execute_anything() {
     let (_tmp, coordinator) = coordinator();
-    let run = RunContext::chat("lost-ack", AgentKind::Main);
+    let run = RunContext::chat("lost-ack", &standard_snapshot());
     let record = ConversationTurnRecord::new("lost-ack", &run.run_id, RunKind::Chat, "exact input");
     coordinator.fail_ack.store(true, Ordering::SeqCst);
     assert!(coordinator
@@ -208,7 +259,7 @@ async fn lost_ack_replays_one_original_and_does_not_execute_anything() {
 #[tokio::test]
 async fn startup_rebuilds_tool_receipts_without_a_runtime_session_projection() {
     let (_tmp, coordinator) = coordinator();
-    let run = RunContext::chat("native-only-session", AgentKind::Main);
+    let run = RunContext::chat("native-only-session", &standard_snapshot());
     for id in ["finished-call", "interrupted-call"] {
         let start = AgentEvent::ToolStart {
             tool_name: "echo".into(),
@@ -315,12 +366,8 @@ async fn actual_output_cap_reports_truncation_and_restore_counts_tool_results() 
     ]);
     let model = MockCompletionModel::from_stream_turns(turns);
     let (events, _) = broadcast::channel(8);
-    let mut request = params(
-        active.clone(),
-        registry(6000, Arc::new(AtomicUsize::new(0))),
-        events,
-        131072,
-    );
+    let tools = registry(6000, Arc::new(AtomicUsize::new(0)));
+    let mut request = params(active.clone(), &tools, events, 131072);
     request.model_output_limit = 8192;
     let result = run_agent_with_model(model, request).await.unwrap();
     assert_eq!(result.stop_reason, StopReason::Length);
@@ -339,7 +386,7 @@ async fn actual_output_cap_reports_truncation_and_restore_counts_tool_results() 
 #[tokio::test]
 async fn terminal_source_pages_preserve_cross_page_chinese_characters() {
     let (_tmp, coordinator) = coordinator();
-    let run = RunContext::chat("text-pages", AgentKind::Main);
+    let run = RunContext::chat("text-pages", &standard_snapshot());
     let value = serde_json::json!({"text":"完整原文😀".repeat(1600)});
     let original = coordinator
         .append(
@@ -378,7 +425,7 @@ async fn terminal_source_pages_preserve_cross_page_chinese_characters() {
 #[tokio::test]
 async fn live_quality_context_read_returns_text_with_exact_utf8_continuation() {
     let (_tmp, coordinator) = coordinator();
-    let run = RunContext::chat("model-text-pages", AgentKind::Main);
+    let run = RunContext::chat("model-text-pages", &standard_snapshot());
     let original = serde_json::json!({"text":"证据😀跨页详情".repeat(50)});
     let receipt = coordinator
         .append(
@@ -390,7 +437,7 @@ async fn live_quality_context_read_returns_text_with_exact_utf8_continuation() {
         .await
         .unwrap();
     let tool = coordinator.tool();
-    let invocation = ToolInvocationContext::new(AgentKind::Main)
+    let invocation = ToolInvocationContext::global(&standard_snapshot())
         .with_run(run)
         .with_invocation_id("read-original");
     let mut offset = 0;
@@ -540,7 +587,7 @@ async fn unavailable_interrupted_call_settles_without_recreating_its_history() {
 #[tokio::test]
 async fn rejected_dependency_depth_does_not_poison_storage_recovery() {
     let (_tmp, coordinator) = coordinator();
-    let run = RunContext::chat("dependency-budget", AgentKind::Main);
+    let run = RunContext::chat("dependency-budget", &standard_snapshot());
     let mut pin = coordinator
         .append(&run, "chain-0".into(), HistoryKind::Notice, Value::Null)
         .await
@@ -609,7 +656,7 @@ async fn rejected_dependency_depth_does_not_poison_storage_recovery() {
         .unwrap()
         .is_empty());
     assert_eq!(history(&coordinator, &run.thread_id).await.len(), 33);
-    let other = RunContext::chat("unrelated-session", AgentKind::Main);
+    let other = RunContext::chat("unrelated-session", &standard_snapshot());
     assert_eq!(
         coordinator
             .append(
@@ -628,7 +675,7 @@ async fn rejected_dependency_depth_does_not_poison_storage_recovery() {
 #[tokio::test]
 async fn dependency_budget_does_not_block_interrupted_call_settlement() {
     let (_tmp, coordinator) = coordinator();
-    let run = RunContext::chat("orphan-at-source-bound", AgentKind::Main);
+    let run = RunContext::chat("orphan-at-source-bound", &standard_snapshot());
     let mut source = coordinator
         .append(&run, "orphan-root".into(), HistoryKind::Notice, Value::Null)
         .await
@@ -706,7 +753,7 @@ impl ToolHandler for NestedCheckpoint {
             .run
             .as_ref()
             .unwrap()
-            .child(RunKind::Subagent, AgentKind::Main);
+            .child(RunKind::Subagent, &standard_snapshot());
         *self.child.lock().unwrap() = Some(run.clone());
         let record = ConversationTurnRecord::new(
             &run.thread_id,
@@ -773,12 +820,9 @@ async fn child_checkpoints_and_interleaved_users_preserve_parent_tool_pairs_afte
         ],
     ]);
     let (events, _) = broadcast::channel(8);
-    run_agent_with_model(
-        model,
-        params(active.clone(), registry.clone(), events, 32768),
-    )
-    .await
-    .unwrap();
+    run_agent_with_model(model, params(active.clone(), &registry, events, 32768))
+        .await
+        .unwrap();
     finish(&active).await;
     let child = child_run.lock().unwrap().clone().unwrap();
     let original_count = history(&coordinator, &active.run.thread_id).await.len();
@@ -863,7 +907,7 @@ async fn copied_context_output_and_subsequent_model_text_follow_source_purge() {
         ],
     ]);
     let (events, _) = broadcast::channel(8);
-    run_agent_with_model(model, params(active.clone(), registry, events, 32768))
+    run_agent_with_model(model, params(active.clone(), &registry, events, 32768))
         .await
         .unwrap();
     finish(&active).await;
@@ -924,10 +968,13 @@ async fn inspected_context_revision_commits_its_result_and_reopens_without_repla
     let registry = registry(32, Arc::new(AtomicUsize::new(0)));
     let tool = coordinator.tool();
     registry.register_shared(tool.clone());
-    let inspect = MiumiuTool::new(registry.clone(), &tool, AgentKind::Main)
-        .with_context(active.clone())
-        .with_run_context(active.run.clone())
-        .with_call_id("inspect-old".into());
+    let inspect = MiumiuTool::new(
+        registry.snapshot(FeatureScopeId::GLOBAL, &standard_snapshot()),
+        &tool,
+    )
+    .with_context(active.clone())
+    .with_run_context(active.run.clone())
+    .with_call_id("inspect-old".into());
     inspect
         .call(serde_json::json!({"request":{"command":"inspect","pin":old}}).to_string())
         .await
@@ -935,10 +982,13 @@ async fn inspected_context_revision_commits_its_result_and_reopens_without_repla
     input
         .properties
         .insert("text".into(), serde_json::json!("new decision"));
-    let revise = MiumiuTool::new(registry.clone(), &tool, AgentKind::Main)
-        .with_context(active.clone())
-        .with_run_context(active.run.clone())
-        .with_call_id("revise-old".into());
+    let revise = MiumiuTool::new(
+        registry.snapshot(FeatureScopeId::GLOBAL, &standard_snapshot()),
+        &tool,
+    )
+    .with_context(active.clone())
+    .with_run_context(active.run.clone())
+    .with_call_id("revise-old".into());
     let mut model_input = serde_json::to_value(&input).unwrap();
     model_input["properties"] = Value::Array(
         input
@@ -1031,7 +1081,7 @@ async fn lagged_subscriber_does_not_lose_stream_or_large_tool_originals() {
         model,
         params(
             turn.clone(),
-            registry(900_000, calls.clone()),
+            &registry(900_000, calls.clone()),
             events,
             32768,
         ),
@@ -1112,7 +1162,7 @@ async fn lagged_subscriber_does_not_lose_stream_or_large_tool_originals() {
 async fn agent_saved_inference_is_immediately_recalled_across_sessions_and_agents() {
     let (_tmp, coordinator) = coordinator();
     let turn = turn(&coordinator, "source-session").await;
-    let invocation = ToolInvocationContext::new(AgentKind::Main)
+    let invocation = ToolInvocationContext::global(&standard_snapshot())
         .with_run(turn.run.clone())
         .with_invocation_id("save-inference");
     let input = serde_json::json!({"command":"save_note", "text":"Project cobalt requires point-in-time data", "title":"cobalt constraint", "sources":[turn.user.pin]});
@@ -1122,7 +1172,7 @@ async fn agent_saved_inference_is_immediately_recalled_across_sessions_and_agent
         receipt,
         tool.handler.execute(&input, &invocation).await.unwrap()
     );
-    let mut next = RunContext::chat("another-session", AgentKind::Subagent);
+    let mut next = RunContext::chat("another-session", &worker_snapshot());
     next.parent_run_id = Some(turn.run.run_id.clone());
     let found = coordinator.recall(&next, "cobalt".into()).await.unwrap();
     assert_eq!(found.hits.len(), 1);
@@ -1132,7 +1182,7 @@ async fn agent_saved_inference_is_immediately_recalled_across_sessions_and_agent
     );
     assert_eq!(
         found.hits[0].record.header.provenance.agent.as_deref(),
-        Some("main")
+        Some(standard_snapshot().profile_id.as_str())
     );
     assert_eq!(
         found.hits[0].record.header.sources,
@@ -1259,7 +1309,7 @@ impl CompletionModel for WindowModel {
             }
         };
         let mut events = events;
-        events.push(MockStreamEvent::final_response_with_default_usage());
+        events.push(MockStreamEvent::final_response_with_total_tokens(100));
         MockCompletionModel::from_stream_turns([events])
             .stream(request)
             .await
@@ -1298,12 +1348,13 @@ async fn three_window_switches_keep_one_run_and_restore_without_duplicate_histor
     let calls = Arc::new(AtomicUsize::new(0));
     let model = WindowModel::default();
     let (events, _) = broadcast::channel(4);
-    let result = run_agent_with_model(
-        model.clone(),
-        params(turn.clone(), registry(6000, calls.clone()), events, 8192),
-    )
-    .await
-    .unwrap();
+    let registry = registry(6000, calls.clone());
+    let mut request = params(turn.clone(), &registry, events, 8192);
+    request.control = Arc::new(AgentRunControl::new(crate::agent::types::AgentRunBudget {
+        max_model_iterations: std::num::NonZeroUsize::new(32),
+        ..Default::default()
+    }));
+    let result = run_agent_with_model(model.clone(), request).await.unwrap();
     assert!(model.checkpoints.load(Ordering::SeqCst) >= 3);
     assert_eq!(calls.load(Ordering::SeqCst), 10);
     assert_eq!(result.stop_reason, StopReason::Stop);
@@ -1312,14 +1363,14 @@ async fn three_window_switches_keep_one_run_and_restore_without_duplicate_histor
         .lock()
         .unwrap()
         .iter()
-        .filter(|request| !request.tools.is_empty())
         .enumerate()
+        .filter(|(_, request)| !request.tools.is_empty())
     {
         // Rig moves the preamble into a canonical System message at build time.
         let preamble = serde_json::to_string(&request.chat_history).unwrap();
         assert!(preamble.contains(&format!(
             "Model responses remaining in this run: {}",
-            16 - index
+            32 - index
         )));
         assert!(preamble.contains("Do not repeat unknown effects"));
     }
@@ -1385,6 +1436,111 @@ async fn three_window_switches_keep_one_run_and_restore_without_duplicate_histor
 }
 
 #[tokio::test]
+async fn checkpoint_generation_uses_the_same_iteration_and_token_budget_as_task_requests() {
+    use crate::agent::types::AgentRunBudget;
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    for (budget, expected) in [
+        (
+            AgentRunBudget {
+                max_model_iterations: NonZeroUsize::new(1),
+                ..Default::default()
+            },
+            StopReason::IterationLimit,
+        ),
+        (
+            AgentRunBudget {
+                max_total_tokens: NonZeroU64::new(1),
+                ..Default::default()
+            },
+            StopReason::TokenBudget,
+        ),
+    ] {
+        let (_tmp, coordinator) = coordinator();
+        let active = turn(&coordinator, "checkpoint-budget").await;
+        assert!(coordinator
+            .request_compaction("checkpoint-budget")
+            .await
+            .unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = registry(128, calls.clone());
+        let model = WindowModel::default();
+        let (events, _) = broadcast::channel(32);
+        let mut request = params(active.clone(), &registry, events, 8192);
+        request.control = Arc::new(AgentRunControl::new(budget));
+        let control = request.control.clone();
+        let result = run_agent_with_model(model.clone(), request).await.unwrap();
+
+        assert_eq!(result.stop_reason, expected);
+        assert_eq!(model.checkpoints.load(Ordering::SeqCst), 1);
+        assert_eq!(model.steps.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.model_iterations(), 1);
+        assert!(control.usage().total_tokens > 0);
+        assert_eq!(result.usage, control.usage());
+        assert!(coordinator
+            .database
+            .context(coordinator.access(None, Actor::System))
+            .unwrap()
+            .latest_checkpoint("checkpoint-budget")
+            .unwrap()
+            .is_some());
+        let restored = coordinator
+            .restore_window("checkpoint-budget")
+            .await
+            .unwrap();
+        assert_protocol(restored.iter());
+        assert!(!restored.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn durable_history_does_not_grant_the_context_tool_to_a_minimal_profile() {
+    let (_tmp, coordinator) = coordinator();
+    let registry = registry(128, Arc::new(AtomicUsize::new(0)));
+    registry.register_shared(coordinator.tool());
+    let minimal = crate::features::minimal_profile().snapshot().unwrap();
+    let run = RunContext::chat("minimal-history", &minimal);
+    let record = ConversationTurnRecord::new(
+        "minimal-history",
+        &run.run_id,
+        RunKind::Chat,
+        "retain this original",
+    );
+    let active = coordinator
+        .begin_turn(
+            run.clone(),
+            vec![ChatContentPart::text("retain this original")],
+            record,
+            None,
+        )
+        .await
+        .unwrap();
+    let snapshot = registry.snapshot(FeatureScopeId::GLOBAL, &minimal);
+    assert!(snapshot.get("context").is_none());
+    assert!(registry.get("context").is_some());
+    let result = snapshot
+        .execute(
+            "context",
+            &serde_json::json!({"request":{"command":"inspect","pin":active.user.pin}}),
+            &ToolInvocationContext::global(&minimal).with_run(run),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        crate::tools::types::ToolOutcome::RejectedBeforeDispatch
+    );
+    assert!(!result.success);
+    assert_eq!(history(&coordinator, "minimal-history").await.len(), 1);
+    assert!(
+        serde_json::to_string(&coordinator.restore_window("minimal-history").await.unwrap())
+            .unwrap()
+            .contains("retain this original")
+    );
+}
+
+#[tokio::test]
 async fn invalid_checkpoint_retains_originals_and_cannot_replay_tool_effects() {
     let (_tmp, coordinator) = coordinator();
     let turn = turn(&coordinator, "failed-checkpoint").await;
@@ -1396,7 +1552,7 @@ async fn invalid_checkpoint_retains_originals_and_cannot_replay_tool_effects() {
     let (events, _) = broadcast::channel(4);
     let error = run_agent_with_model(
         model.clone(),
-        params(turn, registry(6000, calls.clone()), events, 8192),
+        params(turn, &registry(6000, calls.clone()), events, 8192),
     )
     .await
     .err()
@@ -1543,7 +1699,7 @@ async fn purged_call_cannot_return_through_aggregate_cache_or_loaded_window() {
         model,
         params(
             active.clone(),
-            registry(16, Arc::new(AtomicUsize::new(0))),
+            &registry(16, Arc::new(AtomicUsize::new(0))),
             events,
             8192,
         ),
@@ -1600,7 +1756,7 @@ async fn purged_call_cannot_return_through_aggregate_cache_or_loaded_window() {
     coordinator.request_compaction("tool-purge").await.unwrap();
     let checkpoint_model = WindowModel::default();
     active
-        .prepare_window(
+        .prepare_window_with_control(
             &checkpoint_model,
             &mut loaded,
             None,
@@ -1608,6 +1764,7 @@ async fn purged_call_cannot_return_through_aggregate_cache_or_loaded_window() {
             &WindowBudget::resolve(8192, None, 2048, None).unwrap(),
             &AtomicBool::new(false),
             &AtomicBool::new(false),
+            &AgentRunControl::new(Default::default()),
         )
         .await
         .unwrap();
@@ -1633,7 +1790,7 @@ async fn long_query_and_large_frozen_image_remain_readable_after_file_deletion()
             alt: None,
         },
     ];
-    let run = RunContext::chat("large-image", AgentKind::Main);
+    let run = RunContext::chat("large-image", &standard_snapshot());
     let record = ConversationTurnRecord::new(
         "large-image",
         &run.run_id,
@@ -1777,12 +1934,8 @@ async fn checkpoint_invalidation_can_recover_a_history_larger_than_the_model() {
     let (events, _) = broadcast::channel(8);
     let model = WindowModel::default();
     model.steps.store(10, Ordering::SeqCst);
-    let mut request = params(
-        active.clone(),
-        registry(16, Arc::new(AtomicUsize::new(0))),
-        events,
-        8192,
-    );
+    let tools = registry(16, Arc::new(AtomicUsize::new(0)));
+    let mut request = params(active.clone(), &tools, events, 8192);
     request.history = restored;
     run_agent_with_model(model.clone(), request).await.unwrap();
     assert!(model.checkpoints.load(Ordering::SeqCst) >= 1);
@@ -1947,9 +2100,251 @@ async fn clear_and_undo_change_views_without_deleting_originals() {
 }
 
 #[tokio::test]
+async fn non_json_originals_remain_readable_without_changing_runtime_views() {
+    let (_tmp, coordinator) = coordinator();
+    let _active = turn(&coordinator, "raw-originals").await;
+    let expected =
+        serde_json::to_value(coordinator.restore_window("raw-originals").await.unwrap()).unwrap();
+    let store = coordinator
+        .database
+        .context(coordinator.access(None, Actor::System))
+        .unwrap();
+    for (index, original) in ["完整原文😀", r#"{"session_clear":true}"#]
+        .iter()
+        .enumerate()
+    {
+        let record = store
+            .append_history(
+                OperationId::new(),
+                HistoryInput {
+                    sources: Vec::new(),
+                    session: "raw-originals".into(),
+                    event_id: format!("raw-{index}"),
+                    scope: Scope::Personal,
+                    kind: HistoryKind::Notice,
+                    media_type: "text/plain".into(),
+                    occurred_at_ms: 1,
+                    expected_sequence: None,
+                },
+                original.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            coordinator
+                .conversation("raw-originals")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            serde_json::to_value(coordinator.restore_window("raw-originals").await.unwrap())
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            coordinator
+                .read_payload(record.pin, 0, 8192)
+                .await
+                .unwrap()
+                .bytes,
+            original.as_bytes()
+        );
+    }
+    store
+        .append_history(
+            OperationId::new(),
+            HistoryInput {
+                sources: Vec::new(),
+                session: "raw-originals".into(),
+                event_id: "invalid-json-event".into(),
+                scope: Scope::Personal,
+                kind: HistoryKind::Notice,
+                media_type: "application/json".into(),
+                occurred_at_ms: 1,
+                expected_sequence: None,
+            },
+            &b"invalid JSON"[..],
+        )
+        .unwrap();
+    assert!(coordinator.conversation("raw-originals").await.is_err());
+}
+
+#[tokio::test]
+async fn presentation_previews_reference_the_readable_original_after_later_source_purge() {
+    let (_tmp, coordinator) = coordinator();
+    let mut record = ConversationTurnRecord::new(
+        "presentation-source",
+        "presentation-run",
+        RunKind::Workflow,
+        "earlier original",
+    );
+    record.status = ConversationStatus::Completed;
+    coordinator
+        .runtime
+        .upsert_conversation_turn(&record)
+        .await
+        .unwrap();
+    let first = history(&coordinator, "presentation-source")
+        .await
+        .pop()
+        .unwrap()
+        .pin;
+    record.items[0].content = ConversationItemContent::UserMessage {
+        text: "later unavailable original".into(),
+    };
+    coordinator
+        .runtime
+        .upsert_conversation_turn(&record)
+        .await
+        .unwrap();
+    let later = history(&coordinator, "presentation-source")
+        .await
+        .pop()
+        .unwrap()
+        .pin;
+    let owner = coordinator
+        .database
+        .context(ContextAccess::new(OWNER, Actor::User))
+        .unwrap();
+    owner.purge(OperationId::new(), later.clone()).unwrap();
+    let view = coordinator
+        .conversation("presentation-source")
+        .await
+        .unwrap();
+    assert_eq!(view.len(), 1);
+    assert_eq!(view[0].items[0].source.as_ref(), Some(&first));
+    assert!(
+        matches!(&view[0].items[0].content, ConversationItemContent::UserMessage { text } if text == "earlier original")
+    );
+    assert!(coordinator.read_payload(later, 0, 8192).await.is_err());
+    let bytes = coordinator
+        .read_payload(first, 0, 8192)
+        .await
+        .unwrap()
+        .bytes;
+    assert!(String::from_utf8(bytes)
+        .unwrap()
+        .contains("earlier original"));
+}
+
+#[tokio::test]
+async fn committed_session_undo_excludes_native_turn_after_restart_and_keeps_originals() {
+    use crate::llm::types::ChatMessage;
+    let (tmp, coordinator) = coordinator();
+    let mut turns = Vec::new();
+    for (input, answer) in [
+        ("keep this question", "keep this answer"),
+        ("undo this question", "undo this answer"),
+    ] {
+        let run = RunContext::chat("committed-undo", &standard_snapshot());
+        let record =
+            ConversationTurnRecord::new("committed-undo", &run.run_id, RunKind::Chat, input);
+        let active = coordinator
+            .begin_turn(run, vec![ChatContentPart::text(input)], record, None)
+            .await
+            .unwrap();
+        active
+            .emit(AgentEvent::TurnStart { turn: 0 })
+            .await
+            .unwrap();
+        active
+            .emit(AgentEvent::TextDelta {
+                delta: answer.into(),
+            })
+            .await
+            .unwrap();
+        active
+            .finish_model(&Message::assistant(answer))
+            .await
+            .unwrap();
+        finish(&active).await;
+        turns.push(active);
+    }
+    let kept = vec![
+        ChatMessage::User("keep this question".into()),
+        ChatMessage::Assistant("keep this answer".into()),
+    ];
+    let mut all = kept.clone();
+    all.extend([
+        ChatMessage::User("undo this question".into()),
+        ChatMessage::Assistant("undo this answer".into()),
+    ]);
+    coordinator
+        .runtime
+        .persist_session_messages("committed-undo", &turns[1].run.run_id, &all)
+        .await
+        .unwrap();
+    let run_id = turns[1].run.run_id.clone();
+    let source = turns[1].user.pin.clone();
+    let original = coordinator
+        .read_payload(source.clone(), 0, 8192)
+        .await
+        .unwrap()
+        .bytes;
+    assert!(
+        serde_json::to_string(&coordinator.restore_window("committed-undo").await.unwrap())
+            .unwrap()
+            .contains("undo this answer")
+    );
+    assert!(coordinator
+        .runtime
+        .commit_session_undo(
+            "committed-undo",
+            &run_id,
+            Some((&turns[0].run.run_id, &kept))
+        )
+        .await
+        .unwrap());
+    assert!(!coordinator
+        .runtime
+        .commit_session_undo("committed-undo", &run_id, None)
+        .await
+        .unwrap());
+    let restored =
+        serde_json::to_string(&coordinator.restore_window("committed-undo").await.unwrap())
+            .unwrap();
+    assert!(restored.contains("keep this answer"));
+    assert!(
+        !restored.contains("undo this question") && !restored.contains("undo this answer"),
+        "{restored}"
+    );
+    drop(turns);
+    drop(coordinator);
+    let database = Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap());
+    let runtime = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
+    let recovered = ContextCoordinator::new(database, runtime).unwrap();
+    let restored =
+        serde_json::to_string(&recovered.restore_window("committed-undo").await.unwrap()).unwrap();
+    assert!(restored.contains("keep this answer"));
+    assert!(
+        !restored.contains("undo this question") && !restored.contains("undo this answer"),
+        "{restored}"
+    );
+    assert_eq!(
+        recovered.read_payload(source, 0, 8192).await.unwrap().bytes,
+        original
+    );
+    recovered
+        .runtime
+        .set_conversation_disposition(
+            "committed-undo",
+            &run_id,
+            crate::runtime::conversation::ConversationDisposition::Visible,
+        )
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_string(&recovered.restore_window("committed-undo").await.unwrap())
+            .unwrap()
+            .contains("undo this answer")
+    );
+}
+
+#[tokio::test]
 async fn restart_replays_lost_history_ack_from_disk_once() {
     let (tmp, coordinator) = coordinator();
-    let run = RunContext::chat("reopen", AgentKind::Main);
+    let run = RunContext::chat("reopen", &standard_snapshot());
     coordinator.fail_ack.store(true, Ordering::SeqCst);
     assert!(coordinator
         .begin_turn(
@@ -2027,7 +2422,7 @@ async fn live_quality_reference_properties_keep_exact_versions_through_the_model
     let mut unversioned = input.clone();
     unversioned["request"]["input"]["properties"][0]["value"] = serde_json::json!(source.record);
     assert!(!validator.is_valid(&unversioned));
-    let invocation = ToolInvocationContext::new(AgentKind::Main)
+    let invocation = ToolInvocationContext::global(&standard_snapshot())
         .with_run(active.run.clone())
         .with_invocation_id("save-reference-bundle");
     let receipt: WriteReceipt =
@@ -2043,7 +2438,7 @@ async fn live_quality_reference_properties_keep_exact_versions_through_the_model
     missing_revision["request"]["input"]["properties"][0]["value"]["revision"] =
         serde_json::json!(999);
     assert!(validator.is_valid(&missing_revision));
-    let rejected = ToolInvocationContext::new(AgentKind::Main)
+    let rejected = ToolInvocationContext::global(&standard_snapshot())
         .with_run(active.run.clone())
         .with_invocation_id("reject-missing-version");
     assert!(tool
@@ -2149,6 +2544,8 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
     let name = coordinator
         .bind_action(
             &registry,
+            FeatureScopeId::GLOBAL,
+            &standard_snapshot(),
             ActionBinding {
                 action: action.clone(),
                 tool_name: "echo".into(),
@@ -2163,7 +2560,38 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
         .await
         .unwrap();
     assert_eq!(name, expected_name);
-    let invocation = ToolInvocationContext::new(AgentKind::Main)
+    // An identically named/typed tool from another feature instance cannot
+    // inherit this durable action binding after restoration.
+    let other_registry = Arc::new(ToolRegistry::new());
+    let mut other_profile = crate::features::standard_profile();
+    let other_instance = crate::features::FeatureInstanceId::new("other-workspace").unwrap();
+    other_profile
+        .features
+        .iter_mut()
+        .find(|instance| instance.feature.as_str() == WORKSPACE_READ)
+        .unwrap()
+        .id = other_instance.clone();
+    let other_features = other_profile.snapshot().unwrap();
+    let _other_registration = other_registry
+        .register_scoped_for_instance(
+            FeatureScopeId::GLOBAL,
+            other_instance,
+            registry.get("echo").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        coordinator
+            .restore_action_bindings(&other_registry, FeatureScopeId::GLOBAL, &other_features,)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(other_registry
+        .snapshot(FeatureScopeId::GLOBAL, &other_features)
+        .get(&name)
+        .is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let invocation = ToolInvocationContext::global(&standard_snapshot())
         .with_run(active.run.clone())
         .with_invocation_id("advance-1");
     let input = serde_json::json!({"target":target,"inputs":{"text":"completed","evidence":target,"evidence_list":[target],"comment":null}});
@@ -2198,7 +2626,7 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
             ..
         })
     ));
-    let unfinished = ToolInvocationContext::new(AgentKind::Main)
+    let unfinished = ToolInvocationContext::global(&standard_snapshot())
         .with_run(active.run.clone())
         .with_invocation_id("advance-unknown");
     let identity = format!("{}:action:advance-unknown:prepare", active.run.run_id);
@@ -2226,9 +2654,9 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let mut changed = registry.get("echo").unwrap();
-    changed.required_tickets = vec!["restricted".into()];
+    changed.feature = FeatureId::new("restricted/test").unwrap();
     registry.register_shared(changed);
-    let next = ToolInvocationContext::new(AgentKind::Main)
+    let next = ToolInvocationContext::global(&standard_snapshot())
         .with_run(active.run.clone())
         .with_invocation_id("advance-2");
     assert!(
@@ -2242,6 +2670,8 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
     assert!(coordinator
         .bind_action(
             &registry,
+            FeatureScopeId::GLOBAL,
+            &standard_snapshot(),
             ActionBinding {
                 action: action.clone(),
                 tool_name: name.clone(),
@@ -2256,8 +2686,11 @@ async fn business_action_needs_a_binding_and_replays_only_the_durable_result() {
         .unwrap()
         .purge(OperationId::new(), action)
         .unwrap();
-    let (tools, _) = coordinator.model_tools(&registry).await.unwrap();
-    assert!(tools.iter().all(
+    let (tools, _) = coordinator
+        .model_tools(&registry, FeatureScopeId::GLOBAL, &standard_snapshot())
+        .await
+        .unwrap();
+    assert!(tools.list_tools().iter().all(
         |tool| tool.name != name && !tool.description.contains("Advance the target milestone")
     ));
     assert!(registry.get(&name).is_none());
@@ -2315,6 +2748,8 @@ async fn durable_business_action_result_finishes_after_restart_without_dispatch(
     let name = coordinator
         .bind_action(
             &registry,
+            FeatureScopeId::GLOBAL,
+            &standard_snapshot(),
             ActionBinding {
                 action,
                 tool_name: "echo".into(),
@@ -2323,7 +2758,7 @@ async fn durable_business_action_result_finishes_after_restart_without_dispatch(
         )
         .await
         .unwrap();
-    let invocation = ToolInvocationContext::new(AgentKind::Main)
+    let invocation = ToolInvocationContext::global(&standard_snapshot())
         .with_run(active.run.clone())
         .with_invocation_id("write-once");
     let input = serde_json::json!({"target":target,"inputs":{}});
@@ -2374,7 +2809,11 @@ async fn durable_business_action_result_finishes_after_restart_without_dispatch(
     restored_registry.register_shared(echo);
     assert_eq!(
         recovered
-            .restore_action_bindings(&restored_registry)
+            .restore_action_bindings(
+                &restored_registry,
+                FeatureScopeId::GLOBAL,
+                &standard_snapshot()
+            )
             .await
             .unwrap(),
         1

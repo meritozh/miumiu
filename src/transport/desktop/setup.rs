@@ -9,6 +9,7 @@ use gpui_component::{
     v_flex, ActiveTheme as _, Disableable as _, Selectable as _, StyledExt as _, TitleBar,
 };
 
+use crate::daemon::setup::setup_providers;
 use crate::llm::codex;
 use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
@@ -47,7 +48,8 @@ impl SetupView {
         let api_key = cx.new(|cx| InputState::new(window, cx).placeholder("sk-…").masked(true));
         let base_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
         let model = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(default_model_for_provider(ProviderId::ALL[0]))
+            InputState::new(window, cx)
+                .placeholder(default_model_for_provider(setup_providers()[0]))
         });
         Self {
             paths,
@@ -65,10 +67,10 @@ impl SetupView {
     }
 
     fn provider(&self) -> ProviderId {
-        ProviderId::ALL
+        setup_providers()
             .get(self.provider_ix)
             .copied()
-            .unwrap_or(ProviderId::OpenRouter)
+            .unwrap_or(setup_providers()[0])
     }
 
     fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,7 +190,7 @@ impl Render for SetupView {
                                 )
                             })
                             .when(self.step == Step::Provider, |el| {
-                                el.child(v_flex().gap_2().children(ProviderId::ALL.iter().enumerate().map(|(ix, id)| {
+                                el.child(v_flex().gap_2().children(setup_providers().iter().enumerate().map(|(ix, id)| {
                                     let selected = ix == self.provider_ix;
                                     Button::new(format!("provider-{}", id.as_route_name()))
                                         .w_full()

@@ -104,7 +104,7 @@ pub enum ServiceCommands {
     Status,
     Start {
         #[arg(long)]
-        foreground: Option<String>,
+        foreground: bool,
     },
     Stop,
 }
@@ -483,9 +483,6 @@ pub enum CandidateCommands {
         state_schema: Option<String>,
         #[arg(long)]
         output_schema: Option<String>,
-        /// Repeatable required permission.
-        #[arg(long = "permission")]
-        permissions: Vec<String>,
         /// Repeatable TOOL=SCHEMA_HASH entry.
         #[arg(long = "tool-schema-hash")]
         tool_schema_hashes: Vec<String>,

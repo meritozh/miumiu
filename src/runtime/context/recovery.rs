@@ -6,7 +6,7 @@ use crate::runtime::conversation::{
     ConversationDisposition, ConversationProjector, ConversationStatus,
 };
 use crate::runtime::run::{RunKind, RunRecord, RunStatus};
-use crate::tools::types::{AgentKind, ToolOutcome as RuntimeOutcome};
+use crate::tools::types::ToolOutcome as RuntimeOutcome;
 use rig_core::completion::{AssistantContent, Message};
 use rig_core::message::{ToolResult, ToolResultContent, UserContent};
 use rig_core::OneOrMany;
@@ -23,7 +23,7 @@ struct SessionView {
 
 impl ContextCoordinator {
     pub(crate) async fn clear_session_view(&self, session: &str) -> anyhow::Result<()> {
-        let run = RunContext::chat(session, AgentKind::Main);
+        let run = RunContext::chat(session, &crate::features::FeatureSnapshot::default());
         self.append(
             &run,
             format!("{}:clear", run.run_id),
@@ -40,7 +40,7 @@ impl ContextCoordinator {
         run_id: &str,
         disposition: ConversationDisposition,
     ) -> anyhow::Result<()> {
-        let run = RunContext::chat(session, AgentKind::Main);
+        let run = RunContext::chat(session, &crate::features::FeatureSnapshot::default());
         self.append(
             &run,
             format!("{}:disposition", run.run_id),
@@ -101,7 +101,11 @@ impl ContextCoordinator {
         let hash = blake3::hash(&serde_json::to_vec(&payload)?)
             .to_hex()
             .to_string();
-        let run = RunContext::external(&turn.session_id, &turn.run_id, AgentKind::Main);
+        let run = RunContext::external(
+            &turn.session_id,
+            &turn.run_id,
+            &crate::features::FeatureSnapshot::default(),
+        );
         self.append(
             &run,
             format!("{}:view:{hash}", turn.run_id),
@@ -178,7 +182,18 @@ impl ContextCoordinator {
         if header.state != mmdb::native_memory::RecordState::Active {
             return Err(ContextError::Unavailable(header.pin.record.clone()).into());
         }
-        if header.payload.bytes > 512 * 1024 {
+        let non_json_original = header.history.as_ref().is_some_and(|history| {
+            !history
+                .media_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        });
+        if non_json_original || header.payload.bytes > 512 * 1024 {
+            // Native originals may be plain text or binary. Only JSON events
+            // contribute runtime projections; all original bytes stay readable.
             // Reading even an empty page performs the availability check.
             self.read_payload(header.pin.clone(), 0, 1).await?;
             return Ok(None);
@@ -211,7 +226,14 @@ impl ContextCoordinator {
                     Err(error) => return Err(error),
                 };
                 if let Some(value) = value.as_ref().and_then(|value| value.get("presentation")) {
-                    let turn: ConversationTurnRecord = serde_json::from_value(value.clone())?;
+                    let mut turn: ConversationTurnRecord = serde_json::from_value(value.clone())?;
+                    // Point previews at the exact readable presentation being
+                    // projected, even if a later presentation was purged.
+                    for item in &mut turn.items {
+                        if item.source.is_none() {
+                            item.source = Some(header.pin.clone());
+                        }
+                    }
                     if let Some(index) = by_run.get(&turn.run_id).copied() {
                         projectors[index] = ConversationProjector::new(turn);
                     } else {
@@ -768,7 +790,15 @@ impl ContextCoordinator {
                 .clone(),
             parent_run_id: header.provenance.parent_run.clone(),
             step_id: 0,
-            agent_kind: AgentKind::Main,
+            profile_id: stored
+                .as_ref()
+                .map(|run| run.profile_id.clone())
+                .unwrap_or_else(|| header.provenance.agent.clone().unwrap_or_default()),
+            profile_revision: stored.as_ref().map_or(0, |run| run.profile_revision),
+            feature_digest: stored
+                .as_ref()
+                .map(|run| run.feature_digest.clone())
+                .unwrap_or_default(),
             attempt: 1,
             kind: RunKind::Chat,
         }))

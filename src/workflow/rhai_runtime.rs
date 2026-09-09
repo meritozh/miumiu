@@ -38,12 +38,15 @@ use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
 use crate::agent::types::{AgentConfig, AgentEvent};
+use crate::features::{
+    FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY, WORKSPACE_READ, WORKSPACE_WRITE,
+};
 use crate::llm::router::LlmRouter;
 use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{AgentKind, ToolInvocationContext};
+use crate::tools::types::ToolInvocationContext;
 
 #[derive(Clone)]
 struct ScriptContext {
@@ -53,11 +56,11 @@ struct ScriptContext {
 }
 
 impl ScriptContext {
-    fn child_run(&self) -> RunContext {
-        let mut run = self.run.clone();
-        run.parent_run_id = Some(run.run_id.clone());
-        run.run_id = format!("{}:rhai:{}", run.run_id, uuid::Uuid::new_v4());
-        run.agent_kind = AgentKind::Subagent;
+    fn child_run(&self, features: &FeatureSnapshot) -> RunContext {
+        let mut run = self
+            .run
+            .child(crate::runtime::run::RunKind::Subagent, features);
+        run.run_id = format!("{}:rhai:{}", self.run.run_id, run.run_id);
         run
     }
 }
@@ -82,6 +85,9 @@ pub struct RhaiWorkflowEngine {
     registry: Arc<ToolRegistry>,
     #[allow(dead_code)]
     router: Arc<LlmRouter>,
+    feature_scope: FeatureScopeId,
+    feature_snapshot: Arc<FeatureSnapshot>,
+    coordinator: Option<Arc<ContextCoordinator>>,
 }
 
 impl RhaiWorkflowEngine {
@@ -96,16 +102,32 @@ impl RhaiWorkflowEngine {
         memory: RuntimeMemoryHandle,
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
+        feature_scope: FeatureScopeId,
+        feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
-        Self::build(memory, registry, router, None)
+        Self::build(
+            memory,
+            registry,
+            router,
+            feature_scope,
+            feature_snapshot,
+            None,
+        )
     }
 
     fn build(
         memory: RuntimeMemoryHandle,
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
+        feature_scope: FeatureScopeId,
+        feature_snapshot: Arc<FeatureSnapshot>,
         context: Option<ScriptContext>,
     ) -> Self {
+        let agent_feature_snapshot = Arc::new(
+            feature_snapshot
+                .attenuate("workflow-worker", &[WORKSPACE_READ, WORKSPACE_WRITE])
+                .expect("workflow worker features must attenuate the workflow profile"),
+        );
         let mut engine = Engine::new();
 
         // Enforce a wall-clock time limit on script execution. Rhai calls
@@ -142,6 +164,7 @@ impl RhaiWorkflowEngine {
         {
             let registry = registry.clone();
             let router = router.clone();
+            let feature_snapshot = agent_feature_snapshot;
             let max_depth = Self::MAX_AGENT_RECURSION;
             let context = context.clone();
             engine.register_fn(
@@ -164,8 +187,17 @@ impl RhaiWorkflowEngine {
                     let registry = registry.clone();
                     let router = router.clone();
                     let context = context.clone();
+                    let feature_snapshot = feature_snapshot.clone();
                     let result = rt.block_on(async move {
-                        run_agent_turn(router, registry, &prompt, context).await
+                        run_agent_turn(
+                            router,
+                            registry,
+                            &prompt,
+                            feature_scope,
+                            feature_snapshot,
+                            context,
+                        )
+                        .await
                     });
 
                     // Restore depth on return.
@@ -181,14 +213,24 @@ impl RhaiWorkflowEngine {
         {
             let registry = registry.clone();
             let context = context.clone();
+            let feature_snapshot = feature_snapshot.clone();
             engine.register_fn(
                 "tool_call",
                 move |tool: String, args: Map| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = tokio::runtime::Handle::current();
                     let registry = registry.clone();
                     let context = context.clone();
+                    let feature_snapshot = feature_snapshot.clone();
                     rt.block_on(async move {
-                        run_tool_call(registry, &tool, &rhai_map_to_json(&args), context).await
+                        run_tool_call(
+                            registry,
+                            &tool,
+                            &rhai_map_to_json(&args),
+                            feature_scope,
+                            feature_snapshot,
+                            context,
+                        )
+                        .await
                     })
                     .map_err(|e| format!("tool_call() failed: {e}").into())
                 },
@@ -200,20 +242,28 @@ impl RhaiWorkflowEngine {
             let memory = memory.clone();
             let context = context.clone();
             let registry = registry.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
+            let feature_snapshot = feature_snapshot.clone();
             engine.register_fn(
                 "memory_search",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     let context = context.clone();
                     let registry = registry.clone();
+                    let feature_snapshot = feature_snapshot.clone();
                     rt.block_on(async move {
                         if context.is_some() {
                             anyhow::ensure!((1..=12).contains(&limit), "context recall limit must be 1..=12");
                             run_tool_call(registry, "context", &json!({"command":"recall", "query": {
                                 "text": query, "seeds": [], "valid_at_ms": chrono::Utc::now().timestamp_millis(),
                                 "budget": {"max_candidates":4096,"max_edges":512,"max_depth":2,"max_results":limit}
-                            }}), context).await
+                            }}), feature_scope, feature_snapshot, context).await
                         } else { run_memory_search(memory, &query, limit as usize).await }
                     })
                     .map_err(|e| format!("memory_search() failed: {e}").into())
@@ -226,20 +276,28 @@ impl RhaiWorkflowEngine {
             let memory = memory.clone();
             let context = context.clone();
             let registry = registry.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
+            let feature_snapshot = feature_snapshot.clone();
             engine.register_fn(
                 "memory_query",
                 move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     let context = context.clone();
                     let registry = registry.clone();
+                    let feature_snapshot = feature_snapshot.clone();
                     rt.block_on(async move {
                         if context.is_some() {
                             anyhow::ensure!((1..=12).contains(&limit), "context recall limit must be 1..=12");
                             run_tool_call(registry, "context", &json!({"command":"recall", "query": {
                                 "text": query, "seeds": [], "valid_at_ms": chrono::Utc::now().timestamp_millis(),
                                 "budget": {"max_candidates":4096,"max_edges":512,"max_depth":2,"max_results":limit}
-                            }}), context).await
+                            }}), feature_scope, feature_snapshot, context).await
                         } else { run_memory_search(memory, &query, limit as usize).await }
                     })
                     .map_err(|e| format!("memory_query() failed: {e}").into())
@@ -250,9 +308,15 @@ impl RhaiWorkflowEngine {
         // ── memory_write(content, kind) ──────────────────────────────
         {
             let memory = memory.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             engine.register_fn(
                 "memory_write",
                 move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
@@ -264,9 +328,15 @@ impl RhaiWorkflowEngine {
         // memory_put as backward-compatible alias
         {
             let memory = memory.clone();
+            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             engine.register_fn(
                 "memory_put",
                 move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
+                    if !memory_enabled {
+                        return Err(
+                            "knowledge/memory is not available in this feature scope".into()
+                        );
+                    }
                     let rt = tokio::runtime::Handle::current();
                     let memory = memory.clone();
                     rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
@@ -467,7 +537,16 @@ impl RhaiWorkflowEngine {
             memory,
             registry,
             router,
+            feature_scope,
+            feature_snapshot,
+            coordinator: None,
         }
+    }
+
+    /// Attach the process-owned context store for direct script execution.
+    pub fn with_context(mut self, context: Arc<ContextCoordinator>) -> Self {
+        self.coordinator = Some(context);
+        self
     }
 
     /// A per-execution engine captures trusted identity in every nested call,
@@ -498,13 +577,15 @@ impl RhaiWorkflowEngine {
             self.memory.clone(),
             self.registry.clone(),
             self.router.clone(),
+            self.feature_scope,
+            self.feature_snapshot.clone(),
             Some(ScriptContext {
                 context,
                 run,
                 sources: sources.clone(),
             }),
         )
-        .execute_script(script, name)
+        .execute_script_unbound(script, name)
         .await?;
         let sources = sources
             .lock()
@@ -515,6 +596,25 @@ impl RhaiWorkflowEngine {
 
     /// Execute a Rhai workflow script in a blocking thread.
     pub async fn execute_script(&self, script: &str, script_name: &str) -> anyhow::Result<Value> {
+        if let Some(context) = &self.coordinator {
+            let run = RunContext::root(
+                format!("workflow:rhai:{script_name}"),
+                crate::runtime::run::RunKind::Workflow,
+                &self.feature_snapshot,
+            );
+            return Ok(self
+                .execute_script_output(script, script_name, context.clone(), run)
+                .await?
+                .value);
+        }
+        self.execute_script_unbound(script, script_name).await
+    }
+
+    async fn execute_script_unbound(
+        &self,
+        script: &str,
+        script_name: &str,
+    ) -> anyhow::Result<Value> {
         let script = script.to_string();
         let name = script_name.to_string();
         let engine = self.engine.clone();
@@ -614,17 +714,16 @@ async fn run_agent_turn(
     router: Arc<LlmRouter>,
     registry: Arc<ToolRegistry>,
     prompt: &str,
+    feature_scope: FeatureScopeId,
+    feature_snapshot: Arc<FeatureSnapshot>,
     context: Option<ScriptContext>,
 ) -> anyhow::Result<Dynamic> {
     let agent = Agent::new(
         router,
         registry,
         AgentConfig {
-            agent_kind: if context.is_some() {
-                AgentKind::Subagent
-            } else {
-                AgentKind::Main
-            },
+            feature_scope,
+            feature_snapshot: feature_snapshot.clone(),
             ..Default::default()
         },
     );
@@ -632,7 +731,7 @@ async fn run_agent_turn(
     if let Some(context) = context {
         use crate::llm::types::ChatContentPart;
         use crate::runtime::conversation::ConversationTurnRecord;
-        let run = context.child_run();
+        let run = context.child_run(&feature_snapshot);
         let parts = vec![ChatContentPart::text(prompt)];
         let turn = context
             .context
@@ -648,19 +747,19 @@ async fn run_agent_turn(
                 None,
             )
             .await?;
-        let (prefix, sources) = context
-            .context
-            .recall_prefix_with_sources(&run, prompt.to_owned(), Some(turn.user.pin.clone()))
+        turn.add_context_sources(vec![turn.user.pin.clone()])
             .await?;
-        turn.add_context_sources(sources).await?;
+        let mut prefixes = Vec::new();
+        if feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY) {
+            let (prefix, sources) = context
+                .context
+                .recall_prefix_with_sources(&run, prompt.to_owned(), Some(turn.user.pin.clone()))
+                .await?;
+            turn.add_context_sources(sources).await?;
+            prefixes.push(ChatContentPart::text(prefix));
+        }
         agent
-            .prompt_parts_durable(
-                parts.clone(),
-                parts,
-                vec![ChatContentPart::text(prefix)],
-                run,
-                turn.clone(),
-            )
+            .prompt_parts_durable(parts.clone(), parts, prefixes, run, turn.clone())
             .await?;
         let sources = turn.context_sources().await;
         {
@@ -718,14 +817,17 @@ async fn run_tool_call(
     registry: Arc<ToolRegistry>,
     tool: &str,
     args: &Value,
+    feature_scope: FeatureScopeId,
+    feature_snapshot: Arc<FeatureSnapshot>,
     context: Option<ScriptContext>,
 ) -> anyhow::Result<Dynamic> {
+    let snapshot = registry.snapshot(feature_scope, &feature_snapshot);
     let result = if let Some(context) = context {
         use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
         use mmdb::context::{HistoryKind, ToolOutcome as SavedOutcome};
-        let run = context.child_run();
+        let run = context.child_run(&feature_snapshot);
         let call_id = format!("{}:tool", run.run_id);
-        let definition = registry.get(tool);
+        let definition = snapshot.get(tool);
         let effect = definition
             .as_ref()
             .map_or_else(ToolEffectContract::pure, |tool| tool.effect);
@@ -767,22 +869,10 @@ async fn run_tool_call(
                 exposure,
             )
             .await?;
-        let invocation = ToolInvocationContext::new(run.agent_kind)
+        let invocation = ToolInvocationContext::new(feature_scope, &feature_snapshot)
             .with_run(run.clone())
             .with_invocation_id(call_id.clone());
-        let dispatched = if let Some(definition) = definition {
-            registry
-                .execute_snapshot(&definition, args, &invocation)
-                .await
-        } else {
-            Ok(crate::tools::types::ToolResult {
-                context_sources: Vec::new(),
-                success: false,
-                output: Value::Null,
-                error: Some(format!("unknown tool: {tool}")),
-                outcome: ToolOutcome::RejectedBeforeDispatch,
-            })
-        };
+        let dispatched = snapshot.execute(tool, args, &invocation).await;
         let (output, success, outcome, error) = match &dispatched {
             Ok(result) => (
                 result.output.to_string(),
@@ -844,8 +934,12 @@ async fn run_tool_call(
             .await?;
         dispatched?
     } else {
-        registry
-            .execute(tool, args, &ToolInvocationContext::new(AgentKind::Main))
+        snapshot
+            .execute(
+                tool,
+                args,
+                &ToolInvocationContext::new(feature_scope, &feature_snapshot),
+            )
             .await?
     };
 
@@ -983,7 +1077,6 @@ fn dynamic_to_json(d: Dynamic) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::house::broker::House;
     use crate::llm::registry::Registry;
     use crate::llm::types::LlmConfig;
     use crate::memory::system::AssistantMemory;
@@ -1001,8 +1094,11 @@ mod tests {
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
         let context = ContextCoordinator::new(database, runtime).unwrap();
-        let registry = Arc::new(ToolRegistry::new(Arc::new(House::new(Vec::new()))));
-        registry.register_shared(context.tool());
+        let registry = Arc::new(ToolRegistry::new());
+        let features = Arc::new(crate::features::standard_snapshot());
+        let _context_registration = registry
+            .register_scoped(FeatureScopeId::GLOBAL, context.tool())
+            .unwrap();
         let config = LlmConfig {
             providers: Default::default(),
             routing: Default::default(),
@@ -1013,8 +1109,14 @@ mod tests {
         let router = Arc::new(LlmRouter::new(Arc::new(
             Registry::build(Vec::new(), &config).unwrap(),
         )));
-        let engine = RhaiWorkflowEngine::new(memory, registry, router);
-        let run = RunContext::chat("rhai-inspect-purge", AgentKind::Main);
+        let engine = RhaiWorkflowEngine::new(
+            memory,
+            registry,
+            router,
+            FeatureScopeId::GLOBAL,
+            features.clone(),
+        );
+        let run = RunContext::chat("rhai-inspect-purge", &features);
         let seed_payload = json!({"task": "copy an existing note from a script"});
         let seed = context
             .append(

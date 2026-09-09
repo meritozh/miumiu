@@ -12,9 +12,13 @@ use tokio::sync::mpsc;
 
 use super::slash::SlashRegistry;
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
+use crate::daemon::client::DaemonClient;
+use crate::daemon::protocol::{
+    ModelSummary, RhaiWorkflowSummary, SessionSnapshot, WorkflowSummary,
+};
+use crate::features::FeatureSnapshot;
 use crate::llm::registry::KeySource;
-use crate::llm::types::ProviderId;
-use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
+use crate::llm::types::{ProviderId, RouteConfig};
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 
@@ -103,18 +107,39 @@ pub(crate) struct DetailOverlay {
 
 pub(crate) enum AppEvent {
     Conversation(ConversationEvent),
-    ConversationSnapshot(ConversationTurnRecord),
     Task(TaskEvent),
     SubAgent(SubAgentEvent),
-    TurnFinished(Result<()>),
+    RuntimeResync {
+        session: SessionSnapshot,
+        tasks: Vec<TaskInfo>,
+        sub_agents: Vec<SubAgentInfo>,
+    },
+    DaemonUnavailable(String),
+    DaemonResult {
+        operation_id: u64,
+        result: Result<String, String>,
+    },
+    TurnFinished {
+        client_turn_id: u64,
+        result: Result<()>,
+    },
     Crossterm(crossterm::event::Event),
 }
 
 pub(crate) struct ChatTuiApp {
-    pub(crate) runtime: Arc<ChatRuntime>,
+    pub(crate) daemon: Arc<DaemonClient>,
+    pub(crate) bundle_name: String,
+    pub(crate) feature_snapshot: FeatureSnapshot,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) tools: Vec<crate::agent::types::AgentTool>,
+    pub(crate) models: Vec<ModelSummary>,
+    pub(crate) chat_route: Option<RouteConfig>,
+    pub(crate) workflows: Vec<WorkflowSummary>,
+    pub(crate) rhai_workflows: Vec<RhaiWorkflowSummary>,
     pub(crate) layout: LayoutState,
     pub(crate) events_tx: mpsc::Sender<AppEvent>,
     pub(crate) events_rx: mpsc::Receiver<AppEvent>,
+    pub(crate) runtime_subscriber: Option<tokio::task::AbortHandle>,
     pub(crate) conversation: Vec<ConversationTurnRecord>,
     pub(crate) activity: Vec<String>,
     pub(crate) tasks: Vec<TaskInfo>,
@@ -142,9 +167,8 @@ pub(crate) struct ChatTuiApp {
     /// is expanded. Collapsed by default for a clean chat view.
     pub(crate) panel_visible: bool,
     pub(crate) focus: FocusPane,
-    /// The currently active chat session (isolated agent + history). `/new`
-    /// creates a fresh one and switches to it.
-    pub(crate) active_session: Arc<SessionAgent>,
+    /// The daemon-owned active session selected by this TUI client.
+    pub(crate) active_session: String,
     pub(crate) session_conversations: HashMap<String, Vec<ConversationTurnRecord>>,
     pub(crate) known_sessions: Vec<String>,
     pub(crate) session_picker_open: bool,
@@ -165,6 +189,10 @@ pub(crate) struct ChatTuiApp {
     pub(crate) conversation_block_layouts: Vec<ConversationBlockLayout>,
     pub(crate) detail_overlay: Option<DetailOverlay>,
     pub(crate) pending: bool,
+    pub(crate) next_client_turn_id: u64,
+    pub(crate) pending_turn_id: Option<u64>,
+    pub(crate) next_daemon_operation_id: u64,
+    pub(crate) pending_daemon_operation_id: Option<u64>,
     pub(crate) clear_armed_until: Option<Instant>,
     pub(crate) quit_armed_until: Option<Instant>,
     pub(crate) should_quit: bool,

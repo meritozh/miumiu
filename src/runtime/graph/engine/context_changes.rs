@@ -2,7 +2,6 @@ use super::super::model::{GraphContextState, GraphNode, PlannerContext, ReplanCa
 use super::super::planner::{validate_generated_graph, PlannerPolicy};
 use super::*;
 use crate::runtime::run::RunContext;
-use crate::tools::types::AgentKind;
 use mmdb::context::{HistoryKind, RecordPin};
 use mmdb::native_memory::Actor;
 
@@ -18,6 +17,14 @@ impl GraphEngine {
             constraint_revision: state.constraint_revision,
             records: Vec::new(),
         };
+        if !self
+            .feature_snapshot
+            .read()
+            .await
+            .contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
+        {
+            return Ok(selected);
+        }
         if let Some(context) = &self.context {
             let text = format!("{} {}", state.goal, state.constraints.join(" "));
             let recalled = context
@@ -77,7 +84,7 @@ impl GraphEngine {
             .ok_or_else(|| anyhow::anyhow!("constraint revision overflow"))?;
         let mut run = stored.value;
         let source = if let Some(context) = &self.context {
-            let access = RunContext::external(&run.thread_id, run_id, AgentKind::Main);
+            let access = context_run(&run);
             Some(
                 context
                     .append(
@@ -121,7 +128,7 @@ impl GraphEngine {
             return Ok(None);
         }
         let sources = if let Some(context) = &self.context {
-            let run_context = RunContext::external(&run.thread_id, &run.run_id, AgentKind::Main);
+            let run_context = context_run(run);
             let execution = self
                 .store
                 .get_node_execution(&run.run_id, execution_id)?
@@ -183,6 +190,14 @@ impl GraphEngine {
         {
             return Ok(None);
         }
+        // Availability is a live context filter over the run's immutable tool
+        // contracts. A replacement registry snapshot cannot redefine a replan.
+        let tool_snapshot = self.capture_tool_snapshot().await?;
+        if stored.value.tool_snapshot_digest != tool_snapshot.digest
+            || stored.value.feature_digest != self.feature_snapshot.read().await.digest
+        {
+            return Ok(None);
+        }
         let current = self.active_plan(&stored.value)?.value;
         if stored.value.replan_count >= current.graph.limits.max_replans {
             return Ok(None);
@@ -223,7 +238,7 @@ impl GraphEngine {
             _ => None,
         };
         let snapshot = stored.value.clone();
-        let run_context = RunContext::external(&snapshot.thread_id, run_id, AgentKind::Main);
+        let run_context = context_run(&snapshot);
         let mut in_flight = stored.value;
         in_flight.status = GraphRunStatus::Replanning;
         in_flight.completed_at_ts = None;
@@ -261,7 +276,7 @@ impl GraphEngine {
                 current_plan: current.clone(),
                 failed_execution: failed,
                 observations,
-                available_tools: self.available_tools().await?,
+                available_tools: self.available_tools(&tool_snapshot).await?,
                 source_inputs: snapshot.inputs.clone(),
                 replan_count: snapshot.replan_count,
             };
@@ -273,7 +288,7 @@ impl GraphEngine {
             if let Some(proposed) = &proposed {
                 validate_generated_graph(
                     &proposed.graph,
-                    &self.available_tools().await?,
+                    &self.available_tools(&tool_snapshot).await?,
                     &PlannerPolicy::default(),
                     Some(&current),
                 )?;

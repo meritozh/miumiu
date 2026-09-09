@@ -3878,7 +3878,7 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json;
 
-    use crate::house::broker::House;
+    use crate::features::FeatureSnapshot;
     use crate::memory::inference::{
         DreamChange, DreamClaimDomain, DreamInput, DreamOutput, LawyerInput, LawyerOutput,
         LawyerVerdict, MemoryInference,
@@ -3888,7 +3888,7 @@ mod tests {
     };
     use crate::runtime::run::{RunContext, RunEngine, RunKind};
     use crate::runtime::run::{RunPhase, RunRecord, RunStatus};
-    use crate::tools::types::{AgentKind, ToolEffectContract, ToolOutcome};
+    use crate::tools::types::{ToolEffectContract, ToolOutcome};
 
     struct ApprovingInference;
 
@@ -5266,8 +5266,8 @@ mod tests {
 
         {
             let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
-            let run_engine = RunEngine::new(Arc::clone(&store), Arc::new(House::new(vec![])));
-            let context = RunContext::external("session-1", run_id, AgentKind::Main);
+            let run_engine = RunEngine::new(Arc::clone(&store));
+            let context = RunContext::external("session-1", run_id, &FeatureSnapshot::default());
             let guard = run_engine.begin(context).await.unwrap();
             store
                 .upsert_conversation_turn(&ConversationTurnRecord::new(
@@ -5344,7 +5344,9 @@ mod tests {
                         thread_id: "session-1".to_string(),
                         parent_run_id: None,
                         kind: RunKind::Task,
-                        agent_kind: AgentKind::Main,
+                        profile_id: "default".to_string(),
+                        profile_revision: 1,
+                        feature_digest: FeatureSnapshot::default().digest,
                         status: RunStatus::Running,
                         phase: RunPhase::Prepare,
                         attempt: 1,
@@ -5387,7 +5389,7 @@ mod tests {
         }
 
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
-        let recovery_engine = RunEngine::new(Arc::clone(&store), Arc::new(House::new(vec![])));
+        let recovery_engine = RunEngine::new(Arc::clone(&store));
         let recovery = recovery_engine.recover_incomplete().await.unwrap();
         assert_eq!(recovery.runs, 1);
         assert_eq!(recovery.conversation_turns, 1);

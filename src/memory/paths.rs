@@ -25,7 +25,7 @@ pub struct RuntimePaths {
 impl RuntimePaths {
     pub fn resolve(root: &str) -> Self {
         let root_path = Path::new(root);
-        let state_dir = root_path.join("state");
+        let state_dir = root_path.join("state-v2");
         let data_dir = root_path.join("data");
         let run_dir = root_path.join("run");
         let catalog_dir = root_path.join("catalog");
@@ -93,15 +93,15 @@ mod tests {
         let paths = RuntimePaths::resolve("/tmp/miumiu");
         assert_eq!(paths.root, "/tmp/miumiu");
         assert_eq!(paths.config, "/tmp/miumiu/config.json");
-        assert_eq!(paths.state_dir, "/tmp/miumiu/state");
+        assert_eq!(paths.state_dir, "/tmp/miumiu/state-v2");
         assert_eq!(
             paths.runtime_store_dir,
-            "/tmp/miumiu/state/runtime-context-v1"
+            "/tmp/miumiu/state-v2/runtime-context-v1"
         );
-        assert_eq!(paths.memory_store_dir, "/tmp/miumiu/state/context-v1");
+        assert_eq!(paths.memory_store_dir, "/tmp/miumiu/state-v2/context-v1");
         assert_eq!(
             paths.memory_operator_capability(),
-            Path::new("/tmp/miumiu/state/memory-operator.capability")
+            Path::new("/tmp/miumiu/state-v2/memory-operator.capability")
         );
         assert_eq!(paths.data_dir, "/tmp/miumiu/data");
         assert_eq!(paths.plugins_data_dir, "/tmp/miumiu/data/plugins");

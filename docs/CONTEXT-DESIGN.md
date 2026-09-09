@@ -146,7 +146,9 @@ LangGraph 的检查点结构分别保存父检查点和 pending writes；这里�
 
 实现跨越两个仓库。每阶段有独立契约与回归测试；最终验证使用基线导出的隔离副本，仅叠加本次改动，排除预先存在的桌面和传输层工作。
 
-新启动路径为 `state/context-v1` 与 `state/runtime-context-v1`，分别保存上下文和执行状态。按已确认策略从新目录起步，不实现旧聊天与记忆迁移，旧目录不被普通启动改写。reset 使用现有租约和可恢复重置机制，普通启动不隐式删除数据；相关规则见 [mmdb 数据兼容与恢复](../../mmdb/docs/CONTEXT-DESIGN.md#数据兼容与恢复)。
+合并 Nucleus 与 daemon 重构后，新启动路径为 `state-v2/context-v1` 与 `state-v2/runtime-context-v1`，分别保存上下文和执行状态。按已确认策略从新目录起步，不实现旧聊天与记忆迁移，旧目录不被普通启动改写。reset 使用现有租约和可恢复重置机制，普通启动不隐式删除数据；相关规则见 [mmdb 数据兼容与恢复](../../mmdb/docs/CONTEXT-DESIGN.md#数据兼容与恢复)。
+
+所有 bundle 都持久化当前会话的原文与工具回执；`knowledge/memory` feature 控制模型可见的 `context` 工具和跨会话召回。action 绑定继承底层工具的 feature，并固定 feature instance 与工具契约。执行时沿用本轮已验证的工具快照；恢复时不得把同名工具的其他 instance 当作原绑定。启动必须先加载全部 feature 工具、恢复 action 绑定并发布完整工具快照，再启动恢复中的工作流。
 
 ## 测试与故障场景
 
@@ -171,7 +173,7 @@ LangGraph 的检查点结构分别保存父检查点和 pending writes；这里�
 
 模型工具边界使用封闭的 `request` 对象描述 context 各操作，属性表在该边界采用 `{name,value}` 数组，随后归一化为同一原生类型。属性和动作参数中的引用值必须是含版本号的 `RecordPin`；类型约束、关系端点及查询 seed 仍使用各自定义的 `ContextRef`。`context read` 对模型返回带 byte offset 的 UTF-8 页，裁剪保留来源和正确的 next_offset；MMDB 原始字节不做有损替换。
 
-实际工具循环达到 10 轮后若仍要求调用工具、没有最终回答，则报告错误并保留已完成结果。规划器向模型提供原生图格式；条件边统一为嵌套 `when.condition`，不接受会隐式变为无条件边的旧平铺写法。glob 搜索受条目数和深度约束，不完整扫描通过 `truncated` 明示。
+工具循环默认持续到完成、取消或停滞；可显式设置模型调用数、总 token 和运行时长预算。32 次模型调用构成内部执行阶段，达到阶段边界会保留同一运行身份继续；压缩前必须写入并读回 MMDB checkpoint，checkpoint 模型调用也受同一预算约束。预算耗尽会保留已完成结果并报告明确的停止原因。规划器向模型提供原生图格式；条件边统一为嵌套 `when.condition`，不接受会隐式变为无条件边的旧平铺写法。glob 搜索受条目数和深度约束，不完整扫描通过 `truncated` 明示。
 
 ## 操作入口与恢复边界
 

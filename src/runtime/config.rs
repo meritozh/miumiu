@@ -3,7 +3,9 @@ use crate::llm::types::{ProviderId, REQUIRED_TASK_TYPES};
 use crate::mcp::client::McpStdioConfig;
 use crate::memory::paths::RuntimePaths;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -21,16 +23,13 @@ pub enum ConfigError {
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub llm: crate::llm::types::LlmConfig,
+    #[serde(default)]
+    pub agents: AgentProfilesConfig,
     /// Filesystem root that the LLM-driven file tools (`read`, `write`, `edit`,
     /// `glob`, `grep`) are allowed to touch. If unset, defaults to the process
     /// working directory at runtime startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
-    /// House policies controlling which tool ticket domains each agent type can
-    /// request. Empty falls back to the built-in local-agent policy (main:
-    /// read, write, query, carrier, shell; subagent: read, write, query).
-    #[serde(default)]
-    pub house: Vec<crate::house::types::HousePolicy>,
     #[serde(default)]
     pub mcp: McpConfig,
     #[serde(default)]
@@ -43,6 +42,91 @@ pub struct AppConfig {
     pub standing_orders: Vec<serde_json::Value>,
     #[serde(default)]
     pub daemon: DaemonConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfilesConfig {
+    pub default_profile: String,
+    pub profiles: BTreeMap<String, crate::features::FeatureProfile>,
+    #[serde(default, skip_serializing_if = "AgentRunBudgetConfig::is_unlimited")]
+    pub run_budget: AgentRunBudgetConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentRunBudgetConfig {
+    pub max_model_iterations: Option<NonZeroUsize>,
+    pub max_total_tokens: Option<NonZeroU64>,
+    pub max_duration_secs: Option<NonZeroU64>,
+}
+
+impl AgentRunBudgetConfig {
+    fn is_unlimited(&self) -> bool {
+        self.max_model_iterations.is_none()
+            && self.max_total_tokens.is_none()
+            && self.max_duration_secs.is_none()
+    }
+
+    pub fn to_runtime(&self) -> crate::agent::types::AgentRunBudget {
+        crate::agent::types::AgentRunBudget {
+            max_model_iterations: self.max_model_iterations,
+            max_total_tokens: self.max_total_tokens,
+            max_duration: self
+                .max_duration_secs
+                .map(|seconds| Duration::from_secs(seconds.get())),
+        }
+    }
+}
+
+impl AgentProfilesConfig {
+    pub fn from_profile(profile: crate::features::FeatureProfile) -> Self {
+        Self {
+            default_profile: profile.id.clone(),
+            profiles: BTreeMap::from([(profile.id.clone(), profile)]),
+            run_budget: AgentRunBudgetConfig::default(),
+        }
+    }
+
+    pub fn default_snapshot(&self) -> Result<crate::features::FeatureSnapshot, ConfigError> {
+        let profile = self.profiles.get(&self.default_profile).ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "agents.defaultProfile references unknown profile `{}`",
+                self.default_profile
+            ))
+        })?;
+        if profile.id != self.default_profile {
+            return Err(ConfigError::Validation(format!(
+                "agent profile map key `{}` must match profile id `{}`",
+                self.default_profile, profile.id
+            )));
+        }
+        profile
+            .snapshot()
+            .map_err(|error| ConfigError::Validation(error.to_string()))
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.default_snapshot()?;
+        for (id, profile) in &self.profiles {
+            if id != &profile.id {
+                return Err(ConfigError::Validation(format!(
+                    "agent profile map key `{id}` must match profile id `{}`",
+                    profile.id
+                )));
+            }
+            profile
+                .snapshot()
+                .map_err(|error| ConfigError::Validation(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for AgentProfilesConfig {
+    fn default() -> Self {
+        Self::from_profile(crate::features::compiled_default_profile())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,27 +227,6 @@ fn default_session_cleanup_interval_secs() -> u64 {
     300
 }
 
-pub fn default_house_policies() -> Vec<crate::house::types::HousePolicy> {
-    vec![
-        crate::house::types::HousePolicy {
-            agent_type: "main".to_string(),
-            allowed_domains: vec![
-                "read".into(),
-                "write".into(),
-                "query".into(),
-                "carrier".into(),
-                "shell".into(),
-            ],
-            max_tickets_per_turn: None,
-        },
-        crate::house::types::HousePolicy {
-            agent_type: "subagent".to_string(),
-            allowed_domains: vec!["read".into(), "write".into(), "query".into()],
-            max_tickets_per_turn: None,
-        },
-    ]
-}
-
 #[derive(Debug)]
 pub enum LoadConfigResult {
     Ok(Box<AppConfig>),
@@ -240,7 +303,8 @@ pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigEr
     Ok(config)
 }
 
-fn stub_config_json() -> serde_json::Value {
+fn stub_config_json(default_profile: &crate::features::FeatureProfile) -> serde_json::Value {
+    let agents = AgentProfilesConfig::from_profile(default_profile.clone());
     serde_json::json!({
         "llm": {
             "providers": {
@@ -268,6 +332,7 @@ fn stub_config_json() -> serde_json::Value {
                 "trustedProviders": []
             }
         },
+        "agents": agents,
         "mcp": {
             "servers": {}
         },
@@ -319,10 +384,25 @@ fn validate_route(
 }
 
 pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError> {
+    load_config_impl(paths, &crate::features::compiled_default_profile(), false)
+}
+
+pub(crate) fn load_config_for_profile(
+    paths: &RuntimePaths,
+    default_profile: &crate::features::FeatureProfile,
+) -> Result<LoadConfigResult, ConfigError> {
+    load_config_impl(paths, default_profile, true)
+}
+
+fn load_config_impl(
+    paths: &RuntimePaths,
+    default_profile: &crate::features::FeatureProfile,
+    require_agents: bool,
+) -> Result<LoadConfigResult, ConfigError> {
     let raw = match std::fs::read_to_string(&paths.config) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let json = serde_json::to_string_pretty(&stub_config_json())
+            let json = serde_json::to_string_pretty(&stub_config_json(default_profile))
                 .expect("stub config is always valid JSON");
             std::fs::write(&paths.config, format!("{}\n", json))?;
             return Ok(LoadConfigResult::StubWritten {
@@ -339,21 +419,26 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         })?;
 
     let llm = load_llm_config(&parsed).map_err(|e| ConfigError::LlmConfig(e.to_string()))?;
+    let agents_value = parsed.get("agents").cloned();
+    if require_agents && agents_value.is_none() {
+        return Err(ConfigError::Validation(
+            "config v2 requires an `agents` section; regenerate config.json for the selected bundle"
+                .to_string(),
+        ));
+    }
+    let agents: AgentProfilesConfig = agents_value
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("agents config: {error}"),
+        })?
+        .unwrap_or_else(|| AgentProfilesConfig::from_profile(default_profile.clone()));
+    agents.validate()?;
     let workspace_root = parsed
         .get("workspaceRoot")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-
-    let house: Vec<crate::house::types::HousePolicy> = parsed
-        .get("house")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("house policies: {e}"),
-        })?
-        .unwrap_or_default();
 
     let mcp: McpConfig = parsed
         .get("mcp")
@@ -526,8 +611,8 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
 
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
         llm,
+        agents,
         workspace_root,
-        house,
         mcp,
         skills,
         plugins,
@@ -544,7 +629,7 @@ mod tests {
 
     #[test]
     fn stub_config_json_is_valid() {
-        let stub = stub_config_json();
+        let stub = stub_config_json(&crate::features::compiled_default_profile());
         let config: crate::llm::types::LlmConfig =
             serde_json::from_value(stub["llm"].clone()).unwrap();
         assert_eq!(config.routing.len(), 4);
@@ -553,30 +638,43 @@ mod tests {
     }
 
     #[test]
-    fn default_house_makes_builtin_agent_tools_usable() {
-        let policies = default_house_policies();
-        let main = policies
-            .iter()
-            .find(|policy| policy.agent_type == "main")
-            .unwrap();
-        assert!(main.allowed_domains.iter().any(|domain| domain == "shell"));
-
-        let subagent = policies
-            .iter()
-            .find(|policy| policy.agent_type == "subagent")
-            .unwrap();
-        for domain in ["read", "write", "query"] {
-            assert!(subagent
-                .allowed_domains
-                .iter()
-                .any(|allowed| allowed == domain));
-        }
-    }
-
-    #[test]
     fn env_key_name_transforms_provider() {
         assert_eq!(env_key_name("openrouter"), "OPENROUTER_API_KEY");
         assert_eq!(env_key_name("my-cool-provider"), "MY_COOL_PROVIDER_API_KEY");
+    }
+
+    #[test]
+    fn agent_run_budget_defaults_to_unlimited_and_accepts_explicit_ceilings() {
+        let default = AgentProfilesConfig::default();
+        assert!(default.run_budget.max_model_iterations.is_none());
+        assert!(default.run_budget.max_total_tokens.is_none());
+        assert!(default.run_budget.max_duration_secs.is_none());
+
+        let value = serde_json::json!({
+            "defaultProfile": "minimal",
+            "profiles": {
+                "minimal": crate::features::minimal_profile()
+            },
+            "runBudget": {
+                "maxModelIterations": 200,
+                "maxTotalTokens": 500000,
+                "maxDurationSecs": 7200
+            }
+        });
+        let configured: AgentProfilesConfig = serde_json::from_value(value).unwrap();
+        let runtime = configured.run_budget.to_runtime();
+        assert_eq!(
+            runtime.max_model_iterations.map(|value| value.get()),
+            Some(200)
+        );
+        assert_eq!(
+            runtime.max_total_tokens.map(|value| value.get()),
+            Some(500_000)
+        );
+        assert_eq!(
+            runtime.max_duration.map(|value| value.as_secs()),
+            Some(7_200)
+        );
     }
 
     #[test]

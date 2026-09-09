@@ -1,6 +1,6 @@
 use super::*;
 use crate::tools::types::{
-    AgentKind, MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
+    MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
 };
 pub(super) mod schema;
 
@@ -278,8 +278,8 @@ impl ContextCoordinator {
             name: "context".into(),
             description: "Save and retrieve reusable task context and complete original history. Supply one request with its command and arguments. Persist goals, constraints, decisions, observations and unfinished work promptly; saved inferences are immediately recallable across this user's sessions and agents. Reuse existing types. Use save_note for a simple sourced finding; sources must be exact RecordPins returned by tools or user_source. Never invent pins. A revision needs independent original sources: neither the revised record itself nor a tool result that read it can be a source for that revision. Old versions remain accessible by their exact pins. Use recall for saved knowledge; search_history for a missing raw detail, then read its pin to expand original bytes. read returns UTF-8 text with its byte offset, next_offset and total_bytes; continue using that same pin and returned next_offset. Limits are 4..65536 bytes. For type definitions and object/action inputs, properties and inputs are arrays of {name,value} entries; values must match the type. Use inference for model conclusions. Use Personal scope by default; other scope IDs and accessibility come from the harness. Set unused optional fields to null. Cursors must be copied from the preceding result, never constructed. Action definitions alone grant no execution: a harness-bound action appears as an explicit action_ tool when available. Scope/owner/actor authority is enforced by the harness.".into(),
             input_schema: schema::input_schema(),
-            output_schema: serde_json::json!({}), required_tickets: vec![],
-            allowed_agent_types: vec![AgentKind::Main, AgentKind::Subagent],
+            output_schema: serde_json::json!({}),
+            feature: crate::features::FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id"),
             effect: ToolEffectContract::idempotent_write().with_idempotency_key_support(),
             memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(ContextTool(self.clone())),

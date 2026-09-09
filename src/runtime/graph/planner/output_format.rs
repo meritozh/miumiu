@@ -32,7 +32,6 @@ pub(super) fn examples() -> Value {
         idempotency_key: None,
         retry_policy: RetryPolicy::default(),
         timeout_ms: None,
-        required_permissions: Vec::new(),
         postcondition: None,
     };
     let mut second = first.clone();
@@ -66,7 +65,7 @@ pub(super) fn examples() -> Value {
     first.timeout_ms = Some(60_000);
     first.postcondition = Some(predicate.clone());
     json!({
-        "description":"Shape examples only. Choose your own task nodes, values and IDs. Limits must obey plannerCeiling. Tool names, hashes, effects and permissions must come from availableToolContracts. Keep all required graph, node and edge fields, even empty arrays. Optional node fields are illustrated separately; include only when needed.",
+        "description":"Shape examples only. Choose your own task nodes, values and IDs. Limits must obey plannerCeiling. Tool names, hashes and effects must come from availableToolContracts. Keep all required graph, node and edge fields, even empty arrays. Optional node fields are illustrated separately; include only when needed.",
         "graph":graph,
         "nodeKinds":[
             NodeKind::Tool { tool_name:"<availableToolContracts.name>".into(),tool_schema_hash:Some("<matching schemaHash>".into()) },

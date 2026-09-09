@@ -7,11 +7,18 @@ use crate::daemon::memory_wire::{
     MEMORY_REQUEST_ID_HEADER, MEMORY_SOURCE_RUN_HEADER, MEMORY_SOURCE_SESSION_HEADER,
     MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
+use crate::daemon::protocol::{
+    DaemonBootstrap, DaemonEvent, DaemonEventPayload, LimitQuery, ModelRouteRequest, ModelSummary,
+    ProviderSummary, RecentLogs, RhaiWorkflowSummary, SessionHistoryRequest,
+    SessionHistoryResponse, SessionPageQuery, SessionSnapshot, ToolExecuteRequest,
+    ToolExecuteResponse, WorkflowSummary, WorkspaceFiles, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+};
 use crate::llm::types::ChatContentPart;
 use crate::memory::system::{
     MemoryCitation, MemoryResponse, OperatorMemoryCommand, RuntimeMemoryCommand,
 };
-use crate::runtime::chat_runtime::{ChatRuntime, SessionAgent};
+use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::graph::model::{
     GraphRun, TemplateCandidate, TemplateRef, WorkflowTemplateVersion,
 };
@@ -21,10 +28,11 @@ use crate::runtime::graph::{
     PromotionRequest, TemplateManager, TemplateSelector,
 };
 use crate::runtime::memory_record::{parse_record_ref, record_ref_label};
+use crate::tools::types::ToolInvocationContext;
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -43,14 +51,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+#[path = "presentation.rs"]
+mod presentation;
+
 type ChatEventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
 /// How often to send SSE heartbeat comments (seconds). Keeps the connection
 /// alive during long model turns or tool executions.
 const SSE_HEARTBEAT_INTERVAL_SECS: u64 = 15;
-/// Maximum total time (seconds) allowed for one agent turn before the SSE
-/// stream is forcibly closed. This bounds resource usage for stuck turns.
-const SSE_TURN_TIMEOUT_SECS: u64 = 600; // 10 minutes
 
 const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -184,20 +192,28 @@ async fn rate_limit_middleware(
 }
 
 #[derive(Clone)]
-struct AuthState {
-    general_token: Option<String>,
-    memory_operator_capability: String,
+pub(super) struct AuthState {
+    pub(super) general_token: Option<String>,
+    pub(super) memory_operator_capability: String,
 }
 
-fn requires_memory_operator_capability(path: &str) -> bool {
-    path.starts_with("/memory/")
+fn requires_local_capability(path: &str) -> bool {
+    path != "/health"
+}
+
+fn requires_daemon_api_version(path: &str) -> bool {
+    path.starts_with("/v1/")
         || path.starts_with("/context/")
-        || (path.starts_with("/graph/runs/") && path.ends_with("/constraints"))
+        || path.starts_with("/chat")
+        || path.starts_with("/graph")
+        || path.starts_with("/workflows")
+        || path.starts_with("/rhai")
+        || matches!(path, "/metrics" | "/reload")
 }
 
-/// Require the per-install capability for privileged memory routes, then apply
-/// the optional general bearer token to every non-health endpoint.
-async fn auth_middleware(
+/// Require the per-install capability for private control and memory routes,
+/// validate versioned control requests, then apply the optional bearer token.
+pub(super) async fn auth_middleware(
     State(auth): State<AuthState>,
     req: Request,
     next: Next,
@@ -208,15 +224,26 @@ async fn auth_middleware(
         return Ok(next.run(req).await);
     }
 
-    if requires_memory_operator_capability(req.uri().path()) {
+    if requires_local_capability(req.uri().path()) {
         let presented = req
             .headers()
             .get(MEMORY_OPERATOR_CAPABILITY_HEADER)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
         if !capability_matches(&auth.memory_operator_capability, presented) {
-            tracing::warn!(path = %req.uri().path(), "memory operator capability rejected");
+            tracing::warn!(path = %req.uri().path(), "local daemon capability rejected");
             return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    if requires_daemon_api_version(req.uri().path()) {
+        let compatible = req
+            .headers()
+            .get(DAEMON_API_VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u32>().ok())
+            == Some(DAEMON_API_VERSION);
+        if !compatible {
+            return Err(StatusCode::UPGRADE_REQUIRED);
         }
     }
 
@@ -628,7 +655,6 @@ fn template_version_summary_json(stored: &Stored<WorkflowTemplateVersion>) -> Va
         "originCandidateId": stored.value.origin_candidate_id,
         "originRunIds": stored.value.origin_run_ids,
         "contentHash": stored.value.content_hash,
-        "requiredPermissions": stored.value.required_permissions,
         "createdAtTs": stored.value.created_at_ts,
         "publishedAtTs": stored.value.published_at_ts,
     });
@@ -642,6 +668,40 @@ fn bad_graph_request(message: impl Into<String>) -> Response {
         Json(json!({ "ok": false, "error": message.into() })),
     )
         .into_response()
+}
+
+fn internal_error(operation: &str, error: &anyhow::Error) -> Response {
+    tracing::error!(operation, "daemon operation failed: {error}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "ok": false,
+            "operation": operation,
+            "error": sanitize_error(error),
+        })),
+    )
+        .into_response()
+}
+
+fn feature_unavailable(error: &anyhow::Error) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "ok": false,
+            "code": "feature_unavailable",
+            "error": sanitize_error(error),
+        })),
+    )
+        .into_response()
+}
+
+macro_rules! require_graph {
+    ($runtime:expr) => {
+        match $runtime.graph_engine() {
+            Ok(engine) => engine,
+            Err(error) => return feature_unavailable(&error),
+        }
+    };
 }
 
 fn graph_error_status(message: &str) -> StatusCode {
@@ -716,6 +776,10 @@ fn validate_template_inputs(
 struct ChatRequest {
     #[serde(default)]
     message: String,
+    #[serde(default, rename = "canonicalMessage")]
+    canonical_message: Option<String>,
+    #[serde(default, rename = "modelMessage")]
+    model_message: Option<String>,
     #[serde(default)]
     messages: Vec<IncomingChatMessage>,
     #[serde(default, rename = "sessionId")]
@@ -831,8 +895,6 @@ struct CandidateDraftBody {
     #[serde(default)]
     output_schema: Option<Value>,
     #[serde(default)]
-    required_permissions: Vec<String>,
-    #[serde(default)]
     tool_schema_hashes: BTreeMap<String, String>,
 }
 
@@ -927,8 +989,1184 @@ pub struct ChatServer {
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
-async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
-    let mcp_statuses = runtime.mcp_manager.get_statuses().await;
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventStreamQuery {
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogQuery {
+    provider: Option<String>,
+}
+
+pub(super) fn setup_error(error: &anyhow::Error) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error":sanitize_error(error)})),
+    )
+        .into_response()
+}
+
+async fn setup_status_handler(
+    State(runtime): State<Arc<Runtime>>,
+) -> Json<crate::daemon::protocol::ControlStatus> {
+    Json(crate::daemon::protocol::ControlStatus {
+        api_version: DAEMON_API_VERSION,
+        data_root: runtime.paths().root.clone(),
+    })
+}
+
+async fn setup_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<crate::daemon::protocol::SetupRequest>,
+) -> Response {
+    if let Err(error) = super::setup::persist_valid_choices(runtime.paths(), &request) {
+        return setup_error(&error);
+    }
+    // Existing provider clients and session profiles are immutable. The setup
+    // response must report the restart needed to adopt the saved configuration.
+    Json(crate::daemon::protocol::SetupResponse {
+        saved: true,
+        restart_required: true,
+    })
+    .into_response()
+}
+
+async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    let providers = runtime
+        .llm_registry
+        .list_providers()
+        .into_iter()
+        .filter(|provider| runtime.router().has_provider(provider.id))
+        .map(|provider| ProviderSummary {
+            id: provider.id,
+            key_source: provider.key_source.clone(),
+            enabled: provider.enabled,
+            authenticated: provider.is_authenticated(),
+            model_count: provider.model_count,
+        })
+        .collect();
+    let models = runtime
+        .llm_registry
+        .list_models(None)
+        .into_iter()
+        .filter(|model| runtime.router().has_provider(model.info.provider))
+        .map(|model| {
+            let provider = runtime.llm_registry.provider(model.info.provider);
+            ModelSummary {
+                info: model.info.clone(),
+                source: model.source,
+                selectable: provider.is_some_and(|entry| entry.enabled && entry.is_authenticated()),
+            }
+        })
+        .collect();
+    let sessions = match runtime.store.list_chat_sessions(100).await {
+        Ok(sessions) => sessions,
+        Err(error) => return internal_error("bootstrapSessions", &error),
+    };
+    let mcp = match runtime.mcp_manager() {
+        Ok(manager) => manager.get_statuses().await,
+        Err(_) => Vec::new(),
+    };
+    let (workflows, rhai_workflows) = runtime
+        .workflow_runner_if_available()
+        .map(|runner| {
+            (
+                runner
+                    .definitions()
+                    .iter()
+                    .map(|definition| WorkflowSummary {
+                        id: definition.id.clone(),
+                        enabled: definition.enabled,
+                    })
+                    .collect(),
+                runner
+                    .rhai_scripts()
+                    .iter()
+                    .map(|script| RhaiWorkflowSummary {
+                        name: script.name.clone(),
+                        path: script.path.clone(),
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let mut response = Json(DaemonBootstrap {
+        api_version: DAEMON_API_VERSION,
+        process_id: std::process::id(),
+        bundle_name: runtime.bundle_name().to_string(),
+        data_root: runtime.paths().root.clone(),
+        workspace_root: runtime.workspace_root().to_string_lossy().into_owned(),
+        default_session_id: runtime.default_session().session_id().to_string(),
+        feature_snapshot: runtime.feature_snapshot().clone(),
+        tools: runtime.default_session().agent.tool_definitions(),
+        sessions,
+        tasks: runtime.task_broker.snapshot(),
+        sub_agents: runtime.sub_agents.snapshot(),
+        providers,
+        models,
+        chat_route: runtime
+            .llm_registry
+            .route_for(crate::llm::types::TaskType::Chat),
+        metrics: runtime.metrics.snapshot(),
+        mcp,
+        skills: runtime.skills().to_vec(),
+        workflows,
+        rhai_workflows,
+    })
+    .into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static(DAEMON_API_VERSION_HEADER),
+        HeaderValue::from_static("1"),
+    );
+    response
+}
+
+async fn session_snapshot_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    Query(query): Query<SessionPageQuery>,
+) -> Response {
+    let session = match runtime.try_create_session(&session_id).await {
+        Ok(session) => session,
+        Err(error) => return graph_operation_error("openSession", &error),
+    };
+    let conversations = match runtime.store.load_conversation_turns(&session_id).await {
+        Ok(turns) => turns,
+        Err(error) => return internal_error("loadConversation", &error),
+    };
+    match presentation::session_page(
+        session_id,
+        &conversations,
+        session.agent.tool_definitions(),
+        query.cursor.as_deref(),
+    ) {
+        Ok(page) => Json(page).into_response(),
+        Err(error) if error.downcast_ref::<presentation::StaleSessionCursor>().is_some() => {
+            (StatusCode::CONFLICT, Json(json!({"error":"session changed during pagination; reload from the first page"}))).into_response()
+        }
+        Err(error) => bad_graph_request(error.to_string()),
+    }
+}
+
+async fn session_clear_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let Some(session) = runtime.get_session(&session_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session" })),
+        )
+            .into_response();
+    };
+    let Some(_history_guard) = session.try_lock_history() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "session has an active turn" })),
+        )
+            .into_response();
+    };
+    if let Err(error) = runtime.clear_chat_session_data(&session_id).await {
+        return internal_error("clearSession", &error);
+    }
+    session.agent.reset_history().await;
+    Json(json!({ "ok": true, "sessionId": session_id })).into_response()
+}
+
+async fn session_history_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    Json(request): Json<SessionHistoryRequest>,
+) -> Response {
+    let Some(session) = runtime.get_session(&session_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session" })),
+        )
+            .into_response();
+    };
+    let Some(_history_guard) = session.try_lock_history() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "session has an active turn" })),
+        )
+            .into_response();
+    };
+    match request {
+        SessionHistoryRequest::Undo => {
+            let turns = match runtime.store.load_conversation_turns(&session_id).await {
+                Ok(turns) => turns,
+                Err(error) => return internal_error("loadConversation", &error),
+            };
+            let Some(turn_index) = turns.iter().rposition(|turn| {
+                turn.disposition
+                    == crate::runtime::conversation::ConversationDisposition::Visible
+                    && turn.items.iter().any(|item| {
+                        matches!(
+                            item.content,
+                            crate::runtime::conversation::ConversationItemContent::UserMessage { .. }
+                        )
+                    })
+            }) else {
+                return Json(SessionHistoryResponse {
+                    input: None,
+                    removed_messages: 0,
+                    compaction_requested: false,
+                })
+                .into_response();
+            };
+            let turn = &turns[turn_index];
+            let input = turn.items.iter().find_map(|item| match &item.content {
+                crate::runtime::conversation::ConversationItemContent::UserMessage { text } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            });
+            let persisted_turn_id = match runtime
+                .store
+                .persisted_chat_history_turn_id(&session_id)
+                .await
+            {
+                Ok(turn_id) => turn_id,
+                Err(error) => return internal_error("loadModelHistory", &error),
+            };
+            let current_messages = session.agent.messages().await;
+            let last_user_text = current_messages
+                .iter()
+                .rev()
+                .find(|message| message.role() == "user")
+                .map(crate::llm::types::ChatMessage::text_for_storage);
+            let original_history = session.agent.snapshot_history_state().await;
+            let removed = if turn.run_kind == crate::runtime::run::RunKind::Chat
+                && persisted_turn_id.as_deref() == Some(turn.run_id.as_str())
+                && input.as_deref() == last_user_text.as_deref()
+            {
+                session.agent.remove_last_user_turn().await
+            } else {
+                false
+            };
+            let messages = if removed {
+                Some(session.agent.messages().await)
+            } else {
+                None
+            };
+            let remaining_last_user = messages.as_deref().and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role() == "user")
+                    .map(crate::llm::types::ChatMessage::text_for_storage)
+            });
+            let previous_turn_id = remaining_last_user
+                .as_deref()
+                .and_then(|last_user| {
+                    turns[..turn_index].iter().rev().find(|candidate| {
+                        candidate.disposition
+                            == crate::runtime::conversation::ConversationDisposition::Visible
+                            && candidate.run_kind == crate::runtime::run::RunKind::Chat
+                            && candidate.items.iter().any(|item| {
+                                matches!(
+                                    &item.content,
+                                    crate::runtime::conversation::ConversationItemContent::UserMessage { text }
+                                        if text == last_user
+                                )
+                            })
+                    })
+                })
+                .map(|candidate| candidate.run_id.as_str())
+                .unwrap_or("undo-empty");
+            match runtime
+                .store
+                .commit_session_undo(
+                    &session_id,
+                    &turn.run_id,
+                    messages
+                        .as_deref()
+                        .map(|messages| (previous_turn_id, messages)),
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    if removed {
+                        session.agent.restore_history_state(original_history).await;
+                    }
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "ok": false, "error": "conversation turn changed" })),
+                    )
+                        .into_response();
+                }
+                Err(error) => {
+                    if removed {
+                        session.agent.restore_history_state(original_history).await;
+                    }
+                    return internal_error("persistUndo", &error);
+                }
+            }
+            Json(SessionHistoryResponse {
+                input,
+                removed_messages: usize::from(removed),
+                compaction_requested: false,
+            })
+            .into_response()
+        }
+        SessionHistoryRequest::Compact { keep_recent } => {
+            if keep_recent == 0 || keep_recent > 1_000 {
+                return bad_graph_request("keepRecent must be in 1..=1000");
+            }
+            match runtime.context.request_compaction(&session_id).await {
+                Ok(requested) => Json(SessionHistoryResponse {
+                    input: None,
+                    removed_messages: 0,
+                    compaction_requested: requested,
+                })
+                .into_response(),
+                Err(error) => internal_error("requestCompaction", &error),
+            }
+        }
+    }
+}
+
+async fn execute_tool_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<ToolExecuteRequest>,
+) -> Response {
+    if let Err(error) = validate_identifier("operationId", &request.operation_id) {
+        return bad_graph_request(error);
+    }
+    let Some(session) = runtime.get_session(&request.session_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session" })),
+        )
+            .into_response();
+    };
+    let _operation_guard = session.lock_operation().await;
+    execute_tool_request(&runtime, &session, request).await
+}
+
+async fn execute_tool_request(
+    runtime: &Runtime,
+    session: &SessionAgent,
+    request: ToolExecuteRequest,
+) -> Response {
+    let claimed = match claim_operation(
+        runtime,
+        "daemon.tool_operations",
+        &request.operation_id,
+        &request,
+    ) {
+        Ok(claimed) => claimed,
+        Err(error) => return operation_conflict(&error.to_string()),
+    };
+    let arguments_json = serde_json::to_string(&request.input).unwrap_or_default();
+    match runtime.store.get_tool_call(&request.operation_id).await {
+        Ok(Some(call))
+            if call.session_id != request.session_id
+                || call.tool_name != request.tool
+                || call.arguments_json.as_deref() != Some(arguments_json.as_str()) =>
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": "operationId belongs to another request" })),
+            )
+                .into_response();
+        }
+        Ok(Some(call)) if call.completed_at_ts.is_none() => {
+            // The original can have committed before its operational receipt.
+            // Replay that exact visible result after acknowledgement loss.
+            if let Some(result) = call.result_json.as_deref().and_then(|value| {
+                serde_json::from_str::<crate::tools::types::ToolResult>(value).ok()
+            }) {
+                if let Err(error) = runtime
+                    .store
+                    .record_tool_call_end(
+                        &request.operation_id,
+                        call.result_json.as_deref().unwrap_or_default(),
+                        result.outcome,
+                        result.error.as_deref(),
+                    )
+                    .await
+                {
+                    return internal_error("recoverToolCompletion", &error);
+                }
+                return Json(ToolExecuteResponse {
+                    operation_id: request.operation_id,
+                    result,
+                })
+                .into_response();
+            }
+            let result = crate::tools::types::ToolResult {
+                context_sources: Vec::new(),
+                success: false,
+                output: Value::Null,
+                outcome: crate::tools::types::ToolOutcome::dispatched_failure(call.effect_contract),
+                error: Some("tool operation was interrupted before durable completion".to_string()),
+            };
+            if let Err(error) = complete_direct_tool(runtime, session, &request, &result).await {
+                return internal_error("recordInterruptedTool", &error);
+            }
+            return Json(ToolExecuteResponse {
+                operation_id: request.operation_id,
+                result,
+            })
+            .into_response();
+        }
+        Ok(Some(call)) => {
+            let result = call
+                .result_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str(value).ok());
+            let Some(result) = result else {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "error": "tool operation completed without a replayable result"
+                    })),
+                )
+                    .into_response();
+            };
+            return Json(ToolExecuteResponse {
+                operation_id: request.operation_id,
+                result,
+            })
+            .into_response();
+        }
+        Ok(None) if !claimed => {
+            return operation_conflict("tool operation receipt is unavailable; this operationId cannot be dispatched again");
+        }
+        Ok(None) => {}
+        Err(error) => return internal_error("loadToolOperation", &error),
+    }
+    let features = session.feature_snapshot();
+    let snapshot = runtime
+        .tool_registry
+        .snapshot(session.feature_scope(), features);
+    let run = crate::runtime::run::RunContext::external(
+        &request.session_id,
+        &request.operation_id,
+        features,
+    );
+    let context = ToolInvocationContext::new(session.feature_scope(), features)
+        .with_run(run.clone())
+        .with_invocation_id(&request.operation_id);
+    let Some(tool) = snapshot.get(&request.tool) else {
+        return Json(ToolExecuteResponse {
+            operation_id: request.operation_id,
+            result: crate::tools::types::ToolResult {
+                context_sources: Vec::new(),
+                success: false,
+                output: Value::Null,
+                outcome: crate::tools::types::ToolOutcome::RejectedBeforeDispatch,
+                error: Some(format!(
+                    "tool is not available in this feature scope: {}",
+                    request.tool
+                )),
+            },
+        })
+        .into_response();
+    };
+    let operation_id = request.operation_id.clone();
+    if let Err(error) = runtime
+        .store
+        .create_tool_call_start_with_memory_exposure(
+            &request.session_id,
+            &operation_id,
+            &operation_id,
+            &request.tool,
+            &request.input,
+            tool.effect,
+            tool.memory_exposure.clone(),
+        )
+        .await
+    {
+        if runtime
+            .store
+            .get_tool_call(&operation_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "tool operation was claimed concurrently; retry with the same operationId"
+                })),
+            )
+                .into_response();
+        }
+        return internal_error("recordToolStart", &error);
+    }
+    let start = AgentEvent::ToolStart {
+        tool_name: request.tool.clone(),
+        tool_call_id: operation_id.clone(),
+        arguments: request.input.clone(),
+        effect_contract: tool.effect,
+        memory_exposure: tool.memory_exposure.clone(),
+    };
+    let start = match serde_json::to_value(start) {
+        Ok(start) => start,
+        Err(error) => return internal_error("serializeDirectTool", &error.into()),
+    };
+    if let Err(error) = runtime
+        .context
+        .append(
+            &run,
+            format!("daemon:tool:{operation_id}:call"),
+            mmdb::context::HistoryKind::ToolCall {
+                message_id: None,
+                call_id: operation_id.clone(),
+                tool_name: request.tool.clone(),
+            },
+            start,
+        )
+        .await
+    {
+        return internal_error("recordDirectToolOriginal", &error);
+    }
+    let result = match snapshot
+        .execute(&request.tool, &request.input, &context)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => crate::tools::types::ToolResult {
+            context_sources: Vec::new(),
+            success: false,
+            output: Value::Null,
+            outcome: crate::tools::types::ToolOutcome::dispatched_failure(tool.effect),
+            error: Some(sanitize_error(&error)),
+        },
+    };
+    if let Err(error) = complete_direct_tool(runtime, session, &request, &result).await {
+        return internal_error("recordToolEnd", &error);
+    }
+    Json(ToolExecuteResponse {
+        operation_id,
+        result,
+    })
+    .into_response()
+}
+
+async fn complete_direct_tool(
+    runtime: &Runtime,
+    session: &SessionAgent,
+    request: &ToolExecuteRequest,
+    result: &crate::tools::types::ToolResult,
+) -> anyhow::Result<()> {
+    use crate::tools::types::ToolOutcome as RuntimeOutcome;
+    use mmdb::context::{HistoryKind, ToolOutcome};
+    let run = crate::runtime::run::RunContext::external(
+        &request.session_id,
+        &request.operation_id,
+        session.feature_snapshot(),
+    );
+    let serialized = serde_json::to_string(result)?;
+    let outcome = match result.outcome {
+        RuntimeOutcome::Succeeded => ToolOutcome::Succeeded,
+        RuntimeOutcome::RejectedBeforeDispatch => ToolOutcome::RejectedBeforeDispatch,
+        RuntimeOutcome::FailedNoEffect => ToolOutcome::FailedNoEffect,
+        RuntimeOutcome::EffectUnknown => ToolOutcome::EffectUnknown,
+    };
+    let end = AgentEvent::ToolEnd {
+        tool_name: request.tool.clone(),
+        tool_call_id: request.operation_id.clone(),
+        result: serialized.clone(),
+        success: result.success,
+        outcome: result.outcome,
+        error: result.error.clone(),
+    };
+    runtime
+        .context
+        .append_with_sources(
+            &run,
+            format!("daemon:tool:{}:result", request.operation_id),
+            HistoryKind::ToolResult {
+                call_id: request.operation_id.clone(),
+                outcome,
+            },
+            serde_json::to_value(end)?,
+            result.context_sources.clone(),
+        )
+        .await?;
+    runtime
+        .store
+        .record_tool_call_end(
+            &request.operation_id,
+            &serialized,
+            result.outcome,
+            result.error.as_deref(),
+        )
+        .await
+}
+
+/// Keep only the request digest in an execution namespace. Clearing a view or
+/// retracting original content must not allow an external effect to run twice.
+fn claim_operation(
+    runtime: &Runtime,
+    namespace: &str,
+    operation_id: &str,
+    request: &impl Serialize,
+) -> anyhow::Result<bool> {
+    let state = runtime.store.shared_state();
+    let digest = blake3::hash(&serde_json::to_vec(request)?)
+        .to_hex()
+        .to_string();
+    let value = json!({"requestDigest":digest});
+    if let Some(previous) = state.get(namespace, operation_id)? {
+        anyhow::ensure!(
+            previous.value == value,
+            "operationId belongs to another request"
+        );
+        return Ok(false);
+    }
+    match state.apply(
+        namespace,
+        vec![mmdb::StateMutation::Put {
+            key: operation_id.as_bytes().to_vec(),
+            value: value.clone(),
+            expected_revision: Some(0),
+        }],
+    ) {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            if let Some(previous) = state.get(namespace, operation_id)? {
+                anyhow::ensure!(
+                    previous.value == value,
+                    "operationId belongs to another request"
+                );
+                Ok(false)
+            } else {
+                Err(error.into())
+            }
+        }
+    }
+}
+
+fn operation_conflict(error: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"ok":false,"error":error})),
+    )
+        .into_response()
+}
+
+async fn session_notice_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    Json(request): Json<crate::daemon::protocol::SessionNoticeRequest>,
+) -> Response {
+    use crate::runtime::conversation::{
+        ConversationItemContent, ConversationStatus, ConversationTurnRecord,
+    };
+    if let Err(error) = validate_text("notice", &request.text, MAX_GRAPH_DESCRIPTION_BYTES) {
+        return bad_graph_request(error);
+    }
+    let Some(session) = runtime.get_session(&session_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"unknown session"})),
+        )
+            .into_response();
+    };
+    let _guard = session.lock_operation().await;
+    let mut turn = ConversationTurnRecord::new(
+        &session_id,
+        uuid::Uuid::new_v4().to_string(),
+        crate::runtime::run::RunKind::Task,
+        "",
+    );
+    turn.status = ConversationStatus::Completed;
+    turn.completed_at_ts = Some(current_timestamp());
+    turn.items[0].content = ConversationItemContent::Notice {
+        level: request.level,
+        text: request.text,
+    };
+    match runtime.store.upsert_conversation_turn(&turn).await {
+        Ok(()) => Json(turn).into_response(),
+        Err(error) => internal_error("persistNotice", &error),
+    }
+}
+
+async fn session_command_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    Json(request): Json<crate::daemon::protocol::SessionCommandRequest>,
+) -> Response {
+    use crate::daemon::protocol::SessionCommand;
+    use crate::runtime::conversation::{
+        ConversationItemContent, ConversationItemRecord, ConversationStatus, ConversationTurnRecord,
+    };
+    use crate::runtime::run::RunKind;
+    if let Err(error) = validate_identifier("operationId", &request.operation_id) {
+        return bad_graph_request(error);
+    }
+    let (kind, input, content) = match &request.command {
+        SessionCommand::Shell { input } => {
+            if let Err(error) = validate_text("shell input", input, MAX_GRAPH_GOAL_BYTES) {
+                return bad_graph_request(error);
+            }
+            let Some(command) = input
+                .strip_prefix('!')
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+            else {
+                return bad_graph_request("shell input must start with ! and include a command");
+            };
+            (
+                RunKind::Task,
+                input.clone(),
+                ConversationItemContent::Command {
+                    command: command.to_string(),
+                    output: String::new(),
+                    exit_code: None,
+                },
+            )
+        }
+        SessionCommand::Workflow { name } => {
+            if let Err(error) = validate_identifier("workflow name", name) {
+                return bad_graph_request(error);
+            }
+            (
+                RunKind::Workflow,
+                format!("/workflow {name}"),
+                ConversationItemContent::Workflow {
+                    name: name.clone(),
+                    output: Value::Null,
+                },
+            )
+        }
+        SessionCommand::GraphSnapshot { run_id, input } => {
+            if let Err(error) = validate_identifier("graph run", run_id)
+                .and_then(|_| validate_text("input", input, MAX_GRAPH_GOAL_BYTES))
+            {
+                return bad_graph_request(error);
+            }
+            (
+                RunKind::Workflow,
+                input.clone(),
+                ConversationItemContent::Workflow {
+                    name: "Graph workflow".into(),
+                    output: Value::Null,
+                },
+            )
+        }
+    };
+    let Some(session) = runtime.get_session(&session_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"unknown session"})),
+        )
+            .into_response();
+    };
+    let Some(_guard) = session.try_lock_history() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"session has an active operation"})),
+        )
+            .into_response();
+    };
+    let claimed = match claim_operation(
+        &runtime,
+        "daemon.session_commands",
+        &request.operation_id,
+        &json!({"sessionId":session_id,"command":request.command}),
+    ) {
+        Ok(claimed) => claimed,
+        Err(error) => return operation_conflict(&error.to_string()),
+    };
+    match runtime
+        .store
+        .get_conversation_turn(&session_id, &request.operation_id)
+        .await
+    {
+        Ok(Some(turn)) => {
+            if turn.run_kind != kind || !turn.items.iter().any(|item| matches!(&item.content, ConversationItemContent::UserMessage { text } if text == &input)) {
+                return (StatusCode::CONFLICT, Json(json!({"error":"operationId belongs to another command"}))).into_response();
+            }
+            if matches!(
+                turn.status,
+                ConversationStatus::Running | ConversationStatus::Interrupted
+            ) {
+                return (StatusCode::CONFLICT, Json(json!({"error":"command has no durable completion; inspect its operation receipt before retrying"}))).into_response();
+            }
+            return Json(turn).into_response();
+        }
+        Ok(None) if !claimed => {
+            return operation_conflict(
+                "command original is unavailable; this operationId cannot be dispatched again",
+            );
+        }
+        Ok(None) => {}
+        Err(error) => return internal_error("readSessionCommand", &error),
+    }
+    let mut turn = ConversationTurnRecord::new(&session_id, &request.operation_id, kind, input);
+    turn.items.push(ConversationItemRecord {
+        source: None,
+        item_id: format!("{}:1", request.operation_id),
+        sequence: 1,
+        revision: 1,
+        status: ConversationStatus::Running,
+        started_at_ts: turn.started_at_ts,
+        completed_at_ts: None,
+        content,
+    });
+    // Persist the claim before dispatch. A retry with this identity must never
+    // rerun a command whose external effect may already have happened.
+    if let Err(error) = runtime.store.upsert_conversation_turn(&turn).await {
+        return internal_error("claimSessionCommand", &error);
+    }
+    let execution: anyhow::Result<()> = async {
+        match &request.command {
+            SessionCommand::Shell { input } => {
+                let response = execute_tool_request(
+                    &runtime,
+                    &session,
+                    ToolExecuteRequest {
+                        operation_id: request.operation_id.clone(),
+                        session_id: session_id.clone(),
+                        tool: "shell".to_string(),
+                        input: json!({"command":input[1..].trim()}),
+                    },
+                )
+                .await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), MAX_CHAT_BODY_BYTES).await?;
+                anyhow::ensure!(
+                    status.is_success(),
+                    "tool operation returned HTTP {status}; inspect its operation receipt"
+                );
+                let response: ToolExecuteResponse = serde_json::from_slice(&bytes)?;
+                if let ConversationItemContent::Command {
+                    output, exit_code, ..
+                } = &mut turn.items[1].content
+                {
+                    *output = [
+                        response.result.output["stdout"]
+                            .as_str()
+                            .unwrap_or_default(),
+                        response.result.output["stderr"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    ]
+                    .join("\n");
+                    *exit_code = response.result.output["exit_code"].as_i64();
+                }
+                anyhow::ensure!(
+                    response.result.success,
+                    "{}",
+                    response
+                        .result
+                        .error
+                        .unwrap_or_else(|| "shell command failed".to_string())
+                );
+                anyhow::ensure!(
+                    response.result.output["success"].as_bool().unwrap_or(false),
+                    "{}",
+                    response.result.output["exit_code"]
+                        .as_i64()
+                        .map(|code| format!("exited with code {code}"))
+                        .unwrap_or_else(|| "ended without an exit code".to_string())
+                );
+            }
+            SessionCommand::Workflow { name } => {
+                let output = runtime.workflow_runner()?.run_rhai(name).await?;
+                if let ConversationItemContent::Workflow { output: stored, .. } =
+                    &mut turn.items[1].content
+                {
+                    *stored = output;
+                }
+            }
+            SessionCommand::GraphSnapshot { run_id, .. } => {
+                let response = graph_run_detail_handler(
+                    Path(run_id.clone()),
+                    State(runtime.clone()),
+                    Query(GraphRunDetailQuery {
+                        after_event: None,
+                        events_limit: Some(50),
+                        node_executions_limit: Some(50),
+                        effects_limit: Some(50),
+                    }),
+                )
+                .await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), MAX_CHAT_BODY_BYTES).await?;
+                anyhow::ensure!(status.is_success(), "graph snapshot returned HTTP {status}");
+                let value: Value = serde_json::from_slice(&bytes)?;
+                if let ConversationItemContent::Workflow { output, .. } = &mut turn.items[1].content
+                {
+                    *output = value;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let now = current_timestamp();
+    turn.status = if execution.is_ok() {
+        ConversationStatus::Completed
+    } else {
+        ConversationStatus::Failed
+    };
+    turn.error = execution.err().map(|error| sanitize_error(&error));
+    turn.completed_at_ts = Some(now);
+    turn.items[1].status = turn.status;
+    turn.items[1].revision += 1;
+    turn.items[1].completed_at_ts = Some(now);
+    match runtime.store.upsert_conversation_turn(&turn).await {
+        Ok(()) => Json(turn).into_response(),
+        Err(error) => internal_error("completeSessionCommand", &error),
+    }
+}
+
+async fn tool_call_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(tool_call_id): Path<String>,
+) -> Response {
+    match runtime.store.get_tool_call(&tool_call_id).await {
+        Ok(Some(call)) => Json(call).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown tool call" })),
+        )
+            .into_response(),
+        Err(error) => internal_error("getToolCall", &error),
+    }
+}
+
+async fn recent_logs_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Query(query): Query<LimitQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(20).min(1_000);
+    let turns = match runtime.store.list_recent_turns(limit).await {
+        Ok(turns) => turns,
+        Err(error) => return internal_error("listTurns", &error),
+    };
+    let tools = match runtime.store.list_recent_tool_calls(limit).await {
+        Ok(tools) => tools,
+        Err(error) => return internal_error("listToolCalls", &error),
+    };
+    Json(RecentLogs { turns, tools }).into_response()
+}
+
+async fn catalog_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Query(query): Query<CatalogQuery>,
+) -> Response {
+    let provider = match query.provider {
+        Some(provider) => match crate::llm::types::ProviderId::from_route_name(&provider) {
+            Some(provider) => Some(provider),
+            None => return bad_graph_request(format!("unknown provider `{provider}`")),
+        },
+        None => None,
+    };
+    let models = runtime
+        .llm_registry
+        .list_models(provider)
+        .into_iter()
+        .filter(|model| runtime.router().has_provider(model.info.provider))
+        .map(|model| ModelSummary {
+            info: model.info.clone(),
+            source: model.source,
+            selectable: runtime
+                .llm_registry
+                .provider(model.info.provider)
+                .is_some_and(|entry| entry.enabled && entry.is_authenticated()),
+        })
+        .collect::<Vec<_>>();
+    Json(json!({ "models": models })).into_response()
+}
+
+async fn catalog_refresh_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    match crate::llm::catalog::refresh::refresh(runtime.paths()).await {
+        Ok(summary) => Json(json!({ "ok": true, "summary": summary })).into_response(),
+        Err(error) => internal_error("catalogRefresh", &error),
+    }
+}
+
+async fn catalog_diff_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    match crate::llm::catalog::refresh::diff(runtime.paths()).await {
+        Ok(summary) => Json(json!({ "ok": true, "summary": summary })).into_response(),
+        Err(error) => internal_error("catalogDiff", &error),
+    }
+}
+
+async fn catalog_reset_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    match crate::llm::catalog::refresh::reset(runtime.paths()) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => internal_error("catalogReset", &error),
+    }
+}
+
+async fn plugins_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    let config = match crate::runtime::config::load_plugins_config(runtime.paths()) {
+        Ok(config) => config,
+        Err(error) => {
+            let error = anyhow::Error::new(error);
+            return internal_error("loadPluginConfig", &error);
+        }
+    };
+    let config_dir = std::path::Path::new(&runtime.paths().config)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let report = crate::plugins::inspect_plugin_paths(
+        &config.paths,
+        config_dir,
+        std::path::Path::new(&runtime.paths().plugins_data_dir),
+    );
+    Json(json!({
+        "plugins": report.plugins,
+        "diagnostics": report.diagnostics,
+    }))
+    .into_response()
+}
+
+async fn workspace_files_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    fn collect(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+        if depth > 16 || out.len() >= 5_000 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut directories = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_file() {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    out.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            } else if file_type.is_dir()
+                && !matches!(
+                    name.as_str(),
+                    "target" | "node_modules" | "dist" | "build" | "coverage"
+                )
+            {
+                directories.push(path);
+            }
+        }
+        directories.sort();
+        for directory in directories {
+            collect(root, &directory, depth + 1, out);
+        }
+    }
+
+    let mut files = Vec::new();
+    collect(
+        runtime.workspace_root(),
+        runtime.workspace_root(),
+        0,
+        &mut files,
+    );
+    files.sort();
+    files.dedup();
+    Json(WorkspaceFiles { files }).into_response()
+}
+
+async fn set_chat_route_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<ModelRouteRequest>,
+) -> Response {
+    let Some(provider) = crate::llm::types::ProviderId::from_route_name(&request.provider) else {
+        return bad_graph_request(format!("unknown provider `{}`", request.provider));
+    };
+    if !runtime.router().has_provider(provider) {
+        return bad_graph_request(format!(
+            "provider `{provider}` has no adapter in this runtime"
+        ));
+    }
+    match runtime
+        .llm_registry
+        .set_chat_route(&request.provider, &request.model)
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => bad_graph_request(error.to_string()),
+    }
+}
+
+async fn event_stream_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Query(query): Query<EventStreamQuery>,
+) -> Response {
+    let session = match runtime.try_create_session(&query.session_id).await {
+        Ok(session) => session,
+        Err(error) => {
+            return internal_error("openEventSession", &error);
+        }
+    };
+    let mut conversation = session.subscribe_conversation();
+    let mut tasks = runtime.task_broker.subscribe();
+    let mut sub_agents = runtime.sub_agents.subscribe();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+    let session_guard = session;
+    runtime
+        .spawn_tracked(async move {
+            let _session_guard = session_guard;
+            let mut sequence = 0_u64;
+            let initial = DaemonEvent {
+                sequence,
+                payload: DaemonEventPayload::ResyncRequired,
+            };
+            if tx
+                .send(Ok(Event::default().event("runtime").data(
+                    serde_json::to_string(&initial).unwrap_or_default(),
+                )))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let payload = tokio::select! {
+                    _ = tx.closed() => break,
+                    event = conversation.recv() => match event {
+                        Ok(event) => DaemonEventPayload::Conversation(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    event = tasks.recv() => match event {
+                        Ok(event) => DaemonEventPayload::Task(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    event = sub_agents.recv() => match event {
+                        Ok(event) => DaemonEventPayload::SubAgent(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                };
+                sequence = sequence.saturating_add(1);
+                let event = presentation::runtime_event(sequence, payload);
+                let Ok(data) = serde_json::to_string(&event) else {
+                    continue;
+                };
+                if tx.send(Ok(Event::default().event("runtime").data(data))).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response()
+}
+
+async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
+    let mcp_statuses = match runtime.mcp_manager() {
+        Ok(manager) => manager.get_statuses().await,
+        Err(_) => Vec::new(),
+    };
     let mcp: Vec<Value> = mcp_statuses
         .iter()
         .map(|s| {
@@ -946,11 +2184,24 @@ async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> 
         .metrics
         .turns_processed
         .load(std::sync::atomic::Ordering::Relaxed);
+    let features = runtime
+        .feature_snapshot()
+        .grants
+        .values()
+        .map(|grant| grant.feature.as_str())
+        .collect::<Vec<_>>();
     Json(json!({
         "status": "ok",
         "uptimeSecs": runtime.metrics.uptime_secs(),
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
+        "bundle": runtime.bundle_name(),
+        "featureProfile": {
+            "id": runtime.feature_snapshot().profile_id.as_str(),
+            "revision": runtime.feature_snapshot().profile_revision,
+            "digest": runtime.feature_snapshot().digest.as_str(),
+            "features": features,
+        },
         "sessions": {
             "total": session_count + 1, // +1 for default session
             "named": session_count,
@@ -963,7 +2214,7 @@ async fn health_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> 
     }))
 }
 
-async fn metrics_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
+async fn metrics_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
     let snapshot = runtime.metrics.snapshot();
     Json(
         serde_json::to_value(&snapshot)
@@ -971,7 +2222,7 @@ async fn metrics_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value>
     )
 }
 
-async fn reload_handler(State(runtime): State<Arc<ChatRuntime>>) -> axum::response::Response {
+async fn reload_handler(State(runtime): State<Arc<Runtime>>) -> axum::response::Response {
     match runtime.reload_config().await {
         Ok(result) => Json(result).into_response(),
         Err(e) => {
@@ -985,24 +2236,38 @@ async fn reload_handler(State(runtime): State<Arc<ChatRuntime>>) -> axum::respon
     }
 }
 
-async fn chat_new_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
+async fn chat_new_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    runtime.create_session(&id).await;
-    Json(json!({ "ok": true, "sessionId": id }))
+    match runtime.try_create_session(&id).await {
+        Ok(_) => Json(json!({ "ok": true, "sessionId": id })).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "code": "session_capacity",
+                "error": sanitize_error(&error),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn memory_search_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<MemorySearchQuery>,
 ) -> Json<Value> {
     let limit = memory_recall_limit(query.limit);
-    let response = runtime
-        .runtime_memory
-        .execute(RuntimeMemoryCommand::Recall {
-            query: query.q.clone(),
-            limit,
-        })
-        .await;
+    let response = match runtime.runtime_memory() {
+        Ok(memory) => {
+            memory
+                .execute(RuntimeMemoryCommand::Recall {
+                    query: query.q.clone(),
+                    limit,
+                })
+                .await
+        }
+        Err(error) => Err(error),
+    };
     match response {
         Ok(MemoryResponse::Recall { batch }) => Json(json!({
             "query": query.q,
@@ -1050,7 +2315,7 @@ fn memory_search_result_json(citation: &MemoryCitation) -> Value {
 }
 
 async fn memory_retract_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Path(id): Path<String>,
     Json(request): Json<MemoryRetractRequest>,
 ) -> Response {
@@ -1108,7 +2373,7 @@ async fn memory_retract_handler(
 }
 
 async fn memory_operator_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(wire): Json<MemoryOperatorRequestV1>,
 ) -> Response {
     let request_id = wire.request_id.clone();
@@ -1128,7 +2393,7 @@ async fn memory_operator_handler(
 }
 
 async fn artifact_snapshot_upload_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -1217,7 +2482,7 @@ async fn artifact_snapshot_upload_handler(
 }
 
 async fn artifact_snapshot_download_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Path(snapshot_id): Path<String>,
 ) -> Response {
     let snapshot_id = match parse_record_ref(&format!("artifact-snapshot:{snapshot_id}")) {
@@ -1271,7 +2536,7 @@ async fn artifact_snapshot_download_handler(
 }
 
 async fn evidence_source_download_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Path(evidence_id): Path<String>,
 ) -> Response {
     let evidence_id = match parse_record_ref(&format!("evidence:{evidence_id}")) {
@@ -1381,19 +2646,27 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> anyhow::Re
     Ok(())
 }
 
-async fn workflows_handler(State(runtime): State<Arc<ChatRuntime>>) -> Json<Value> {
-    Json(json!({
-        "workflows": runtime.workflow_runner.definitions(),
-        "rhaiScripts": runtime.workflow_runner.rhai_scripts(),
-        "diagnostics": runtime.workflow_runner.diagnostics(),
-    }))
+async fn workflows_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    match runtime.workflow_runner() {
+        Ok(runner) => Json(json!({
+            "workflows": runner.definitions(),
+            "rhaiScripts": runner.rhai_scripts(),
+            "diagnostics": runner.diagnostics(),
+        }))
+        .into_response(),
+        Err(error) => feature_unavailable(&error),
+    }
 }
 
 async fn rhai_run_handler(
     Path(name): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> axum::response::Response {
-    match runtime.workflow_runner.run_rhai(&name).await {
+    let runner = match runtime.workflow_runner() {
+        Ok(runner) => runner,
+        Err(error) => return feature_unavailable(&error),
+    };
+    match runner.run_rhai(&name).await {
         Ok(output) => Json(json!({ "ok": true, "output": output })).into_response(),
         Err(error) => {
             tracing::error!("/rhai/{name}/run failed: {error}");
@@ -1408,9 +2681,13 @@ async fn rhai_run_handler(
 
 async fn workflow_run_handler(
     Path(id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> axum::response::Response {
-    match runtime.workflow_runner.run_once(&id).await {
+    let runner = match runtime.workflow_runner() {
+        Ok(runner) => runner,
+        Err(error) => return feature_unavailable(&error),
+    };
+    match runner.run_once(&id).await {
         Ok(mut run) => {
             if let Some(err) = run.error.take() {
                 run.error = Some(sanitize_error_str(&err));
@@ -1430,14 +2707,14 @@ async fn workflow_run_handler(
 
 async fn workflow_runs_handler(
     Path(id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<RunsQuery>,
 ) -> axum::response::Response {
-    match runtime
-        .workflow_runner
-        .list_runs(&id, query.limit.unwrap_or(20))
-        .await
-    {
+    let runner = match runtime.workflow_runner() {
+        Ok(runner) => runner,
+        Err(error) => return feature_unavailable(&error),
+    };
+    match runner.list_runs(&id, query.limit.unwrap_or(20)).await {
         Ok(runs) => {
             let sanitized_runs: Vec<Value> = runs
                 .into_iter()
@@ -1462,27 +2739,63 @@ async fn workflow_runs_handler(
 }
 
 async fn context_read_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(request): Json<crate::runtime::context::ContextReadRequest>,
 ) -> Response {
     match runtime.context.read_context(request).await {
-        Ok(value) => Json(json!({"ok":true,"value":value})).into_response(),
+        Ok(value) => {
+            Json(crate::daemon::protocol::ContextReadResponse { ok: true, value }).into_response()
+        }
         Err(error) => graph_operation_error("readContext", &error),
     }
 }
 
+async fn context_text_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<crate::daemon::protocol::ContextTextRequest>,
+) -> Response {
+    match runtime
+        .context
+        .read_source_text(
+            &request.session,
+            request.sequence,
+            request.offset,
+            request.limit,
+        )
+        .await
+    {
+        Ok(page) => Json(crate::daemon::protocol::ContextTextResponse {
+            text: page.text,
+            offset: page.offset,
+            next_offset: page.next_offset,
+            total_bytes: page.total_bytes,
+        })
+        .into_response(),
+        Err(error) => graph_operation_error("readContextText", &error),
+    }
+}
+
 async fn context_bind_action_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(binding): Json<crate::runtime::context::ActionBinding>,
 ) -> Response {
     match runtime
         .context
-        .bind_action(&runtime.tool_registry, binding)
+        .bind_action(
+            &runtime.tool_registry,
+            crate::features::FeatureScopeId::GLOBAL,
+            runtime.feature_snapshot(),
+            binding,
+        )
         .await
     {
         Ok(name) => {
             match runtime.tool_contracts().await {
-                Ok(contracts) => runtime.graph_engine.set_tool_contracts(contracts).await,
+                Ok(contracts) => {
+                    if let Some(graph) = runtime.graph_engine_if_available() {
+                        graph.set_tool_contracts(contracts).await;
+                    }
+                }
                 Err(error) => return graph_operation_error("refreshActionContracts", &error),
             }
             Json(json!({"ok":true,"tool":name})).into_response()
@@ -1491,30 +2804,23 @@ async fn context_bind_action_handler(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct GraphConstraintsBody {
-    expected_revision: u64,
-    constraints: Vec<String>,
-}
-
 async fn graph_constraints_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Path(run_id): Path<String>,
-    Json(body): Json<GraphConstraintsBody>,
+    Json(body): Json<crate::daemon::protocol::GraphConstraintsRequest>,
 ) -> Response {
-    match runtime
-        .graph_engine
+    match require_graph!(runtime)
         .update_constraints(&run_id, body.expected_revision, body.constraints)
         .await
     {
-        Ok(run) => Json(json!({"ok":true,"run":run})).into_response(),
+        Ok(run) => Json(crate::daemon::protocol::GraphConstraintsResponse { ok: true, run })
+            .into_response(),
         Err(error) => graph_operation_error("updateConstraints", &error),
     }
 }
 
 async fn graph_dynamic_run_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<DynamicGraphRunRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("threadId", &body.thread_id)
@@ -1525,8 +2831,8 @@ async fn graph_dynamic_run_handler(
         return bad_graph_request(error);
     }
 
-    match runtime
-        .graph_engine
+    let graph = require_graph!(runtime);
+    match graph
         .plan_and_run(body.thread_id, body.goal, body.inputs)
         .await
     {
@@ -1540,7 +2846,7 @@ async fn graph_dynamic_run_handler(
 }
 
 async fn graph_runs_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<GraphRunsQuery>,
 ) -> Response {
     let limit = match bounded_limit(
@@ -1552,7 +2858,8 @@ async fn graph_runs_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    match runtime.graph_engine.store().list_runs(limit) {
+    let graph = require_graph!(runtime);
+    match graph.store().list_runs(limit) {
         Ok(runs) => {
             let runs = runs.iter().map(graph_run_summary_json).collect::<Vec<_>>();
             Json(json!({ "runs": runs, "limit": limit })).into_response()
@@ -1563,7 +2870,7 @@ async fn graph_runs_handler(
 
 async fn graph_run_detail_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<GraphRunDetailQuery>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
@@ -1596,7 +2903,8 @@ async fn graph_run_detail_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    let store = runtime.graph_engine.store();
+    let graph = require_graph!(runtime);
+    let store = graph.store();
     let run = match store.get_run(&run_id) {
         Ok(Some(run)) => run,
         Ok(None) => {
@@ -1669,7 +2977,7 @@ async fn graph_run_detail_handler(
 
 async fn graph_cancel_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
         return bad_graph_request(error);
@@ -1682,7 +2990,7 @@ async fn graph_cancel_handler(
 
 async fn graph_suspend_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<ManualSuspendRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id)
@@ -1701,7 +3009,7 @@ async fn graph_suspend_handler(
 
 async fn graph_resume_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
         return bad_graph_request(error);
@@ -1714,7 +3022,7 @@ async fn graph_resume_handler(
 
 async fn graph_approval_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<ApprovalResolutionRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id).and_then(|_| {
@@ -1737,7 +3045,7 @@ async fn graph_approval_handler(
 
 async fn graph_effect_handler(
     Path(run_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<EffectResolutionRequest>,
 ) -> Response {
     if let Err(error) = validate_identifier("runId", &run_id) {
@@ -1786,7 +3094,7 @@ async fn graph_effect_handler(
 }
 
 async fn graph_candidates_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<CandidateListQuery>,
 ) -> Response {
     let limit = match bounded_limit(
@@ -1798,7 +3106,8 @@ async fn graph_candidates_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    match runtime.graph_engine.store().list_candidates(limit) {
+    let graph = require_graph!(runtime);
+    match graph.store().list_candidates(limit) {
         Ok(candidates) => Json(json!({
             "candidates": candidates.iter().map(candidate_summary_json).collect::<Vec<_>>(),
             "limit": limit,
@@ -1810,12 +3119,13 @@ async fn graph_candidates_handler(
 
 async fn graph_candidate_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id) {
         return bad_graph_request(error);
     }
-    match runtime.graph_engine.store().get_candidate(&candidate_id) {
+    let graph = require_graph!(runtime);
+    match graph.store().get_candidate(&candidate_id) {
         Ok(Some(candidate)) => {
             Json(json!({ "candidate": stored_public_json(&candidate) })).into_response()
         }
@@ -1829,7 +3139,7 @@ async fn graph_candidate_handler(
 }
 
 async fn graph_candidate_draft_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidateDraftBody>,
 ) -> Response {
     if let Some(candidate_id) = body.candidate_id.as_deref() {
@@ -1843,7 +3153,6 @@ async fn graph_candidate_draft_handler(
         return bad_graph_request(error);
     }
     if body.parameterizations.len() > MAX_GRAPH_COLLECTION_ITEMS
-        || body.required_permissions.len() > MAX_GRAPH_COLLECTION_ITEMS
         || body.tool_schema_hashes.len() > MAX_GRAPH_COLLECTION_ITEMS
     {
         return bad_graph_request(format!(
@@ -1888,11 +3197,6 @@ async fn graph_candidate_draft_handler(
             }
         }
     }
-    for permission in &body.required_permissions {
-        if let Err(error) = validate_identifier("required permission", permission) {
-            return bad_graph_request(error);
-        }
-    }
     for (tool_name, schema_hash) in &body.tool_schema_hashes {
         if let Err(error) = validate_identifier("tool name", tool_name)
             .and_then(|_| validate_identifier("tool schema hash", schema_hash))
@@ -1928,10 +3232,10 @@ async fn graph_candidate_draft_handler(
     if let Some(schema) = body.output_schema {
         request.output_schema = schema;
     }
-    request.required_permissions = body.required_permissions;
     request.tool_schema_hashes = body.tool_schema_hashes;
 
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.create_draft_from_successful_run(request) {
         Ok(candidate) => (
             StatusCode::CREATED,
@@ -1949,7 +3253,7 @@ async fn graph_candidate_draft_handler(
 
 async fn graph_candidate_validate_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidateValidationBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id) {
@@ -1965,7 +3269,8 @@ async fn graph_candidate_validate_handler(
             return bad_graph_request(error);
         }
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.validate_candidate(
         &candidate_id,
         body.expected_revision,
@@ -1985,7 +3290,7 @@ async fn graph_candidate_validate_handler(
 
 async fn graph_candidate_test_run_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidateTestRunBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id)
@@ -1995,14 +3300,15 @@ async fn graph_candidate_test_run_handler(
     {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     let prepared = match manager.prepare_candidate_test_run(&candidate_id, &body.inputs) {
         Ok(prepared) => prepared,
         Err(error) => return graph_operation_error("prepareCandidateTestRun", &error),
     };
     let mut request = GraphRunRequest::new(body.thread_id, prepared.graph, body.inputs);
     request.candidate_test = Some(prepared.provenance);
-    match runtime.graph_engine.run(request).await {
+    match graph.run(request).await {
         Ok(run) => (
             StatusCode::CREATED,
             Json(json!({
@@ -2021,7 +3327,7 @@ async fn graph_candidate_test_run_handler(
 
 async fn graph_candidate_promote_handler(
     Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidatePromotionBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("candidateId", &candidate_id)
@@ -2036,17 +3342,14 @@ async fn graph_candidate_promote_handler(
             body.description.len()
         ));
     }
-    let already_published = match runtime
-        .graph_engine
-        .store()
-        .list_template_versions(&body.template_id)
-    {
+    let graph = require_graph!(runtime);
+    let already_published = match graph.store().list_template_versions(&body.template_id) {
         Ok(versions) => versions
             .iter()
             .any(|version| version.value.origin_candidate_id == candidate_id),
         Err(error) => return graph_internal_error("inspectCandidatePromotion", &error),
     };
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.promote_candidate(PromotionRequest {
         candidate_id,
         expected_candidate_revision: body.expected_revision,
@@ -2074,7 +3377,7 @@ async fn graph_candidate_promote_handler(
 }
 
 async fn graph_templates_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<TemplateListQuery>,
 ) -> Response {
     let limit = match bounded_limit(
@@ -2086,7 +3389,8 @@ async fn graph_templates_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    let store = runtime.graph_engine.store();
+    let graph = require_graph!(runtime);
+    let store = graph.store();
     let mut versions =
         match store.list_all_template_versions(MAX_GRAPH_RECORD_LIMIT.saturating_add(1)) {
             Ok(versions) => versions,
@@ -2149,7 +3453,7 @@ async fn graph_templates_handler(
 
 async fn graph_template_versions_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Query(query): Query<TemplateVersionListQuery>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
@@ -2164,7 +3468,8 @@ async fn graph_template_versions_handler(
         Ok(limit) => limit,
         Err(error) => return bad_graph_request(error),
     };
-    let store = runtime.graph_engine.store();
+    let graph = require_graph!(runtime);
+    let store = graph.store();
     let mut versions = match store.list_template_versions(&template_id) {
         Ok(versions) => versions,
         Err(error) => return graph_internal_error("listTemplateVersions", &error),
@@ -2188,12 +3493,13 @@ async fn graph_template_versions_handler(
 
 async fn graph_template_version_handler(
     Path((template_id, version)): Path<(String, u64)>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.resolve(&template_id, TemplateSelector::Version(version)) {
         Ok(template) => Json(json!({
             "templateVersion": stored_public_json(&template),
@@ -2206,12 +3512,13 @@ async fn graph_template_version_handler(
 
 async fn graph_template_active_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.resolve(&template_id, TemplateSelector::Active) {
         Ok(template) => Json(json!({
             "templateVersion": stored_public_json(&template),
@@ -2224,13 +3531,14 @@ async fn graph_template_active_handler(
 
 async fn graph_template_activate_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateActivateBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.set_active_alias(
         &template_id,
         body.version,
@@ -2252,13 +3560,14 @@ async fn graph_template_activate_handler(
 
 async fn graph_template_rollback_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateRollbackBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.rollback_alias(
         &template_id,
         body.target_version,
@@ -2274,13 +3583,14 @@ async fn graph_template_rollback_handler(
 
 async fn graph_template_disable_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateDisableBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
     }
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     match manager.disable_active_alias(&template_id, body.expected_revision, current_timestamp()) {
         Ok(alias) => {
             Json(json!({ "ok": true, "alias": stored_public_json(&alias) })).into_response()
@@ -2291,7 +3601,7 @@ async fn graph_template_disable_handler(
 
 async fn graph_template_run_handler(
     Path(template_id): Path<String>,
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<TemplateInvocationBody>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id)
@@ -2305,7 +3615,8 @@ async fn graph_template_run_handler(
         TemplateInvocationSelector::Active => TemplateSelector::Active,
         TemplateInvocationSelector::Version { version } => TemplateSelector::Version(version),
     };
-    let manager = TemplateManager::new(runtime.graph_engine.store().clone());
+    let graph = require_graph!(runtime);
+    let manager = TemplateManager::new(graph.store().clone());
     let template = match manager.resolve(&template_id, selector) {
         Ok(template) => template,
         Err(error) => return graph_operation_error("resolveTemplateForRun", &error),
@@ -2320,7 +3631,7 @@ async fn graph_template_run_handler(
         template_id: template_id.clone(),
         version: template_version,
     });
-    match runtime.graph_engine.run(request).await {
+    match graph.run(request).await {
         Ok(run) => (
             StatusCode::CREATED,
             Json(json!({
@@ -2338,7 +3649,7 @@ async fn graph_template_run_handler(
 }
 
 async fn chat_handler(
-    State(runtime): State<Arc<ChatRuntime>>,
+    State(runtime): State<Arc<Runtime>>,
     Json(body): Json<ChatRequest>,
 ) -> axum::response::Response {
     let session_id = match body.session_id.as_deref() {
@@ -2371,6 +3682,14 @@ async fn chat_handler(
     );
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let canonical_message = body
+        .canonical_message
+        .clone()
+        .unwrap_or_else(|| body.message.clone());
+    let model_message = body
+        .model_message
+        .clone()
+        .unwrap_or_else(|| canonical_message.clone());
     let user_parts = match request_parts(body) {
         Ok(parts) => parts,
         Err(error) => {
@@ -2401,154 +3720,253 @@ async fn chat_handler(
                 .into_response();
         }
     };
+    let canonical_parts = if canonical_message.is_empty() {
+        user_parts.clone()
+    } else {
+        vec![ChatContentPart::text(canonical_message)]
+    };
+    let model_parts = if model_message.is_empty() {
+        user_parts
+    } else {
+        vec![ChatContentPart::text(model_message)]
+    };
+    let mut prepared = session.prepare_turn_parts(canonical_parts);
+    prepared.bind_request_id(request_id.clone());
+    if !session.try_reserve_turn(&prepared) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "session already has a pending or active turn" })),
+        )
+            .into_response();
+    }
+    let subscriber = prepared.subscribe();
+    let abort_handle = prepared.abort_handle();
+    let transport_context = runtime.context.clone();
 
-    runtime.spawn_tracked(async move {
-        // Keep the permit alive for the duration of the turn. It is
-        // automatically released when this task exits (via Drop).
-        let _permit = _permit;
+    runtime
+        .spawn_tracked(async move {
+            // Keep the permit alive for the duration of the turn. It is
+            // automatically released when this task exits (via Drop).
+            let _permit = _permit;
 
-        tracing::info!(
-            request_id = %req_id,
-            session_id = %sess_id,
-            "starting turn execution"
-        );
-
-        let mut subscriber = session.agent.subscribe();
-
-        if let Err(error) = session.run_turn_parts(user_parts).await {
-            tracing::error!(
+            tracing::info!(
                 request_id = %req_id,
                 session_id = %sess_id,
-                "chat turn failed: {error}"
+                "starting turn execution"
             );
-            let _ = tx
-                .send(Ok(error_event(sanitize_error(&error))))
-                .await;
-            return;
-        }
-
-        // Absolute deadline for the entire turn.
-        let turn_deadline =
-            tokio::time::Instant::now() + Duration::from_secs(SSE_TURN_TIMEOUT_SECS);
-
-        loop {
-            tokio::select! {
-                // Overall turn timeout: if the turn takes too long, abort.
-                () = tokio::time::sleep_until(turn_deadline) => {
-                    tracing::warn!(
-                        request_id = %req_id,
-                        session_id = %sess_id,
-                        "SSE turn timeout after {SSE_TURN_TIMEOUT_SECS}s"
-                    );
-                    let _ = tx.send(Ok(error_event("turn timeout"))).await;
-                    break;
-                }
-                // Periodic heartbeat to keep the connection alive during long
-                // model turns or slow tool executions.
-                _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)) => {
-                    // Send an empty-data event as a keepalive. SSE clients
-                    // treat events without an event type as no-ops.
-                    let _ = tx.send(Ok(Event::default().data(""))).await;
-                }
-                // Agent event from the broadcast channel.
-                event = subscriber.recv() => {
-                    match event {
-                        Ok(AgentEvent::Done { stop_reason, .. }) => {
-                            let _ = tx.send(Ok(done_event(stop_reason.to_string()))).await;
-                            tracing::info!(
-                                request_id = %req_id,
-                                session_id = %sess_id,
-                                "turn completed successfully"
-                            );
-                            break;
-                        }
-                        Ok(AgentEvent::Error { message }) => {
-                            let _ = tx.send(Ok(error_event(sanitize_error_str(&message)))).await;
-                            break;
-                        }
-                        Ok(agent_event) => {
-                            let sse_event = match &agent_event {
-                                AgentEvent::TextDelta { delta } => {
-                                    Event::default().event("text_delta").data(delta.clone())
-                                }
-                                AgentEvent::Reasoning { delta } => {
-                                    Event::default().event("reasoning").data(delta.clone())
-                                }
-                                AgentEvent::ToolStart {
-                                    tool_name,
-                                    tool_call_id,
-                                    arguments,
-                                    effect_contract,
-                                    ..
-                                } => json_event(
-                                    "tool_start",
-                                    json!({
-                                        "tool_name": tool_name,
-                                        "tool_call_id": tool_call_id,
-                                        "arguments": arguments,
-                                        "effect_contract": effect_contract,
-                                    }),
-                                ),
-                                AgentEvent::ToolEnd {
-                                    tool_name,
-                                    tool_call_id,
-                                    result,
-                                    success,
-                                    outcome,
-                                    error,
-                                } => {
-                                    let sanitized_error = error
-                                        .as_deref()
-                                        .map(sanitize_error_str);
-                                    json_event(
-                                        "tool_end",
-                                        json!({
-                                            "tool_name": tool_name,
-                                            "tool_call_id": tool_call_id,
-                                            "result": result,
-                                            "success": success,
-                                            "outcome": outcome,
-                                            "error": sanitized_error,
-                                        }),
-                                    )
-                                }
-                                AgentEvent::TurnStart { turn } => json_event(
-                                    "turn_start",
-                                    json!({ "turn": turn }),
-                                ),
-                                // Done/Error handled above; this arm is for
-                                // any future variants we haven't matched.
-                                _ => continue,
-                            };
-                            if tx.send(Ok(sse_event)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            let _ = tx
-                                .send(Ok(error_event(format!("dropped {n} events (slow client)"))))
-                                .await;
-                            break;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }).await;
+            drive_chat_sse(
+                session.run_prepared_turn(prepared, model_parts),
+                subscriber,
+                tx,
+                abort_handle,
+                &req_id,
+                &sess_id,
+                Some(transport_context),
+            )
+            .await;
+        })
+        .await;
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let boxed: ChatEventStream = Box::pin(stream);
     let mut response = Sse::new(boxed).into_response();
     if let Ok(value) = axum::http::header::HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(
-            axum::http::header::HeaderName::from_static("x-request-id"),
+            axum::http::header::HeaderName::from_static(DAEMON_REQUEST_ID_HEADER),
             value,
         );
     }
     response
+}
+
+async fn drive_chat_sse<F>(
+    turn: F,
+    mut subscriber: tokio::sync::broadcast::Receiver<AgentEvent>,
+    tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    abort_handle: Arc<std::sync::atomic::AtomicBool>,
+    request_id: &str,
+    session_id: &str,
+    context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
+) where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    tokio::pin!(turn);
+    let mut turn_completed = false;
+    let mut terminal_event_seen = false;
+    let mut client_connected = true;
+    let mut agent_events_open = true;
+
+    loop {
+        tokio::select! {
+            result = &mut turn, if !turn_completed => {
+                turn_completed = true;
+                if let Err(error) = result {
+                    tracing::error!(
+                        request_id,
+                        session_id,
+                        "chat turn failed: {error}"
+                    );
+                    if client_connected {
+                        forward_sse(
+                            &tx,
+                            &mut client_connected,
+                            error_event(sanitize_error(&error)),
+                        )
+                        .await;
+                    }
+                    break;
+                }
+                if terminal_event_seen {
+                    break;
+                }
+            }
+            // Periodic heartbeat to keep the connection alive during long
+            // model turns or slow tool executions.
+            _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)), if client_connected => {
+                // Send an empty-data event as a keepalive. SSE clients
+                // treat events without an event type as no-ops.
+                forward_sse(&tx, &mut client_connected, Event::default().data("")).await;
+            }
+            // Agent event from the broadcast channel.
+            event = subscriber.recv(), if agent_events_open => {
+                match event {
+                    Ok(AgentEvent::Done { stop_reason, .. }) => {
+                        terminal_event_seen = true;
+                        if client_connected {
+                            forward_sse(
+                                &tx,
+                                &mut client_connected,
+                                done_event(stop_reason.to_string()),
+                            )
+                            .await;
+                        }
+                        tracing::info!(
+                            request_id,
+                            session_id,
+                            "turn completed successfully"
+                        );
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                    Ok(AgentEvent::Error { message }) => {
+                        terminal_event_seen = true;
+                        if client_connected {
+                            forward_sse(
+                                &tx,
+                                &mut client_connected,
+                                error_event(sanitize_error_str(&message)),
+                            )
+                            .await;
+                        }
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                    Ok(agent_event) => {
+                        if let AgentEvent::TextDelta { delta } | AgentEvent::Reasoning { delta } = &agent_event {
+                            let name = if matches!(agent_event, AgentEvent::TextDelta { .. }) { "text_delta" } else { "reasoning" };
+                            for part in presentation::text_chunks(delta) {
+                                if client_connected {
+                                    forward_sse(&tx, &mut client_connected, Event::default().event(name).data(part)).await;
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(event) = presentation::tool_event(&agent_event, context.as_deref(), session_id).await {
+                            if client_connected { forward_sse(&tx, &mut client_connected, event).await; }
+                            continue;
+                        }
+                        let sse_event = match &agent_event {
+                            AgentEvent::TurnStart { turn } => {
+                                json_event("turn_start", json!({ "turn": turn }))
+                            }
+                            AgentEvent::Progress {
+                                epoch,
+                                model_iterations,
+                                compacted_messages,
+                                usage,
+                            } => json_event(
+                                "progress",
+                                json!({
+                                    "epoch": epoch,
+                                    "modelIterations": model_iterations,
+                                    "compactedMessages": compacted_messages,
+                                    "usage": usage,
+                                }),
+                            ),
+                            // Done/Error handled above; this arm is for
+                            // any future variants we haven't matched.
+                            _ => continue,
+                        };
+                        if client_connected {
+                            forward_sse(&tx, &mut client_connected, sse_event).await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        abort_handle.store(true, std::sync::atomic::Ordering::SeqCst);
+                        terminal_event_seen = true;
+                        agent_events_open = false;
+                        if client_connected {
+                            forward_sse(
+                                &tx,
+                                &mut client_connected,
+                                error_event(format!("dropped {n} events (slow client)")),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        agent_events_open = false;
+                        if turn_completed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn forward_sse(
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    client_connected: &mut bool,
+    event: Event,
+) {
+    if tx.send(Ok(event)).await.is_err() {
+        *client_connected = false;
+    }
+}
+
+async fn chat_cancel_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = runtime.get_session(&session_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown session {session_id}") })),
+        )
+            .into_response();
+    };
+    let request_id = headers
+        .get(DAEMON_REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if request_id.is_empty() {
+        return bad_graph_request("missing x-miumiu-request-id");
+    }
+    let cancelling = session.cancel_active_turn_request(request_id);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "sessionId": session_id,
+            "status": if cancelling { "cancelling" } else { "idle" }
+        })),
+    )
+        .into_response()
 }
 
 fn json_event(event_name: &str, payload: Value) -> Event {
@@ -2560,7 +3978,11 @@ fn done_event(stop_reason: impl Into<String>) -> Event {
 }
 
 fn error_event(message: impl Into<String>) -> Event {
-    Event::default().event("error").data(message.into())
+    let message = message.into();
+    Event::default().event("error").data(presentation::prefix(
+        &message,
+        crate::daemon::protocol::MAX_TRANSPORT_FIELD_BYTES,
+    ))
 }
 
 fn request_parts(body: ChatRequest) -> Result<Vec<ChatContentPart>, String> {
@@ -2587,13 +4009,40 @@ fn request_parts(body: ChatRequest) -> Result<Vec<ChatContentPart>, String> {
 }
 
 impl ChatServer {
+    #[cfg(test)]
+    pub(crate) fn abort_for_test(&self) {
+        self.task.abort();
+    }
+
     pub async fn start(
-        runtime: Arc<ChatRuntime>,
+        runtime: Arc<Runtime>,
         port: u16,
+        auth_token: Option<String>,
+        memory_operator_capability: String,
+        shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<Self> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        Self::start_with_listener(
+            runtime,
+            listener,
+            auth_token,
+            memory_operator_capability,
+            shutdown,
+        )
+        .await
+    }
+
+    pub async fn start_with_listener(
+        runtime: Arc<Runtime>,
+        listener: tokio::net::TcpListener,
         auth_token: Option<String>,
         memory_operator_capability: String,
         mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            listener.local_addr()?.ip().is_loopback(),
+            "daemon listener must use a loopback address"
+        );
         anyhow::ensure!(
             (32..=128).contains(&memory_operator_capability.len())
                 && memory_operator_capability
@@ -2607,12 +4056,45 @@ impl ChatServer {
             .route("/health", get(health_handler))
             .route("/metrics", get(metrics_handler))
             .route("/reload", post(reload_handler))
+            .route("/v1/bootstrap", get(bootstrap_handler))
+            .route("/v1/setup/status", get(setup_status_handler))
+            .route("/v1/setup", post(setup_handler))
+            .route("/v1/events", get(event_stream_handler))
+            .route("/v1/sessions/{session_id}", get(session_snapshot_handler))
+            .route(
+                "/v1/sessions/{session_id}/commands",
+                post(session_command_handler),
+            )
+            .route(
+                "/v1/sessions/{session_id}/notices",
+                post(session_notice_handler),
+            )
+            .route(
+                "/v1/sessions/{session_id}/clear",
+                post(session_clear_handler),
+            )
+            .route(
+                "/v1/sessions/{session_id}/history",
+                post(session_history_handler),
+            )
+            .route("/v1/tools/execute", post(execute_tool_handler))
+            .route("/v1/tools/calls/{tool_call_id}", get(tool_call_handler))
+            .route("/v1/logs", get(recent_logs_handler))
+            .route("/v1/catalog", get(catalog_handler))
+            .route("/v1/catalog/refresh", post(catalog_refresh_handler))
+            .route("/v1/catalog/diff", post(catalog_diff_handler))
+            .route("/v1/catalog/reset", post(catalog_reset_handler))
+            .route("/v1/plugins", get(plugins_handler))
+            .route("/v1/workspace/files", get(workspace_files_handler))
+            .route("/v1/models/chat-route", post(set_chat_route_handler))
             .route("/chat/new", post(chat_new_handler))
+            .route("/chat/{session_id}/cancel", post(chat_cancel_handler))
             .route(
                 "/chat",
                 post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
             )
             .route("/context/read", post(context_read_handler))
+            .route("/context/source-text", post(context_text_handler))
             .route("/context/actions/bind", post(context_bind_action_handler))
             .route(
                 "/graph/runs/{run_id}/constraints",
@@ -2721,7 +4203,6 @@ impl ChatServer {
             ))
             .with_state(runtime);
 
-        let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
         let bound_port = listener.local_addr()?.port();
         tracing::info!("miumiu daemon listening on 127.0.0.1:{bound_port}");
 
@@ -2775,6 +4256,729 @@ mod tests {
         RecordRef, Scope, TemporalFacts,
     };
 
+    struct TransportTestBundle;
+    impl crate::composition::Bundle for TransportTestBundle {
+        fn name() -> &'static str {
+            "transport-test"
+        }
+        fn default_profile() -> crate::features::FeatureProfile {
+            crate::features::minimal_profile()
+        }
+        fn source(paths: crate::memory::paths::RuntimePaths) -> nucleus_core::StaticSource {
+            <crate::composition::DefaultBundle as crate::composition::Bundle>::source(paths)
+        }
+        fn host_plugins() -> Vec<nucleus_core::MountSpec> {
+            [
+                "miumiu.config",
+                "miumiu.runtime-store",
+                "miumiu.context",
+                "miumiu.llm-registry",
+                "miumiu.provider.openrouter",
+                "miumiu.llm-router",
+                "miumiu.sandbox",
+                "miumiu.tool-runtime",
+                "miumiu.metrics",
+                "miumiu.runs",
+                "miumiu.subagents",
+                "miumiu.tasks",
+                "miumiu.prompts",
+                "miumiu.agents",
+                "miumiu.extensions",
+                "miumiu.feature.workspace-read",
+                "miumiu.feature.workspace-write",
+                "miumiu.sessions",
+            ]
+            .into_iter()
+            .map(nucleus_core::MountSpec::new)
+            .collect()
+        }
+        fn compiled_features() -> &'static [&'static str] {
+            &[
+                crate::features::WORKSPACE_READ,
+                crate::features::WORKSPACE_WRITE,
+            ]
+        }
+        fn compiled_providers() -> &'static [crate::llm::types::ProviderId] {
+            &[crate::llm::types::ProviderId::OpenRouter]
+        }
+    }
+
+    async fn transport_test_runtime() -> (tempfile::TempDir, Arc<Runtime>) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(&paths.config, json!({
+            "workspaceRoot":temp.path(),
+            "agents":crate::runtime::config::AgentProfilesConfig::from_profile(crate::features::minimal_profile()),
+            "llm":{"providers":{
+                "openrouter":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1"},
+                "openai":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1","models":{"transport-openai":{"name":"Transport OpenAI","limit":{"context":32768,"output":1024}}}}
+            },"routing":{
+                "chat":{"provider":"openrouter","model":"transport-original"},
+                "general":{"provider":"openrouter","model":"transport-original"},
+                "memory_dream":{"provider":"openrouter","model":"transport-original"},
+                "memory_lawyer":{"provider":"openrouter","model":"transport-original"}
+            }}
+        }).to_string()).unwrap();
+        let runtime = Arc::new(Runtime::start::<TransportTestBundle>(&paths).await.unwrap());
+        (temp, runtime)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_route_and_catalog_use_actual_runtime_adapters() {
+        use crate::llm::types::{ProviderId, TaskType};
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        assert!(runtime
+            .llm_registry
+            .provider(ProviderId::OpenAi)
+            .unwrap()
+            .is_authenticated());
+        assert!(!runtime.router().has_provider(ProviderId::OpenAi));
+        assert!(runtime.router().has_provider(ProviderId::OpenRouter));
+        assert!(runtime
+            .llm_registry
+            .get_model(ProviderId::OpenAi, "transport-openai")
+            .is_some());
+        let result: anyhow::Result<Value> = server
+            .client
+            .post_json(
+                "/v1/models/chat-route",
+                &ModelRouteRequest {
+                    provider: "openai".into(),
+                    model: "transport-openai".into(),
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            runtime
+                .llm_registry
+                .route_for(TaskType::Chat)
+                .unwrap()
+                .model,
+            "transport-original"
+        );
+        let bootstrap = server.client.bootstrap().await.unwrap();
+        assert!(bootstrap
+            .providers
+            .iter()
+            .any(|provider| provider.id == ProviderId::OpenRouter));
+        assert!(bootstrap
+            .providers
+            .iter()
+            .all(|provider| provider.id != ProviderId::OpenAi));
+        assert!(bootstrap
+            .models
+            .iter()
+            .all(|model| model.info.provider != ProviderId::OpenAi));
+        let catalog: Value = server.client.get_json("/v1/catalog", &[]).await.unwrap();
+        assert!(catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| model["info"]["provider"] != "openai"));
+        assert!(catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["info"]["provider"] == "openrouter"));
+        let accepted: Value = server
+            .client
+            .post_json(
+                "/v1/models/chat-route",
+                &ModelRouteRequest {
+                    provider: "openrouter".into(),
+                    model: "transport-supported".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(
+            runtime
+                .llm_registry
+                .route_for(TaskType::Chat)
+                .unwrap()
+                .model,
+            "transport-supported"
+        );
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_pagination_resumes_same_cursor_after_daemon_rate_limit() {
+        use crate::runtime::conversation::ConversationTurnRecord;
+        use crate::runtime::run::RunKind;
+        let limiter = RateLimiter::new(1);
+        let page_limiter = limiter.clone();
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let page_requested = requested.clone();
+        let throttled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_throttles = throttled.clone();
+        let router = Router::new()
+            .route(
+                "/v1/sessions/{session}",
+                get(move |Query(query): Query<HashMap<String, String>>| {
+                    let limiter = page_limiter.clone();
+                    let requested = page_requested.clone();
+                    async move {
+                        let cursor = query.get("cursor").cloned();
+                        let index = match cursor.as_deref() {
+                            None => 0,
+                            Some("page-1") => 1,
+                            Some("page-2") => 2,
+                            _ => panic!("unexpected cursor"),
+                        };
+                        requested.lock().unwrap().push(cursor);
+                        if index == 0 {
+                            // Other requests have consumed this peer's shared
+                            // budget between page one and page two.
+                            while limiter.check("other:ip:unknown-peer", 60).is_ok() {}
+                        }
+                        Json(SessionSnapshot {
+                            session_id: "default".into(),
+                            conversations: vec![ConversationTurnRecord::new(
+                                "default",
+                                format!("run-{index}"),
+                                RunKind::Workflow,
+                                format!("page {index}"),
+                            )],
+                            tools: Vec::new(),
+                            next_cursor: (index < 2).then(|| format!("page-{}", index + 1)),
+                        })
+                    }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                limiter,
+                rate_limit_middleware,
+            ))
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
+                let throttled = observed_throttles.clone();
+                async move {
+                    let response = next.run(request).await;
+                    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                        assert_eq!(response.headers()["retry-after"], "1");
+                        throttled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    response
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = crate::daemon::client::DaemonClient::connected_for_test(
+            port,
+            "transport-test-capability-00000000".into(),
+        );
+        let snapshot = tokio::time::timeout(Duration::from_secs(10), client.session("default"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .conversations
+                .iter()
+                .map(|turn| turn.run_id.as_str())
+                .collect::<Vec<_>>(),
+            ["run-0", "run-1", "run-2"]
+        );
+        assert_eq!(
+            *requested.lock().unwrap(),
+            [None, Some("page-1".into()), Some("page-2".into())]
+        );
+        assert!(throttled.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_tool_and_text_sse_keep_completion_and_exact_original_pages() {
+        use crate::runtime::run::RunContext;
+        use crate::tools::types::{MemoryExposureContract, ToolEffectContract};
+        let (temp, runtime) = transport_test_runtime().await;
+        let original = "原文\n".repeat(300_000);
+        assert!(original.len() > 2 * 1024 * 1024);
+        std::fs::write(temp.path().join("large.txt"), &original).unwrap();
+        let original_server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let read = original_server
+            .client
+            .execute_tool("large-read", "default", "read", json!({"path":"large.txt"}))
+            .await
+            .unwrap();
+        assert!(read.result.success);
+        assert_eq!(read.result.output["content"], original);
+        assert_eq!(read.result.output["truncated"], false);
+        let full_result = serde_json::to_string(&read.result).unwrap();
+        let start = AgentEvent::ToolStart {
+            tool_name: "read".into(),
+            tool_call_id: "large-arguments".into(),
+            arguments: json!({"path":"large.txt","note":"x".repeat(2*1024*1024)}),
+            effect_contract: ToolEffectContract::read_only(),
+            memory_exposure: MemoryExposureContract::none(),
+        };
+        let run = RunContext::external("default", "transport-sse", runtime.feature_snapshot());
+        runtime
+            .context
+            .append(
+                &run,
+                "large-arguments:call".into(),
+                mmdb::context::HistoryKind::ToolCall {
+                    call_id: "large-arguments".into(),
+                    tool_name: "read".into(),
+                    message_id: None,
+                },
+                serde_json::to_value(&start).unwrap(),
+            )
+            .await
+            .unwrap();
+        let large_delta = "界\n\n".repeat(300_000);
+        let expected_text = format!("A\nB{large_delta}");
+        let scripted = Arc::new(vec![
+            start,
+            AgentEvent::ToolEnd {
+                tool_name: "read".into(),
+                tool_call_id: "large-read".into(),
+                result: full_result.clone(),
+                success: read.result.success,
+                outcome: read.result.outcome,
+                error: read.result.error.clone(),
+            },
+            AgentEvent::TextDelta { delta: "A".into() },
+            AgentEvent::TextDelta { delta: "\n".into() },
+            AgentEvent::TextDelta { delta: "B".into() },
+            AgentEvent::TextDelta { delta: large_delta },
+            AgentEvent::Reasoning {
+                delta: String::new(),
+            },
+            AgentEvent::Done {
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: Default::default(),
+            },
+        ]);
+        let context = runtime.context.clone();
+        let router = Router::new().route(
+            "/chat",
+            post(move || {
+                let events = scripted.clone();
+                let context = context.clone();
+                async move {
+                    let (sender, receiver) = tokio::sync::broadcast::channel(16);
+                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    let turn = async move {
+                        for event in events.iter() {
+                            sender.send(event.clone()).unwrap();
+                        }
+                        Ok(())
+                    };
+                    tokio::spawn(drive_chat_sse(
+                        turn,
+                        receiver,
+                        tx,
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        "bounded-test",
+                        "default",
+                        Some(context),
+                    ));
+                    let mut response =
+                        Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response();
+                    response.headers_mut().insert(
+                        DAEMON_REQUEST_ID_HEADER,
+                        HeaderValue::from_static("bounded-test"),
+                    );
+                    response
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = crate::daemon::client::DaemonClient::connected_for_test(
+            port,
+            "transport-test-capability-00000000".into(),
+        );
+        let mut events = client.chat_events("default", "read").await.unwrap();
+        let mut text = String::new();
+        let mut source_sequence = None;
+        let mut start_sequence = None;
+        let mut saw_done = false;
+        let mut saw_empty = false;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(15), events.recv())
+            .await
+            .unwrap()
+        {
+            match event.unwrap() {
+                AgentEvent::TextDelta { delta } => {
+                    assert!(delta.len() <= crate::daemon::protocol::MAX_TRANSPORT_FIELD_BYTES);
+                    text.push_str(&delta);
+                }
+                AgentEvent::Reasoning { delta } => {
+                    assert!(delta.is_empty());
+                    saw_empty = true;
+                }
+                AgentEvent::ToolStart {
+                    arguments,
+                    effect_contract,
+                    ..
+                } => {
+                    assert_eq!(effect_contract, ToolEffectContract::read_only());
+                    assert_eq!(arguments["preview"], true);
+                    start_sequence = arguments["original"]["sequence"].as_u64();
+                }
+                AgentEvent::ToolEnd {
+                    result,
+                    success,
+                    outcome,
+                    ..
+                } => {
+                    assert!(success);
+                    assert_eq!(outcome, read.result.outcome);
+                    let preview: Value = serde_json::from_str(&result).unwrap();
+                    assert!(preview["preview"].as_str().is_some());
+                    source_sequence = preview["original"]["sequence"].as_u64();
+                }
+                AgentEvent::Done { .. } => saw_done = true,
+                _ => panic!("unexpected transport event"),
+            }
+        }
+        assert!(saw_done, "stream omitted the terminal event");
+        assert!(saw_empty, "stream omitted the empty reasoning event");
+        assert_eq!(text, expected_text);
+        assert!(start_sequence.is_some());
+        let sequence = source_sequence.unwrap();
+        let mut offset = 0;
+        let mut recovered = String::new();
+        loop {
+            let page = original_server
+                .client
+                .read_context_text(&crate::daemon::protocol::ContextTextRequest {
+                    session: "default".into(),
+                    sequence,
+                    offset,
+                    limit: 65536,
+                })
+                .await
+                .unwrap();
+            assert!(page.text.len() <= 65536);
+            recovered.push_str(&page.text);
+            match page.next_offset {
+                Some(next) => {
+                    assert!(next > offset);
+                    offset = next;
+                }
+                None => break,
+            }
+        }
+        let recovered: AgentEvent = serde_json::from_str(&recovered).unwrap();
+        assert!(
+            matches!(recovered, AgentEvent::ToolEnd { result, success:true, .. } if result == full_result)
+        );
+        task.abort();
+        drop(original_server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_history_pages_preserve_all_turns_items_and_stale_cursor_detection() {
+        use crate::runtime::conversation::{
+            ConversationItemContent, ConversationItemRecord, ConversationStatus,
+            ConversationTurnRecord,
+        };
+        use crate::runtime::run::RunKind;
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let mut expected = Vec::new();
+        for index in 0..70 {
+            let text = format!("turn-{index}:{}", "z".repeat(256 * 1024));
+            let mut turn = ConversationTurnRecord::new(
+                "default",
+                format!("page-turn-{index}"),
+                RunKind::Workflow,
+                text,
+            );
+            turn.status = ConversationStatus::Completed;
+            runtime.store.upsert_conversation_turn(&turn).await.unwrap();
+            expected.push(turn);
+        }
+        let mut wide =
+            ConversationTurnRecord::new("default", "many-items", RunKind::Workflow, "wide turn");
+        wide.status = ConversationStatus::Completed;
+        for index in 1..140 {
+            wide.items.push(ConversationItemRecord {
+                source: None,
+                item_id: format!("wide:{index}"),
+                sequence: index,
+                revision: 1,
+                status: ConversationStatus::Completed,
+                started_at_ts: wide.started_at_ts,
+                completed_at_ts: Some(wide.started_at_ts),
+                content: ConversationItemContent::Notice {
+                    level: crate::runtime::conversation::NoticeLevel::Info,
+                    text: format!("row {index}"),
+                },
+            });
+        }
+        runtime.store.upsert_conversation_turn(&wide).await.unwrap();
+        expected.push(wide);
+        // A single assistant item can be large even when every original
+        // fragment fits the native per-original reconstruction guard.
+        let run = crate::runtime::run::RunContext::chat("default", runtime.feature_snapshot());
+        let initial = ConversationTurnRecord::new(
+            "default",
+            &run.run_id,
+            RunKind::Chat,
+            "cumulative message",
+        );
+        let context_turn = runtime
+            .context
+            .begin_turn(
+                run,
+                vec![ChatContentPart::text("cumulative message")],
+                initial,
+                None,
+            )
+            .await
+            .unwrap();
+        context_turn
+            .emit(AgentEvent::TurnStart { turn: 1 })
+            .await
+            .unwrap();
+        let fragment = "c".repeat(256 * 1024);
+        for _ in 0..9 {
+            context_turn
+                .emit(AgentEvent::TextDelta {
+                    delta: fragment.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        context_turn
+            .finish_model(&rig_core::message::Message::assistant(fragment.repeat(9)))
+            .await
+            .unwrap();
+        context_turn
+            .emit(AgentEvent::Done {
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: Default::default(),
+            })
+            .await
+            .unwrap();
+        let (completed, _) = context_turn.projected_turn().await;
+        runtime
+            .store
+            .upsert_conversation_turn(&completed)
+            .await
+            .unwrap();
+        expected.push(completed);
+        assert!(serde_json::to_vec(&expected).unwrap().len() > 16 * 1024 * 1024);
+        let first: SessionSnapshot = server
+            .client
+            .get_json("/v1/sessions/default", &[])
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_vec(&first).unwrap().len()
+                <= crate::daemon::protocol::MAX_SESSION_PAGE_BYTES
+        );
+        assert!(first.next_cursor.is_some());
+        let mut cursor = first.next_cursor.clone();
+        let mut page_count = 1;
+        while let Some(next) = cursor {
+            let page: SessionSnapshot = server
+                .client
+                .get_json("/v1/sessions/default", &[("cursor", next)])
+                .await
+                .unwrap();
+            assert!(
+                serde_json::to_vec(&page).unwrap().len()
+                    <= crate::daemon::protocol::MAX_SESSION_PAGE_BYTES
+            );
+            assert!(
+                page.conversations
+                    .iter()
+                    .map(|turn| turn.items.len())
+                    .sum::<usize>()
+                    <= 64
+            );
+            page_count += 1;
+            assert!(page_count < 15);
+            cursor = page.next_cursor;
+        }
+        assert!(page_count > 2);
+        let merged = server.client.session("default").await.unwrap();
+        assert_eq!(merged.conversations.len(), expected.len());
+        assert!(!merged.tools.is_empty());
+        for (actual, original) in merged.conversations.iter().zip(&expected) {
+            assert_eq!(actual.run_id, original.run_id);
+            assert_eq!(actual.status, original.status);
+            assert_eq!(actual.items.len(), original.items.len());
+            for (item, original) in actual.items.iter().zip(&original.items) {
+                assert_eq!(item.item_id, original.item_id);
+            }
+        }
+        let source = merged.conversations[0].items[0]
+            .source
+            .clone()
+            .expect("preview has original source pin");
+        let source_page = runtime.context.read_payload(source, 0, 4096).await.unwrap();
+        assert!(String::from_utf8(source_page.bytes)
+            .unwrap()
+            .contains("turn-0:"));
+        let native = runtime
+            .store
+            .load_conversation_turns("default")
+            .await
+            .unwrap();
+        assert!(
+            matches!(&native[0].items[0].content, ConversationItemContent::UserMessage { text } if text.len() > 256*1024)
+        );
+        assert!(
+            matches!(&merged.conversations[0].items[0].content, ConversationItemContent::UserMessage { text } if text.contains("Preview of") && text.contains("page-turn-0"))
+        );
+        server.client.clear_session("default").await.unwrap();
+        let stale: anyhow::Result<SessionSnapshot> = server
+            .client
+            .get_json(
+                "/v1/sessions/default",
+                &[("cursor", first.next_cursor.unwrap())],
+            )
+            .await;
+        assert!(stale.unwrap_err().to_string().contains("409"));
+        assert!(server
+            .client
+            .session("default")
+            .await
+            .unwrap()
+            .conversations
+            .is_empty());
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_sse_bounds_cumulative_items_and_requests_paged_resync() {
+        use crate::daemon::protocol::MAX_RUNTIME_EVENT_BYTES;
+        use crate::runtime::conversation::{
+            ConversationEvent, ConversationItemContent, ConversationStatus, ConversationTurnRecord,
+        };
+        use crate::runtime::run::{RunContext, RunKind};
+        let (_temp, runtime) = transport_test_runtime().await;
+        let text = "界".repeat(800_000);
+        let run = RunContext::external("default", "large-runtime-item", runtime.feature_snapshot());
+        let original = runtime
+            .context
+            .append(
+                &run,
+                "large-runtime-item:fragment".into(),
+                mmdb::context::HistoryKind::Notice,
+                json!({"text":text}),
+            )
+            .await
+            .unwrap();
+        let mut turn =
+            ConversationTurnRecord::new("default", "large-runtime-item", RunKind::Chat, "input");
+        let mut item = turn.items[0].clone();
+        item.item_id = "large-runtime-item:assistant".into();
+        item.sequence = 1;
+        item.revision = 23;
+        item.status = ConversationStatus::Completed;
+        item.source = Some(original.pin.clone());
+        item.content = ConversationItemContent::AssistantMessage { text: text.clone() };
+        turn.items.push(item.clone());
+        let events = vec![
+            presentation::runtime_event(
+                1,
+                DaemonEventPayload::Conversation(ConversationEvent::ItemCompleted {
+                    session_id: "default".into(),
+                    run_id: turn.run_id.clone(),
+                    item: item.clone(),
+                }),
+            ),
+            presentation::runtime_event(
+                2,
+                DaemonEventPayload::Conversation(ConversationEvent::ItemDelta {
+                    session_id: "default".into(),
+                    run_id: turn.run_id.clone(),
+                    item_id: item.item_id.clone(),
+                    revision: 24,
+                    delta: text,
+                }),
+            ),
+            presentation::runtime_event(
+                3,
+                DaemonEventPayload::Conversation(ConversationEvent::TurnStarted {
+                    session_id: "default".into(),
+                    run_id: turn.run_id.clone(),
+                    turn,
+                }),
+            ),
+        ];
+        let frames = Arc::new(
+            events
+                .into_iter()
+                .map(|event| {
+                    let json = serde_json::to_string(&event).unwrap();
+                    assert!(json.len() <= MAX_RUNTIME_EVENT_BYTES);
+                    json
+                })
+                .collect::<Vec<_>>(),
+        );
+        let app = Router::new().route(
+            "/v1/events",
+            get(move || {
+                let frames = frames.clone();
+                async move {
+                    let events = frames
+                        .iter()
+                        .map(|json| {
+                            Ok::<_, Infallible>(Event::default().event("runtime").data(json))
+                        })
+                        .collect::<Vec<_>>();
+                    Sse::new(futures::stream::iter(events))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = crate::daemon::client::DaemonClient::connected_for_test(
+            port,
+            "transport-test-capability-00000000".into(),
+        );
+        let mut received = client.runtime_events("default").await.unwrap();
+        let first = received.recv().await.unwrap().unwrap();
+        let DaemonEventPayload::Conversation(ConversationEvent::ItemCompleted {
+            item: preview,
+            ..
+        }) = first.payload
+        else {
+            panic!("expected completed item");
+        };
+        assert_eq!(preview.item_id, item.item_id);
+        assert_eq!(preview.revision, 23);
+        assert_eq!(preview.status, ConversationStatus::Completed);
+        assert_eq!(preview.source, Some(original.pin));
+        assert!(
+            matches!(preview.content, ConversationItemContent::AssistantMessage { text } if text.contains("Preview of") && text.contains("/source"))
+        );
+        assert!(matches!(
+            received.recv().await.unwrap().unwrap().payload,
+            DaemonEventPayload::ResyncRequired
+        ));
+        assert!(
+            matches!(received.recv().await.unwrap().unwrap().payload, DaemonEventPayload::Conversation(ConversationEvent::TurnStarted { turn, .. }) if turn.items.len() == 2)
+        );
+        task.abort();
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     #[test]
     fn memory_search_json_exposes_typed_native_record_and_revision() {
         let claim_id = ClaimId::new();
@@ -2822,6 +5026,388 @@ mod tests {
         assert!(serde_json::from_value::<MemoryRetractRequest>(json!({})).is_err());
     }
 
+    #[tokio::test]
+    async fn dropped_sse_receiver_does_not_cancel_the_turn() {
+        let (events, subscriber) = tokio::sync::broadcast::channel(8);
+        let (client_tx, client_rx) = tokio::sync::mpsc::channel(1);
+        drop(client_rx);
+
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_by_turn = completed.clone();
+        let events_from_turn = events.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let turn = async move {
+            let _ = events_from_turn.send(AgentEvent::TextDelta {
+                delta: "started".to_string(),
+            });
+            let _ = started_tx.send(());
+            finish_rx.await.unwrap();
+            completed_by_turn.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = events_from_turn.send(AgentEvent::Done {
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: Default::default(),
+            });
+            Ok(())
+        };
+
+        let task = tokio::spawn(drive_chat_sse(
+            turn,
+            subscriber,
+            client_tx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            "request",
+            "session",
+            None,
+        ));
+        started_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !task.is_finished(),
+            "dropping the SSE receiver must not drop the turn future"
+        );
+
+        finish_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn full_sse_queue_applies_backpressure_without_losing_events() {
+        let (events, subscriber) = tokio::sync::broadcast::channel(8);
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(1);
+        client_tx
+            .try_send(Ok(Event::default().data("already full")))
+            .unwrap();
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            while client_rx.recv().await.is_some() {}
+        });
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_by_turn = completed.clone();
+        let events_from_turn = events.clone();
+        let turn = async move {
+            let _ = events_from_turn.send(AgentEvent::TextDelta {
+                delta: "must be dropped without blocking".to_string(),
+            });
+            completed_by_turn.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = events_from_turn.send(AgentEvent::Done {
+                stop_reason: crate::llm::types::StopReason::Stop,
+                usage: Default::default(),
+            });
+            Ok(())
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_chat_sse(
+                turn,
+                subscriber,
+                client_tx,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                "request",
+                "session",
+                None,
+            ),
+        )
+        .await
+        .expect("the turn should resume after the client drains backpressure");
+        drain.await.unwrap();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_cancel_handler_accepts_an_existing_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            crate::memory::paths::RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1"
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_dream": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
+                    }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
+        let session = runtime.create_session("cancel-me").await;
+        assert!(!session.cancel_active_turn());
+        let mut prepared = session.prepare_turn("cancel this");
+        prepared.bind_request_id("request-1".to_string());
+        assert!(session.try_reserve_turn(&prepared));
+
+        let mut wrong_headers = HeaderMap::new();
+        wrong_headers.insert(
+            DAEMON_REQUEST_ID_HEADER,
+            HeaderValue::from_static("request-2"),
+        );
+        let response = chat_cancel_handler(
+            State(runtime.clone()),
+            Path("cancel-me".to_string()),
+            wrong_headers,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(!prepared.is_aborted());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            DAEMON_REQUEST_ID_HEADER,
+            HeaderValue::from_static("request-1"),
+        );
+        let response = chat_cancel_handler(
+            State(runtime.clone()),
+            Path("cancel-me".to_string()),
+            headers,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(prepared.is_aborted());
+
+        let missing = chat_cancel_handler(
+            State(runtime.clone()),
+            Path("missing".to_string()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bootstrap_and_session_snapshots_expose_daemon_owned_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            crate::memory::paths::RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": {
+                            "apiKey": "stub",
+                            "baseUrl": "http://127.0.0.1:1"
+                        }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_dream": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
+                        "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
+                    }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
+
+        let response = bootstrap_handler(State(runtime.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[DAEMON_API_VERSION_HEADER]
+                .to_str()
+                .unwrap(),
+            DAEMON_API_VERSION.to_string(),
+        );
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        let bootstrap: DaemonBootstrap = serde_json::from_slice(&body).unwrap();
+        assert_eq!(bootstrap.data_root, paths.root);
+        assert_eq!(bootstrap.default_session_id, "default");
+        assert!(!bootstrap.tools.is_empty());
+
+        let response = session_snapshot_handler(
+            State(runtime.clone()),
+            Path("remote-ui".to_string()),
+            Query(SessionPageQuery::default()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        let snapshot: SessionSnapshot = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snapshot.session_id, "remote-ui");
+        assert!(!snapshot.tools.is_empty());
+
+        let remote = runtime.get_session("remote-ui").await.unwrap();
+        let history_guard = remote.try_lock_history().unwrap();
+        let response =
+            session_clear_handler(State(runtime.clone()), Path("remote-ui".to_string())).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        drop(history_guard);
+
+        let response = execute_tool_handler(
+            State(runtime.clone()),
+            Json(ToolExecuteRequest {
+                operation_id: "direct-read-1".to_string(),
+                session_id: "default".to_string(),
+                tool: "read".to_string(),
+                input: json!({ "path": "Cargo.toml" }),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let calls = runtime.store.list_recent_tool_calls(1).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].session_id, "default");
+        assert_eq!(calls[0].status, "completed");
+        let response = execute_tool_handler(
+            State(runtime.clone()),
+            Json(ToolExecuteRequest {
+                operation_id: "direct-read-1".to_string(),
+                session_id: "default".to_string(),
+                tool: "read".to_string(),
+                input: json!({ "path": "Cargo.toml" }),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            runtime.store.list_recent_tool_calls(2).await.unwrap().len(),
+            1
+        );
+        let concurrent_request = ToolExecuteRequest {
+            operation_id: "direct-read-2".to_string(),
+            session_id: "default".to_string(),
+            tool: "read".to_string(),
+            input: json!({ "path": "Cargo.toml" }),
+        };
+        let (first, second) = tokio::join!(
+            execute_tool_handler(State(runtime.clone()), Json(concurrent_request.clone())),
+            execute_tool_handler(State(runtime.clone()), Json(concurrent_request)),
+        );
+        assert!([first.status(), second.status()]
+            .iter()
+            .all(|status| *status == StatusCode::OK || *status == StatusCode::CONFLICT));
+        assert_eq!(
+            runtime.store.list_recent_tool_calls(3).await.unwrap().len(),
+            2
+        );
+
+        let (original_call, original_result) = runtime
+            .context
+            .call(
+                runtime
+                    .context
+                    .access(None, mmdb::native_memory::Actor::System),
+                |store| store.tool_history("default", "direct-read-1"),
+            )
+            .await
+            .unwrap();
+        let original_call = original_call.expect("direct call must have an MMDB original");
+        let original_result = original_result.expect("direct result must have an MMDB original");
+        let call_page = runtime
+            .context
+            .read_payload(original_call.pin, 0, 8192)
+            .await
+            .unwrap();
+        assert!(
+            matches!(serde_json::from_slice::<AgentEvent>(&call_page.bytes).unwrap(),
+            AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "direct-read-1")
+        );
+        let result_page = runtime
+            .context
+            .read_payload(original_result.pin, 0, 8192)
+            .await
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<AgentEvent>(&result_page.bytes).unwrap(),
+            AgentEvent::ToolEnd { success: true, .. }
+        ));
+
+        let effect_file = temp.path().join("command-effects.txt");
+        let command = format!("printf x >> '{}'", effect_file.display());
+        let direct = ToolExecuteRequest {
+            operation_id: "direct-effect-once".into(),
+            session_id: "default".into(),
+            tool: "shell".into(),
+            input: json!({"command": command}),
+        };
+        assert_eq!(
+            execute_tool_handler(State(runtime.clone()), Json(direct.clone()))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let session_command = crate::daemon::protocol::SessionCommandRequest {
+            operation_id: "session-effect-once".into(),
+            command: crate::daemon::protocol::SessionCommand::Shell {
+                input: format!("!{command}"),
+            },
+        };
+        assert_eq!(
+            session_command_handler(
+                State(runtime.clone()),
+                Path("default".into()),
+                Json(session_command.clone())
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "xx");
+        assert_eq!(
+            session_clear_handler(State(runtime.clone()), Path("default".into()))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            execute_tool_handler(State(runtime.clone()), Json(direct))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            session_command_handler(
+                State(runtime.clone()),
+                Path("default".into()),
+                Json(session_command)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            std::fs::read_to_string(&effect_file).unwrap(),
+            "xx",
+            "clearing context must never rerun external effects"
+        );
+
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn operator_handler_executes_without_reopening_owned_stores() {
         let temp = tempfile::tempdir().unwrap();
@@ -2844,12 +5430,17 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
                         "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             })
             .to_string(),
         )
         .unwrap();
-        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let operation_id = mmdb::native_memory::OperationId::new();
         let request =
             MemoryOperatorRequestV1::from_application(&OperatorMemoryCommand::RememberUserClaim {
@@ -2896,12 +5487,17 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
                         "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             })
             .to_string(),
         )
         .unwrap();
-        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let capability = "a".repeat(64);
         let server = ChatServer::start(runtime.clone(), 0, None, capability.clone(), shutdown_rx)
@@ -2909,6 +5505,33 @@ mod tests {
             .unwrap();
         let client = reqwest::Client::new();
         let operator_url = format!("http://127.0.0.1:{}/memory/operator", server.port);
+        let bootstrap_url = format!("http://127.0.0.1:{}/v1/bootstrap", server.port);
+
+        assert_eq!(
+            client.get(&bootstrap_url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(&bootstrap_url)
+                .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UPGRADE_REQUIRED
+        );
+        assert_eq!(
+            client
+                .get(&bootstrap_url)
+                .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
+                .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
 
         for route in [
             "/context/read",
@@ -2929,7 +5552,7 @@ mod tests {
         }
         let context_run = crate::runtime::run::RunContext::chat(
             "http-history",
-            crate::tools::types::AgentKind::Main,
+            runtime.default_session().feature_snapshot(),
         );
         let payload = serde_json::json!({"text":"完整原文".repeat(6000)});
         let original = runtime
@@ -2975,7 +5598,8 @@ mod tests {
             "nodes":[{"nodeId":"ready", "kind":"guard", "predicate":{"op":"truthy", "value":{"source":"literal","value":true}}}]
         })).unwrap();
         let run = runtime
-            .graph_engine
+            .graph_engine()
+            .unwrap()
             .create_run(crate::runtime::graph::GraphRunRequest::new(
                 "http-constraints",
                 graph,
@@ -3006,7 +5630,8 @@ mod tests {
         .await
         .is_err());
         let retained = runtime
-            .graph_engine
+            .graph_engine()
+            .unwrap()
             .store()
             .get_run(&run.run_id)
             .unwrap()
@@ -3187,6 +5812,8 @@ mod tests {
         for index in 0..30 {
             let response = client
                 .get(&chat_bucket_url)
+                .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
+                .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
                 .header("x-forwarded-for", format!("198.51.100.{index}"))
                 .send()
                 .await
@@ -3195,6 +5822,8 @@ mod tests {
         }
         let limited = client
             .get(&chat_bucket_url)
+            .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
+            .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
             .header("x-forwarded-for", "203.0.113.250")
             .send()
             .await
@@ -3393,7 +6022,6 @@ mod tests {
                 edges: Vec::new(),
                 limits: Default::default(),
             },
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             origin_candidate_id: "candidate".to_string(),
             origin_run_ids: vec!["run".to_string()],

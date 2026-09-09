@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::features::FeatureId;
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{ChatMessage, ChatRequest, StopReason, TaskType};
 
@@ -22,7 +23,7 @@ Return exactly one JSON object encoding a GraphDefinition. Follow the field name
 
 The graph must be a bounded acyclic graph. Use only tool names and contracts supplied in availableToolContracts. Never invent, alias, or invoke a hidden tool. Every external action must be an explicit kind="tool" node. kind="restrictedAgent" nodes are single-shot reasoning nodes: allowedTools must be [], outputSchema is mandatory, and they cannot perform writes. Do not emit kind="opaqueLegacy" or kind="subgraph".
 
-Every node must explicitly include effectClass, inputBindings, retryPolicy, and requiredPermissions. A tool node's effectClass, toolSchemaHash, and requiredPermissions must exactly match its supplied contract. Inputs must be wired with typed ValueBinding objects and RFC 6901 JSON pointers. A nodeOutput binding is valid only when its producer appears on every path from the entry to the consumer, and the consumer is not reachable from that producer's onFailure edge. State bindings must not read /nodes or /_graph. Use explicit output schemas for restricted agents. Non-idempotent writes get maxAttempts=1. Idempotent writes require an idempotencyKey binding from immutable data. Include explicit graph limits within the supplied planner ceiling.
+Every node must explicitly include effectClass, inputBindings, and retryPolicy. A tool node's effectClass and toolSchemaHash must exactly match its supplied contract. Inputs must be wired with typed ValueBinding objects and RFC 6901 JSON pointers. A nodeOutput binding is valid only when its producer appears on every path from the entry to the consumer, and the consumer is not reachable from that producer's onFailure edge. State bindings must not read /nodes or /_graph. Use explicit output schemas for restricted agents. Non-idempotent writes get maxAttempts=1. Idempotent writes require an idempotencyKey binding from immutable data. Include explicit graph limits within the supplied planner ceiling.
 
 Every edge must explicitly include when, an object containing condition and any condition-specific fields. Every node must be reachable from entryNodeId and able to reach a terminal node. Terminal nodes have no outgoing edges."#;
 
@@ -32,7 +33,7 @@ Return exactly one JSON object with exactly two fields: "graph" (a complete Grap
 
 The replacement graph must keep the existing graphId, remain a bounded acyclic graph, and must not loosen any graph limit. Use only tool names and contracts supplied in availableToolContracts. Never invent, alias, or invoke a hidden tool. Every external action must be an explicit kind="tool" node. kind="restrictedAgent" nodes are single-shot reasoning nodes: allowedTools must be [], outputSchema is mandatory, and they cannot perform writes. Do not emit kind="opaqueLegacy" or kind="subgraph".
 
-Every node must explicitly include effectClass, inputBindings, retryPolicy, and requiredPermissions. A tool node's effectClass, toolSchemaHash, and requiredPermissions must exactly match its supplied contract. Inputs must be wired with typed ValueBinding objects and RFC 6901 JSON pointers. A nodeOutput binding is valid only when its producer appears on every path from the entry to the consumer, and the consumer is not reachable from that producer's onFailure edge. State bindings must not read /nodes or /_graph. Non-idempotent writes get maxAttempts=1. Idempotent writes require an idempotencyKey binding from immutable data.
+Every node must explicitly include effectClass, inputBindings, and retryPolicy. A tool node's effectClass and toolSchemaHash must exactly match its supplied contract. Inputs must be wired with typed ValueBinding objects and RFC 6901 JSON pointers. A nodeOutput binding is valid only when its producer appears on every path from the entry to the consumer, and the consumer is not reachable from that producer's onFailure edge. State bindings must not read /nodes or /_graph. Non-idempotent writes get maxAttempts=1. Idempotent writes require an idempotencyKey binding from immutable data.
 
 For failures, prefer an existing explicit failure edge. For new evidence or changed user constraints, adjust only the remaining work. Account for all completed executions. Completed nodes retained in the graph must keep exactly their original definitions; their outputs will be reused. Never rename a completed action to repeat its effect. Do not reinterpret an effect-unknown result as a normal failure."#;
 
@@ -40,14 +41,13 @@ For failures, prefer an existing explicit failure edge. For new evidence or chan
 #[serde(rename_all = "camelCase")]
 pub struct ToolContract {
     pub name: String,
+    pub feature: FeatureId,
     pub description: String,
     pub input_schema: Value,
     pub output_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_hash: Option<String>,
     pub effect_class: EffectClass,
-    #[serde(default)]
-    pub required_permissions: Vec<String>,
     #[serde(default)]
     pub supports_idempotency: bool,
 }
@@ -971,23 +971,6 @@ fn validate_tool_contracts(
                 tool.name
             )));
         }
-        let permissions = tool
-            .required_permissions
-            .iter()
-            .map(|permission| permission.trim())
-            .collect::<BTreeSet<_>>();
-        if permissions.len() != tool.required_permissions.len()
-            || permissions.iter().any(|permission| permission.is_empty())
-            || tool
-                .required_permissions
-                .iter()
-                .any(|permission| permission.trim() != permission)
-        {
-            return Err(GraphPlannerError::InvalidRequest(format!(
-                "tool contract '{}' has empty or duplicate permissions",
-                tool.name
-            )));
-        }
     }
     Ok(())
 }
@@ -1042,14 +1025,6 @@ pub(crate) fn validate_generated_graph(
                 if tool_schema_hash != &contract.schema_hash {
                     return Err(GraphPlannerError::IncompatibleGraph(format!(
                         "node '{}' toolSchemaHash does not match tool '{}' contract",
-                        node.node_id, tool_name
-                    )));
-                }
-                if normalized_permissions(&node.required_permissions)
-                    != normalized_permissions(&contract.required_permissions)
-                {
-                    return Err(GraphPlannerError::IncompatibleGraph(format!(
-                        "node '{}' permissions do not exactly match tool '{}' contract",
                         node.node_id, tool_name
                     )));
                 }
@@ -1139,10 +1114,6 @@ fn validate_explanation(
     )
 }
 
-fn normalized_permissions(permissions: &[String]) -> BTreeSet<&str> {
-    permissions.iter().map(String::as_str).collect()
-}
-
 fn is_json_schema(value: &Value) -> bool {
     value.is_object() || value.is_boolean()
 }
@@ -1223,7 +1194,6 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
                 "effectClass",
                 "inputBindings",
                 "retryPolicy",
-                "requiredPermissions",
             ],
             &format!("nodes[{index}]"),
         )?;
@@ -1311,7 +1281,6 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
             "idempotencyKey",
             "retryPolicy",
             "timeoutMs",
-            "requiredPermissions",
             "postcondition",
         ];
         allowed_fields.extend_from_slice(kind_fields);
@@ -1458,12 +1427,12 @@ mod tests {
     fn contract(name: &str) -> ToolContract {
         ToolContract {
             name: name.to_string(),
+            feature: FeatureId::new("workspace/read").unwrap(),
             description: "Read one value".to_string(),
             input_schema: json!({"type": "object"}),
             output_schema: json!({"type": "object"}),
             schema_hash: Some("schema-v1".to_string()),
             effect_class: EffectClass::ReadOnly,
-            required_permissions: vec!["read".to_string()],
             supports_idempotency: false,
         }
     }
@@ -1486,7 +1455,6 @@ mod tests {
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: None,
-                required_permissions: vec!["read".to_string()],
                 postcondition: None,
             }],
             edges: Vec::<GraphEdge>::new(),
@@ -1665,7 +1633,6 @@ mod tests {
             output_schema: Some(json!({"type": "object"})),
         };
         proposed.nodes[0].effect_class = EffectClass::Pure;
-        proposed.nodes[0].required_permissions.clear();
 
         let raw = serde_json::to_string(&proposed).unwrap();
         assert!(matches!(

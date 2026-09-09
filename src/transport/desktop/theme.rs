@@ -96,10 +96,6 @@ pub fn accent() -> Hsla {
     rgb(0xE2795B).into()
 }
 
-pub fn accent_text() -> Hsla {
-    rgb(0x17181C).into()
-}
-
 pub fn inverse() -> Hsla {
     rgb(0xE7E9EC).into()
 }
@@ -128,16 +124,8 @@ pub fn info() -> Hsla {
     rgb(0x76A6D2).into()
 }
 
-pub fn surface_active() -> Hsla {
-    rgb(0x232323).into()
-}
-
 pub fn border() -> Hsla {
     hsla(220.0 / 360.0, 0.10, 0.90, 0.07)
-}
-
-pub fn border_strong() -> Hsla {
-    hsla(220.0 / 360.0, 0.10, 0.90, 0.14)
 }
 
 pub fn sidebar_border() -> Hsla {
@@ -153,6 +141,7 @@ pub fn path() -> Hsla {
     rgb(0xE0A882).into()
 }
 
+#[cfg(test)]
 pub fn status_color(status: crate::runtime::conversation::ConversationStatus) -> Hsla {
     use crate::runtime::conversation::ConversationStatus;
     match status {

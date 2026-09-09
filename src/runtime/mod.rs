@@ -2,7 +2,6 @@ pub mod chat_runtime;
 pub mod config;
 pub mod context;
 pub mod conversation;
-pub mod dynamic_context;
 pub mod graph;
 pub mod memory_record;
 pub mod metrics;

@@ -154,7 +154,6 @@ fn compile_step(
             max_backoff_ms: None,
         },
         timeout_ms,
-        required_permissions: definition.permissions.clone(),
         postcondition: None,
     })
 }
@@ -190,7 +189,6 @@ mod tests {
             steps,
             retry: WorkflowRetryPolicy { max_attempts: 3 },
             timeout: Some(7),
-            permissions: vec!["carrier".to_string(), "query".to_string()],
             source_path: Some("/tmp/legacy-workflow.json".to_string()),
         }
     }
@@ -324,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn carries_permissions_timeout_and_only_retries_safe_effects() {
+    fn carries_timeout_and_only_retries_safe_effects() {
         let definition = workflow(vec![
             WorkflowStep::HttpFetch {
                 id: Some("get".to_string()),
@@ -358,7 +356,6 @@ mod tests {
 
         for node in &graph.nodes {
             assert_eq!(node.timeout_ms, Some(7_000));
-            assert_eq!(node.required_permissions, definition.permissions);
         }
         assert_eq!(graph.nodes[0].effect_class, EffectClass::ReadOnly);
         assert_eq!(graph.nodes[0].retry_policy.max_attempts, 3);

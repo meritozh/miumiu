@@ -131,11 +131,11 @@ impl ChatTuiApp {
             .unwrap_or_default();
         let full_context = format!(
             "{marker} {status}{work}  ·  {model}  ·  {agent}  ·  {skill}  ·  {}",
-            short_id(self.active_session.session_id())
+            short_id(self.active_session.as_str())
         );
         let model_context = format!(
             "{marker} {status}{work}  ·  {model}  ·  {}",
-            short_id(self.active_session.session_id())
+            short_id(self.active_session.as_str())
         );
         let compact_context = format!("{marker} {status}{work}  ·  {model}");
         let width = area.width as usize;
@@ -993,7 +993,7 @@ impl ChatTuiApp {
                 } else {
                     Style::default().fg(THEME.text_muted).bg(THEME.surface)
                 };
-                let marker = if entry.id == self.active_session.session_id() {
+                let marker = if entry.id == self.active_session.as_str() {
                     "●"
                 } else {
                     " "
@@ -1408,7 +1408,7 @@ mod tests {
     use ratatui::Terminal;
 
     use crate::memory::paths::RuntimePaths;
-    use crate::runtime::chat_runtime::ChatRuntime;
+    use crate::runtime::chat_runtime::Runtime;
     use crate::runtime::conversation::{
         ConversationItemRecord, ConversationTurnRecord, ToolCategory,
     };
@@ -1783,7 +1783,7 @@ mod tests {
         }
     }
 
-    async fn test_app() -> (tempfile::TempDir, Arc<ChatRuntime>, ChatTuiApp) {
+    async fn test_app() -> (tempfile::TempDir, Arc<Runtime>, ChatTuiApp) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -1815,13 +1815,20 @@ mod tests {
                         "memory_lawyer": { "provider": "openrouter", "model": "vendor/model" },
                         "general": { "provider": "openrouter", "model": "vendor/model" }
                     }
-                }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::default()
             }))
             .unwrap(),
         )
         .unwrap();
-        let runtime = Arc::new(ChatRuntime::start(&paths).await.unwrap());
-        let app = ChatTuiApp::new(runtime.clone(), paths);
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
+        let bootstrap = crate::daemon::protocol::bootstrap_for_test(&runtime).await;
+        let daemon = Arc::new(crate::daemon::client::DaemonClient::disconnected_for_test());
+        let app = ChatTuiApp::new(daemon, bootstrap, paths);
         (tmp, runtime, app)
     }
 

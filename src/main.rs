@@ -1,30 +1,24 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use miumiu::agent::types::AgentEvent;
-use miumiu::daemon::{client as daemon_client, r#loop, service};
+use miumiu::daemon::{client as daemon_client, service};
 use miumiu::memory::paths::RuntimePaths;
 use miumiu::memory::reset::{commit_memory_reset, preview_memory_reset};
+#[cfg(test)]
+use miumiu::memory::system::{AssistantMemory, AssistantMemoryBootstrap};
 use miumiu::memory::system::{
-    AssistantMemory, AssistantMemoryBootstrap, MemoryResponse, OperatorMemoryCommand,
-    ProposalQueue, PurgeSelector, UserClaimDomain,
+    MemoryResponse, OperatorMemoryCommand, ProposalQueue, PurgeSelector, UserClaimDomain,
 };
-use miumiu::runtime::chat_runtime::ChatRuntime;
 use miumiu::runtime::config::load_daemon_config;
-use miumiu::runtime::graph::model::{
-    GraphRun, GraphRunStatus, TemplateAlias, TemplateCandidateStatus, TemplateRef,
-    WorkflowTemplateVersion,
-};
-use miumiu::runtime::graph::{
-    DraftCandidateRequest, EffectResolution, GraphEngine, GraphRunRequest, InputParameterization,
-    PromotionRequest, TemplateManager, TemplateSelector,
-};
+#[cfg(test)]
+use miumiu::runtime::graph::model::GraphRunStatus;
+use miumiu::runtime::graph::InputParameterization;
 use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
-use miumiu::runtime::store::RuntimeStore;
 use miumiu::transport::cli::{
     parse_args_help, CandidateCommands, CatalogCommands, Cli, Commands, EffectCommands,
     GraphCommands, LogCommands, McpCommands, MemoryArtifactCommands, MemoryClaimDomainArg,
@@ -33,10 +27,13 @@ use miumiu::transport::cli::{
     TemplateCommands, WorkflowCommands,
 };
 use mmdb::native_memory::{
-    ArtifactLocator, ArtifactRange, MemoryDatabase, MemoryError, NewArtifactPassage, OperationId,
-    ProposalDecision, RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin,
-    MAX_ARTIFACT_PASSAGE_BATCH_BYTES, MAX_ARTIFACT_SNAPSHOT_BYTES,
+    ArtifactLocator, ArtifactRange, NewArtifactPassage, OperationId, ProposalDecision,
+    RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin,
+    MAX_ARTIFACT_PASSAGE_BATCH_BYTES,
 };
+#[cfg(test)]
+use mmdb::native_memory::{MemoryDatabase, MemoryError};
+#[cfg(test)]
 use mmdb::StateStore;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -44,38 +41,26 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 const MAX_WORKFLOW_JSON_ARGUMENT_BYTES: usize = 256 * 1024;
 const MAX_WORKFLOW_COLLECTION_ITEMS: usize = 128;
-const MAX_GRAPH_LIST_LIMIT: usize = 1_000;
-const MAX_GRAPH_EVENT_LIMIT: usize = 10_000;
+const MAX_GRAPH_LIST_LIMIT: usize = 100;
+const MAX_GRAPH_EVENT_LIMIT: usize = 500;
 const MAX_ARTIFACT_PASSAGE_JSON_BYTES: usize = MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
 const MAX_MEMORY_TERMINAL_EXCERPT_CHARS: usize = 1_024;
 
-enum MemoryOperatorTarget {
-    Embedded(AssistantMemoryBootstrap),
-    Daemon {
-        port: u16,
-        auth_token: Option<String>,
-        memory_operator_capability: String,
-    },
+struct MemoryOperatorTarget {
+    port: u16,
+    auth_token: Option<String>,
+    memory_operator_capability: String,
 }
 
 impl MemoryOperatorTarget {
     async fn execute_operator(&self, command: OperatorMemoryCommand) -> Result<MemoryResponse> {
-        match self {
-            Self::Embedded(bootstrap) => bootstrap.execute_operator(command).await,
-            Self::Daemon {
-                port,
-                auth_token,
-                memory_operator_capability,
-            } => {
-                daemon_client::post_memory_operator(
-                    *port,
-                    auth_token.as_deref(),
-                    memory_operator_capability,
-                    &command,
-                )
-                .await
-            }
-        }
+        daemon_client::post_memory_operator(
+            self.port,
+            self.auth_token.as_deref(),
+            &self.memory_operator_capability,
+            &command,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -88,40 +73,18 @@ impl MemoryOperatorTarget {
         media_type: String,
         file: &Path,
     ) -> Result<MemoryResponse> {
-        match self {
-            Self::Embedded(bootstrap) => {
-                let bytes =
-                    read_bounded_file(file, MAX_ARTIFACT_SNAPSHOT_BYTES, "artifact snapshot")?;
-                bootstrap
-                    .execute_operator(OperatorMemoryCommand::ImportArtifactSnapshot {
-                        operation_id,
-                        collection_id,
-                        expected_collection_revision,
-                        observed_at_ms,
-                        media_type,
-                        bytes,
-                    })
-                    .await
-            }
-            Self::Daemon {
-                port,
-                auth_token,
-                memory_operator_capability,
-            } => {
-                daemon_client::post_artifact_snapshot(
-                    *port,
-                    auth_token.as_deref(),
-                    memory_operator_capability,
-                    operation_id,
-                    collection_id,
-                    expected_collection_revision,
-                    observed_at_ms,
-                    &media_type,
-                    file,
-                )
-                .await
-            }
-        }
+        daemon_client::post_artifact_snapshot(
+            self.port,
+            self.auth_token.as_deref(),
+            &self.memory_operator_capability,
+            operation_id,
+            collection_id,
+            expected_collection_revision,
+            observed_at_ms,
+            &media_type,
+            file,
+        )
+        .await
     }
 
     async fn export_artifact_snapshot(
@@ -129,44 +92,14 @@ impl MemoryOperatorTarget {
         snapshot_id: mmdb::native_memory::ArtifactSnapshotId,
         output: &Path,
     ) -> Result<daemon_client::MemoryDownloadReceipt> {
-        match self {
-            Self::Embedded(bootstrap) => {
-                let response = bootstrap
-                    .execute_operator(OperatorMemoryCommand::MaterializeArtifactSnapshot {
-                        snapshot_id,
-                    })
-                    .await?;
-                let MemoryResponse::ArtifactSnapshotMaterialized { blob } = response else {
-                    anyhow::bail!("native memory returned an unexpected materialize response");
-                };
-                let blob = blob.ok_or_else(|| {
-                    anyhow::anyhow!("artifact snapshot payload is unavailable or purged")
-                })?;
-                write_new_file(output, &blob.bytes)?;
-                Ok(daemon_client::MemoryDownloadReceipt {
-                    byte_len: blob.bytes.len() as u64,
-                    content_digest: miumiu::daemon::memory_wire::digest_hex(&blob.content_digest),
-                    media_type: blob.media_type,
-                    source_session_id: None,
-                    source_run_id: None,
-                    source_state_revision: None,
-                })
-            }
-            Self::Daemon {
-                port,
-                auth_token,
-                memory_operator_capability,
-            } => {
-                daemon_client::download_artifact_snapshot(
-                    *port,
-                    auth_token.as_deref(),
-                    memory_operator_capability,
-                    snapshot_id,
-                    output,
-                )
-                .await
-            }
-        }
+        daemon_client::download_artifact_snapshot(
+            self.port,
+            self.auth_token.as_deref(),
+            &self.memory_operator_capability,
+            snapshot_id,
+            output,
+        )
+        .await
     }
 
     async fn export_evidence_source(
@@ -174,39 +107,14 @@ impl MemoryOperatorTarget {
         evidence_id: mmdb::native_memory::EvidenceId,
         output: &Path,
     ) -> Result<daemon_client::MemoryDownloadReceipt> {
-        match self {
-            Self::Embedded(bootstrap) => {
-                let response = bootstrap
-                    .execute_operator(OperatorMemoryCommand::ResolveEvidenceSource { evidence_id })
-                    .await?;
-                let MemoryResponse::EvidenceSourceResolved { pin, bytes } = response else {
-                    anyhow::bail!("native memory returned an unexpected source response");
-                };
-                write_new_file(output, &bytes)?;
-                Ok(daemon_client::MemoryDownloadReceipt {
-                    byte_len: bytes.len() as u64,
-                    content_digest: miumiu::daemon::memory_wire::digest_hex(&pin.content_digest),
-                    media_type: "application/octet-stream".to_string(),
-                    source_session_id: Some(pin.session_id),
-                    source_run_id: Some(pin.run_id),
-                    source_state_revision: Some(pin.observed_state_revision),
-                })
-            }
-            Self::Daemon {
-                port,
-                auth_token,
-                memory_operator_capability,
-            } => {
-                daemon_client::download_evidence_source(
-                    *port,
-                    auth_token.as_deref(),
-                    memory_operator_capability,
-                    evidence_id,
-                    output,
-                )
-                .await
-            }
-        }
+        daemon_client::download_evidence_source(
+            self.port,
+            self.auth_token.as_deref(),
+            &self.memory_operator_capability,
+            evidence_id,
+            output,
+        )
+        .await
     }
 }
 
@@ -352,8 +260,8 @@ async fn run_chat(plain: bool) -> Result<()> {
         return miumiu::transport::tui::run(paths).await;
     }
 
-    let runtime = ChatRuntime::start(&paths).await?;
-    let session_id = runtime.default_session().session_id().to_string();
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
+    let session_id = client.bootstrap().await?.default_session_id;
 
     println!("miumiu chat — session {session_id}");
     println!("Type your message and press Enter. Ctrl+C to exit.\n");
@@ -377,17 +285,19 @@ async fn run_chat(plain: bool) -> Result<()> {
             break;
         }
 
-        let mut subscriber = runtime.agent.subscribe();
-        runtime.run_turn(input).await?;
-        print_agent_output(&mut subscriber).await?;
+        let events = client.chat_events(&session_id, input).await?;
+        print_daemon_agent_output(events).await?;
     }
 
-    runtime.shutdown(Duration::from_secs(10)).await?;
     Ok(())
 }
 
 async fn run_service(subcommand: ServiceCommands) -> Result<()> {
-    let paths = resolve_paths();
+    let paths = std::env::var("MIUMIU_DAEMON_DATA_ROOT")
+        .ok()
+        .filter(|root| !root.trim().is_empty())
+        .map(|root| RuntimePaths::resolve(&root))
+        .unwrap_or_else(resolve_paths);
 
     match subcommand {
         ServiceCommands::Status => {
@@ -398,65 +308,10 @@ async fn run_service(subcommand: ServiceCommands) -> Result<()> {
                 (false, _) => println!("not running"),
             }
         }
-        ServiceCommands::Start { foreground } => match foreground {
-            Some(_) => {
-                let (tx, rx) = tokio::sync::watch::channel(false);
-
-                // Watch for both SIGINT (Ctrl+C) and SIGTERM so the daemon
-                // shuts down cleanly when stopped via `kill` or systemd.
-                let tx_clone = tx.clone();
-                tokio::spawn(async move {
-                    let mut sigint = match tokio::signal::unix::signal(
-                        tokio::signal::unix::SignalKind::interrupt(),
-                    ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::warn!("failed to install SIGINT handler: {e} — shutdown will rely on SIGTERM only");
-                            // Fall through: we'll still wait on sigterm below.
-                            // Create a never-resolving future for sigint by
-                            // returning early from this arm.
-                            // Instead, just install sigterm alone.
-                            let mut sigterm = match tokio::signal::unix::signal(
-                                tokio::signal::unix::SignalKind::terminate(),
-                            ) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    tracing::error!("failed to install any signal handlers: {e}");
-                                    return;
-                                }
-                            };
-                            let _ = sigterm.recv().await;
-                            tracing::info!("SIGTERM received");
-                            let _ = tx_clone.send(true);
-                            return;
-                        }
-                    };
-                    let mut sigterm = match tokio::signal::unix::signal(
-                        tokio::signal::unix::SignalKind::terminate(),
-                    ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::warn!("failed to install SIGTERM handler: {e} — shutdown will rely on SIGINT only");
-                            let _ = sigint.recv().await;
-                            tracing::info!("SIGINT received");
-                            let _ = tx_clone.send(true);
-                            return;
-                        }
-                    };
-                    tokio::select! {
-                        _ = sigint.recv() => {
-                            tracing::info!("SIGINT received");
-                        }
-                        _ = sigterm.recv() => {
-                            tracing::info!("SIGTERM received");
-                        }
-                    }
-                    let _ = tx_clone.send(true);
-                });
-
-                r#loop::run_daemon_loop(paths, rx).await?;
-            }
-            None => {
+        ServiceCommands::Start { foreground } => {
+            if foreground {
+                service::run_foreground(paths).await?;
+            } else {
                 let result = service::service_start(&paths);
                 match (result.started, result.pid) {
                     (true, Some(pid)) => println!("started (pid: {pid})"),
@@ -466,7 +321,7 @@ async fn run_service(subcommand: ServiceCommands) -> Result<()> {
                     }
                 }
             }
-        },
+        }
         ServiceCommands::Stop => {
             let result = service::service_stop(&paths).await;
             match (result.stopped, result.pid) {
@@ -1073,6 +928,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -1175,43 +1031,52 @@ fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {
 }
 
 fn open_memory_operator_target(paths: &RuntimePaths) -> Result<MemoryOperatorTarget> {
-    if service::service_status(paths).running {
-        let daemon = load_daemon_config(paths)?;
-        let memory_operator_capability =
-            miumiu::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
-        let auth_token = daemon.auth_token.or_else(|| {
-            std::env::var("MIUMIU_DAEMON_TOKEN")
-                .ok()
-                .filter(|token| !token.is_empty())
-        });
-        return Ok(MemoryOperatorTarget::Daemon {
-            port: daemon.port,
-            auth_token,
-            memory_operator_capability,
-        });
+    if !service::service_status(paths).running {
+        let started = service::service_start(paths);
+        anyhow::ensure!(
+            started.started,
+            "failed to start required miumiu daemon: {}",
+            started
+                .reason
+                .unwrap_or_else(|| "unknown startup failure".to_string())
+        );
     }
-    Ok(MemoryOperatorTarget::Embedded(open_memory_cli(paths)?))
+    let daemon = load_daemon_config(paths)?;
+    let memory_operator_capability =
+        miumiu::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
+    let auth_token = daemon.auth_token.or_else(|| {
+        std::env::var("MIUMIU_DAEMON_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+    });
+    Ok(MemoryOperatorTarget {
+        port: daemon.port,
+        auth_token,
+        memory_operator_capability,
+    })
 }
 
+#[cfg(test)]
 fn open_memory_cli(paths: &RuntimePaths) -> Result<AssistantMemoryBootstrap> {
     ensure_memory_cli_database_available(paths)?;
-    let runtime_state = Arc::new(StateStore::open_path(
+    let runtime_state = std::sync::Arc::new(StateStore::open_path(
         &paths.runtime_store_dir,
         0,
         &miumiu::runtime::store::runtime_store_format(),
     )?);
     let memory = open_or_create_memory_database(Path::new(&paths.memory_store_dir))?;
-    Ok(AssistantMemory::bootstrap(Arc::new(memory), runtime_state))
+    Ok(AssistantMemory::bootstrap(
+        std::sync::Arc::new(memory),
+        runtime_state,
+    ))
 }
 
+#[cfg(test)]
 fn open_or_create_memory_database(path: &Path) -> Result<MemoryDatabase> {
     match MemoryDatabase::open(path) {
         Ok(memory) => Ok(memory),
         Err(_open_error) if !path.exists() => match MemoryDatabase::create(path) {
             Ok(memory) => Ok(memory),
-            // Acquiring the create lease can finish an interrupted reset and
-            // recreate the canonical root. Re-open that recovered store
-            // instead of reporting a false create conflict.
             Err(MemoryError::StoreAlreadyExists(_)) => Ok(MemoryDatabase::open(path)?),
             Err(create_error) => Err(create_error.into()),
         },
@@ -1256,7 +1121,7 @@ async fn run_context_at(
     paths: &RuntimePaths,
     subcommand: miumiu::transport::cli::ContextCommands,
 ) -> Result<()> {
-    use miumiu::runtime::context::{ContextCoordinator, ContextReadRequest};
+    use miumiu::runtime::context::ContextReadRequest;
     use miumiu::transport::cli::ContextCommands;
     let request = match subcommand {
         ContextCommands::History {
@@ -1280,26 +1145,8 @@ async fn run_context_at(
             limit,
         },
     };
-    let result = if service::service_status(paths).running {
-        let daemon = load_daemon_config(paths)?;
-        let capability =
-            miumiu::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
-        let token = daemon
-            .auth_token
-            .or_else(|| std::env::var("MIUMIU_DAEMON_TOKEN").ok());
-        daemon_client::post_context_read(daemon.port, token.as_deref(), &capability, &request)
-            .await?
-    } else {
-        let database = Arc::new(mmdb::native_memory::MemoryDatabase::open_context(
-            &paths.memory_store_dir,
-        )?);
-        let runtime = Arc::new(miumiu::runtime::store::RuntimeStore::open(
-            &paths.runtime_store_dir,
-        )?);
-        let context = ContextCoordinator::new(database, runtime)?;
-        context.recover_pending().await?;
-        context.read_context(request).await?
-    };
+    let client = daemon_client::DaemonClient::connect_or_start(paths).await?;
+    let result = client.read_context(&request).await?;
     if let Ok(source) =
         serde_json::from_value::<miumiu::runtime::context::ContextSourcePage>(result.clone())
     {
@@ -1317,84 +1164,13 @@ async fn run_context_at(
 
 async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     let paths = resolve_paths();
-    if let WorkflowCommands::Graph {
-        subcommand:
-            GraphCommands::Constraints {
-                run_id,
-                expected_revision,
-                constraints,
-            },
-    } = &subcommand
-    {
-        if service::service_status(&paths).running {
-            anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
-            let constraints: Vec<String> = serde_json::from_str(constraints)?;
-            let daemon = load_daemon_config(&paths)?;
-            let capability =
-                miumiu::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
-            let token = daemon
-                .auth_token
-                .or_else(|| std::env::var("MIUMIU_DAEMON_TOKEN").ok());
-            let run = daemon_client::post_graph_constraints(
-                daemon.port,
-                token.as_deref(),
-                &capability,
-                run_id,
-                *expected_revision,
-                &constraints,
-            )
-            .await?;
-            return print_graph_run_status(&run);
-        }
-    }
-    paths.bootstrap_directories()?;
-    let runtime = ChatRuntime::start(&paths).await?;
-
-    let command_result = run_workflow_command(&runtime, subcommand).await;
-    let shutdown_result = runtime.shutdown(Duration::from_secs(10)).await;
-    match (command_result, shutdown_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(command_error), Ok(())) => Err(command_error),
-        (Ok(()), Err(shutdown_error)) => Err(shutdown_error),
-        (Err(command_error), Err(shutdown_error)) => Err(anyhow::anyhow!(
-            "{command_error}; runtime shutdown also failed: {shutdown_error}"
-        )),
-    }
-}
-
-async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommands) -> Result<()> {
-    match subcommand {
-        WorkflowCommands::List => {
-            let workflows = runtime.workflow_runner.definitions();
-            if workflows.is_empty() {
-                println!("No workflows loaded.");
-            } else {
-                for workflow in workflows {
-                    println!(
-                        "{}\t{}\t{} step(s)",
-                        workflow.id,
-                        if workflow.enabled {
-                            "enabled"
-                        } else {
-                            "disabled"
-                        },
-                        workflow.steps.len()
-                    );
-                }
-            }
-            for diagnostic in runtime.workflow_runner.diagnostics() {
-                eprintln!("workflow load warning: {diagnostic}");
-            }
-        }
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
+    let value = match subcommand {
+        WorkflowCommands::List => client.get_json("/workflows", &[]).await?,
         WorkflowCommands::Run { id } => {
-            let run = runtime.workflow_runner.run_once(&id).await?;
-            println!(
-                "workflow {} run {} status {}",
-                run.workflow_id, run.run_id, run.status
-            );
-            if let Some(output) = run.output {
-                println!("{}", serde_json::to_string_pretty(&output)?);
-            }
+            client
+                .post_json(&format!("/workflows/{id}/run"), &json!({}))
+                .await?
         }
         WorkflowCommands::PlanRun {
             goal,
@@ -1404,465 +1180,24 @@ async fn run_workflow_command(runtime: &ChatRuntime, subcommand: WorkflowCommand
             let inputs = parse_json_object_argument("inputs", &inputs)?;
             let thread_id =
                 thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
-            let run = runtime
-                .graph_engine
-                .plan_and_run(thread_id, goal, inputs)
-                .await?;
-            print_graph_run_status(&run)?;
+            client
+                .post_json(
+                    "/graph/runs/dynamic",
+                    &json!({ "threadId": thread_id, "goal": goal, "inputs": inputs }),
+                )
+                .await?
         }
         WorkflowCommands::Graph { subcommand } => {
-            run_graph_command(runtime, subcommand).await?;
+            run_graph_command_remote(&client, subcommand).await?
         }
         WorkflowCommands::Candidate { subcommand } => {
-            let manager = TemplateManager::new(runtime.graph_engine.store().clone());
-            run_candidate_command(runtime.graph_engine.as_ref(), &manager, subcommand).await?;
+            run_candidate_command_remote(&client, subcommand).await?
         }
         WorkflowCommands::Template { subcommand } => {
-            let manager = TemplateManager::new(runtime.graph_engine.store().clone());
-            run_template_command(runtime.graph_engine.as_ref(), &manager, subcommand).await?;
+            run_template_command_remote(&client, subcommand).await?
         }
-    }
-
-    Ok(())
-}
-
-async fn run_graph_command(runtime: &ChatRuntime, subcommand: GraphCommands) -> Result<()> {
-    let engine = runtime.graph_engine.as_ref();
-    match subcommand {
-        GraphCommands::Constraints {
-            run_id,
-            expected_revision,
-            constraints,
-        } => {
-            anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
-            let run = runtime
-                .graph_engine
-                .update_constraints(
-                    &run_id,
-                    expected_revision,
-                    serde_json::from_str(&constraints)?,
-                )
-                .await?;
-            print_graph_run_status(&run)?;
-        }
-        GraphCommands::List { limit } => {
-            ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-            let runs = engine.store().list_runs(limit)?;
-            if runs.is_empty() {
-                println!("No graph runs recorded.");
-            } else {
-                for stored in runs {
-                    let run = stored.value;
-                    let suspension = run
-                        .suspension
-                        .as_ref()
-                        .map(|record| {
-                            format!("\tsuspension={}", serialized_enum_label(record.reason))
-                        })
-                        .unwrap_or_default();
-                    let template = run
-                        .template
-                        .as_ref()
-                        .map(|template| {
-                            format!("\ttemplate={}@{}", template.template_id, template.version)
-                        })
-                        .unwrap_or_default();
-                    let candidate_test = run
-                        .candidate_test
-                        .as_ref()
-                        .map(|candidate| {
-                            format!(
-                                "\tcandidateTest={}@r{}",
-                                candidate.candidate_id, candidate.revision
-                            )
-                        })
-                        .unwrap_or_default();
-                    println!(
-                        "{}\t{}\tplan={}\tstateRevision={}\tupdated={}{}{}{}",
-                        run.run_id,
-                        graph_status_label(run.status),
-                        run.active_plan_revision,
-                        run.state_revision,
-                        format_ts(run.updated_at_ts),
-                        template,
-                        candidate_test,
-                        suspension,
-                    );
-                }
-            }
-        }
-        GraphCommands::Inspect {
-            run_id,
-            event_limit,
-        } => {
-            ensure_limit("graph event limit", event_limit, MAX_GRAPH_EVENT_LIMIT)?;
-            let stored_run = engine
-                .store()
-                .get_run(&run_id)?
-                .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
-            let plans = engine
-                .store()
-                .list_plans(&run_id)?
-                .into_iter()
-                .map(|stored| {
-                    json!({
-                        "storageRevision": stored.revision,
-                        "value": stored.value,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let node_executions = engine
-                .store()
-                .list_node_executions(&run_id)?
-                .into_iter()
-                .map(|stored| {
-                    json!({
-                        "storageRevision": stored.revision,
-                        "value": stored.value,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let effects = engine
-                .store()
-                .list_effects(&run_id)?
-                .into_iter()
-                .map(|stored| {
-                    json!({
-                        "storageRevision": stored.revision,
-                        "value": stored.value,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let event_limit_u64 =
-                u64::try_from(event_limit).context("graph event limit does not fit u64")?;
-            let after_sequence =
-                if event_limit > 0 && stored_run.value.next_event_seq > event_limit_u64 {
-                    Some(
-                        stored_run
-                            .value
-                            .next_event_seq
-                            .saturating_sub(event_limit_u64)
-                            .saturating_sub(1),
-                    )
-                } else {
-                    None
-                };
-            let events = engine
-                .store()
-                .list_events(&run_id, after_sequence, event_limit)?
-                .into_iter()
-                .map(|stored| {
-                    json!({
-                        "storageRevision": stored.revision,
-                        "value": stored.value,
-                    })
-                })
-                .collect::<Vec<_>>();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "run": {
-                        "storageRevision": stored_run.revision,
-                        "value": stored_run.value,
-                    },
-                    "plans": plans,
-                    "nodeExecutions": node_executions,
-                    "effects": effects,
-                    "events": events,
-                }))?
-            );
-        }
-        GraphCommands::Cancel { run_id } => {
-            let run = runtime.cancel_graph_operator_run(run_id).await?;
-            print_graph_run_status(&run)?;
-        }
-        GraphCommands::Suspend { run_id, reason } => {
-            let reason = parse_json_argument("suspension reason", &reason)?;
-            let run = runtime.suspend_graph_operator_run(run_id, reason).await?;
-            print_graph_run_status(&run)?;
-        }
-        GraphCommands::Resume { run_id } => {
-            let run = runtime.resume_graph_operator_run(run_id).await?;
-            print_graph_run_status(&run)?;
-        }
-        GraphCommands::Approve {
-            run_id,
-            reject,
-            payload,
-        } => {
-            let payload = parse_json_argument("approval payload", &payload)?;
-            let run = runtime
-                .resolve_graph_approval_operator_run(run_id, !reject, payload)
-                .await?;
-            print_graph_run_status(&run)?;
-        }
-        GraphCommands::Effect { run_id, resolution } => {
-            let resolution = match resolution {
-                EffectCommands::Committed {
-                    output,
-                    external_receipt_id,
-                } => EffectResolution::Committed {
-                    output: parse_json_argument("effect output", &output)?,
-                    external_receipt_id,
-                },
-                EffectCommands::NotCommitted { retry } => EffectResolution::NotCommitted { retry },
-            };
-            let run = runtime
-                .resolve_graph_effect_operator_run(run_id, resolution)
-                .await?;
-            print_graph_run_status(&run)?;
-        }
-    }
-    Ok(())
-}
-
-async fn run_candidate_command(
-    engine: &GraphEngine,
-    manager: &TemplateManager,
-    subcommand: CandidateCommands,
-) -> Result<()> {
-    match subcommand {
-        CandidateCommands::Create {
-            candidate_id,
-            run,
-            intent,
-            parameters,
-            input_schema,
-            state_schema,
-            output_schema,
-            permissions,
-            tool_schema_hashes,
-        } => {
-            ensure_collection("parameterization", &parameters)?;
-            ensure_total_argument_bytes("parameterizations", &parameters)?;
-            ensure_collection("permission", &permissions)?;
-            ensure_collection("tool schema hash", &tool_schema_hashes)?;
-            let mut request =
-                DraftCandidateRequest::new(candidate_id, run, intent, current_timestamp_ms());
-            request.parameterizations = parameters
-                .iter()
-                .enumerate()
-                .map(|(index, raw)| parse_parameterization(index, raw))
-                .collect::<Result<Vec<_>>>()?;
-            if let Some(schema) = input_schema {
-                request.input_schema = parse_json_argument("input schema", &schema)?;
-            }
-            if let Some(schema) = state_schema {
-                request.state_schema = parse_json_argument("state schema", &schema)?;
-            }
-            if let Some(schema) = output_schema {
-                request.output_schema = parse_json_argument("output schema", &schema)?;
-            }
-            request.required_permissions = nonempty_unique_values("permission", permissions)?;
-            request.tool_schema_hashes = parse_tool_schema_hashes(tool_schema_hashes)?;
-
-            let candidate = manager.create_draft_from_successful_run(request)?;
-            println!(
-                "candidate {} status {} revision {}",
-                candidate.value.candidate_id,
-                candidate_status_label(candidate.value.status),
-                candidate.revision,
-            );
-        }
-        CandidateCommands::List { limit } => {
-            ensure_limit("candidate list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-            let candidates = engine.store().list_candidates(limit)?;
-            if candidates.is_empty() {
-                println!("No workflow candidates recorded.");
-            } else {
-                for candidate in candidates {
-                    println!(
-                        "{}\t{}\trevision={}\torigins={}\tupdated={}",
-                        candidate.value.candidate_id,
-                        candidate_status_label(candidate.value.status),
-                        candidate.revision,
-                        candidate.value.origin_run_ids.len(),
-                        format_ts(candidate.value.updated_at_ts),
-                    );
-                }
-            }
-        }
-        CandidateCommands::TestRun {
-            candidate_id,
-            inputs,
-            thread,
-        } => {
-            let inputs = parse_json_object_argument("inputs", &inputs)?;
-            let prepared = manager.prepare_candidate_test_run(&candidate_id, &inputs)?;
-            let thread_id = thread.unwrap_or_else(|| {
-                format!("workflow:candidate:{candidate_id}:{}", uuid::Uuid::new_v4())
-            });
-            let mut request = GraphRunRequest::new(thread_id, prepared.graph, inputs);
-            request.candidate_test = Some(prepared.provenance);
-            let run = engine.run(request).await?;
-            print_graph_run_status(&run)?;
-        }
-        CandidateCommands::Validate {
-            candidate_id,
-            revision,
-            tested_runs,
-        } => {
-            require_existing_revision("candidate", revision)?;
-            ensure_collection("tested run", &tested_runs)?;
-            let candidate = manager.validate_candidate(
-                &candidate_id,
-                revision,
-                nonempty_unique_values("tested run", tested_runs)?,
-                current_timestamp_ms(),
-            )?;
-            println!(
-                "candidate {} status {} revision {}",
-                candidate.value.candidate_id,
-                candidate_status_label(candidate.value.status),
-                candidate.revision,
-            );
-            if let Some(report) = candidate.value.validation_reports.last() {
-                for diagnostic in &report.diagnostics {
-                    eprintln!("validation: {diagnostic}");
-                }
-            }
-        }
-        CandidateCommands::Promote {
-            candidate_id,
-            revision,
-            template,
-            name,
-            description,
-        } => {
-            require_existing_revision("candidate", revision)?;
-            let promoted = manager.promote_candidate(PromotionRequest {
-                candidate_id,
-                expected_candidate_revision: revision,
-                template_id: template,
-                name,
-                description,
-                now_ts: current_timestamp_ms(),
-            })?;
-            println!(
-                "promoted candidate {} as {}@{}; active alias unchanged",
-                promoted.candidate.value.candidate_id,
-                promoted.version.value.template_id,
-                promoted.version.value.version,
-            );
-            println!(
-                "candidate revision {} template storage revision {}",
-                promoted.candidate.revision, promoted.version.revision,
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn run_template_command(
-    engine: &GraphEngine,
-    manager: &TemplateManager,
-    subcommand: TemplateCommands,
-) -> Result<()> {
-    match subcommand {
-        TemplateCommands::List { template_id, limit } => {
-            ensure_limit("template list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-            match template_id {
-                Some(template_id) => {
-                    let alias = engine.store().get_alias(&template_id)?;
-                    let versions = engine.store().list_template_versions(&template_id)?;
-                    if alias.is_none() && versions.is_empty() {
-                        println!("No template recorded with ID '{template_id}'.");
-                    }
-                    if let Some(alias) = alias {
-                        print_template_alias(&alias.value, alias.revision);
-                    }
-                    for version in versions.into_iter().take(limit) {
-                        print_template_version(&version.value);
-                    }
-                }
-                None => {
-                    let aliases = engine.store().list_aliases()?;
-                    let versions = engine.store().list_all_template_versions(limit)?;
-                    if aliases.is_empty() && versions.is_empty() {
-                        println!("No workflow templates recorded.");
-                    } else {
-                        for alias in aliases.into_iter().take(limit) {
-                            print_template_alias(&alias.value, alias.revision);
-                        }
-                        for version in versions {
-                            print_template_version(&version.value);
-                        }
-                    }
-                }
-            }
-        }
-        TemplateCommands::Activate {
-            template_id,
-            version,
-            revision,
-        } => {
-            let alias = manager.set_active_alias(
-                &template_id,
-                version,
-                revision,
-                current_timestamp_ms(),
-            )?;
-            print_template_alias(&alias.value, alias.revision);
-        }
-        TemplateCommands::Rollback {
-            template_id,
-            version,
-            revision,
-        } => {
-            require_existing_revision("template alias", revision)?;
-            let alias =
-                manager.rollback_alias(&template_id, version, revision, current_timestamp_ms())?;
-            print_template_alias(&alias.value, alias.revision);
-        }
-        TemplateCommands::Disable {
-            template_id,
-            revision,
-        } => {
-            require_existing_revision("template alias", revision)?;
-            let alias =
-                manager.disable_active_alias(&template_id, revision, current_timestamp_ms())?;
-            print_template_alias(&alias.value, alias.revision);
-        }
-        TemplateCommands::Run {
-            template_id,
-            active,
-            version,
-            inputs,
-            thread,
-        } => {
-            let selector = if active {
-                TemplateSelector::Active
-            } else {
-                TemplateSelector::Version(version.ok_or_else(|| {
-                    anyhow::anyhow!("template run requires --active or --version")
-                })?)
-            };
-            let inputs = parse_json_object_argument("inputs", &inputs)?;
-            let template = manager.resolve(&template_id, selector)?;
-            validate_template_inputs(&template.value.input_schema, &inputs)?;
-            let version = template.value.version;
-            let thread_id = thread.unwrap_or_else(|| {
-                format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4())
-            });
-            let run = engine
-                .run(GraphRunRequest {
-                    context: Default::default(),
-                    run_id: None,
-                    thread_id,
-                    parent_run_id: None,
-                    parent_execution_id: None,
-                    template: Some(TemplateRef {
-                        template_id,
-                        version,
-                    }),
-                    candidate_test: None,
-                    graph: template.value.graph,
-                    inputs,
-                })
-                .await?;
-            print_graph_run_status(&run)?;
-        }
-    }
+    };
+    println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
 
@@ -1876,6 +1211,300 @@ struct CandidateParameterArgument {
     schema: Option<Value>,
     #[serde(default = "default_parameter_required")]
     required: bool,
+}
+
+async fn run_graph_command_remote(
+    client: &daemon_client::DaemonClient,
+    subcommand: GraphCommands,
+) -> Result<Value> {
+    match subcommand {
+        GraphCommands::Constraints {
+            run_id,
+            expected_revision,
+            constraints,
+        } => {
+            anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
+            let run = client
+                .update_graph_constraints(
+                    &run_id,
+                    &miumiu::daemon::protocol::GraphConstraintsRequest {
+                        expected_revision,
+                        constraints: serde_json::from_str(&constraints)?,
+                    },
+                )
+                .await?;
+            Ok(json!({"ok": true, "run": run}))
+        }
+
+        GraphCommands::List { limit } => {
+            ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+            client
+                .get_json("/graph/runs", &[("limit", limit.to_string())])
+                .await
+        }
+        GraphCommands::Inspect {
+            run_id,
+            event_limit,
+        } => {
+            ensure_limit("graph event limit", event_limit, MAX_GRAPH_EVENT_LIMIT)?;
+            client
+                .get_json(
+                    &format!("/graph/runs/{run_id}"),
+                    &[("eventsLimit", event_limit.to_string())],
+                )
+                .await
+        }
+        GraphCommands::Cancel { run_id } => {
+            client
+                .post_json(&format!("/graph/runs/{run_id}/cancel"), &json!({}))
+                .await
+        }
+        GraphCommands::Suspend { run_id, reason } => {
+            let reason = parse_json_argument("suspension reason", &reason)?;
+            client
+                .post_json(
+                    &format!("/graph/runs/{run_id}/suspend"),
+                    &json!({ "reason": reason }),
+                )
+                .await
+        }
+        GraphCommands::Resume { run_id } => {
+            client
+                .post_json(&format!("/graph/runs/{run_id}/resume"), &json!({}))
+                .await
+        }
+        GraphCommands::Approve {
+            run_id,
+            reject,
+            payload,
+        } => {
+            let payload = parse_json_argument("approval payload", &payload)?;
+            client
+                .post_json(
+                    &format!("/graph/runs/{run_id}/approval"),
+                    &json!({ "approved": !reject, "payload": payload }),
+                )
+                .await
+        }
+        GraphCommands::Effect { run_id, resolution } => {
+            let body = match resolution {
+                EffectCommands::Committed {
+                    output,
+                    external_receipt_id,
+                } => json!({
+                    "committed": true,
+                    "output": parse_json_argument("effect output", &output)?,
+                    "externalReceiptId": external_receipt_id,
+                }),
+                EffectCommands::NotCommitted { retry } => json!({
+                    "committed": false,
+                    "retry": retry,
+                }),
+            };
+            client
+                .post_json(&format!("/graph/runs/{run_id}/effect"), &body)
+                .await
+        }
+    }
+}
+
+async fn run_candidate_command_remote(
+    client: &daemon_client::DaemonClient,
+    subcommand: CandidateCommands,
+) -> Result<Value> {
+    match subcommand {
+        CandidateCommands::Create {
+            candidate_id,
+            run,
+            intent,
+            parameters,
+            input_schema,
+            state_schema,
+            output_schema,
+            tool_schema_hashes,
+        } => {
+            ensure_collection("parameterization", &parameters)?;
+            ensure_total_argument_bytes("parameterizations", &parameters)?;
+            let parameterizations = parameters
+                .iter()
+                .enumerate()
+                .map(|(index, raw)| parse_parameterization(index, raw))
+                .collect::<Result<Vec<_>>>()?;
+            let parameterizations = parameterizations
+                .into_iter()
+                .map(|parameter| {
+                    json!({
+                        "nodeId": parameter.node_id,
+                        "targetPointer": parameter.target_pointer,
+                        "inputPointer": parameter.input_pointer,
+                        "schema": parameter.schema,
+                        "required": parameter.required,
+                    })
+                })
+                .collect::<Vec<_>>();
+            client
+                .post_json(
+                    "/graph/candidates/from-success",
+                    &json!({
+                        "candidateId": candidate_id,
+                        "originRunId": run,
+                        "intent": intent,
+                        "parameterizations": parameterizations,
+                        "inputSchema": input_schema
+                            .map(|value| parse_json_argument("input schema", &value))
+                            .transpose()?,
+                        "stateSchema": state_schema
+                            .map(|value| parse_json_argument("state schema", &value))
+                            .transpose()?,
+                        "outputSchema": output_schema
+                            .map(|value| parse_json_argument("output schema", &value))
+                            .transpose()?,
+                        "toolSchemaHashes": parse_tool_schema_hashes(tool_schema_hashes)?,
+                    }),
+                )
+                .await
+        }
+        CandidateCommands::List { limit } => {
+            ensure_limit("candidate list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+            client
+                .get_json("/graph/candidates", &[("limit", limit.to_string())])
+                .await
+        }
+        CandidateCommands::TestRun {
+            candidate_id,
+            inputs,
+            thread,
+        } => {
+            let inputs = parse_json_object_argument("inputs", &inputs)?;
+            let thread_id = thread.unwrap_or_else(|| {
+                format!("workflow:candidate:{candidate_id}:{}", uuid::Uuid::new_v4())
+            });
+            client
+                .post_json(
+                    &format!("/graph/candidates/{candidate_id}/runs"),
+                    &json!({ "threadId": thread_id, "inputs": inputs }),
+                )
+                .await
+        }
+        CandidateCommands::Validate {
+            candidate_id,
+            revision,
+            tested_runs,
+        } => {
+            require_existing_revision("candidate", revision)?;
+            client
+                .post_json(
+                    &format!("/graph/candidates/{candidate_id}/validate"),
+                    &json!({
+                        "expectedRevision": revision,
+                        "testedRunIds": nonempty_unique_values("tested run", tested_runs)?,
+                    }),
+                )
+                .await
+        }
+        CandidateCommands::Promote {
+            candidate_id,
+            revision,
+            template,
+            name,
+            description,
+        } => {
+            require_existing_revision("candidate", revision)?;
+            client
+                .post_json(
+                    &format!("/graph/candidates/{candidate_id}/promote"),
+                    &json!({
+                        "expectedRevision": revision,
+                        "templateId": template,
+                        "name": name,
+                        "description": description,
+                    }),
+                )
+                .await
+        }
+    }
+}
+
+async fn run_template_command_remote(
+    client: &daemon_client::DaemonClient,
+    subcommand: TemplateCommands,
+) -> Result<Value> {
+    match subcommand {
+        TemplateCommands::List { template_id, limit } => {
+            ensure_limit("template list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+            let path = template_id
+                .map(|id| format!("/graph/templates/{id}/versions"))
+                .unwrap_or_else(|| "/graph/templates".to_string());
+            client
+                .get_json(&path, &[("limit", limit.to_string())])
+                .await
+        }
+        TemplateCommands::Activate {
+            template_id,
+            version,
+            revision,
+        } => {
+            client
+                .post_json(
+                    &format!("/graph/templates/{template_id}/activate"),
+                    &json!({ "version": version, "expectedRevision": revision }),
+                )
+                .await
+        }
+        TemplateCommands::Rollback {
+            template_id,
+            version,
+            revision,
+        } => {
+            require_existing_revision("template alias", revision)?;
+            client
+                .post_json(
+                    &format!("/graph/templates/{template_id}/rollback"),
+                    &json!({ "targetVersion": version, "expectedRevision": revision }),
+                )
+                .await
+        }
+        TemplateCommands::Disable {
+            template_id,
+            revision,
+        } => {
+            require_existing_revision("template alias", revision)?;
+            client
+                .post_json(
+                    &format!("/graph/templates/{template_id}/disable"),
+                    &json!({ "expectedRevision": revision }),
+                )
+                .await
+        }
+        TemplateCommands::Run {
+            template_id,
+            active,
+            version,
+            inputs,
+            thread,
+        } => {
+            let inputs = parse_json_object_argument("inputs", &inputs)?;
+            let thread_id = thread.unwrap_or_else(|| {
+                format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4())
+            });
+            let selector = if active {
+                json!({ "selector": "active" })
+            } else {
+                json!({
+                    "selector": "version",
+                    "version": version.ok_or_else(|| anyhow::anyhow!(
+                        "template run requires --active or --version"
+                    ))?,
+                })
+            };
+            let mut body = selector;
+            body["threadId"] = json!(thread_id);
+            body["inputs"] = inputs;
+            client
+                .post_json(&format!("/graph/templates/{template_id}/runs"), &body)
+                .await
+        }
+    }
 }
 
 fn default_parameter_required() -> bool {
@@ -1991,118 +1620,13 @@ fn ensure_total_argument_bytes(label: &str, values: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn validate_template_inputs(schema: &Value, inputs: &Value) -> Result<()> {
-    let validator = jsonschema::Validator::new(schema)
-        .map_err(|error| anyhow::anyhow!("template has invalid input schema: {error}"))?;
-    validator
-        .validate(inputs)
-        .map_err(|error| anyhow::anyhow!("template inputs failed validation: {error}"))
-}
-
-fn print_graph_run_status(run: &GraphRun) -> Result<()> {
-    println!(
-        "graph run {} status {}",
-        run.run_id,
-        graph_status_label(run.status)
-    );
-    if let Some(template) = &run.template {
-        println!("template {}@{}", template.template_id, template.version);
-    }
-    if let Some(candidate) = &run.candidate_test {
-        println!(
-            "candidate test {} revision {} content {}",
-            candidate.candidate_id, candidate.revision, candidate.content_hash
-        );
-    }
-    if let Some(suspension) = &run.suspension {
-        println!(
-            "suspension {} at node {}",
-            serialized_enum_label(suspension.reason),
-            suspension.node_id,
-        );
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({"payload": suspension.payload}))?
-        );
-    }
-    if let Some(error) = &run.error {
-        eprintln!("run error: {error}");
-    }
-    if run.status == GraphRunStatus::Completed {
-        println!("{}", serde_json::to_string_pretty(&run.state)?);
-    }
-    Ok(())
-}
-
-fn print_template_alias(alias: &TemplateAlias, storage_revision: u64) {
-    let active = alias
-        .active_version
-        .map(|version| version.to_string())
-        .unwrap_or_else(|| "none".to_string());
-    let disabled = alias
-        .disabled_versions
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    println!(
-        "{}\tactive={}\trevision={}\tdisabled=[{}]",
-        alias.template_id, active, storage_revision, disabled,
-    );
-}
-
-fn print_template_version(version: &WorkflowTemplateVersion) {
-    println!(
-        "{}@{}\t{}\torigin={}\tpublished={}",
-        version.template_id,
-        version.version,
-        version.name,
-        version.origin_candidate_id,
-        format_ts(version.published_at_ts),
-    );
-}
-
-fn graph_status_label(status: GraphRunStatus) -> &'static str {
-    match status {
-        GraphRunStatus::Planned => "planned",
-        GraphRunStatus::Running => "running",
-        GraphRunStatus::Suspended => "suspended",
-        GraphRunStatus::Replanning => "replanning",
-        GraphRunStatus::Completed => "completed",
-        GraphRunStatus::Failed => "failed",
-        GraphRunStatus::Cancelled => "cancelled",
-        GraphRunStatus::EffectUnknown => "effectUnknown",
-    }
-}
-
-fn candidate_status_label(status: TemplateCandidateStatus) -> &'static str {
-    match status {
-        TemplateCandidateStatus::Draft => "draft",
-        TemplateCandidateStatus::Validated => "validated",
-        TemplateCandidateStatus::Rejected => "rejected",
-        TemplateCandidateStatus::Promoted => "promoted",
-    }
-}
-
-fn serialized_enum_label<T: serde::Serialize>(value: T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(ToString::to_string))
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn current_timestamp_ms() -> u64 {
-    chrono::Utc::now().timestamp_millis().max(0) as u64
-}
-
 async fn run_mcp(subcommand: McpCommands) -> Result<()> {
     let paths = resolve_paths();
-    paths.bootstrap_directories()?;
-    let runtime = ChatRuntime::start(&paths).await?;
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
 
     match subcommand {
         McpCommands::Status => {
-            let statuses = runtime.mcp_manager.get_statuses().await;
+            let statuses = client.bootstrap().await?.mcp;
             if statuses.is_empty() {
                 println!("No MCP servers configured.");
             } else {
@@ -2132,15 +1656,15 @@ async fn run_mcp(subcommand: McpCommands) -> Result<()> {
 
 async fn run_skills(subcommand: SkillsCommands) -> Result<()> {
     let paths = resolve_paths();
-    paths.bootstrap_directories()?;
-    let runtime = ChatRuntime::start(&paths).await?;
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
 
     match subcommand {
         SkillsCommands::List => {
-            if runtime.skills.is_empty() {
+            let skills = client.bootstrap().await?.skills;
+            if skills.is_empty() {
                 println!("No skills loaded.");
             } else {
-                for skill in runtime.skills.iter() {
+                for skill in skills {
                     println!(
                         "{}\t{}\t{} script(s)\t{}",
                         skill.id,
@@ -2158,53 +1682,18 @@ async fn run_skills(subcommand: SkillsCommands) -> Result<()> {
 
 async fn run_plugins(subcommand: PluginsCommands) -> Result<()> {
     let paths = resolve_paths();
-    let config = miumiu::runtime::config::load_plugins_config(&paths)?;
-    let config_dir = std::path::Path::new(&paths.config)
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let report = miumiu::plugins::inspect_plugin_paths(
-        &config.paths,
-        config_dir,
-        std::path::Path::new(&paths.plugins_data_dir),
-    );
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
 
     match subcommand {
         PluginsCommands::List => {
-            if report.plugins.is_empty() {
-                println!("No Agent Plugins loaded.");
-            } else {
-                for plugin in &report.plugins {
-                    println!(
-                        "{}\t{}\t{}\t{} skill(s)\t{} MCP server(s)",
-                        terminal_safe(&plugin.instance_id),
-                        terminal_safe(&plugin.name),
-                        terminal_safe(plugin.version.as_deref().unwrap_or("unversioned")),
-                        plugin.skill_ids.len(),
-                        plugin.mcp_server_ids.len(),
-                    );
-                }
-            }
-
-            if !report.diagnostics.is_empty() {
-                eprintln!("Agent Plugin diagnostics:");
-                for diagnostic in &report.diagnostics {
-                    let plugin = terminal_safe(diagnostic.plugin.as_deref().unwrap_or("unknown"));
-                    let path = redact_plugin_data(&diagnostic.path, &paths.plugins_data_dir);
-                    let error = redact_plugin_data(&diagnostic.error, &paths.plugins_data_dir);
-                    eprintln!(
-                        "{}\t{}\t{}\t{}",
-                        plugin,
-                        terminal_safe(&diagnostic.component),
-                        terminal_safe(&path),
-                        terminal_safe(&error)
-                    );
-                }
-            }
+            let response: Value = client.get_json("/v1/plugins", &[]).await?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn redact_plugin_data(value: &str, plugin_data_root: &str) -> String {
     let mut redacted = value.replace(plugin_data_root, "<PLUGIN_DATA>");
     if let Ok(canonical) = std::fs::canonicalize(plugin_data_root) {
@@ -2251,227 +1740,37 @@ fn terminal_safe_bounded(value: &str, max_chars: usize) -> String {
 
 async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
     let paths = resolve_paths();
-    paths.bootstrap_directories()?;
-
-    match subcommand {
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
+    let response: Value = match subcommand {
         CatalogCommands::Show { provider } => {
-            let entries = miumiu::llm::catalog::load_catalog(&paths)?;
-            let filter = provider
-                .as_deref()
-                .and_then(miumiu::llm::types::ProviderId::from_route_name);
-            let visible: Vec<_> = entries
-                .iter()
-                .filter(|m| filter.is_none_or(|p| m.provider == p))
-                .collect();
-            if visible.is_empty() {
-                println!(
-                    "No catalog entries{}.",
-                    match &provider {
-                        Some(p) => format!(" for provider '{p}'"),
-                        None => String::new(),
-                    }
-                );
-                return Ok(());
-            }
-            // Counts per provider header.
-            let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
-            for m in &visible {
-                *counts.entry(m.provider.as_route_name()).or_default() += 1;
-            }
-            let total: usize = counts.values().sum();
-            println!("catalog: {total} entries");
-            for (p, n) in &counts {
-                println!("  {p:18}  {n:3}");
-            }
-            println!();
-            for m in &visible {
-                let modalities: String = m
-                    .capabilities
-                    .modalities
-                    .input
-                    .iter()
-                    .map(|m| m.badge())
-                    .collect();
-                println!(
-                    "  [{:13}] {:36}  ctx={:>7}  out={:>6}  in=[{}]  {}{}{}",
-                    m.provider.as_route_name(),
-                    m.id,
-                    m.limit.context,
-                    m.limit.output,
-                    modalities,
-                    if m.capabilities.tools { "tool " } else { "" },
-                    if m.capabilities.reasoning { "R " } else { "" },
-                    if m.capabilities.attachment {
-                        "attach "
-                    } else {
-                        ""
-                    },
-                );
-            }
+            let query = provider
+                .map(|provider| vec![("provider", provider)])
+                .unwrap_or_default();
+            client.get_json("/v1/catalog", &query).await?
         }
-        CatalogCommands::Refresh => {
-            println!("Fetching models.dev...");
-            let summary = miumiu::llm::catalog::refresh::refresh(&paths).await?;
-            println!("Wrote {} entries to {}", summary.total, paths.catalog);
-            if !summary.added.is_empty() {
-                println!("+ added ({}):", summary.added.len());
-                for k in &summary.added {
-                    println!("    + {k}");
-                }
-            }
-            if !summary.updated.is_empty() {
-                println!("~ updated ({}):", summary.updated.len());
-                for k in &summary.updated {
-                    println!("    ~ {k}");
-                }
-            }
-            if !summary.removed.is_empty() {
-                println!("- removed ({}):", summary.removed.len());
-                for k in &summary.removed {
-                    println!("    - {k}");
-                }
-            }
-            if summary.added.is_empty() && summary.updated.is_empty() && summary.removed.is_empty()
-            {
-                println!("(no changes — catalog already up to date)");
-            }
-        }
-        CatalogCommands::Reset => {
-            miumiu::llm::catalog::refresh::reset(&paths)?;
-            println!("Catalog restored from bundled default at {}", paths.catalog);
-        }
-        CatalogCommands::Diff => {
-            println!("Fetching models.dev...");
-            let raw = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()?
-                .get("https://models.dev/api.json")
-                .send()
-                .await?
-                .json::<serde_json::Value>()
-                .await?;
-            let next = miumiu::llm::catalog::refresh::transform(&raw)?;
-            // Diff without writing: compare against current file.
-            let prev: Vec<miumiu::llm::types::ModelInfo> = if std::path::Path::new(&paths.catalog)
-                .exists()
-            {
-                serde_json::from_str(&std::fs::read_to_string(&paths.catalog)?).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let prev_keys: std::collections::BTreeSet<String> = prev
-                .iter()
-                .map(|m| format!("{}/{}", m.provider, m.id))
-                .collect();
-            let next_keys: std::collections::BTreeSet<String> = next
-                .iter()
-                .map(|m| format!("{}/{}", m.provider, m.id))
-                .collect();
-            let added: Vec<_> = next_keys.difference(&prev_keys).cloned().collect();
-            let removed: Vec<_> = prev_keys.difference(&next_keys).cloned().collect();
-            if added.is_empty() && removed.is_empty() {
-                println!("(no structural changes — catalog already up to date)");
-            } else {
-                for k in &added {
-                    println!("+ {k}");
-                }
-                for k in &removed {
-                    println!("- {k}");
-                }
-                println!(
-                    "\nWould add {} and remove {}. Run `miumiu catalog refresh` to apply.",
-                    added.len(),
-                    removed.len(),
-                );
-            }
-        }
-    }
-
+        CatalogCommands::Refresh => client.post_json("/v1/catalog/refresh", &json!({})).await?,
+        CatalogCommands::Reset => client.post_json("/v1/catalog/reset", &json!({})).await?,
+        CatalogCommands::Diff => client.post_json("/v1/catalog/diff", &json!({})).await?,
+    };
+    println!("{}", serde_json::to_string_pretty(&response)?);
     Ok(())
 }
 
 async fn run_log(subcommand: LogCommands) -> Result<()> {
     let paths = resolve_paths();
-    let store = RuntimeStore::open(&paths.runtime_store_dir)?;
-
-    match subcommand {
-        LogCommands::Turns { limit } => {
-            let turns = store.list_recent_turns(limit).await?;
-            if turns.is_empty() {
-                println!("No chat turns recorded yet.");
-                return Ok(());
-            }
-            println!(
-                "{:<40} {:<12} {:<10} STARTED",
-                "TURN ID", "STATUS", "SESSION"
-            );
-            println!("{}", "-".repeat(90));
-            for turn in &turns {
-                let started = format_ts(turn.started_at_ts);
-                let session = short_id(&turn.session_id);
-                let status = match &turn.error {
-                    Some(e) => format!("{} ({})", turn.status, truncate(e, 40)),
-                    None => turn.status.clone(),
-                };
-                println!(
-                    "{:<40} {:<12} {:<10} {}",
-                    short_id(&turn.turn_id),
-                    status,
-                    session,
-                    started,
-                );
-            }
-        }
-        LogCommands::Tools { limit } => {
-            let calls = store.list_recent_tool_calls(limit).await?;
-            if calls.is_empty() {
-                println!("No tool calls recorded yet.");
-                return Ok(());
-            }
-            println!("{:<30} {:<10} WHEN", "TOOL", "STATUS");
-            println!("{}", "-".repeat(70));
-            for call in &calls {
-                let when = format_ts(call.started_at_ts);
-                let status = match &call.error {
-                    Some(e) => format!("{} ({})", call.status, truncate(e, 30)),
-                    None => call.status.clone(),
-                };
-                println!("{:<30} {:<10} {}", call.tool_name, status, when);
-                if let Some(args) = &call.arguments_json {
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
-                        println!("  args: {}", truncate(&parsed.to_string(), 100));
-                    }
-                }
-            }
-        }
-    }
-
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
+    let (kind, limit) = match subcommand {
+        LogCommands::Turns { limit } => ("turns", limit),
+        LogCommands::Tools { limit } => ("tools", limit),
+    };
+    let logs = client.recent_logs(limit).await?;
+    let value = if kind == "turns" {
+        serde_json::to_value(logs.turns)?
+    } else {
+        serde_json::to_value(logs.tools)?
+    };
+    println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
-}
-
-fn format_ts(ts: u64) -> String {
-    let secs = ts as i64 / 1000;
-    let dt = chrono::DateTime::from_timestamp(secs, 0);
-    match dt {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-        None => format!("{}ms ago", ts),
-    }
-}
-
-fn short_id(id: &str) -> String {
-    if id.len() <= 12 {
-        id.to_string()
-    } else {
-        format!("{}…", &id[..10])
-    }
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max).collect::<String>())
-    }
 }
 
 fn resolve_paths() -> RuntimePaths {
@@ -2482,16 +1781,25 @@ fn is_exit_command(input: &str) -> bool {
     matches!(input, "/quit" | "/exit")
 }
 
-async fn print_agent_output(
-    subscriber: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
-) -> Result<()> {
-    loop {
-        let event = match tokio::time::timeout(Duration::from_secs(120), subscriber.recv()).await {
-            Ok(Ok(event)) => event,
-            _ => break,
-        };
+#[cfg(test)]
+fn graph_status_label(status: GraphRunStatus) -> &'static str {
+    match status {
+        GraphRunStatus::Planned => "planned",
+        GraphRunStatus::Running => "running",
+        GraphRunStatus::Suspended => "suspended",
+        GraphRunStatus::Replanning => "replanning",
+        GraphRunStatus::Completed => "completed",
+        GraphRunStatus::Failed => "failed",
+        GraphRunStatus::Cancelled => "cancelled",
+        GraphRunStatus::EffectUnknown => "effectUnknown",
+    }
+}
 
-        match event {
+async fn print_daemon_agent_output(
+    mut events: tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>,
+) -> Result<()> {
+    while let Some(event) = events.recv().await {
+        match event.map_err(anyhow::Error::msg)? {
             AgentEvent::TextDelta { delta } => {
                 print!("{delta}");
                 io::stdout().flush()?;
@@ -2500,17 +1808,14 @@ async fn print_agent_output(
                 println!("\n");
                 break;
             }
-            AgentEvent::Error { message } => {
-                eprintln!("error: {message}");
-                break;
-            }
+            AgentEvent::Error { message } => anyhow::bail!(message),
             AgentEvent::ToolStart { .. }
             | AgentEvent::ToolEnd { .. }
             | AgentEvent::Reasoning { .. }
-            | AgentEvent::TurnStart { .. } => {}
+            | AgentEvent::TurnStart { .. }
+            | AgentEvent::Progress { .. } => {}
         }
     }
-
     Ok(())
 }
 
@@ -2709,6 +2014,52 @@ mod tests {
             .unwrap();
         drop(store);
         drop(database);
+        let config = json!({
+            "agents": miumiu::runtime::config::AgentProfilesConfig::default(),
+            "workspaceRoot": temp.path(),
+            "llm": {
+                "providers": {"openrouter":{"apiKey":"stub", "baseUrl":"http://127.0.0.1:1"}},
+                "routing": {
+                    "chat":{"provider":"openrouter","model":"stub-model"},
+                    "memory_dream":{"provider":"openrouter","model":"stub-model"},
+                    "memory_lawyer":{"provider":"openrouter","model":"stub-model"},
+                    "general":{"provider":"openrouter","model":"stub-model"}
+                }
+            }
+        });
+        std::fs::write(&paths.config, config.to_string()).unwrap();
+        let runtime = std::sync::Arc::new(
+            miumiu::runtime::chat_runtime::Runtime::start::<miumiu::composition::DefaultBundle>(
+                &paths,
+            )
+            .await
+            .unwrap(),
+        );
+        let capability = miumiu::daemon::memory_wire::load_or_create_capability(
+            &paths.memory_operator_capability(),
+        )
+        .unwrap();
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let server = miumiu::daemon::server::ChatServer::start(
+            runtime.clone(),
+            0,
+            None,
+            capability,
+            receiver,
+        )
+        .await
+        .unwrap();
+        let mut config = config;
+        config["daemon"] = json!({"port":server.port});
+        std::fs::write(&paths.config, config.to_string()).unwrap();
+        std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
+
+        daemon_client::DaemonClient::connect_for_setup(&paths)
+            .await
+            .unwrap()
+            .bootstrap()
+            .await
+            .unwrap();
         run_context_at(
             &paths,
             ContextCommands::History {
@@ -2752,6 +2103,13 @@ mod tests {
         )
         .await
         .is_err());
+        shutdown.send(true).unwrap();
+        server
+            .wait_for_shutdown(Duration::from_secs(2))
+            .await
+            .unwrap();
+        runtime.shutdown(Duration::from_secs(2)).await.unwrap();
+        drop(runtime);
         let database = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
         let store = database
             .context(ContextAccess::new("local-user", Actor::System))
@@ -2780,14 +2138,9 @@ mod tests {
 
         let target = open_memory_operator_target(&paths).unwrap();
 
-        assert!(matches!(
-            target,
-            MemoryOperatorTarget::Daemon {
-                port: 43141,
-                auth_token: Some(token),
-                memory_operator_capability,
-            } if token == "local-secret" && memory_operator_capability == installed_capability
-        ));
+        assert_eq!(target.port, 43141);
+        assert_eq!(target.auth_token.as_deref(), Some("local-secret"));
+        assert_eq!(target.memory_operator_capability, installed_capability);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(paths.memory_operator_capability())

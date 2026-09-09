@@ -7,8 +7,8 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant as TokioInstant};
 
+use crate::daemon::client::DaemonClient;
 use crate::memory::paths::RuntimePaths;
-use crate::runtime::chat_runtime::ChatRuntime;
 use crate::transport::tui::state::AppEvent;
 use crate::transport::tui::state::ChatTuiApp;
 
@@ -19,18 +19,41 @@ const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(120);
 #[derive(Debug, Clone)]
 pub(crate) enum DesktopCommand {
     Submit,
-    SetInput { text: String, cursor: usize },
+    SetInput {
+        text: String,
+        cursor: usize,
+    },
     Abort,
     TogglePanel,
     ToggleThinking,
     ToggleOperations,
     OpenSessions,
+    #[allow(
+        dead_code,
+        reason = "Retains session command parity for desktop adapters"
+    )]
     CloseSessions,
     NewSession,
     SelectSession(String),
+    #[allow(
+        dead_code,
+        reason = "Retains session command parity for desktop adapters"
+    )]
     SessionQuery(String),
+    #[allow(
+        dead_code,
+        reason = "Retains session command parity for desktop adapters"
+    )]
     SessionNext,
+    #[allow(
+        dead_code,
+        reason = "Retains session command parity for desktop adapters"
+    )]
     SessionPrev,
+    #[allow(
+        dead_code,
+        reason = "Retains session command parity for desktop adapters"
+    )]
     SessionActivate,
     SlashNext,
     SlashPrev,
@@ -41,10 +64,16 @@ pub(crate) enum DesktopCommand {
     Escape,
     Interrupt,
     ConfirmArmed,
+    #[allow(
+        dead_code,
+        reason = "Retains the explicit confirmation cancellation command"
+    )]
     DisarmConfirmations,
     ToggleBlock(String),
     InspectBlock(String),
+    #[allow(dead_code, reason = "Retains detail navigation for desktop adapters")]
     CloseDetail,
+    #[allow(dead_code, reason = "Retains detail navigation for desktop adapters")]
     ScrollDetail(i32),
     SelectBlock(String),
     HistoryPrev,
@@ -180,8 +209,14 @@ async fn engine_loop(
     mut commands: mpsc::Receiver<DesktopCommand>,
     bus: SnapshotBus,
 ) {
-    let runtime = match ChatRuntime::start(&paths).await {
-        Ok(runtime) => Arc::new(runtime),
+    let connection = async {
+        let daemon = Arc::new(DaemonClient::connect_or_start(&paths).await?);
+        let bootstrap = daemon.bootstrap().await?;
+        Ok::<_, anyhow::Error>(ChatTuiApp::new(daemon, bootstrap, paths))
+    }
+    .await;
+    let mut app = match connection {
+        Ok(app) => app,
         Err(error) => {
             bus.publish(Arc::new(ChatSnapshot::boot_error(error.to_string())));
             while let Some(command) = commands.recv().await {
@@ -192,8 +227,6 @@ async fn engine_loop(
             return;
         }
     };
-
-    let mut app = ChatTuiApp::new(runtime.clone(), paths);
     app.restore_initial_session().await;
     let _ = app.handle_sessions_command().await;
     app.close_session_picker();
@@ -218,13 +251,13 @@ async fn engine_loop(
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 if matches!(command, DesktopCommand::Shutdown) {
-                    let _ = runtime.shutdown(Duration::from_secs(10)).await;
+                    if let Some(subscriber) = state.app.runtime_subscriber.take() { subscriber.abort(); }
                     break;
                 }
                 let quit = apply_command(&mut state, command).await;
                 state.publish(false);
                 if quit || state.app.should_quit {
-                    let _ = runtime.shutdown(Duration::from_secs(10)).await;
+                    if let Some(subscriber) = state.app.runtime_subscriber.take() { subscriber.abort(); }
                     break;
                 }
             }
@@ -232,7 +265,7 @@ async fn engine_loop(
                 let Some(event) = event else { break };
                 let coalesce = matches!(
                     event,
-                    AppEvent::Conversation(_) | AppEvent::ConversationSnapshot(_)
+                    AppEvent::Conversation(_) | AppEvent::RuntimeResync { .. }
                 );
                 if let Err(error) = state.app.handle_app_event(event).await {
                     tracing::warn!("desktop event failed: {error}");
@@ -291,7 +324,7 @@ async fn apply_command(state: &mut EngineState, command: DesktopCommand) -> bool
             state.app.set_composer_text(text, cursor);
             state.app.refresh_file_matches().await;
         }
-        DesktopCommand::Abort => state.app.handle_abort_command(),
+        DesktopCommand::Abort => state.app.handle_abort_command().await,
         DesktopCommand::TogglePanel => state.app.toggle_panel(),
         DesktopCommand::ToggleThinking => state.app.toggle_thinking(),
         DesktopCommand::ToggleOperations => state.app.toggle_operations(),
@@ -328,8 +361,8 @@ async fn apply_command(state: &mut EngineState, command: DesktopCommand) -> bool
                 state.bump_input();
             }
         }
-        DesktopCommand::Escape => state.app.handle_escape(),
-        DesktopCommand::Interrupt => state.app.handle_interrupt(),
+        DesktopCommand::Escape => state.app.handle_escape().await,
+        DesktopCommand::Interrupt => state.app.handle_interrupt().await,
         DesktopCommand::ConfirmArmed => {
             if state.app.confirm_armed() {
                 return true;
@@ -365,36 +398,4 @@ async fn apply_command(state: &mut EngineState, command: DesktopCommand) -> bool
         DesktopCommand::Shutdown => return true,
     }
     false
-}
-
-impl EngineHandle {
-    pub fn attach_notify(&self) -> StdReceiver<()> {
-        // Recreate a notify pipe by watching the mutex with a helper thread
-        // that compares Arc pointers.
-        let (tx, rx) = std_mpsc::sync_channel(8);
-        let latest = self.snapshots.latest.clone();
-        std::thread::Builder::new()
-            .name("miumiu-snapshot-watch".into())
-            .spawn(move || {
-                let mut current = latest
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                loop {
-                    std::thread::sleep(Duration::from_millis(16));
-                    let next = latest
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .clone();
-                    if !Arc::ptr_eq(&current, &next) {
-                        current = next;
-                        if tx.send(()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            })
-            .ok();
-        rx
-    }
 }

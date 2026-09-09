@@ -1,8 +1,7 @@
-use crate::tools::registry::ToolRegistry;
+use crate::features::{FeatureId, FeatureScopeId, WORKSPACE_READ, WORKSPACE_WRITE};
+use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{
-    AgentKind, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
-};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -396,10 +395,19 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Register file tools (read, write, edit, glob, grep) as complete `Tool` structs.
-pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
-    let all_agents = vec![AgentKind::Main, AgentKind::Subagent];
+pub fn register_file_tools(
+    registry: &ToolRegistry,
+    scope: FeatureScopeId,
+    sandbox: Arc<Sandbox>,
+) -> anyhow::Result<Vec<ToolRegistration>> {
+    file_tools(sandbox)
+        .into_iter()
+        .map(|tool| registry.register_scoped(scope, tool))
+        .collect()
+}
 
-    let tools: Vec<Tool> = vec![
+pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
+    vec![
         Tool {
             name: "read".into(),
             description: "Read a text file. Set lineNumbers=true when you need precise line citations; omit it or use false/null for unmodified file contents.".into(),
@@ -417,8 +425,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 },
                 "required": ["content", "truncated", "file_size_bytes"]
             }),
-            required_tickets: vec!["read".into()],
-            allowed_agent_types: all_agents.clone(),
+            feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
             memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(ReadHandler {
@@ -441,8 +448,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 "properties": { "ok": { "const": true } },
                 "required": ["ok"]
             }),
-            required_tickets: vec!["write".into()],
-            allowed_agent_types: all_agents.clone(),
+            feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
             memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(WriteHandler {
@@ -466,8 +472,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 "properties": { "ok": { "const": true } },
                 "required": ["ok"]
             }),
-            required_tickets: vec!["read".into(), "write".into()],
-            allowed_agent_types: all_agents.clone(),
+            feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
             memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(EditHandler {
@@ -495,8 +500,7 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 },
                 "required": ["files"]
             }),
-            required_tickets: vec!["query".into()],
-            allowed_agent_types: all_agents.clone(),
+            feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
             memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(GlobHandler {
@@ -532,17 +536,12 @@ pub fn register_file_tools(registry: &mut ToolRegistry, sandbox: Arc<Sandbox>) {
                 },
                 "required": ["matches"]
             }),
-            required_tickets: vec!["query".into()],
-            allowed_agent_types: all_agents,
+            feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
             memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             handler: Arc::new(GrepHandler { sandbox }),
         },
-    ];
-
-    for tool in tools {
-        registry.register(tool);
-    }
+    ]
 }
 
 #[cfg(test)]
@@ -555,7 +554,7 @@ mod tests {
     }
 
     fn context() -> ToolInvocationContext {
-        ToolInvocationContext::new(AgentKind::Main)
+        ToolInvocationContext::global(&crate::features::standard_snapshot())
     }
 
     #[tokio::test]

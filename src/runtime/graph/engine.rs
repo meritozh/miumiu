@@ -9,6 +9,8 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::features::FeatureSnapshot;
+
 use super::binding::{
     build_node_input, evaluate_predicate, record_expanded_node_output, record_node_output,
     resolve_value, stable_effect_key, stable_hash, BindingContext, MaterializedNodeInputTooLarge,
@@ -80,6 +82,25 @@ pub struct GraphRecoveryReport {
     pub recovered_run_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct ToolSnapshot {
+    digest: String,
+    contracts: Vec<ToolContract>,
+}
+
+impl ToolSnapshot {
+    fn new(contracts: Vec<ToolContract>) -> Self {
+        let digest = tool_snapshot_digest(&contracts);
+        Self { digest, contracts }
+    }
+}
+
+impl Default for ToolSnapshot {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectResolution {
     Committed {
@@ -104,7 +125,8 @@ pub struct GraphEngine {
     active_drivers: Arc<AtomicUsize>,
     drivers_idle: Arc<Notify>,
     planner: Option<Arc<dyn GraphPlanner>>,
-    tool_contracts: Arc<RwLock<Vec<ToolContract>>>,
+    tool_snapshot: Arc<RwLock<ToolSnapshot>>,
+    feature_snapshot: Arc<RwLock<FeatureSnapshot>>,
     context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
 }
 
@@ -119,7 +141,8 @@ impl GraphEngine {
             active_drivers: Arc::new(AtomicUsize::new(0)),
             drivers_idle: Arc::new(Notify::new()),
             planner: None,
-            tool_contracts: Arc::new(RwLock::new(Vec::new())),
+            tool_snapshot: Arc::new(RwLock::new(ToolSnapshot::default())),
+            feature_snapshot: Arc::new(RwLock::new(FeatureSnapshot::default())),
             context: None,
         }
     }
@@ -137,12 +160,28 @@ impl GraphEngine {
         self
     }
 
-    pub async fn set_tool_contracts(&self, contracts: Vec<ToolContract>) {
-        *self.tool_contracts.write().await = contracts;
+    pub fn with_feature_snapshot(mut self, features: Arc<FeatureSnapshot>) -> Self {
+        self.feature_snapshot = Arc::new(RwLock::new(features.as_ref().clone()));
+        self
     }
 
-    async fn available_tools(&self) -> anyhow::Result<Vec<ToolContract>> {
-        let mut tools = self.tool_contracts.read().await.clone();
+    pub async fn set_tool_contracts(&self, contracts: Vec<ToolContract>) {
+        *self.tool_snapshot.write().await = ToolSnapshot::new(contracts);
+    }
+
+    pub async fn set_tool_snapshot(&self, _generation: u64, contracts: Vec<ToolContract>) {
+        *self.tool_snapshot.write().await = ToolSnapshot::new(contracts);
+    }
+
+    async fn capture_tool_snapshot(&self) -> anyhow::Result<ToolSnapshot> {
+        match self.executor.current_tool_contracts().await? {
+            Some(contracts) => Ok(ToolSnapshot::new(contracts)),
+            None => Ok(self.tool_snapshot.read().await.clone()),
+        }
+    }
+
+    async fn available_tools(&self, snapshot: &ToolSnapshot) -> anyhow::Result<Vec<ToolContract>> {
+        let mut tools = snapshot.contracts.clone();
         if let Some(context) = &self.context {
             let (all, available, _) = context.action_availability().await?;
             tools.retain(|tool| !all.contains(&tool.name) || available.contains(&tool.name));
@@ -154,7 +193,17 @@ impl GraphEngine {
         &self.store
     }
 
-    pub async fn create_run(&self, mut request: GraphRunRequest) -> anyhow::Result<GraphRun> {
+    pub async fn create_run(&self, request: GraphRunRequest) -> anyhow::Result<GraphRun> {
+        let tool_snapshot = self.capture_tool_snapshot().await?;
+        self.create_run_with_tool_snapshot(request, tool_snapshot)
+            .await
+    }
+
+    async fn create_run_with_tool_snapshot(
+        &self,
+        mut request: GraphRunRequest,
+        tool_snapshot: ToolSnapshot,
+    ) -> anyhow::Result<GraphRun> {
         self.validate_template_request(&request)?;
         self.validate_candidate_test_request(&request)?;
         validate_graph(&request.graph)?;
@@ -187,15 +236,13 @@ impl GraphEngine {
             request.parent_execution_id.as_deref(),
             &request.thread_id,
         )?;
+        let features = self.feature_snapshot.read().await.clone();
         if request.context.goal.is_empty() {
             request.context.goal = request.graph.graph_id.clone();
         }
         if self.context.is_some() && request.context.references.is_empty() {
-            let run_context = crate::runtime::run::RunContext::external(
-                &request.thread_id,
-                &run_id,
-                crate::tools::types::AgentKind::Main,
-            );
+            let run_context =
+                crate::runtime::run::RunContext::external(&request.thread_id, &run_id, &features);
             let selected = self.planner_context(&run_context, &request.context).await?;
             request.context.references = selected
                 .records
@@ -203,11 +250,8 @@ impl GraphEngine {
                 .map(|record| record.header.pin)
                 .collect();
         }
-        let context_run = crate::runtime::run::RunContext::external(
-            &request.thread_id,
-            &run_id,
-            crate::tools::types::AgentKind::Main,
-        );
+        let context_run =
+            crate::runtime::run::RunContext::external(&request.thread_id, &run_id, &features);
         self.validate_references(&context_run, request.context.references.clone())
             .await?;
         let now = now_u64();
@@ -231,6 +275,10 @@ impl GraphEngine {
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.clone(),
             thread_id: request.thread_id,
+            profile_id: features.profile_id,
+            profile_revision: features.profile_revision,
+            feature_digest: features.digest,
+            tool_snapshot_digest: tool_snapshot.digest,
             parent_run_id: request.parent_run_id,
             parent_execution_id: request.parent_execution_id,
             template: request.template,
@@ -302,14 +350,12 @@ impl GraphEngine {
             .planner
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("dynamic graph planner is not configured"))?;
+        let tool_snapshot = self.capture_tool_snapshot().await?;
+        let features = self.feature_snapshot.read().await.clone();
         let thread_id = thread_id.into();
         let goal = goal.into();
         let run_id = uuid::Uuid::new_v4().to_string();
-        let run_context = crate::runtime::run::RunContext::external(
-            &thread_id,
-            &run_id,
-            crate::tools::types::AgentKind::Main,
-        );
+        let run_context = crate::runtime::run::RunContext::external(&thread_id, &run_id, &features);
         let selected = self
             .planner_context(
                 &run_context,
@@ -325,7 +371,7 @@ impl GraphEngine {
                 context: selected.clone(),
                 goal: goal.clone(),
                 inputs: inputs.clone(),
-                available_tools: self.available_tools().await?,
+                available_tools: self.available_tools(&tool_snapshot).await?,
             })
             .await?;
         let mut request = GraphRunRequest::new(thread_id, graph, inputs);
@@ -336,7 +382,18 @@ impl GraphEngine {
             .iter()
             .map(|record| record.header.pin.clone())
             .collect();
-        self.run(request).await
+        let engine = self.clone();
+        let activity = self.driver_activity();
+        let driver = tokio::spawn(async move {
+            let _activity = activity;
+            let run = engine
+                .create_run_with_tool_snapshot(request, tool_snapshot)
+                .await?;
+            engine.drive_to_completion(&run.run_id).await
+        });
+        driver
+            .await
+            .map_err(|error| anyhow::anyhow!("graph run task failed: {error}"))?
     }
 
     pub fn run_to_completion(
@@ -366,6 +423,9 @@ impl GraphEngine {
                 .get_run(run_id)?
                 .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?
                 .value;
+            if let Some(suspended) = self.suspend_for_snapshot_mismatch(&current).await? {
+                return Ok(suspended);
+            }
             if !matches!(
                 current.status,
                 GraphRunStatus::Planned | GraphRunStatus::Running | GraphRunStatus::Replanning
@@ -383,6 +443,147 @@ impl GraphEngine {
             }
             self.step(run_id).await?;
         }
+    }
+
+    async fn suspend_for_snapshot_mismatch(
+        &self,
+        current: &GraphRun,
+    ) -> anyhow::Result<Option<GraphRun>> {
+        if !matches!(
+            current.status,
+            GraphRunStatus::Planned | GraphRunStatus::Running
+        ) || current.running_node_id.is_some()
+        {
+            return Ok(None);
+        }
+        let active_feature_digest = self.feature_snapshot.read().await.digest.clone();
+        if current.feature_digest != active_feature_digest {
+            return self
+                .suspend_for_feature_mismatch(
+                    &current.run_id,
+                    &current.feature_digest,
+                    &active_feature_digest,
+                )
+                .await
+                .map(Some);
+        }
+        let active_tool_digest = self.capture_tool_snapshot().await?.digest;
+        if current.tool_snapshot_digest != active_tool_digest {
+            return self
+                .suspend_for_tool_snapshot_mismatch(
+                    &current.run_id,
+                    &current.tool_snapshot_digest,
+                    &active_tool_digest,
+                )
+                .await
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    async fn suspend_for_feature_mismatch(
+        &self,
+        run_id: &str,
+        expected: &str,
+        actual: &str,
+    ) -> anyhow::Result<GraphRun> {
+        let run_lock = self.run_lock(run_id).await;
+        let _guard = run_lock.lock().await;
+        let stored = self
+            .store
+            .get_run(run_id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
+        if !matches!(
+            stored.value.status,
+            GraphRunStatus::Planned | GraphRunStatus::Running
+        ) || stored.value.running_node_id.is_some()
+        {
+            return Ok(stored.value);
+        }
+        let mut run = stored.value;
+        let node_id = run
+            .ready_node_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "<run>".to_string());
+        run.status = GraphRunStatus::Suspended;
+        run.suspension = Some(GraphSuspension {
+            reason: GraphSuspensionReason::FeatureUnavailable,
+            node_id,
+            execution_id: None,
+            payload: json!({
+                "code": "incompatible_feature_snapshot",
+                "expected": expected,
+                "actual": actual,
+            }),
+        });
+        run.updated_at_ts = now_u64();
+        let events = append_events(
+            &mut run,
+            vec![EventSpec::run(
+                RunEventKind::RunSuspended,
+                json!({"reason": "incompatible_feature_snapshot"}),
+            )],
+        )?;
+        Ok(self
+            .store
+            .commit_run_events(CasWrite::update(run, stored.revision), events)?
+            .value)
+    }
+
+    async fn suspend_for_tool_snapshot_mismatch(
+        &self,
+        run_id: &str,
+        expected: &str,
+        actual: &str,
+    ) -> anyhow::Result<GraphRun> {
+        let run_lock = self.run_lock(run_id).await;
+        let _guard = run_lock.lock().await;
+        let stored = self
+            .store
+            .get_run(run_id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
+        if !matches!(
+            stored.value.status,
+            GraphRunStatus::Planned | GraphRunStatus::Running
+        ) || stored.value.running_node_id.is_some()
+        {
+            return Ok(stored.value);
+        }
+        let mut run = stored.value;
+        let node_id = run
+            .ready_node_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "<run>".to_string());
+        run.status = GraphRunStatus::Suspended;
+        run.suspension = Some(GraphSuspension {
+            reason: GraphSuspensionReason::IncompatibleTool,
+            node_id,
+            execution_id: None,
+            payload: json!({
+                "code": if expected.is_empty() {
+                    "unverifiable_legacy_tool_snapshot"
+                } else {
+                    "incompatible_tool_snapshot"
+                },
+                "expectedDigest": expected,
+                "actualDigest": actual,
+                "recoverable": !expected.is_empty(),
+            }),
+        });
+        run.updated_at_ts = now_u64();
+        let events = append_events(
+            &mut run,
+            vec![EventSpec::run(
+                RunEventKind::RunSuspended,
+                json!({"reason": "incompatible_tool_snapshot"}),
+            )],
+        )?;
+        Ok(self
+            .store
+            .commit_run_events(CasWrite::update(run, stored.revision), events)?
+            .value)
     }
 
     fn driver_activity(&self) -> DriverActivity {
@@ -412,6 +613,9 @@ impl GraphEngine {
     /// Execute at most one durable graph node.
     pub async fn step(&self, run_id: &str) -> anyhow::Result<GraphRun> {
         if let Some(snapshot) = self.store.get_run(run_id)? {
+            if let Some(suspended) = self.suspend_for_snapshot_mismatch(&snapshot.value).await? {
+                return Ok(suspended);
+            }
             if snapshot.value.running_node_id.is_none() {
                 if let Some(cause) = snapshot.value.context.pending_change.clone() {
                     if let Some(changed) = self.replan_change(run_id, cause).await? {
@@ -690,6 +894,29 @@ impl GraphEngine {
                 }
             );
         }
+        match suspension.reason {
+            GraphSuspensionReason::FeatureUnavailable => {
+                let actual = self.feature_snapshot.read().await.digest.clone();
+                anyhow::ensure!(
+                    stored.value.feature_digest == actual,
+                    "cannot resume graph run: feature snapshot mismatch remains"
+                );
+            }
+            GraphSuspensionReason::IncompatibleTool => {
+                let actual = self.capture_tool_snapshot().await?.digest;
+                anyhow::ensure!(
+                    !stored.value.tool_snapshot_digest.is_empty(),
+                    "cannot resume graph run: legacy generation-only tool snapshot is unverifiable"
+                );
+                anyhow::ensure!(
+                    stored.value.tool_snapshot_digest == actual,
+                    "cannot resume graph run: tool snapshot mismatch remains"
+                );
+            }
+            GraphSuspensionReason::Approval
+            | GraphSuspensionReason::EffectUnknown
+            | GraphSuspensionReason::Manual => {}
+        }
 
         let result = if let Some(node_id) = stored.value.running_node_id.clone() {
             let node = self
@@ -844,7 +1071,12 @@ impl GraphEngine {
                 output,
                 external_receipt_id,
             } => {
-                self.validate_resolved_effect_output(&node, &output).await?;
+                self.validate_resolved_effect_output(
+                    &stored.value.tool_snapshot_digest,
+                    &node,
+                    &output,
+                )
+                .await?;
                 if external_receipt_id
                     .as_deref()
                     .is_some_and(|receipt| receipt.is_empty() || receipt.len() > 4_096)
@@ -1502,11 +1734,25 @@ impl GraphEngine {
     }
 
     async fn dispatch(&self, attempt: &StartedAttempt) -> DispatchResult {
-        let run_context = crate::runtime::run::RunContext::external(
-            &attempt.run.thread_id,
-            &attempt.run.run_id,
-            crate::tools::types::AgentKind::Main,
-        );
+        let current = match self.capture_tool_snapshot().await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return DispatchResult::Failed(NodeExecutionFailure::permanent(
+                    "tool_snapshot_unavailable",
+                    error.to_string(),
+                ));
+            }
+        };
+        if attempt.run.tool_snapshot_digest != current.digest {
+            return DispatchResult::Failed(NodeExecutionFailure::permanent(
+                "incompatible_tool_snapshot",
+                format!(
+                    "tool snapshot changed before dispatch: expected {}, actual {}",
+                    attempt.run.tool_snapshot_digest, current.digest
+                ),
+            ));
+        }
+        let run_context = context_run(&attempt.run);
         if let Err(error) = self
             .validate_references(&run_context, attempt.run.context.references.clone())
             .await
@@ -1599,6 +1845,7 @@ impl GraphEngine {
                     run_id: attempt.run.run_id.clone(),
                     thread_id: attempt.run.thread_id.clone(),
                     plan_revision: attempt.run.active_plan_revision,
+                    tool_snapshot_digest: attempt.run.tool_snapshot_digest.clone(),
                     node: attempt.node.clone(),
                     input: attempt.execution.input.clone(),
                     attempt: attempt.execution.attempt,
@@ -2339,8 +2586,8 @@ impl GraphEngine {
         }
 
         let suspension_reason = match failure.code.as_str() {
-            "permission_denied" => Some(GraphSuspensionReason::PermissionRequired),
-            "incompatible_tool" | "effect_contract_mismatch" => {
+            "feature_unavailable" => Some(GraphSuspensionReason::FeatureUnavailable),
+            "incompatible_tool" | "incompatible_tool_snapshot" | "effect_contract_mismatch" => {
                 Some(GraphSuspensionReason::IncompatibleTool)
             }
             _ => None,
@@ -3362,6 +3609,7 @@ impl GraphEngine {
 
     async fn validate_resolved_effect_output(
         &self,
+        tool_snapshot_digest: &str,
         node: &super::model::GraphNode,
         output: &Value,
     ) -> anyhow::Result<()> {
@@ -3378,8 +3626,13 @@ impl GraphEngine {
                 tool_name,
                 tool_schema_hash,
             } => {
-                let contracts = self.tool_contracts.read().await;
-                let contract = contracts
+                let snapshot = self.capture_tool_snapshot().await?;
+                anyhow::ensure!(
+                    !tool_snapshot_digest.is_empty() && snapshot.digest == tool_snapshot_digest,
+                    "cannot validate resolved effect output against a different tool snapshot"
+                );
+                let contract = snapshot
+                    .contracts
                     .iter()
                     .find(|contract| contract.name == *tool_name)
                     .ok_or_else(|| {
@@ -4132,6 +4385,56 @@ fn is_terminal(status: GraphRunStatus) -> bool {
     )
 }
 
+fn context_run(run: &GraphRun) -> crate::runtime::run::RunContext {
+    crate::runtime::run::RunContext {
+        run_id: run.run_id.clone(),
+        thread_id: run.thread_id.clone(),
+        parent_run_id: run.parent_run_id.clone(),
+        step_id: 0,
+        profile_id: run.profile_id.clone(),
+        profile_revision: run.profile_revision,
+        feature_digest: run.feature_digest.clone(),
+        attempt: 1,
+        kind: crate::runtime::run::RunKind::Task,
+    }
+}
+
+pub(crate) fn tool_snapshot_digest(contracts: &[ToolContract]) -> String {
+    let mut canonical_contracts = contracts
+        .iter()
+        .map(|contract| {
+            let value =
+                serde_json::to_value(contract).expect("tool contracts always serialize to JSON");
+            canonicalize_json(value)
+        })
+        .collect::<Vec<_>>();
+    canonical_contracts.sort_by(|left, right| {
+        serde_json::to_vec(left)
+            .expect("canonical JSON always serializes")
+            .cmp(&serde_json::to_vec(right).expect("canonical JSON always serializes"))
+    });
+    let encoded =
+        serde_json::to_vec(&canonical_contracts).expect("canonical tool contracts serialize");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+fn canonicalize_json(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.into_iter().map(canonicalize_json).collect()),
+        Value::Object(values) => {
+            let mut entries = values.into_iter().collect::<Vec<_>>();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, canonicalize_json(value)))
+                    .collect(),
+            )
+        }
+        scalar => scalar,
+    }
+}
+
 fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -4196,6 +4499,12 @@ mod tests {
         release: Arc<Notify>,
     }
 
+    struct PlanGatePlanner {
+        graph: GraphDefinition,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
     #[async_trait]
     impl GraphPlanner for GatePlanner {
         async fn plan(
@@ -4212,6 +4521,22 @@ mod tests {
                 graph: self.replacement.clone(),
                 explanation: "replacement".to_string(),
             })
+        }
+    }
+
+    #[async_trait]
+    impl GraphPlanner for PlanGatePlanner {
+        async fn plan(
+            &self,
+            _request: InitialPlanRequest,
+        ) -> Result<GraphDefinition, GraphPlannerError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(self.graph.clone())
+        }
+
+        async fn replan(&self, _request: ReplanRequest) -> Result<ReplanResult, GraphPlannerError> {
+            Err(GraphPlannerError::NoStaticReplan)
         }
     }
 
@@ -4253,6 +4578,19 @@ mod tests {
         }
     }
 
+    fn tool_contract(name: &str, description: &str) -> ToolContract {
+        ToolContract {
+            name: name.to_string(),
+            feature: crate::features::FeatureId::new("test/tool").unwrap(),
+            description: description.to_string(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            schema_hash: Some(format!("{name}-schema")),
+            effect_class: EffectClass::ReadOnly,
+            supports_idempotency: false,
+        }
+    }
+
     #[tokio::test]
     async fn candidate_test_run_persists_exact_prepared_provenance() {
         let (_tmp, engine) = setup(Arc::new(QueueExecutor::new([])));
@@ -4269,7 +4607,6 @@ mod tests {
             input_schema: json!({"type": "object"}),
             state_schema: json!({}),
             output_schema: json!({}),
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             validation_reports: Vec::new(),
             created_at_ts: 1,
@@ -4334,7 +4671,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         }
     }
@@ -4365,7 +4701,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         }
     }
@@ -4744,7 +5079,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         };
         let run = engine
@@ -4777,7 +5111,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         };
         let suspended = engine
@@ -4965,7 +5298,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         };
         let run = engine
@@ -5010,7 +5342,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         };
         let yes = tool_node("yes", EffectClass::Pure);
@@ -5026,7 +5357,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         };
         let branch_value = ValueBinding::NodeOutput {
@@ -5441,6 +5771,7 @@ mod tests {
         engine
             .set_tool_contracts(vec![ToolContract {
                 name: "fake".to_string(),
+                feature: crate::features::FeatureId::new("test/fake").unwrap(),
                 description: "test tool".to_string(),
                 input_schema: json!({}),
                 output_schema: json!({
@@ -5450,7 +5781,6 @@ mod tests {
                 }),
                 schema_hash: None,
                 effect_class: EffectClass::NonIdempotentWrite,
-                required_permissions: Vec::new(),
                 supports_idempotency: false,
             }])
             .await;
@@ -5900,6 +6230,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_tool_snapshot_suspends_until_identical_snapshot_is_republished() {
+        let executor = Arc::new(QueueExecutor::new([Ok(output(json!({"ok": true})))]));
+        let (_tmp, engine) = setup(executor);
+        let original = vec![tool_contract("read", "original")];
+        engine.set_tool_snapshot(7, original.clone()).await;
+        let run = engine
+            .create_run(GraphRunRequest::new(
+                "thread",
+                graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new()),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+
+        engine
+            .set_tool_snapshot(8, vec![tool_contract("read", "replacement")])
+            .await;
+        let suspended = engine.run_to_completion(&run.run_id).await.unwrap();
+
+        assert_eq!(suspended.status, GraphRunStatus::Suspended);
+        let suspension = suspended.suspension.unwrap();
+        assert_eq!(suspension.reason, GraphSuspensionReason::IncompatibleTool);
+        assert_eq!(
+            suspension.payload["code"],
+            json!("incompatible_tool_snapshot")
+        );
+
+        let error = engine.resume(&run.run_id).await.unwrap_err();
+        assert!(error.to_string().contains("tool snapshot mismatch remains"));
+
+        engine.set_tool_snapshot(1, original).await;
+        let resumed = engine.resume(&run.run_id).await.unwrap();
+        assert_eq!(resumed.status, GraphRunStatus::Running);
+        let completed = engine.run_to_completion(&run.run_id).await.unwrap();
+        assert_eq!(completed.status, GraphRunStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn planner_and_run_creation_use_one_tool_snapshot() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let planner = Arc::new(PlanGatePlanner {
+            graph: graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new()),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let (_tmp, engine) = setup(Arc::new(QueueExecutor::new([])));
+        let engine = engine.with_planner(planner);
+        let planning_contracts = vec![tool_contract("read", "planning")];
+        let planning_digest = tool_snapshot_digest(&planning_contracts);
+        engine.set_tool_snapshot(41, planning_contracts).await;
+
+        let task_engine = engine.clone();
+        let task =
+            tokio::spawn(
+                async move { task_engine.plan_and_run("thread", "read", json!({})).await },
+            );
+        started.notified().await;
+        let replacement = vec![tool_contract("read", "replacement")];
+        let replacement_digest = tool_snapshot_digest(&replacement);
+        engine.set_tool_snapshot(42, replacement).await;
+        release.notify_one();
+
+        let run = task.await.unwrap().unwrap();
+        assert_eq!(run.tool_snapshot_digest, planning_digest);
+        assert_ne!(run.tool_snapshot_digest, replacement_digest);
+        assert_eq!(run.status, GraphRunStatus::Suspended);
+        assert_eq!(
+            run.suspension.unwrap().payload["code"],
+            json!("incompatible_tool_snapshot")
+        );
+        assert!(engine
+            .store()
+            .list_node_executions(&run.run_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_snapshot_identity_survives_generation_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("store");
+        let contracts = vec![tool_contract("read", "stable")];
+        let run_id = {
+            let engine = engine_at(&path, Arc::new(QueueExecutor::new([])));
+            engine.set_tool_snapshot(99, contracts.clone()).await;
+            engine
+                .create_run(GraphRunRequest::new(
+                    "thread",
+                    graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new()),
+                    json!({}),
+                ))
+                .await
+                .unwrap()
+                .run_id
+        };
+
+        let engine = engine_at(
+            &path,
+            Arc::new(QueueExecutor::new([Ok(output(json!({"ok": true})))])),
+        );
+        engine.set_tool_snapshot(1, contracts).await;
+        let recovery = engine.recover_incomplete().await.unwrap();
+        assert_eq!(recovery.resumable_run_ids, vec![run_id.clone()]);
+        let completed = engine.run_to_completion(&run_id).await.unwrap();
+        assert_eq!(completed.status, GraphRunStatus::Completed);
+    }
+
+    #[test]
+    fn tool_snapshot_digest_is_canonical_and_order_independent() {
+        let first = ToolContract {
+            input_schema: json!({
+                "type": "object",
+                "properties": {"b": {"type": "number"}, "a": {"type": "string"}}
+            }),
+            ..tool_contract("first", "first")
+        };
+        let equivalent_first = ToolContract {
+            input_schema: json!({
+                "properties": {"a": {"type": "string"}, "b": {"type": "number"}},
+                "type": "object"
+            }),
+            ..tool_contract("first", "first")
+        };
+        let second = tool_contract("second", "second");
+
+        assert_eq!(
+            tool_snapshot_digest(&[first, second.clone()]),
+            tool_snapshot_digest(&[second, equivalent_first])
+        );
+    }
+
+    #[tokio::test]
     async fn cancelling_parent_cancels_planned_descendants() {
         let (_tmp, engine) = setup(Arc::new(QueueExecutor::new([])));
         let definition = graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new());
@@ -5972,7 +6435,6 @@ mod tests {
                 "required": ["value"]
             }),
             graph: definition.clone(),
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             origin_candidate_id: "candidate".to_string(),
             origin_run_ids: vec!["origin".to_string()],
@@ -6071,7 +6533,6 @@ mod tests {
                 "required": ["value"]
             }),
             graph: child_graph,
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             origin_candidate_id: "candidate-child".to_string(),
             origin_run_ids: vec!["origin".to_string()],
@@ -6094,7 +6555,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         };
         let run = engine
@@ -6222,7 +6682,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            required_permissions: Vec::new(),
             postcondition: None,
         };
         let mut worker = tool_node("worker", EffectClass::ReadOnly);
@@ -6328,12 +6787,12 @@ mod tests {
         engine
             .set_tool_contracts(vec![ToolContract {
                 name: "fake".into(),
+                feature: crate::features::FeatureId::new("test/fake").unwrap(),
                 description: "test write".into(),
                 input_schema: json!({"type":"object"}),
                 output_schema: json!({}),
                 schema_hash: None,
                 effect_class: EffectClass::NonIdempotentWrite,
-                required_permissions: Vec::new(),
                 supports_idempotency: false,
             }])
             .await;
@@ -6343,15 +6802,84 @@ mod tests {
         engine
             .set_tool_contracts(vec![ToolContract {
                 name: "fake".into(),
+                feature: crate::features::FeatureId::new("test/fake").unwrap(),
                 description: "test read".into(),
                 input_schema: json!({}),
                 output_schema: json!({}),
                 schema_hash: None,
                 effect_class: EffectClass::ReadOnly,
-                required_permissions: Vec::new(),
                 supports_idempotency: false,
             }])
             .await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_changes_suspend_single_steps_before_context_replanning() {
+        for change_features in [false, true] {
+            let initial = graph(vec![restricted_node("initial")], vec![]);
+            let replacement = graph(vec![restricted_node("changed")], vec![]);
+            let planner = fixture_planner(initial.clone(), replacement, "never", None);
+            let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
+            let (_tmp, base) = setup(executor.clone());
+            let mut engine = base.with_planner(planner.clone());
+            let run = engine
+                .create_run(GraphRunRequest::new("thread", initial, json!({})))
+                .await
+                .unwrap();
+            engine
+                .update_constraints(&run.run_id, 0, vec!["new owner constraint".into()])
+                .await
+                .unwrap();
+            if change_features {
+                engine =
+                    engine.with_feature_snapshot(Arc::new(crate::features::standard_snapshot()));
+            } else {
+                engine
+                    .set_tool_contracts(vec![tool_contract("new", "new topology")])
+                    .await;
+            }
+            let suspended = engine.step(&run.run_id).await.unwrap();
+            assert_eq!(suspended.status, GraphRunStatus::Suspended);
+            assert_eq!(suspended.active_plan_revision, 1);
+            assert_eq!(suspended.context.constraint_revision, 1);
+            assert!(suspended.context.pending_change.is_some());
+            assert_eq!(
+                suspended.suspension.unwrap().reason,
+                if change_features {
+                    GraphSuspensionReason::FeatureUnavailable
+                } else {
+                    GraphSuspensionReason::IncompatibleTool
+                }
+            );
+            assert!(planner.seen.lock().unwrap().is_empty());
+            assert!(executor.0.lock().unwrap().is_empty());
+            assert!(engine
+                .store()
+                .list_node_executions(&run.run_id)
+                .unwrap()
+                .is_empty());
+
+            if change_features {
+                engine = engine.with_feature_snapshot(Arc::new(FeatureSnapshot::default()));
+            } else {
+                engine.set_tool_contracts(Vec::new()).await;
+            }
+            engine.resume(&run.run_id).await.unwrap();
+            let replanned = engine.step(&run.run_id).await.unwrap();
+            assert_eq!(replanned.active_plan_revision, 2);
+            assert_eq!(replanned.feature_digest, run.feature_digest);
+            assert_eq!(replanned.tool_snapshot_digest, run.tool_snapshot_digest);
+            let seen = planner.seen.lock().unwrap();
+            let planner_run = seen[0].run.as_ref().unwrap();
+            assert_eq!(planner_run.profile_id, run.profile_id);
+            assert_eq!(planner_run.profile_revision, run.profile_revision);
+            assert_eq!(planner_run.feature_digest, run.feature_digest);
+            assert_eq!(planner_run.run_id, run.run_id);
+            assert!(matches!(
+                seen[0].cause,
+                ReplanCause::UserConstraints { revision: 1 }
+            ));
+        }
     }
 
     #[tokio::test]
@@ -6502,7 +7030,6 @@ mod tests {
                 "additionalProperties": false
             }),
             graph: initial,
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             origin_candidate_id: "seed".into(),
             origin_run_ids: vec!["seed-run".into()],
@@ -6848,7 +7375,7 @@ mod tests {
                 .unwrap();
         let access_run = crate::runtime::run::RunContext::chat(
             "planning-context",
-            crate::tools::types::AgentKind::Main,
+            &crate::features::FeatureSnapshot::default(),
         );
         let original = context
             .append(
@@ -7090,7 +7617,6 @@ mod tests {
             state_schema: json!({}),
             output_schema: json!({}),
             graph: initial.clone(),
-            required_permissions: Vec::new(),
             tool_schema_hashes: BTreeMap::new(),
             origin_candidate_id: "seed".into(),
             origin_run_ids: vec!["seed-run".into()],

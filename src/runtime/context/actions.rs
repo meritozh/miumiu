@@ -1,8 +1,9 @@
 //! Trusted business-action binding. Ontology definitions do not register tools.
 use super::*;
 use crate::agent::types::AgentEvent;
+use crate::features::{FeatureInstanceId, FeatureScopeId, FeatureSnapshot};
 use crate::runtime::graph::runtime_executor::tool_contract_schema_hash;
-use crate::tools::registry::ToolRegistry;
+use crate::tools::registry::{ToolRegistration, ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{
     MemoryExposureContract, Tool, ToolHandler, ToolInvocationContext, ToolOutcome as RuntimeOutcome,
 };
@@ -30,6 +31,13 @@ pub struct ActionBinding {
 struct StoredBinding {
     binding: ActionBinding,
     tool_hash: String,
+    feature_instance: FeatureInstanceId,
+}
+
+pub(super) struct ActionRegistrations {
+    registry: Weak<ToolRegistry>,
+    scope: FeatureScopeId,
+    tools: std::collections::HashMap<String, (FeatureInstanceId, ToolRegistration)>,
 }
 
 const NS_ACTION_COMPLETIONS: &str = "context.action_completions";
@@ -52,7 +60,6 @@ struct InvokeAction {
 
 struct BoundAction {
     coordinator: Arc<ContextCoordinator>,
-    registry: Weak<ToolRegistry>,
     binding: StoredBinding,
     optional_inputs: std::collections::BTreeSet<String>,
     /// Serialize duplicate delivery, including before the mmdb prepare receipt.
@@ -207,6 +214,8 @@ impl ContextCoordinator {
     pub async fn bind_action(
         self: &Arc<Self>,
         registry: &Arc<ToolRegistry>,
+        scope: FeatureScopeId,
+        features: &FeatureSnapshot,
         binding: ActionBinding,
     ) -> anyhow::Result<String> {
         let _guard = self.write.lock().await;
@@ -218,36 +227,112 @@ impl ContextCoordinator {
             binding.arguments.len() <= 128 && serde_json::to_vec(&binding)?.len() <= 64 * 1024,
             "action binding exceeds its bound"
         );
-        let tool = registry
+        let snapshot = registry.snapshot(scope, features);
+        let tool = snapshot
             .get(&binding.tool_name)
             .ok_or_else(|| anyhow::anyhow!("binding references an unavailable tool"))?;
         let tool_hash = binding_tool_hash(&tool)?;
-        let stored = StoredBinding { binding, tool_hash };
-        let bound = self.bound_action_tool(registry, stored.clone()).await?;
+        let feature_instance = snapshot
+            .feature_instance(&binding.tool_name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("bound feature instance is unavailable"))?;
+        let stored = StoredBinding {
+            binding,
+            tool_hash,
+            feature_instance,
+        };
+        let bound = self.bound_action_tool(&snapshot, stored.clone()).await?;
         let name = bound.name.clone();
         let bindings = self.state.scan_prefix(NS_BINDINGS, [], 257)?;
         anyhow::ensure!(
             bindings.len() < 256 || self.state.get(NS_BINDINGS, &name)?.is_some(),
             "too many action bindings"
         );
-        self.state
-            .put(NS_BINDINGS, &name, serde_json::to_value(stored)?)?;
-        registry.register_shared(bound);
+        let previous = self.state.get(NS_BINDINGS, &name)?;
+        let stored_value = serde_json::to_value(&stored)?;
+        self.state.put(NS_BINDINGS, &name, stored_value)?;
+        if let Err(error) =
+            self.register_action_tool(registry, scope, stored.feature_instance, bound)
+        {
+            match previous {
+                Some(previous) => {
+                    self.state.put(NS_BINDINGS, &name, previous.value)?;
+                }
+                None => {
+                    self.state.apply(
+                        NS_BINDINGS,
+                        vec![StateMutation::Delete {
+                            key: name.as_bytes().to_vec(),
+                            expected_revision: None,
+                        }],
+                    )?;
+                }
+            }
+            return Err(error);
+        }
         Ok(name)
+    }
+
+    fn register_action_tool(
+        &self,
+        registry: &Arc<ToolRegistry>,
+        scope: FeatureScopeId,
+        instance: FeatureInstanceId,
+        tool: Tool,
+    ) -> anyhow::Result<()> {
+        let mut scopes = self
+            .action_registrations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        scopes.retain(|owned| owned.registry.strong_count() > 0);
+        let weak = Arc::downgrade(registry);
+        let index = match scopes
+            .iter()
+            .position(|owned| owned.scope == scope && Weak::ptr_eq(&owned.registry, &weak))
+        {
+            Some(index) => index,
+            None => {
+                scopes.push(ActionRegistrations {
+                    registry: weak,
+                    scope,
+                    tools: Default::default(),
+                });
+                scopes.len() - 1
+            }
+        };
+        let owned = &mut scopes[index].tools;
+        if let Some((previous_instance, registration)) = owned.get_mut(&tool.name) {
+            anyhow::ensure!(
+                *previous_instance == instance,
+                "an existing action binding cannot change its feature instance"
+            );
+            registration.replace(tool)?;
+        } else {
+            let name = tool.name.clone();
+            let registration =
+                registry.register_scoped_for_instance(scope, instance.clone(), tool)?;
+            owned.insert(name, (instance, registration));
+        }
+        Ok(())
     }
 
     pub async fn restore_action_bindings(
         self: &Arc<Self>,
         registry: &Arc<ToolRegistry>,
+        scope: FeatureScopeId,
+        features: &FeatureSnapshot,
     ) -> anyhow::Result<usize> {
+        let _guard = self.write.lock().await;
         let bindings = self.state.scan_prefix(NS_BINDINGS, [], 257)?;
         anyhow::ensure!(bindings.len() <= 256, "too many action bindings");
         let mut restored = 0;
+        let snapshot = registry.snapshot(scope, features);
         for binding in bindings {
-            let stored = serde_json::from_value(binding.value)?;
-            match self.bound_action_tool(registry, stored).await {
+            let stored: StoredBinding = serde_json::from_value(binding.value)?;
+            let instance = stored.feature_instance.clone();
+            match self.bound_action_tool(&snapshot, stored).await {
                 Ok(tool) => {
-                    registry.register_shared(tool);
+                    self.register_action_tool(registry, scope, instance, tool)?;
                     restored += 1;
                 }
                 Err(error) => tracing::warn!(
@@ -311,23 +396,42 @@ impl ContextCoordinator {
 
     pub(crate) async fn model_tools(
         &self,
-        registry: &ToolRegistry,
-    ) -> anyhow::Result<(Vec<Tool>, u64)> {
+        registry: &Arc<ToolRegistry>,
+        scope: FeatureScopeId,
+        features: &FeatureSnapshot,
+    ) -> anyhow::Result<(ToolSetSnapshot, u64)> {
         let (all, available, epoch) = self.action_availability().await?;
-        for name in all.difference(&available) {
-            registry.unregister_shared(name);
+        let weak = Arc::downgrade(registry);
+        {
+            let mut scopes = self
+                .action_registrations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for owned in scopes
+                .iter_mut()
+                .filter(|owned| Weak::ptr_eq(&owned.registry, &weak))
+            {
+                owned
+                    .tools
+                    .retain(|name, _| !all.contains(name) || available.contains(name));
+            }
         }
-        Ok((registry.list_tools(), epoch))
+        Ok((registry.snapshot(scope, features), epoch))
     }
 
     async fn bound_action_tool(
         self: &Arc<Self>,
-        registry: &Arc<ToolRegistry>,
+        snapshot: &ToolSetSnapshot,
         binding: StoredBinding,
     ) -> anyhow::Result<Tool> {
-        let tool = registry
+        let tool = snapshot
             .get(&binding.binding.tool_name)
             .ok_or_else(|| anyhow::anyhow!("bound tool is unavailable"))?;
+        anyhow::ensure!(
+            snapshot.feature_instance(&binding.binding.tool_name)
+                == Some(&binding.feature_instance),
+            "bound feature instance changed"
+        );
         anyhow::ensure!(
             binding_tool_hash(&tool)? == binding.tool_hash,
             "bound tool contract changed"
@@ -366,11 +470,10 @@ impl ContextCoordinator {
             input_schema: serde_json::json!({"type":"object","required":["target","inputs"],"additionalProperties":false,"properties":{
                 "target":super::tool::schema::record_pin_schema(),"inputs":input_schema}}),
             output_schema: serde_json::json!({}),
-            required_tickets: tool.required_tickets,
-            allowed_agent_types: tool.allowed_agent_types,
+            feature: tool.feature,
             effect: tool.effect,
             memory_exposure: MemoryExposureContract::none(),
-            handler: Arc::new(BoundAction { coordinator: self.clone(), registry: Arc::downgrade(registry), binding, optional_inputs, dispatch: Mutex::new(()) }),
+            handler: Arc::new(BoundAction { coordinator: self.clone(), binding, optional_inputs, dispatch: Mutex::new(()) }),
         })
     }
 }
@@ -412,6 +515,20 @@ impl ToolHandler for BoundAction {
         let identity = invocation
             .idempotency_key()
             .ok_or_else(|| anyhow::anyhow!("business actions require a stable invocation"))?;
+        let snapshot = invocation
+            .tool_snapshot()
+            .ok_or_else(|| anyhow::anyhow!("business actions require a validated tool snapshot"))?;
+        let tool = snapshot
+            .get(&self.binding.binding.tool_name)
+            .ok_or_else(|| anyhow::anyhow!("bound tool is unavailable in this feature scope"))?;
+        anyhow::ensure!(
+            snapshot.feature_instance(&tool.name) == Some(&self.binding.feature_instance),
+            "bound feature instance changed"
+        );
+        anyhow::ensure!(
+            binding_tool_hash(&tool)? == self.binding.tool_hash,
+            "bound tool contract changed"
+        );
         let identity = format!("{}:action:{identity}", run.run_id);
         let prepare = operation_id(&format!("{identity}:prepare"));
         let action = self.binding.binding.action.clone();
@@ -454,17 +571,6 @@ impl ToolHandler for BoundAction {
                 .await?;
             return replay_action(head);
         }
-        let registry = self
-            .registry
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("action registry is unavailable"))?;
-        let tool = registry
-            .get(&self.binding.binding.tool_name)
-            .ok_or_else(|| anyhow::anyhow!("bound tool is unavailable"))?;
-        anyhow::ensure!(
-            binding_tool_hash(&tool)? == self.binding.tool_hash,
-            "bound tool contract changed"
-        );
         let target = action_invocation.target.clone();
         let target = coordinator
             .call(access.clone(), move |store| store.read(&target))
@@ -540,8 +646,8 @@ impl ToolHandler for BoundAction {
             )
             .await?;
         let bound_context = invocation.clone().with_invocation_id(call_id.clone());
-        let result = registry
-            .execute_snapshot(&tool, &arguments, &bound_context)
+        let result = snapshot
+            .execute(&tool.name, &arguments, &bound_context)
             .await?;
         let outcome = match result.outcome {
             RuntimeOutcome::Succeeded => ToolOutcome::Succeeded,
@@ -644,5 +750,9 @@ fn property_schema(property: &PropertyType) -> Value {
 
 fn binding_tool_hash(tool: &Tool) -> anyhow::Result<String> {
     let contract = tool_contract_schema_hash(&tool.input_schema, &tool.output_schema, tool.effect)?;
-    Ok(blake3::hash(&serde_json::to_vec(&serde_json::json!({"contract":contract,"permissions":tool.required_tickets,"agents":tool.allowed_agent_types}))?).to_hex().to_string())
+    Ok(blake3::hash(&serde_json::to_vec(
+        &serde_json::json!({"contract":contract,"feature":tool.feature}),
+    )?)
+    .to_hex()
+    .to_string())
 }

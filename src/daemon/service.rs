@@ -6,6 +6,42 @@ use std::time::{Duration, Instant};
 
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const DAEMON_READY_IO_TIMEOUT: Duration = Duration::from_millis(250);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Foreground service entry shared by both executable targets. A desktop
+/// subprocess must enter this path before creating a GPUI application.
+pub async fn run_foreground(paths: RuntimePaths) -> anyhow::Result<()> {
+    paths.bootstrap_directories()?;
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let signals = tokio::spawn(async move {
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        async fn receive(signal: &mut Option<tokio::signal::unix::Signal>) {
+            match signal {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        if interrupt.is_none() && terminate.is_none() {
+            tracing::error!("failed to install daemon shutdown signal handlers");
+            let _ = shutdown.send(true);
+            return;
+        }
+        tokio::select! {
+            _ = receive(&mut interrupt) => {}
+            _ = receive(&mut terminate) => {}
+        }
+        let _ = shutdown.send(true);
+    });
+    let result = super::r#loop::run_daemon_loop(paths, receiver).await;
+    signals.abort();
+    let _ = signals.await;
+    result
+}
 
 pub struct ServiceStatusResult {
     pub running: bool,
@@ -59,15 +95,9 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
         };
     }
 
-    let daemon_port = match crate::runtime::config::load_config(paths) {
-        Ok(crate::runtime::config::LoadConfigResult::Ok(config)) => config.daemon.port,
-        Ok(crate::runtime::config::LoadConfigResult::StubWritten { .. }) => {
-            return ServiceStartResult {
-                started: false,
-                pid: None,
-                reason: Some("config stub written; configure MiuMiu before starting".to_string()),
-            };
-        }
+    // The daemon owns first-run setup before provider credentials exist.
+    let daemon_port = match crate::runtime::config::load_daemon_config(paths) {
+        Ok(config) => config.port,
         Err(error) => {
             return ServiceStartResult {
                 started: false,
@@ -128,7 +158,8 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
     };
 
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("service")
+    cmd.env("MIUMIU_DAEMON_DATA_ROOT", &paths.root)
+        .arg("service")
         .arg("start")
         .arg("--foreground")
         .stdin(std::process::Stdio::null())
@@ -231,9 +262,11 @@ fn health_response_matches(response: &[u8], expected_pid: u32) -> bool {
         return false;
     }
     serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|health| {
-        health.get("status").and_then(|value| value.as_str()) == Some("ok")
-            && health.get("version").and_then(|value| value.as_str())
-                == Some(env!("CARGO_PKG_VERSION"))
+        matches!(
+            health.get("status").and_then(|value| value.as_str()),
+            Some("ok" | "setup")
+        ) && health.get("version").and_then(|value| value.as_str())
+            == Some(env!("CARGO_PKG_VERSION"))
             && health.get("pid").and_then(|value| value.as_u64()) == Some(u64::from(expected_pid))
     })
 }
@@ -265,7 +298,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     }
 
     // Poll for graceful exit.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
     while Instant::now() < deadline {
         if !is_pid_alive(pid) {
             try_remove_pid_file_if_matches(paths, pid);

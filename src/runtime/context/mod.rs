@@ -57,6 +57,7 @@ pub struct ContextCoordinator {
     pub(crate) runtime: Arc<RuntimeStore>,
     pub(crate) state: Arc<StateStore>,
     write: Mutex<()>,
+    action_registrations: std::sync::Mutex<Vec<actions::ActionRegistrations>>,
     #[cfg(test)]
     fail_ack: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -94,6 +95,7 @@ impl ContextCoordinator {
             state: runtime.shared_state(),
             runtime,
             write: Mutex::new(()),
+            action_registrations: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_ack: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -106,7 +108,7 @@ impl ContextCoordinator {
     pub(crate) fn access(&self, run: Option<&RunContext>, actor: Actor) -> ContextAccess {
         let mut access = ContextAccess::new(OWNER, actor);
         if let Some(run) = run {
-            access.agent = Some(format!("{:?}", run.agent_kind).to_lowercase());
+            access.agent = Some(run.profile_id.clone());
             access.session = Some(run.thread_id.clone());
             access.run = Some(run.run_id.clone());
             access.parent_run = run.parent_run_id.clone();

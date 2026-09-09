@@ -1,5 +1,4 @@
 use crate::memory::paths::RuntimePaths;
-use crate::runtime::config::load_config;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
@@ -37,25 +36,46 @@ pub async fn run_daemon_loop(
         Err(e) => return Err(e.into()),
     }
 
-    // Read config for daemon settings (port, auth token).
-    let daemon_config = match load_config(&paths)? {
-        crate::runtime::config::LoadConfigResult::Ok(cfg) => cfg.daemon.clone(),
-        crate::runtime::config::LoadConfigResult::StubWritten { .. } => {
-            anyhow::bail!("config stub written — please edit config.json with your API keys");
+    // Setup stays inside the daemon process even before credentials exist.
+    let setup_listener = if !crate::daemon::setup::runtime_configuration_ready(&paths) {
+        match crate::daemon::setup::serve_until_configured(&paths, &mut shutdown).await? {
+            Some(listener) => Some(listener),
+            None => {
+                let _ = std::fs::remove_file(&paths.pid_file);
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let daemon_config = crate::runtime::config::load_daemon_config(&paths)?;
+    let listener = match setup_listener {
+        Some(listener) => listener,
+        None => {
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, daemon_config.port))
+                .await?
         }
     };
 
-    let runtime = Arc::new(crate::runtime::chat_runtime::ChatRuntime::start(&paths).await?);
-    let workflow_runner = runtime.workflow_runner.clone();
+    let runtime = Arc::new(
+        crate::runtime::chat_runtime::Runtime::start::<crate::composition::DefaultBundle>(&paths)
+            .await?,
+    );
+    let workflow_runner = runtime.workflow_runner_if_available().cloned();
     let workflow_interval_secs = 60;
 
     // Set up event bus for Rhai workflow event sources.
     // Scripts with `// @schedule N` in their header get a timer source.
     let mut event_bus = crate::workflow::event_sources::EventBus::new();
-    let scheduled = crate::workflow::event_sources::auto_discover_timers(
-        workflow_runner.rhai_scripts(),
-        &mut event_bus,
-    );
+    let scheduled = workflow_runner
+        .as_ref()
+        .map(|runner| {
+            crate::workflow::event_sources::auto_discover_timers(
+                runner.rhai_scripts(),
+                &mut event_bus,
+            )
+        })
+        .unwrap_or_default();
     if !scheduled.is_empty() {
         for (name, interval) in &scheduled {
             tracing::info!(
@@ -63,7 +83,9 @@ pub async fn run_daemon_loop(
             );
         }
     }
-    event_bus.start(workflow_runner.clone());
+    if let Some(runner) = workflow_runner.clone() {
+        event_bus.start(runner);
+    }
 
     // Auth token: prefer explicit config, fall back to MIUMIU_DAEMON_TOKEN
     // env var so secrets don't have to live in the config file.
@@ -84,9 +106,9 @@ pub async fn run_daemon_loop(
     let (tx, rx) = watch::channel(false);
     let memory_operator_capability =
         crate::daemon::memory_wire::load_or_create_capability(&paths.memory_operator_capability())?;
-    let server = crate::daemon::server::ChatServer::start(
+    let server = crate::daemon::server::ChatServer::start_with_listener(
         runtime.clone(),
-        daemon_config.port,
+        listener,
         auth_token,
         memory_operator_capability,
         rx,
@@ -143,14 +165,16 @@ pub async fn run_daemon_loop(
                 }
             }
             _ = workflow_interval.tick() => {
-                for result in workflow_runner.run_due().await {
-                    match result {
-                        Ok(run) => tracing::info!(
-                            "workflow {} run {} completed",
-                            run.workflow_id,
-                            run.run_id
-                        ),
-                        Err(error) => tracing::warn!("workflow run failed: {error}"),
+                if let Some(runner) = &workflow_runner {
+                    for result in runner.run_due().await {
+                        match result {
+                            Ok(run) => tracing::info!(
+                                "workflow {} run {} completed",
+                                run.workflow_id,
+                                run.run_id
+                            ),
+                            Err(error) => tracing::warn!("workflow run failed: {error}"),
+                        }
                     }
                 }
             }

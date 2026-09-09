@@ -10,6 +10,7 @@ pub struct NodeExecutionRequest {
     pub run_id: String,
     pub thread_id: String,
     pub plan_revision: u32,
+    pub tool_snapshot_digest: String,
     pub node: GraphNode,
     pub input: Value,
     pub attempt: u32,
@@ -91,6 +92,14 @@ impl std::error::Error for NodeExecutionFailure {}
 
 #[async_trait]
 pub trait GraphNodeExecutor: Send + Sync {
+    /// Authoritative contracts available to this executor now. Static executors
+    /// may return None and use the snapshot supplied to GraphEngine instead.
+    async fn current_tool_contracts(
+        &self,
+    ) -> anyhow::Result<Option<Vec<super::planner::ToolContract>>> {
+        Ok(None)
+    }
+
     fn effect_identity(&self, node: &GraphNode, input: &Value) -> anyhow::Result<String> {
         super::binding::stable_hash(&serde_json::json!({"kind":node.kind,"input":input}))
     }

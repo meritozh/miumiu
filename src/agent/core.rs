@@ -1,9 +1,10 @@
-//! Agent wrapper around rig's multi-turn tool loop.
+//! Agent wrapper around the persisted model/tool loop.
 //!
 //! `Agent` keeps miumiu's public contract — `subscribe()` broadcast of
 //! `AgentEvent`, `prompt`/`prompt_parts`, `abort`, `messages`, `reset_history`,
-//! `tool_definitions` — but delegates the actual model→tool-call→result loop to
-//! `rig::Agent` (driven inside `LlmRouterTrait::run_agent` per provider).
+//! `tool_definitions` — and delegates the model→tool-call→result loop to
+//! `LlmRouterTrait::run_agent`. The driver awaits durable context boundaries
+//! while rig handles provider wire formats and streaming aggregation.
 //!
 //! Canonical conversation history is rig-native (`Vec<rig::Message>`) so the
 //! loop round-trips losslessly across turns; we convert to `ChatMessage` only
@@ -11,8 +12,7 @@
 //! `AgentConfig` and is passed to rig as the preamble (not stored in history).
 //!
 //! Tool execution flows through `MiumiuTool` (in `tools::rig_bridge`), which
-//! delegates to `ToolRegistry::execute` so House permission gating runs
-//! unchanged.
+//! delegates to a feature-scoped `ToolRegistry` snapshot.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use rig_core::completion::Message as RigMessage;
 use tokio::sync::{broadcast, RwLock};
 
 use crate::agent::types::{AgentConfig, AgentEvent, AgentTool};
-use crate::llm::providers::agent_loop::AgentRunParams;
+use crate::llm::providers::agent_loop::{AgentRunControl, AgentRunParams};
 use crate::llm::providers::convert::{
     chat_message_to_rig, is_orphan_tool_result, rig_messages_to_chat,
 };
@@ -30,9 +30,39 @@ use crate::llm::types::{ChatContentPart, ChatMessage};
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::rig_bridge::list_tool_definitions;
-use crate::tools::types::AgentKind;
 
 const MAX_CONTEXT_MESSAGES: usize = 20;
+
+#[derive(Clone)]
+pub struct AgentTurn {
+    event_sender: broadcast::Sender<AgentEvent>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl AgentTurn {
+    fn new() -> Self {
+        Self {
+            event_sender: broadcast::channel(1_024).0,
+            aborted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
+        self.event_sender.subscribe()
+    }
+
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
+    pub fn abort_handle(&self) -> Arc<AtomicBool> {
+        self.aborted.clone()
+    }
+}
 
 pub struct Agent {
     /// rig-native conversation history (no preamble/system message).
@@ -46,6 +76,11 @@ pub struct Agent {
     /// Prepended to the system prompt so context is preserved across long
     /// conversations.
     conversation_summary: Arc<RwLock<Option<String>>>,
+}
+
+pub(crate) struct AgentHistorySnapshot {
+    history: Vec<RigMessage>,
+    conversation_summary: Option<String>,
 }
 
 impl Agent {
@@ -71,12 +106,23 @@ impl Agent {
 
     /// Snapshot of currently exposed tool definitions.
     pub fn tool_definitions(&self) -> Vec<AgentTool> {
-        list_tool_definitions(self.registry.clone(), AgentKind::Main)
+        list_tool_definitions(
+            self.registry.clone(),
+            self.config.feature_scope,
+            &self.config.feature_snapshot,
+        )
     }
 
-    /// Run one conversational turn. rig drives the model→tool-call→result loop
-    /// internally; we forward its streamed events onto the broadcast channel
-    /// and store the resulting history.
+    pub fn feature_scope(&self) -> crate::features::FeatureScopeId {
+        self.config.feature_scope
+    }
+
+    pub fn new_turn(&self) -> AgentTurn {
+        AgentTurn::new()
+    }
+
+    /// Run one conversational turn through the persisted model/tool driver,
+    /// forwarding streamed events and retaining the resulting working window.
     pub async fn prompt(&self, user_input: &str) -> anyhow::Result<()> {
         let user_message = ChatMessage::User(user_input.to_string());
         self.prompt_message(user_message.clone(), user_message, None, None)
@@ -172,9 +218,52 @@ impl Agent {
         .await
     }
 
+    /// Durable entry point bound to the prepared request's cancellation and events.
+    pub async fn prompt_parts_durable_with_turn(
+        &self,
+        turn: &AgentTurn,
+        canonical_parts: Vec<ChatContentPart>,
+        model_parts: Vec<ChatContentPart>,
+        prefixes: Vec<ChatContentPart>,
+        run: RunContext,
+        context: Arc<crate::runtime::context::ContextTurn>,
+    ) -> anyhow::Result<()> {
+        let mut input = prefixes;
+        input.extend(model_parts);
+        self.prompt_message_with_turn(
+            ChatMessage::UserParts(input),
+            ChatMessage::UserParts(canonical_parts),
+            Some(run),
+            Some(context),
+            turn,
+        )
+        .await
+    }
+
     pub async fn restore_model_window(&self, messages: Vec<rig_core::completion::Message>) {
         *self.history.write().await = messages;
         *self.conversation_summary.write().await = None;
+    }
+
+    pub async fn prompt_parts_with_separate_model_input_for_turn(
+        &self,
+        canonical_user_parts: Vec<ChatContentPart>,
+        model_user_parts: Vec<ChatContentPart>,
+        ephemeral_prefix_parts: Vec<ChatContentPart>,
+        run_context: RunContext,
+        turn: &AgentTurn,
+    ) -> anyhow::Result<()> {
+        let canonical_user_message = ChatMessage::UserParts(canonical_user_parts);
+        let mut model_parts = ephemeral_prefix_parts;
+        model_parts.extend(model_user_parts);
+        self.prompt_message_with_turn(
+            ChatMessage::UserParts(model_parts),
+            canonical_user_message,
+            Some(run_context),
+            None,
+            turn,
+        )
+        .await
     }
 
     async fn prompt_message(
@@ -185,11 +274,32 @@ impl Agent {
         context: Option<Arc<crate::runtime::context::ContextTurn>>,
     ) -> anyhow::Result<()> {
         self.aborted.store(false, Ordering::SeqCst);
+        let turn = AgentTurn {
+            event_sender: self.event_sender.clone(),
+            aborted: self.aborted.clone(),
+        };
+        self.prompt_message_with_turn(
+            model_user_message,
+            canonical_user_message,
+            run_context,
+            context,
+            &turn,
+        )
+        .await
+    }
 
+    async fn prompt_message_with_turn(
+        &self,
+        model_user_message: ChatMessage,
+        canonical_user_message: ChatMessage,
+        run_context: Option<RunContext>,
+        context: Option<Arc<crate::runtime::context::ContextTurn>>,
+        turn: &AgentTurn,
+    ) -> anyhow::Result<()> {
         let prompt = match chat_message_to_rig(&model_user_message) {
             Ok(message) => message,
             Err(error) => {
-                let _ = self.event_sender.send(AgentEvent::Error {
+                let _ = turn.event_sender.send(AgentEvent::Error {
                     message: error.to_string(),
                 });
                 return Err(error);
@@ -198,14 +308,18 @@ impl Agent {
         let canonical_prompt = match chat_message_to_rig(&canonical_user_message) {
             Ok(message) => message,
             Err(error) => {
-                let _ = self.event_sender.send(AgentEvent::Error {
+                let _ = turn.event_sender.send(AgentEvent::Error {
                     message: error.to_string(),
                 });
                 return Err(error);
             }
         };
 
-        let history = { self.history.read().await.clone() };
+        let history = {
+            let mut history = self.history.write().await;
+            repair_tool_protocol_history(&mut history);
+            history.clone()
+        };
         let prior_history_len = history.len();
 
         // Build system prompt, appending the rolling conversation summary if
@@ -232,12 +346,16 @@ impl Agent {
             system_prompt,
             history,
             prompt,
+            canonical_prompt: canonical_prompt.clone(),
             registry: self.registry.clone(),
-            max_turns: self.config.max_iterations,
-            aborted: self.aborted.clone(),
-            events: self.event_sender.clone(),
+            control: Arc::new(AgentRunControl::new(self.config.run_budget.clone())),
+            max_context_messages: MAX_CONTEXT_MESSAGES,
+            max_context_tokens: self.config.max_context_tokens,
+            aborted: turn.aborted.clone(),
+            events: turn.event_sender.clone(),
             model_output_limit: 0, // Set by LlmRouter::run_agent after resolving the route
-            agent_kind: self.config.agent_kind,
+            feature_scope: self.config.feature_scope,
+            feature_snapshot: self.config.feature_snapshot.clone(),
             run_context,
             context: context.clone(),
             replay_guard: Arc::new(AtomicBool::new(false)),
@@ -248,12 +366,21 @@ impl Agent {
 
         match self.router.run_agent(params).await {
             Ok(output) => {
+                if let Some(epoch_summary) = output.compaction_summary.as_deref() {
+                    let mut summary = self.conversation_summary.write().await;
+                    *summary = Some(match summary.take() {
+                        Some(existing) if !existing.is_empty() => {
+                            format!("{existing}\n\n{epoch_summary}")
+                        }
+                        _ => epoch_summary.to_string(),
+                    });
+                }
                 {
                     // `output.history` is the full accumulated conversation
                     // (prior history + this turn).
                     let mut history = self.history.write().await;
                     *history = output.history;
-                    if context.is_some() {
+                    if !output.canonical_prompt_applied && context.is_some() {
                         // A checkpoint may have changed the original index.
                         // Replace only the matching current request message.
                         if let Some(message) = history.iter_mut().rev().find(|message| {
@@ -264,11 +391,13 @@ impl Agent {
                         }
                     }
                     if context.is_none() {
-                        restore_canonical_turn_prompt(
-                            &mut history,
-                            prior_history_len,
-                            canonical_prompt,
-                        );
+                        if !output.canonical_prompt_applied {
+                            restore_canonical_turn_prompt(
+                                &mut history,
+                                prior_history_len,
+                                canonical_prompt.clone(),
+                            );
+                        }
 
                         // Capture messages that will be dropped so we can
                         // summarize them instead of losing context. We clone
@@ -363,18 +492,33 @@ impl Agent {
                                 }
                                 // Keep the summary bounded.
                                 if let Some(s) = summary.as_mut() {
-                                    if s.len() > 4000 {
-                                        *s = s[s.len() - 4000..].to_string();
+                                    if s.chars().count() > 4_000 {
+                                        *s = s
+                                            .chars()
+                                            .rev()
+                                            .take(4_000)
+                                            .collect::<String>()
+                                            .chars()
+                                            .rev()
+                                            .collect();
                                     }
                                 }
                             });
                         }
                     }
                 }
-                if output.stop_reason == crate::llm::types::StopReason::ToolCalls {
+                let incomplete = match output.stop_reason {
+                    crate::llm::types::StopReason::ToolCalls => Some("iteration limit reached"),
+                    crate::llm::types::StopReason::IterationLimit => {
+                        Some("model iteration budget exhausted")
+                    }
+                    crate::llm::types::StopReason::TokenBudget => Some("token budget exhausted"),
+                    crate::llm::types::StopReason::Deadline => Some("deadline reached"),
+                    _ => None,
+                };
+                if let Some(reason) = incomplete {
                     let error = anyhow::anyhow!(
-                        "agent iteration limit ({}) reached before a final answer; completed tool results were retained for continuation",
-                        self.config.max_iterations
+                        "agent {reason} before a final answer; completed tool results were retained for continuation"
                     );
                     let event = AgentEvent::Error {
                         message: error.to_string(),
@@ -382,7 +526,7 @@ impl Agent {
                     if let Some(context) = &context {
                         context.emit(event.clone()).await?;
                     }
-                    let _ = self.event_sender.send(event);
+                    let _ = turn.event_sender.send(event);
                     return Err(error);
                 }
                 let event = AgentEvent::Done {
@@ -392,17 +536,30 @@ impl Agent {
                 if let Some(context) = &context {
                     context.emit(event.clone()).await?;
                 }
-                let _ = self.event_sender.send(event);
+                let _ = turn.event_sender.send(event);
                 Ok(())
             }
             Err(error) => {
+                if turn.is_aborted() && context.is_none() {
+                    let mut history = self.history.write().await;
+                    restore_canonical_turn_prompt(
+                        &mut history,
+                        prior_history_len,
+                        canonical_prompt,
+                    );
+                }
                 let event = AgentEvent::Error {
                     message: format!("{error:#}"),
                 };
                 if let Some(context) = &context {
                     context.emit(event.clone()).await?;
+                    let (window, _) = context
+                        .coordinator
+                        .restore_turn_window_at_epoch(&context.run)
+                        .await?;
+                    self.restore_model_window(window).await;
                 }
-                let _ = self.event_sender.send(event);
+                let _ = turn.event_sender.send(event);
                 Err(error)
             }
         }
@@ -425,6 +582,18 @@ impl Agent {
     pub async fn reset_history(&self) {
         self.history.write().await.clear();
         *self.conversation_summary.write().await = None;
+    }
+
+    pub(crate) async fn snapshot_history_state(&self) -> AgentHistorySnapshot {
+        AgentHistorySnapshot {
+            history: self.history.read().await.clone(),
+            conversation_summary: self.conversation_summary.read().await.clone(),
+        }
+    }
+
+    pub(crate) async fn restore_history_state(&self, snapshot: AgentHistorySnapshot) {
+        *self.history.write().await = snapshot.history;
+        *self.conversation_summary.write().await = snapshot.conversation_summary;
     }
 
     /// Restore text conversation history from persisted messages. Dynamic
@@ -465,7 +634,7 @@ impl Agent {
 
     pub async fn remove_last_user_turn(&self) -> bool {
         let mut history = self.history.write().await;
-        let Some(index) = history.iter().rposition(is_user_message) else {
+        let Some(index) = history.iter().rposition(is_human_user_message) else {
             return false;
         };
         history.truncate(index);
@@ -479,8 +648,7 @@ impl Agent {
             if history.len() <= keep_recent {
                 return 0;
             }
-            let drop_count = history.len() - keep_recent;
-            history.drain(0..drop_count).collect::<Vec<_>>()
+            compact_history_with_policy(&mut history, keep_recent, None)
         };
 
         let local_summary = local_compact_summary(&dropped);
@@ -534,11 +702,88 @@ fn is_user_message(message: &RigMessage) -> bool {
     matches!(message, RigMessage::User { .. })
 }
 
+fn is_human_user_message(message: &RigMessage) -> bool {
+    use rig_core::completion::message::UserContent;
+
+    matches!(
+        message,
+        RigMessage::User { content }
+            if content
+                .iter()
+                .all(|item| !matches!(item, UserContent::ToolResult(_)))
+    )
+}
+
+fn repair_tool_protocol_history(history: &mut Vec<RigMessage>) {
+    use rig_core::completion::message::{AssistantContent, UserContent};
+    use std::collections::BTreeSet;
+
+    fn assistant_tool_calls(message: &RigMessage) -> BTreeSet<String> {
+        let RigMessage::Assistant { content, .. } = message else {
+            return BTreeSet::new();
+        };
+        content
+            .iter()
+            .filter_map(|item| match item {
+                AssistantContent::ToolCall(call) => {
+                    Some(call.call_id.as_ref().unwrap_or(&call.id).clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_results(message: &RigMessage) -> Option<BTreeSet<String>> {
+        let RigMessage::User { content } = message else {
+            return None;
+        };
+        let results = content
+            .iter()
+            .filter_map(|item| match item {
+                UserContent::ToolResult(result) => {
+                    Some(result.call_id.as_ref().unwrap_or(&result.id).clone())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        (!results.is_empty()).then_some(results)
+    }
+
+    let original = std::mem::take(history);
+    let mut repaired = Vec::with_capacity(original.len());
+    let mut index = 0;
+    while index < original.len() {
+        let expected = assistant_tool_calls(&original[index]);
+        if expected.is_empty() {
+            if tool_results(&original[index]).is_none() {
+                repaired.push(original[index].clone());
+            }
+            index += 1;
+            continue;
+        }
+
+        let group_start = index;
+        index += 1;
+        let mut answered = BTreeSet::new();
+        while index < original.len() {
+            let Some(results) = tool_results(&original[index]) else {
+                break;
+            };
+            answered.extend(results);
+            index += 1;
+        }
+        if answered == expected {
+            repaired.extend(original[group_start..index].iter().cloned());
+        }
+    }
+    *history = repaired;
+}
+
 /// Replace the request-only augmented prompt returned by the provider with
 /// the canonical user message. Providers are expected to return the turn
 /// prompt at the prior-history boundary. If a provider omits it, insert the
 /// canonical prompt at that boundary so history still records the user turn.
-fn restore_canonical_turn_prompt(
+pub(crate) fn restore_canonical_turn_prompt(
     history: &mut Vec<RigMessage>,
     prior_history_len: usize,
     canonical_prompt: RigMessage,
@@ -552,7 +797,7 @@ fn restore_canonical_turn_prompt(
     }
 }
 
-fn local_compact_summary(messages: &[RigMessage]) -> String {
+pub(crate) fn local_compact_summary(messages: &[RigMessage]) -> String {
     let mut lines = vec![format!(
         "Local compact summary of {} earlier message(s):",
         messages.len()
@@ -660,6 +905,20 @@ fn trim_history_by_tokens(history: &mut Vec<RigMessage>, max_tokens: usize) {
     }
 }
 
+pub(crate) fn compact_history_with_policy(
+    history: &mut Vec<RigMessage>,
+    max_messages: usize,
+    max_tokens: Option<usize>,
+) -> Vec<RigMessage> {
+    let before = history.clone();
+    trim_history(history, max_messages.max(1));
+    if let Some(max_tokens) = max_tokens {
+        trim_history_by_tokens(history, max_tokens.max(1));
+    }
+    let dropped = before.len().saturating_sub(history.len());
+    before.into_iter().take(dropped).collect()
+}
+
 /// Use the LLM (via `TaskType::General`) to produce a concise summary of
 /// dropped conversation messages. If `existing_summary` is present, the LLM
 /// is asked to update it rather than start from scratch. Returns the summary
@@ -711,7 +970,7 @@ async fn summarize_dropped_messages(
 mod tests {
     use super::*;
     use crate::agent::types::TokenUsage;
-    use crate::house::broker::House;
+    use crate::features::FeatureSnapshot;
     use crate::llm::providers::agent_loop::AgentRunOutput;
     use crate::llm::types::{AssistantMessage, ChatRequest, StopReason};
     use crate::tools::registry::ToolRegistry;
@@ -794,12 +1053,14 @@ mod tests {
                 history,
                 stop_reason: self.stop_reason.clone(),
                 usage: TokenUsage::default(),
+                compaction_summary: None,
+                canonical_prompt_applied: false,
             })
         }
     }
 
     fn empty_registry() -> Arc<ToolRegistry> {
-        Arc::new(ToolRegistry::new(Arc::new(House::new(vec![]))))
+        Arc::new(ToolRegistry::new())
     }
 
     fn drain_events(rx: &mut broadcast::Receiver<AgentEvent>) -> Vec<AgentEvent> {
@@ -812,34 +1073,41 @@ mod tests {
 
     #[tokio::test]
     async fn live_quality_exhausted_tool_loop_is_not_reported_as_completed() {
-        let mut router = MockRouter::new(
-            vec![],
-            vec![
-                ChatMessage::User("finish the research".into()),
-                ChatMessage::Tool {
-                    tool_call_id: "already-run".into(),
-                    content: "durable tool result".into(),
-                },
-            ],
-        );
-        router.stop_reason = StopReason::ToolCalls;
-        let agent = Agent::new(Arc::new(router), empty_registry(), AgentConfig::default());
-        let mut events = agent.subscribe();
-        let result = agent.prompt("finish the research").await;
-        assert!(
-            result.is_err(),
-            "a tool-only exhausted turn cannot claim success"
-        );
-        let events = drain_events(&mut events);
-        assert!(events.iter().any(|event| matches!(event, AgentEvent::Error { message } if message.contains("iteration limit"))));
-        assert!(!events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::Done { .. })));
-        assert!(agent
-            .messages()
-            .await
-            .iter()
-            .any(|message| message.text_for_storage().contains("durable tool result")));
+        for reason in [
+            StopReason::ToolCalls,
+            StopReason::IterationLimit,
+            StopReason::TokenBudget,
+            StopReason::Deadline,
+        ] {
+            let mut router = MockRouter::new(
+                vec![],
+                vec![
+                    ChatMessage::User("finish the research".into()),
+                    ChatMessage::Tool {
+                        tool_call_id: "already-run".into(),
+                        content: "durable tool result".into(),
+                    },
+                ],
+            );
+            router.stop_reason = reason.clone();
+            let agent = Agent::new(Arc::new(router), empty_registry(), AgentConfig::default());
+            let mut events = agent.subscribe();
+            let result = agent.prompt("finish the research").await;
+            assert!(
+                result.is_err(),
+                "an unfinished turn cannot claim success after {reason}"
+            );
+            let events = drain_events(&mut events);
+            assert!(events.iter().any(|event| matches!(event, AgentEvent::Error { message } if message.contains("before a final answer"))));
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Done { .. })));
+            assert!(agent
+                .messages()
+                .await
+                .iter()
+                .any(|message| message.text_for_storage().contains("durable tool result")));
+        }
     }
 
     #[tokio::test]
@@ -923,7 +1191,7 @@ mod tests {
                     ChatContentPart::text("Context:\n- Current time: EPHEMERAL_TIME"),
                     ChatContentPart::text("<memories>EPHEMERAL_MEMORY</memories>"),
                 ],
-                RunContext::chat("ephemeral-test", AgentKind::Main),
+                RunContext::chat("ephemeral-test", &FeatureSnapshot::default()),
             )
             .await
             .unwrap();
@@ -1008,6 +1276,188 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, AgentEvent::Reasoning { delta } if delta == "thinking")));
+    }
+
+    #[tokio::test]
+    async fn turn_event_channels_are_isolated() {
+        let router = Arc::new(MockRouter::new(
+            vec![AgentEvent::TextDelta {
+                delta: "first turn only".into(),
+            }],
+            vec![ChatMessage::Assistant("done".into())],
+        ));
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
+        let first = agent.new_turn();
+        let second = agent.new_turn();
+        let mut first_rx = first.subscribe();
+        let mut second_rx = second.subscribe();
+
+        agent
+            .prompt_parts_with_separate_model_input_for_turn(
+                vec![ChatContentPart::text("first")],
+                vec![ChatContentPart::text("first")],
+                Vec::new(),
+                RunContext::chat("turn-isolation", &FeatureSnapshot::default()),
+                &first,
+            )
+            .await
+            .unwrap();
+
+        assert!(drain_events(&mut first_rx).iter().any(
+            |event| matches!(event, AgentEvent::TextDelta { delta } if delta == "first turn only")
+        ));
+        assert!(matches!(
+            second_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn durable_turn_preserves_the_prepared_cancellation_events_and_context() {
+        use crate::runtime::context::ContextCoordinator;
+        use crate::runtime::conversation::ConversationTurnRecord;
+        use crate::runtime::run::RunKind;
+        use crate::runtime::store::RuntimeStore;
+
+        struct DurableRouter {
+            turn: AgentTurn,
+            context: Arc<crate::runtime::context::ContextTurn>,
+        }
+
+        #[async_trait]
+        impl LlmRouterTrait for DurableRouter {
+            async fn chat(&self, _: ChatRequest) -> anyhow::Result<AssistantMessage> {
+                unreachable!("this test never summarizes")
+            }
+
+            async fn run_agent(&self, params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
+                assert!(Arc::ptr_eq(&params.aborted, &self.turn.aborted));
+                assert!(Arc::ptr_eq(params.context.as_ref().unwrap(), &self.context));
+                assert_eq!(
+                    params.run_context.as_ref().unwrap().run_id,
+                    self.context.run.run_id
+                );
+                let model_text = message_text_estimate(&params.prompt);
+                assert!(model_text.contains("EPHEMERAL_CONTEXT"));
+                assert!(model_text.contains("canonical request"));
+                for event in [
+                    AgentEvent::TurnStart { turn: 1 },
+                    AgentEvent::TextDelta {
+                        delta: "saved answer".into(),
+                    },
+                ] {
+                    self.context.emit(event.clone()).await?;
+                    let _ = params.events.send(event);
+                }
+                let answer = RigMessage::assistant("saved answer");
+                self.context.finish_model(&answer).await?;
+                let mut history = params.history;
+                history.extend([params.prompt, answer]);
+                Ok(AgentRunOutput {
+                    history,
+                    stop_reason: StopReason::Stop,
+                    usage: TokenUsage::default(),
+                    compaction_summary: None,
+                    canonical_prompt_applied: false,
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let database = Arc::new(
+            mmdb::native_memory::MemoryDatabase::create_context(temp.path().join("context"))
+                .unwrap(),
+        );
+        let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
+        let coordinator = ContextCoordinator::new(database, runtime).unwrap();
+        let features = FeatureSnapshot::default();
+        let run = RunContext::chat("durable-prepared-turn", &features);
+        let canonical = vec![ChatContentPart::text("canonical request")];
+        let context = coordinator
+            .begin_turn(
+                run.clone(),
+                canonical.clone(),
+                ConversationTurnRecord::new(
+                    &run.thread_id,
+                    &run.run_id,
+                    RunKind::Chat,
+                    "canonical request",
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let prepared = AgentTurn::new();
+        let mut request_events = prepared.subscribe();
+        let agent = Agent::new(
+            Arc::new(DurableRouter {
+                turn: prepared.clone(),
+                context: context.clone(),
+            }),
+            empty_registry(),
+            AgentConfig::default(),
+        );
+        let mut global_events = agent.subscribe();
+        agent
+            .prompt_parts_durable_with_turn(
+                &prepared,
+                canonical.clone(),
+                canonical,
+                vec![ChatContentPart::text("EPHEMERAL_CONTEXT")],
+                run,
+                context.clone(),
+            )
+            .await
+            .unwrap();
+        let events = drain_events(&mut request_events);
+        assert!(events.iter().any(
+            |event| matches!(event, AgentEvent::TextDelta { delta } if delta == "saved answer")
+        ));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Done { .. })));
+        assert!(drain_events(&mut global_events).is_empty());
+        let stored = agent
+            .messages()
+            .await
+            .iter()
+            .map(ChatMessage::text_for_storage)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(stored.contains("canonical request"));
+        assert!(!stored.contains("EPHEMERAL_CONTEXT"));
+        assert!(context.projected_turn().await.1.is_some());
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_turn_stays_cancelled_and_installs_canonical_prompt() {
+        let router = Arc::new(MockRouter::new(vec![], vec![]));
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
+        let turn = agent.new_turn();
+        turn.abort();
+
+        let error = agent
+            .prompt_parts_with_separate_model_input_for_turn(
+                vec![ChatContentPart::text("keep this cancelled request")],
+                vec![ChatContentPart::text("augmented request")],
+                Vec::new(),
+                RunContext::chat("pre-cancelled", &FeatureSnapshot::default()),
+                &turn,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("aborted"));
+        assert!(turn.is_aborted());
+        let stored = agent
+            .messages()
+            .await
+            .iter()
+            .map(ChatMessage::text_for_storage)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(stored.contains("keep this cancelled request"));
+        assert!(!stored.contains("augmented request"));
     }
 
     #[test]
@@ -1129,6 +1579,76 @@ mod tests {
         let messages = agent.messages().await;
         assert_eq!(messages.len(), 1);
         assert!(matches!(&messages[0], ChatMessage::System(system) if system == "sys"));
+    }
+
+    #[tokio::test]
+    async fn remove_last_user_turn_does_not_leave_an_unanswered_tool_call() {
+        use rig_core::completion::message::{
+            ToolCall, ToolFunction, ToolResult, ToolResultContent,
+        };
+        use rig_core::OneOrMany;
+
+        let router = Arc::new(MockRouter::new(vec![], vec![]));
+        let agent = Agent::new(router, empty_registry(), AgentConfig::default());
+        *agent.history.write().await = vec![
+            RigMessage::user("inspect the workspace"),
+            RigMessage::from(
+                ToolCall::new(
+                    "tool-id".to_string(),
+                    ToolFunction {
+                        name: "read".to_string(),
+                        arguments: serde_json::json!({"path": "Cargo.toml"}),
+                    },
+                )
+                .with_call_id("call-id".to_string()),
+            ),
+            RigMessage::from(ToolResult {
+                id: "tool-id".to_string(),
+                call_id: Some("call-id".to_string()),
+                content: OneOrMany::one(ToolResultContent::text("contents")),
+            }),
+            RigMessage::assistant("done"),
+        ];
+
+        assert!(agent.remove_last_user_turn().await);
+        assert!(
+            agent.history.read().await.is_empty(),
+            "undo must remove the complete user/tool exchange"
+        );
+    }
+
+    #[test]
+    fn malformed_tool_history_is_repaired_before_reuse() {
+        use rig_core::completion::message::{ToolCall, ToolFunction};
+
+        let mut history = vec![
+            RigMessage::user("inspect the workspace"),
+            RigMessage::from(
+                ToolCall::new(
+                    "tool-id".to_string(),
+                    ToolFunction {
+                        name: "read".to_string(),
+                        arguments: serde_json::json!({"path": "Cargo.toml"}),
+                    },
+                )
+                .with_call_id("call-id".to_string()),
+            ),
+            RigMessage::user("continue"),
+        ];
+
+        repair_tool_protocol_history(&mut history);
+
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|message| {
+            !matches!(
+                message,
+                RigMessage::Assistant { content, .. }
+                    if content.iter().any(|item| matches!(
+                        item,
+                        rig_core::completion::message::AssistantContent::ToolCall(_)
+                    ))
+            )
+        }));
     }
 
     #[tokio::test]
