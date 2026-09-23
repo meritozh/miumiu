@@ -1,4 +1,4 @@
-pub mod delegate_tool;
-pub mod file_tools;
-pub mod search_tools;
-pub mod shell_tools;
+//! Built-in tool implementations that live alongside the tool registry.
+//!
+//! The `delegate` tool implementation moved to `plugin-feature-delegate`
+//! (Phase 6c); the root glue references it via that crate directly.

@@ -2649,5 +2649,35 @@
       "cache_read": 0.0,
       "cache_write": 0.0
     }
+  },
+  {
+    "id": "ark/seed-evolving",
+    "provider": "custom",
+    "name": "Seed Evolving (super-relay Responses API)",
+    "limit": {
+      "context": 200000,
+      "output": 16384
+    },
+    "capabilities": {
+      "tools": true,
+      "reasoning": true,
+      "attachment": false,
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      }
+    },
+    "status": "active",
+    "family": "seed",
+    "cost": {
+      "input": 0.0,
+      "output": 0.0,
+      "cache_read": 0.0,
+      "cache_write": 0.0
+    }
   }
 ]

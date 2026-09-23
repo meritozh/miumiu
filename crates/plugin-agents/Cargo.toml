@@ -1,0 +1,45 @@
+[package]
+name = "plugin-agents"
+version = "0.1.0"
+edition = "2021"
+description = "Agent model/tool-loop wrapper, factory, and sub-agent registry"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-config = { path = "../plugin-config" }
+plugin-llm = { path = "../plugin-llm" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-prompts = { path = "../plugin-prompts" }
+plugin-runs = { path = "../plugin-runs" }
+plugin-context = { path = "../plugin-context" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures = "0.3.34"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Error handling
+anyhow = "1"
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Identity
+uuid = { version = "1", features = ["serde", "v4"] }
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+mmdb = { path = "../../../mmdb/crates/mmdb" }
+plugin-store = { path = "../plugin-store" }

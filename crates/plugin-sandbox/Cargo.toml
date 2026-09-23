@@ -1,0 +1,16 @@
+[package]
+name = "plugin-sandbox"
+version = "0.1.0"
+edition = "2021"
+description = "Filesystem containment and resource limits host plugin"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-config = { path = "../plugin-config" }
+anyhow = "1"
+async-trait = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

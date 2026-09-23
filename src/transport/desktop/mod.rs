@@ -56,8 +56,9 @@ pub fn run() {
     // method when accessibilityFrame hits a view with no NSWindow
     // (accesskit_macos 0.26.3 `util.rs:58`). Zed ships the same pin with
     // a11y off unless ZED_EXPERIMENTAL_A11Y=1.
-    let app = gpui::Application::new_inaccessible(gpui_platform::current_platform(false))
-        .with_assets(gpui_component_assets::Assets);
+    let app = gpui::Application::new_inaccessible(gpui_platform::current_platform(false));
+    // TODO: .with_assets(gpui_component_assets::Assets) — upstream package
+    // gpui-component-assets does not exist; re-enable when upstream provides it.
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
         actions::init(cx);

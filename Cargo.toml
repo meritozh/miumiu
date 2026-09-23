@@ -2,6 +2,41 @@
 resolver = "2"
 members = [
     "crates/miumiu-core",
+    "crates/miumiu-contracts",
+    "crates/miumiu-storage-contracts",
+    "crates/miumiu-bundle",
+    "crates/plugin-config",
+    "crates/plugin-sandbox",
+    "crates/plugin-tools",
+    "crates/plugin-runs",
+    "crates/plugin-store",
+    "crates/plugin-context",
+    "crates/plugin-llm",
+    "crates/plugin-prompts",
+    "crates/plugin-agents",
+    "crates/plugin-sessions",
+    "crates/plugin-metrics",
+    "crates/plugin-tasks",
+    "crates/plugin-log",
+    "crates/plugin-trace",
+    "crates/plugin-provider-codex",
+    "crates/plugin-provider-anthropic",
+    "crates/plugin-provider-openai",
+    "crates/plugin-provider-openrouter",
+    "crates/plugin-provider-deepseek",
+    "crates/plugin-provider-zai",
+    "crates/plugin-provider-custom",
+    "crates/plugin-feature-workspace-read",
+    "crates/plugin-feature-workspace-write",
+    "crates/plugin-feature-shell",
+    "crates/plugin-feature-web",
+    "crates/plugin-feature-memory",
+    "crates/plugin-graph",
+    "crates/plugin-feature-skills",
+    "crates/plugin-feature-mcp",
+    "crates/plugin-feature-workflow",
+    "crates/plugin-feature-delegate",
+    "crates/plugin-extensions",
 ]
 
 [package]
@@ -32,7 +67,7 @@ bundle-standard = [
     "provider-openrouter",
     "provider-deepseek",
     "provider-zai",
-    "provider-zai-anthropic",
+    "provider-custom",
     "feature-workspace-read",
     "feature-workspace-write",
     "feature-shell",
@@ -42,11 +77,13 @@ bundle-standard = [
     "feature-mcp",
     "feature-delegate",
     "feature-workflow",
+    "miumiu-contracts/bundle-standard",
 ]
 bundle-minimal = [
     "provider-openrouter",
     "feature-workspace-read",
     "feature-workspace-write",
+    "miumiu-contracts/bundle-minimal",
 ]
 bundle-research = [
     "provider-openrouter",
@@ -54,39 +91,78 @@ bundle-research = [
     "feature-web",
     "feature-memory",
     "feature-skills",
+    "miumiu-contracts/bundle-research",
 ]
-provider-codex = []
-provider-anthropic = []
-provider-openai = []
-provider-openrouter = []
-provider-deepseek = []
-provider-zai = []
-provider-zai-anthropic = []
-feature-workspace-read = []
-feature-workspace-write = []
-feature-shell = []
-feature-web = []
+provider-codex = ["dep:plugin-provider-codex"]
+provider-anthropic = ["dep:plugin-provider-anthropic"]
+provider-openai = ["dep:plugin-provider-openai"]
+provider-openrouter = ["dep:plugin-provider-openrouter"]
+provider-deepseek = ["dep:plugin-provider-deepseek"]
+provider-zai = ["dep:plugin-provider-zai"]
+provider-custom = ["dep:plugin-provider-custom"]
+feature-workspace-read = ["dep:plugin-feature-workspace-read"]
+feature-workspace-write = ["dep:plugin-feature-workspace-write"]
+feature-shell = ["dep:plugin-feature-shell"]
+feature-web = ["dep:plugin-feature-web"]
 feature-memory = []
-feature-skills = []
-feature-mcp = ["feature-memory"]
-feature-delegate = ["feature-memory"]
-feature-workflow = ["feature-memory"]
+feature-skills = ["plugin-extensions/feature-skills"]
+feature-mcp = ["feature-memory", "plugin-extensions/feature-mcp"]
+feature-delegate = ["feature-memory", "dep:plugin-feature-delegate"]
+feature-workflow = ["feature-memory", "plugin-graph/feature-workflow"]
 
 desktop = [
     "dep:gpui",
     "dep:gpui_platform",
     "dep:gpui-component",
-    "dep:gpui-component-assets",
 ]
 
 [dependencies]
 # Composition and domain contracts
 nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
 miumiu-core = { path = "crates/miumiu-core" }
+miumiu-contracts = { path = "crates/miumiu-contracts" }
+miumiu-storage-contracts = { path = "crates/miumiu-storage-contracts" }
+plugin-config = { path = "crates/plugin-config" }
+plugin-sandbox = { path = "crates/plugin-sandbox" }
+plugin-tools = { path = "crates/plugin-tools" }
+plugin-runs = { path = "crates/plugin-runs" }
+plugin-store = { path = "crates/plugin-store" }
+plugin-context = { path = "crates/plugin-context" }
+plugin-llm = { path = "crates/plugin-llm" }
+plugin-prompts = { path = "crates/plugin-prompts" }
+plugin-agents = { path = "crates/plugin-agents" }
+plugin-sessions = { path = "crates/plugin-sessions" }
+plugin-metrics = { path = "crates/plugin-metrics" }
+plugin-tasks = { path = "crates/plugin-tasks" }
+plugin-log = { path = "crates/plugin-log" }
+plugin-trace = { path = "crates/plugin-trace" }
+plugin-provider-codex = { path = "crates/plugin-provider-codex", optional = true }
+plugin-provider-anthropic = { path = "crates/plugin-provider-anthropic", optional = true }
+plugin-provider-openai = { path = "crates/plugin-provider-openai", optional = true }
+plugin-provider-openrouter = { path = "crates/plugin-provider-openrouter", optional = true }
+plugin-provider-deepseek = { path = "crates/plugin-provider-deepseek", optional = true }
+plugin-provider-zai = { path = "crates/plugin-provider-zai", optional = true }
+plugin-provider-custom = { path = "crates/plugin-provider-custom", optional = true }
+plugin-feature-workspace-read = { path = "crates/plugin-feature-workspace-read", optional = true }
+plugin-feature-workspace-write = { path = "crates/plugin-feature-workspace-write", optional = true }
+plugin-feature-shell = { path = "crates/plugin-feature-shell", optional = true }
+plugin-feature-web = { path = "crates/plugin-feature-web", optional = true }
+plugin-feature-memory = { path = "crates/plugin-feature-memory" }
+plugin-graph = { path = "crates/plugin-graph" }
+plugin-feature-skills = { path = "crates/plugin-feature-skills" }
+# MCP and workflow types are referenced unconditionally throughout the root
+# service wiring (services.rs / chat_runtime / daemon), exactly like
+# plugin-feature-memory and plugin-graph. They are regular (non-optional) deps;
+# the `feature-mcp` / `feature-workflow` flags continue to gate only the
+# nucleus plugin wiring, as before.
+plugin-feature-mcp = { path = "crates/plugin-feature-mcp" }
+plugin-feature-workflow = { path = "crates/plugin-feature-workflow" }
+plugin-feature-delegate = { path = "crates/plugin-feature-delegate", optional = true }
+plugin-extensions = { path = "crates/plugin-extensions" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
-futures = "0.3"
+futures = "0.3.34"
 async-trait = "0.1"
 
 # HTTP
@@ -158,7 +234,10 @@ rhai = { version = "1", features = ["sync"] }
 gpui = { git = "https://github.com/zed-industries/zed", optional = true }
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"], optional = true }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", optional = true }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", optional = true }
+# gpui-component-assets package does not exist in the upstream repo;
+# desktop feature is currently non-buildable upstream. Re-enable when
+# upstream provides the assets crate or assets are inlined.
+# gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

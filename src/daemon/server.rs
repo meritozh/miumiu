@@ -5338,7 +5338,7 @@ mod tests {
         );
         let result_page = runtime
             .context
-            .read_payload(original_result.pin, 0, 8192)
+            .read_payload(original_result.pin, 0, 65536)
             .await
             .unwrap();
         assert!(matches!(

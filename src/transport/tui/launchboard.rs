@@ -1227,6 +1227,7 @@ fn default_model_for(provider: ProviderId) -> &'static str {
         ProviderId::DeepSeek => "deepseek-chat",
         ProviderId::ZAi => "glm-4.7",
         ProviderId::ZAiAnthropic => "glm-4.7",
+        ProviderId::Custom => "ark/seed-evolving",
     }
 }
 

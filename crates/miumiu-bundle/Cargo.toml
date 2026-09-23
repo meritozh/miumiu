@@ -1,0 +1,126 @@
+[package]
+name = "miumiu-bundle"
+version = "0.1.0"
+edition = "2021"
+description = "Assembly root: links all plugin crates, mounts the nucleus App, and provides the three standard bundles (standard / minimal / research). Phase 7c: no longer depends on the root miumiu crate."
+
+[features]
+default = ["bundle-standard"]
+# --- Bundle selectors ---
+bundle-standard = [
+    "miumiu-contracts/bundle-standard",
+    "provider-codex",
+    "provider-anthropic",
+    "provider-openai",
+    "provider-openrouter",
+    "provider-deepseek",
+    "provider-zai",
+    "provider-custom",
+    "feature-workspace-read",
+    "feature-workspace-write",
+    "feature-shell",
+    "feature-web",
+    "feature-memory",
+    "feature-skills",
+    "feature-mcp",
+    "feature-delegate",
+    "feature-workflow",
+]
+bundle-minimal = [
+    "miumiu-contracts/bundle-minimal",
+    "provider-openrouter",
+    "feature-workspace-read",
+    "feature-workspace-write",
+]
+bundle-research = [
+    "miumiu-contracts/bundle-research",
+    "provider-openrouter",
+    "feature-workspace-read",
+    "feature-web",
+    "feature-memory",
+    "feature-skills",
+]
+
+# --- Provider flags (each pulls in its plugin-provider crate) ---
+provider-codex = ["dep:plugin-provider-codex"]
+provider-anthropic = ["dep:plugin-provider-anthropic"]
+provider-openai = ["dep:plugin-provider-openai"]
+provider-openrouter = ["dep:plugin-provider-openrouter"]
+provider-deepseek = ["dep:plugin-provider-deepseek"]
+provider-zai = ["dep:plugin-provider-zai"]
+provider-custom = ["dep:plugin-provider-custom"]
+
+# --- Feature flags (each pulls in its feature plugin; mirrors root chaining) ---
+feature-workspace-read = ["dep:plugin-feature-workspace-read"]
+feature-workspace-write = ["dep:plugin-feature-workspace-write"]
+feature-shell = ["dep:plugin-feature-shell"]
+feature-web = ["dep:plugin-feature-web"]
+feature-memory = ["dep:plugin-feature-memory"]
+feature-skills = ["dep:plugin-feature-skills", "plugin-extensions/feature-skills"]
+feature-mcp = [
+    "feature-memory",
+    "dep:plugin-feature-mcp",
+    "plugin-extensions/feature-mcp",
+    "dep:plugin-graph",
+]
+feature-delegate = ["feature-memory", "dep:plugin-feature-delegate", "dep:plugin-graph"]
+feature-workflow = [
+    "feature-memory",
+    "dep:plugin-feature-workflow",
+    "plugin-graph/feature-workflow",
+    "dep:plugin-graph",
+]
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+
+# Core service plugins (always linked).
+plugin-config = { path = "../plugin-config" }
+plugin-store = { path = "../plugin-store" }
+plugin-context = { path = "../plugin-context" }
+plugin-llm = { path = "../plugin-llm" }
+plugin-sandbox = { path = "../plugin-sandbox" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-metrics = { path = "../plugin-metrics" }
+plugin-runs = { path = "../plugin-runs" }
+plugin-agents = { path = "../plugin-agents" }
+plugin-tasks = { path = "../plugin-tasks" }
+plugin-prompts = { path = "../plugin-prompts" }
+plugin-sessions = { path = "../plugin-sessions" }
+plugin-extensions = { path = "../plugin-extensions" }
+plugin-trace = { path = "../plugin-trace" }
+
+# Per-provider plugins (gated).
+plugin-provider-codex = { path = "../plugin-provider-codex", optional = true }
+plugin-provider-anthropic = { path = "../plugin-provider-anthropic", optional = true }
+plugin-provider-openai = { path = "../plugin-provider-openai", optional = true }
+plugin-provider-openrouter = { path = "../plugin-provider-openrouter", optional = true }
+plugin-provider-deepseek = { path = "../plugin-provider-deepseek", optional = true }
+plugin-provider-zai = { path = "../plugin-provider-zai", optional = true }
+plugin-provider-custom = { path = "../plugin-provider-custom", optional = true }
+
+# Graph engine (gated by delegate/mcp/workflow).
+plugin-graph = { path = "../plugin-graph", optional = true }
+
+# Feature plugins (gated).
+plugin-feature-workspace-read = { path = "../plugin-feature-workspace-read", optional = true }
+plugin-feature-workspace-write = { path = "../plugin-feature-workspace-write", optional = true }
+plugin-feature-shell = { path = "../plugin-feature-shell", optional = true }
+plugin-feature-web = { path = "../plugin-feature-web", optional = true }
+plugin-feature-memory = { path = "../plugin-feature-memory", optional = true }
+plugin-feature-skills = { path = "../plugin-feature-skills", optional = true }
+plugin-feature-delegate = { path = "../plugin-feature-delegate", optional = true }
+plugin-feature-mcp = { path = "../plugin-feature-mcp", optional = true }
+plugin-feature-workflow = { path = "../plugin-feature-workflow", optional = true }
+
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+serde_json = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

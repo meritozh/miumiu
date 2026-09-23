@@ -39,6 +39,12 @@ pub struct RunContext {
 impl RunContext {
     pub fn root(thread_id: impl Into<String>, kind: RunKind, features: &FeatureSnapshot) -> Self {
         Self {
+            // A fresh random UUID on every root run. There is deliberately no
+            // test seam on this path: a static run_id forced via environment
+            // would let one test's id collide with every other run's receipts,
+            // telemetry and persisted state. Tests that need a deterministic
+            // identity construct the context explicitly (`RunContext::external`
+            // or `RunContext::child`) rather than flipping a global switch.
             run_id: uuid::Uuid::new_v4().to_string(),
             thread_id: thread_id.into(),
             parent_run_id: None,

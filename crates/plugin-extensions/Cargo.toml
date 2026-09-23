@@ -1,0 +1,40 @@
+[package]
+name = "plugin-extensions"
+version = "0.1.0"
+edition = "2021"
+description = "External agent-plugins.org extension package loader + ExtensionCatalogPlugin"
+
+[features]
+default = []
+# Mirror the root bundle flags so ExtensionCatalog field presence matches.
+feature-skills = []
+feature-mcp = []
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-config = { path = "../plugin-config" }
+plugin-feature-skills = { path = "../plugin-feature-skills" }
+plugin-store = { path = "../plugin-store" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-graph = { path = "../plugin-graph" }
+miumiu-core = { path = "../miumiu-core" }
+
+# Async / plugin wiring
+async-trait = "0.1"
+
+# Serialization / HTTP
+reqwest = { version = "0.12", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Error handling / logging
+anyhow = "1"
+tracing = "0.1"
+
+# Hashing (stable plugin locator identity)
+blake3 = "1"
+
+[dev-dependencies]
+tempfile = "3"

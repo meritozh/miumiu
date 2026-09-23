@@ -1,0 +1,32 @@
+[package]
+name = "miumiu-contracts"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-plugin contracts: traits, DTOs, typed service keys, registration handles"
+
+[features]
+# Bundle selection is a root/bundle concern, but the concrete default profile
+# and codex status helper are referenced by config loading. These feature flags
+# are propagated from the root package's bundle-* features so plugin-config can
+# resolve the default profile without depending on the root package. Temporary
+# bridge; revisit when profiles are owned by miumiu-bundle.
+bundle-standard = []
+bundle-minimal = []
+bundle-research = []
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["sync"] }
+thiserror = "2"
+anyhow = "1"
+# Temporary bridges (Phase 2): RuntimePaths::default_root and codex auth-file
+# reading.
+dirs = "6"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"

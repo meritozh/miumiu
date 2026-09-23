@@ -1,0 +1,37 @@
+[package]
+name = "plugin-tools"
+version = "0.1.0"
+edition = "2021"
+description = "Scoped tool registry, snapshots, and the registry-to-rig bridge host plugin"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+mmdb = { path = "../../../mmdb/crates/mmdb" }
+
+# rig owns the wire protocol; this crate bridges the registry to rig's ToolDyn.
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3.34"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jsonschema = "0.33"
+
+# UUID
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Error handling
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

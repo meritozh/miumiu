@@ -1,0 +1,20 @@
+[package]
+name = "plugin-trace"
+version = "0.1.0"
+edition = "2021"
+description = "Structured tracing field conventions (session_id / run_id / feature_scope_id) and trace-layer helpers"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+
+# Async traits for the Plugin impl
+async-trait = "0.1"
+
+# Tracing — only field conventions + span helpers; the global subscriber
+# remains in main.rs.
+tracing = "0.1"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["registry", "std"] }
+tracing-core = "0.1"

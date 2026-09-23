@@ -1,0 +1,43 @@
+[package]
+name = "plugin-feature-memory"
+version = "0.1.0"
+edition = "2021"
+description = "Memory feature plugin: durable long-term memory projection, LLM inference (dream/lawyer), and the background worker loop"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-store = { path = "../plugin-store" }
+plugin-runs = { path = "../plugin-runs" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-llm = { path = "../plugin-llm" }
+plugin-config = { path = "../plugin-config" }
+plugin-context = { path = "../plugin-context" }
+
+# Embedded state and agent memory (already-open MemoryDatabase is handed in)
+mmdb = { path = "../../../mmdb/crates/mmdb" }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Identifiers
+ulid = { version = "1", features = ["serde"] }
+blake3 = "1"
+base64 = "0.22"
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

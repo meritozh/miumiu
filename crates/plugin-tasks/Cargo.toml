@@ -1,0 +1,24 @@
+[package]
+name = "plugin-tasks"
+version = "0.1.0"
+edition = "2021"
+description = "In-memory background task broker (TaskBroker / TaskHandle) and the nucleus plugin that installs it"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+
+# Async traits for the Plugin impl
+async-trait = "0.1"
+
+# Async runtime + broadcast channel
+tokio = { version = "1", features = ["full"] }
+
+# Serde for the task DTOs
+serde = { version = "1", features = ["derive"] }
+
+# Timestamps on TaskInfo
+chrono = { version = "0.4", features = ["serde"] }
+
+# Task IDs
+uuid = { version = "1", features = ["v4", "serde"] }

@@ -1,0 +1,28 @@
+[package]
+name = "plugin-feature-workspace-read"
+version = "0.1.0"
+edition = "2021"
+description = "Workspace read feature plugin: read / glob / grep tools jailed to the workspace sandbox"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-sandbox = { path = "../plugin-sandbox" }
+plugin-tools = { path = "../plugin-tools" }
+
+# Async traits for the Plugin impl
+async-trait = "0.1"
+
+# Serialization for tool schemas and inputs/outputs
+serde_json = "1"
+
+# Glob walking
+glob = "0.3"
+
+# Error handling
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

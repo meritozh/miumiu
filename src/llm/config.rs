@@ -3,28 +3,11 @@
 //! Per-task route resolution (config → registry) lives in
 //! `crate::llm::registry::Registry::resolve_route`. This module is now just
 //! a thin parser + required-task-type sanity check.
+//!
+//! The parser was moved to miumiu-contracts (Phase 2) so plugin-config can
+//! depend on contracts instead of the root package. Re-exported here.
 
-use crate::llm::types::{LlmConfig, REQUIRED_TASK_TYPES};
-
-pub fn load_llm_config(raw: &serde_json::Value) -> anyhow::Result<LlmConfig> {
-    let llm = raw
-        .get("llm")
-        .ok_or_else(|| anyhow::anyhow!("Config missing 'llm' section"))?;
-
-    let config: LlmConfig = serde_json::from_value(llm.clone())?;
-
-    for task_type in REQUIRED_TASK_TYPES {
-        if !config.routing.contains_key(&task_type) {
-            let name = serde_json::to_value(task_type)?
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string();
-            anyhow::bail!("Config llm.routing missing required task type: '{}'", name);
-        }
-    }
-
-    Ok(config)
-}
+pub use miumiu_contracts::llm::load_llm_config;
 
 #[cfg(test)]
 mod tests {

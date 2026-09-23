@@ -8,3 +8,6 @@ pub mod metrics;
 pub mod run;
 pub mod store;
 pub mod task_broker;
+
+#[cfg(test)]
+mod daemon_e2e_shadow;

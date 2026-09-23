@@ -1,0 +1,394 @@
+warning: unused import: `OperationId`
+  --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/extraction.rs:18:28
+   |
+18 | use crate::native_memory::{OperationId, RecordState, Scope, TemporalFacts};
+   |                            ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: type `context::types::StoredOperation` is more private than the item `storage::<impl context::ContextStore<'_>>::stored_operation`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/storage.rs:320:5
+    |
+320 | /     pub(crate) fn stored_operation(
+321 | |         &self,
+322 | |         operation: OperationId,
+323 | |     ) -> ContextResult<Option<StoredOperation>> {
+    | |_______________________________________________^ method `storage::<impl context::ContextStore<'_>>::stored_operation` is reachable at visibility `pub(crate)`
+    |
+note: but type `context::types::StoredOperation` is only usable at visibility `pub(in crate::native_memory::context)`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/types.rs:481:1
+    |
+481 | pub(super) struct StoredOperation {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `mmdb` (lib) generated 2 warnings (run `cargo fix --lib -p mmdb` to apply 1 suggestion)
+warning: unused import: `StepRecord`
+  --> crates/plugin-store/src/lib.rs:17:42
+   |
+17 |     ShadowIterationRecord, SkillPackage, StepRecord,
+   |                                          ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-store` (lib) generated 1 warning (run `cargo fix --lib -p plugin-store` to apply 1 suggestion)
+warning: unused import: `DirBuilderExt as _`
+  --> crates/plugin-context/src/filesystem_lease.rs:16:25
+   |
+16 | use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+   |                         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `EffectStatus`
+  --> crates/plugin-context/src/working_context.rs:23:55
+   |
+23 |     ActionItem, ArtifactRef, Blocker, DecisionRecord, EffectStatus, HistoryRef, MemoryRef,
+   |                                                       ^^^^^^^^^^^^
+
+warning: unused import: `ContextCoordinator`
+  --> crates/plugin-context/src/working_context_wiring.rs:29:5
+   |
+29 |     ContextCoordinator, FilesystemWorkingContextLease, WorkingContextStore, CONTEXT,
+   |     ^^^^^^^^^^^^^^^^^^
+
+warning: type `SnapshotContent<'_>` is more private than the item `watermark`
+   --> crates/plugin-context/src/working_context.rs:426:1
+    |
+426 | pub fn watermark(now_ms: i64, content: &SnapshotContent<'_>) -> String {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `watermark` is reachable at visibility `pub`
+    |
+note: but type `SnapshotContent<'_>` is only usable at visibility `pub(self)`
+   --> crates/plugin-context/src/working_context.rs:436:1
+    |
+436 | struct SnapshotContent<'a> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `plugin-context` (lib) generated 4 warnings (run `cargo fix --lib -p plugin-context` to apply 3 suggestions)
+warning: method `is_active` is never used
+    --> crates/plugin-llm/src/agent_loop.rs:1720:8
+     |
+1714 | impl PendingShadowGuard {
+     | ----------------------- method in this implementation
+...
+1720 |     fn is_active(&self) -> bool {
+     |        ^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-llm` (lib) generated 1 warning
+warning: unused import: `ExtensionCatalogPlugin`
+    --> crates/plugin-extensions/src/lib.rs:2239:17
+     |
+2239 |     use super::{ExtensionCatalogPlugin, SkillPackage};
+     |                 ^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-extensions` (lib) generated 1 warning (run `cargo fix --lib -p plugin-extensions` to apply 1 suggestion)
+warning: unused import: `LlmProviderPlugin`
+  --> src/composition/bundle.rs:49:78
+   |
+49 |     AgentRuntimePlugin, ConfigPlugin, ContextPlugin, ExtensionCatalogPlugin, LlmProviderPlugin,
+   |                                                                              ^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `miumiu` (lib) generated 1 warning (run `cargo fix --lib -p miumiu` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.33s
+BASELINE_CHECK_EXIT=0
+=== RED PHASE: counterexample tests (expect failures) ===
+   |
+21 | use crate::memory::system::{AssistantMemory, BeginTurn, PreparedTurnMemory, TerminalTurnRef};
+   |                                                         ^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^
+
+warning: unused import: `ConversationProjector`
+  --> src/runtime/chat_runtime.rs:28:24
+   |
+28 |     ConversationEvent, ConversationProjector, ConversationStatus, ConversationTurnRecord,
+   |                        ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `RunGuard`, `RunPhase`, `RunRecord`, and `RunStatus`
+  --> src/runtime/chat_runtime.rs:33:28
+   |
+33 |     RunContext, RunEngine, RunGuard, RunKind, RunPhase, RunRecord, RunStatus,
+   |                            ^^^^^^^^           ^^^^^^^^  ^^^^^^^^^  ^^^^^^^^^
+
+warning: variant `OkMiss` is never constructed
+   --> src/runtime/daemon_e2e_shadow.rs:371:5
+    |
+366 | enum RspScript {
+    |      --------- variant in this enum
+...
+371 |     OkMiss,
+    |     ^^^^^^
+    |
+    = note: `RspScript` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `USAGE_WHITELIST` is never used
+    --> src/runtime/daemon_e2e_shadow.rs:1187:15
+     |
+1187 |         const USAGE_WHITELIST: [&str; 5] = [
+     |               ^^^^^^^^^^^^^^^
+
+warning: `miumiu` (lib) generated 1 warning (run `cargo fix --lib -p miumiu` to apply 1 suggestion)
+warning: `miumiu` (lib test) generated 10 warnings (1 duplicate) (run `cargo fix --lib -p miumiu --tests` to apply 7 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 12s
+     Running unittests src/lib.rs (target/debug/deps/miumiu-e87581deb0557d97)
+error: Unrecognized option: 'no-fail-fast'
+error: test failed, to rerun pass `-p miumiu --lib`
+RED_PHASE_EXIT=101
+=== RED PHASE (corrected): counterexample tests (expect failures) ===
+test runtime::daemon_e2e_shadow::tests::counter_tool_schema_diff_must_not_normalize_equal ... FAILED
+test runtime::daemon_e2e_shadow::tests::counter_instructions_diff_must_not_normalize_equal ... FAILED
+test runtime::daemon_e2e_shadow::tests::counter_input_diff_must_not_normalize_equal ... FAILED
+test runtime::daemon_e2e_shadow::tests::counter_model_diff_must_not_normalize_equal ... FAILED
+test runtime::daemon_e2e_shadow::tests::counter_utf8_chinese_diff_must_not_normalize_equal ... FAILED
+assertion `left != right` failed: tool schema change must survive normalization
+  left: "{\"model\":\"m\",\"tools\":[{\"name\":\"read\",\"schema\":{\"type\":\"~R~\"}}]}"
+ right: "{\"model\":\"m\",\"tools\":[{\"name\":\"read\",\"schema\":{\"type\":\"~R~\"}}]}"
+assertion `left != right` failed: instruction inversion (NEVER->ALWAYS) must survive normalization
+  left: "{\"model\":\"m\",\"instructions\":\"~R~\",\"input\":\"alpha\"}"
+ right: "{\"model\":\"m\",\"instructions\":\"~R~\",\"input\":\"alpha\"}"
+assertion `left != right` failed: input change (alpha->beta) must survive normalization
+  left: "{\"model\":\"m\",\"input\":\"~R~\"}"
+ right: "{\"model\":\"m\",\"input\":\"~R~\"}"
+assertion `left != right` failed: model swap (a->b) must survive normalization
+  left: "{\"model\":\"model-~R~\",\"input\":\"alpha\"}"
+ right: "{\"model\":\"model-~R~\",\"input\":\"alpha\"}"
+assertion `left != right` failed: UTF-8 Chinese input change must survive normalization
+  left: "{\"model\":\"m\",\"input\":\"~R~\"}"
+ right: "{\"model\":\"m\",\"input\":\"~R~\"}"
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 209 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 22 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 38 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+RED_PHASE_EXIT=101
+=== GREEN: blocker-1 replacement tests ===
+test runtime::daemon_e2e_shadow::tests::shadow_off_records_usage_and_on_records_cache_hit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 207 filtered out; finished in 6.65s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 22 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 38 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in 0.00s
+test agent_loop::tests::shadow_on_off_produces_byte_identical_production_request ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+GREEN_EXIT=0
+=== GREEN: blocker-3 late-binding tests ===
+error[E0599]: no method named `shadow_cell` found for struct `Arc<AgentFactory>` in the current scope
+B3_EXIT=101
+=== GREEN (re-run): blocker-3 late-binding tests ===
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+B3_EXIT=0
+=== FMT CHECK ===
+Diff in /Users/bytedance/Workspace/miumiu/crates/plugin-agents/src/lib.rs:272:
+             enabled,
+             "shadow_planner_enabled must STAY true when the sink is late (never force-disabled)"
+         );
+[31m-        assert!(!sink_present, "no sink mounted yet, so the cell must be unbound");
+(B[m[32m+        assert!(
+(B[m[32m+            !sink_present,
+(B[m[32m+            "no sink mounted yet, so the cell must be unbound"
+(B[m[32m+        );
+(B[m     }
+ 
+     #[tokio::test]
+Diff in /Users/bytedance/Workspace/miumiu/crates/plugin-agents/src/lib.rs:398:
+     }
+     impl Default for LifecycleLease {
+         fn default() -> Self {
+[31m-            Self { records: Mutex::new(Vec::new()) }
+(B[m[32m+            Self {
+(B[m[32m+                records: Mutex::new(Vec::new()),
+(B[m[32m+            }
+(B[m         }
+     }
+     #[async_trait::async_trait]
+Diff in /Users/bytedance/Workspace/miumiu/crates/plugin-agents/src/lib.rs:405:
+     impl miumiu_storage_contracts::RunStoreLease for LifecycleLease {
+[31m-        fn put_run(&self, _: &miumiu_storage_contracts::RunRecord) -> anyhow::Result<()> { anyhow::bail!("unused") }
+(B[m[31m-        fn get_run(&self, _: &str) -> anyhow::Result<Option<miumiu_storage_contracts::RunRecord>> { anyhow::bail!("unused") }
+(B[m[31m-        fn scan_runs(&self) -> anyhow::Result<Vec<miumiu_storage_contracts::RunRecord>> { anyhow::bail!("unused") }
+(B[m[31m-        fn put_step(&self, _: &miumiu_storage_contracts::StepRecord) -> anyhow::Result<()> { anyhow::bail!("unused") }
+(B[m[31m-        fn scan_steps(&self) -> anyhow::Result<Vec<miumiu_storage_contracts::StepRecord>> { anyhow::bail!("unused") }
+(B[m[31m-        fn scan_steps_prefixed(&self, _: &str) -> anyhow::Result<Vec<miumiu_storage_contracts::StepRecord>> { anyhow::bail!("unused") }
+(B[m[31m-        fn put_agent_progress(&self, _: &miumiu_storage_contracts::AgentProgressRecord) -> anyhow::Result<()> { anyhow::bail!("unused") }
+(B[m[31m-        fn get_agent_progress(&self, _: &str) -> anyhow::Result<Option<miumiu_storage_contracts::AgentProgressRecord>> { anyhow::bail!("unused") }
+(B[m[31m-        async fn start_chat_turn(&self, _: &str, _: &str) -> anyhow::Result<()> { anyhow::bail!("unused") }
+(B[m[31m-        async fn finish_chat_turn(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> { anyhow::bail!("unused") }
+(B[m[31m-        async fn interrupt_running_chat_turns(&self, _: &str) -> anyhow::Result<usize> { anyhow::bail!("unused") }
+(B[m[31m-        async fn interrupt_running_conversation_turns(&self, _: &str) -> anyhow::Result<usize> { anyhow::bail!("unused") }
+(B[m[31m-        fn put_shadow_iteration(&self, record: &miumiu_storage_contracts::ShadowIterationRecord) -> anyhow::Result<()> {
+(B[m[32m+        fn put_run(&self, _: &miumiu_storage_contracts::RunRecord) -> anyhow::Result<()> {
+(B[m[32m+            anyhow::bail!("unused")
+FMT_EXIT=1
+=== FULL WORKSPACE TEST SUITE ===
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.19s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 138 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.17s
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+FULL_TEST_EXIT=0
+=== CLIPPY ===
+warning: unused import: `OperationId`
+warning: type `context::types::StoredOperation` is more private than the item `storage::<impl context::ContextStore<'_>>::stored_operation`
+warning: `mmdb` (lib) generated 2 warnings (run `cargo clippy --fix --lib -p mmdb -- ` to apply 1 suggestion)
+warning: items after a test module
+warning: `plugin-config` (lib test) generated 1 warning (run `cargo clippy --fix --lib -p plugin-config --tests -- ` to apply 1 suggestion)
+warning: items after a test module
+warning: `plugin-sandbox` (lib test) generated 1 warning (run `cargo clippy --fix --lib -p plugin-sandbox --tests -- ` to apply 1 suggestion)
+warning: unused import: `StepRecord`
+warning: `plugin-store` (lib test) generated 1 warning (run `cargo clippy --fix --lib -p plugin-store --tests -- ` to apply 1 suggestion)
+warning: `plugin-store` (lib) generated 1 warning (1 duplicate)
+warning: use of `default` to create a unit struct
+warning: `plugin-feature-web` (lib) generated 1 warning (run `cargo clippy --fix --lib -p plugin-feature-web -- ` to apply 1 suggestion)
+warning: unused import: `DirBuilderExt as _`
+warning: `plugin-feature-web` (lib test) generated 1 warning (1 duplicate)
+warning: unused import: `EffectStatus`
+warning: unused import: `ContextCoordinator`
+warning: type `working_context::SnapshotContent<'_>` is more private than the item `working_context::watermark`
+warning: file opened with `create`, but `truncate` behavior not defined
+warning: useless conversion to the same type: `anyhow::Error`
+warning: doc list item without indentation
+warning: `plugin-context` (lib) generated 7 warnings (run `cargo clippy --fix --lib -p plugin-context -- ` to apply 4 suggestions)
+warning: method `is_active` is never used
+warning: redundant closure
+warning: redundant closure
+warning: `plugin-llm` (lib) generated 3 warnings (run `cargo clippy --fix --lib -p plugin-llm -- ` to apply 2 suggestions)
+warning: function `shadow_params` is never used
+warning: `plugin-llm` (lib test) generated 3 warnings (2 duplicates)
+warning: items after a test module
+warning: unused import: `ImageSource`
+warning: unused import: `FeatureInstanceId`
+warning: unused import: `ConversationEvent`
+warning: unused imports: `StateMutation` and `StateStore`
+warning: this loop could be written as a `while let` loop
+warning: very complex type used. Consider factoring parts into `type` definitions
+warning: `plugin-runs` (lib test) generated 1 warning (run `cargo clippy --fix --lib -p plugin-runs --tests -- ` to apply 1 suggestion)
+warning: length comparison to one
+warning: `plugin-llm` (test "real_sse_shadow") generated 3 warnings (run `cargo clippy --fix --test "real_sse_shadow" -p plugin-llm -- ` to apply 1 suggestion)
+warning: `plugin-context` (test "context_integration") generated 4 warnings (run `cargo clippy --fix --test "context_integration" -p plugin-context -- ` to apply 4 suggestions)
+warning: unused import: `EffectStatus`
+warning: unused import: `DirBuilderExt`
+CLIPPY_EXIT=101
+=== CLIPPY RE-RUN ===
+CLIPPY_EXIT=0
+=== FINAL FULL TEST SUITE ===
+TOTAL_PASSED=826 TOTAL_FAILED=0
+FINAL_TEST_EXIT=0

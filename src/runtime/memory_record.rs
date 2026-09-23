@@ -6,21 +6,10 @@ use ulid::Ulid;
 
 /// Stable, copyable operator identifier for a native memory record.
 ///
-/// Native ids overlap across record families, so the family prefix is part of
-/// the identifier accepted by user-facing inspect/retract surfaces.
-pub fn record_ref_label(record: RecordRef) -> String {
-    match record {
-        RecordRef::Evidence(id) => format!("evidence:{id}"),
-        RecordRef::Claim(id) => format!("claim:{id}"),
-        RecordRef::Entity(id) => format!("entity:{id}"),
-        RecordRef::SemanticRelation(id) => format!("relation:{id}"),
-        RecordRef::Proposal(id) => format!("proposal:{id}"),
-        RecordRef::ProposalReview(id) => format!("review:{id}"),
-        RecordRef::ArtifactCollection(id) => format!("artifact-collection:{id}"),
-        RecordRef::ArtifactSnapshot(id) => format!("artifact-snapshot:{id}"),
-        RecordRef::ArtifactPassage(id) => format!("artifact-passage:{id}"),
-    }
-}
+/// Moved to `plugin-feature-memory` (Phase 6c) so the workflow feature can
+/// format citation ids without depending on the root crate. Re-exported here
+/// so existing `crate::runtime::memory_record::record_ref_label` paths work.
+pub use plugin_feature_memory::system::record_ref_label;
 
 pub fn parse_record_ref(value: &str) -> anyhow::Result<RecordRef> {
     let (kind, raw_id) = value

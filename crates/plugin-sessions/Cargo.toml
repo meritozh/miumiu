@@ -1,0 +1,31 @@
+[package]
+name = "plugin-sessions"
+version = "0.1.0"
+edition = "2021"
+description = "Per-session chat runtime: SessionRuntime / SessionAgent / durable turn execution (Phase 4 staging)"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-store = { path = "../plugin-store" }
+plugin-context = { path = "../plugin-context" }
+plugin-runs = { path = "../plugin-runs" }
+plugin-prompts = { path = "../plugin-prompts" }
+plugin-agents = { path = "../plugin-agents" }
+plugin-metrics = { path = "../plugin-metrics" }
+plugin-feature-memory = { path = "../plugin-feature-memory" }
+plugin-config = { path = "../plugin-config" }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3.34"
+async-trait = "0.1"
+
+# Error handling
+anyhow = "1"
+
+# Logging / time
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }

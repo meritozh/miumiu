@@ -52,6 +52,24 @@ use super::plugins::{
     ToolRuntimePlugin,
 };
 use super::services;
+use plugin_context::{WorkingContextAttachPlugin, WorkingContextStorePlugin};
+use plugin_runs::BundleShadowSinkPlugin;
+
+// Per-provider assembly constructors (free functions, see plugins.rs).
+#[cfg(feature = "provider-anthropic")]
+use super::plugins::anthropic_provider_plugin;
+#[cfg(feature = "provider-codex")]
+use super::plugins::codex_provider_plugin;
+#[cfg(feature = "provider-custom")]
+use super::plugins::custom_provider_plugin;
+#[cfg(feature = "provider-deepseek")]
+use super::plugins::deepseek_provider_plugin;
+#[cfg(feature = "provider-openai")]
+use super::plugins::openai_provider_plugin;
+#[cfg(feature = "provider-openrouter")]
+use super::plugins::openrouter_provider_plugin;
+#[cfg(feature = "provider-zai")]
+use super::plugins::zai_provider_plugin;
 
 #[cfg(not(any(
     feature = "bundle-standard",
@@ -60,6 +78,12 @@ use super::services;
 )))]
 compile_error!("select exactly one MiuMiu bundle feature");
 
+/// Legacy bundle descriptor.
+///
+/// The canonical definition lives in `crates/miumiu-bundle` (`miumiu_bundle::Bundle`).
+/// This root-side copy is retained until Phase 7c inverts the dependency
+/// (root → miumiu-bundle) and removes `CoreComposition`. New code should
+/// prefer `miumiu_bundle::boot`.
 pub trait Bundle {
     fn name() -> &'static str;
     fn default_profile() -> crate::features::FeatureProfile;
@@ -95,6 +119,15 @@ fn core_source(
         .register("miumiu.tool-runtime", |_| Ok(Arc::new(ToolRuntimePlugin)))
         .register("miumiu.metrics", |_| Ok(Arc::new(MetricsPlugin)))
         .register("miumiu.runs", |_| Ok(Arc::new(RunPlugin)))
+        .register("miumiu.shadow-sink", |_| {
+            Ok(Arc::new(BundleShadowSinkPlugin))
+        })
+        .register("miumiu.working-context", |_| {
+            Ok(Arc::new(WorkingContextStorePlugin))
+        })
+        .register("miumiu.working-context-attach", |_| {
+            Ok(Arc::new(WorkingContextAttachPlugin))
+        })
         .register("miumiu.subagents", |_| Ok(Arc::new(SubagentRuntimePlugin)))
         .register("miumiu.tasks", |_| Ok(Arc::new(TaskRuntimePlugin)))
         .register("miumiu.prompts", |_| Ok(Arc::new(PromptRuntimePlugin)))
@@ -107,43 +140,43 @@ fn core_source(
     #[cfg(feature = "provider-codex")]
     {
         source = source.register("miumiu.provider.codex", |_| {
-            Ok(Arc::new(LlmProviderPlugin::codex()))
+            Ok(Arc::new(codex_provider_plugin()))
         });
     }
     #[cfg(feature = "provider-anthropic")]
     {
         source = source.register("miumiu.provider.anthropic", |_| {
-            Ok(Arc::new(LlmProviderPlugin::anthropic()))
+            Ok(Arc::new(anthropic_provider_plugin()))
         });
     }
     #[cfg(feature = "provider-openai")]
     {
         source = source.register("miumiu.provider.openai", |_| {
-            Ok(Arc::new(LlmProviderPlugin::openai()))
+            Ok(Arc::new(openai_provider_plugin()))
         });
     }
     #[cfg(feature = "provider-openrouter")]
     {
         source = source.register("miumiu.provider.openrouter", |_| {
-            Ok(Arc::new(LlmProviderPlugin::openrouter()))
+            Ok(Arc::new(openrouter_provider_plugin()))
         });
     }
     #[cfg(feature = "provider-deepseek")]
     {
         source = source.register("miumiu.provider.deepseek", |_| {
-            Ok(Arc::new(LlmProviderPlugin::deepseek()))
+            Ok(Arc::new(deepseek_provider_plugin()))
         });
     }
     #[cfg(feature = "provider-zai")]
     {
         source = source.register("miumiu.provider.zai", |_| {
-            Ok(Arc::new(LlmProviderPlugin::zai()))
+            Ok(Arc::new(zai_provider_plugin()))
         });
     }
-    #[cfg(feature = "provider-zai-anthropic")]
+    #[cfg(feature = "provider-custom")]
     {
-        source = source.register("miumiu.provider.zai-anthropic", |_| {
-            Ok(Arc::new(LlmProviderPlugin::zai_anthropic()))
+        source = source.register("miumiu.provider.custom", |_| {
+            Ok(Arc::new(custom_provider_plugin()))
         });
     }
     #[cfg(feature = "feature-memory")]
@@ -207,7 +240,9 @@ fn core_mounts() -> Vec<MountSpec> {
     let mut plugins = [
         "miumiu.config",
         "miumiu.runtime-store",
+        "miumiu.working-context",
         "miumiu.context",
+        "miumiu.working-context-attach",
         "miumiu.llm-registry",
     ]
     .into_iter()
@@ -225,8 +260,8 @@ fn core_mounts() -> Vec<MountSpec> {
     plugins.push(MountSpec::new("miumiu.provider.deepseek"));
     #[cfg(feature = "provider-zai")]
     plugins.push(MountSpec::new("miumiu.provider.zai"));
-    #[cfg(feature = "provider-zai-anthropic")]
-    plugins.push(MountSpec::new("miumiu.provider.zai-anthropic"));
+    #[cfg(feature = "provider-custom")]
+    plugins.push(MountSpec::new("miumiu.provider.custom"));
     plugins.extend(
         [
             "miumiu.llm-router",
@@ -234,6 +269,7 @@ fn core_mounts() -> Vec<MountSpec> {
             "miumiu.tool-runtime",
             "miumiu.metrics",
             "miumiu.runs",
+            "miumiu.shadow-sink",
             "miumiu.subagents",
             "miumiu.tasks",
             "miumiu.prompts",
@@ -301,6 +337,8 @@ impl Bundle for StandardBundle {
             ProviderId::DeepSeek,
             ProviderId::ZAi,
             ProviderId::ZAiAnthropic,
+            #[cfg(feature = "provider-custom")]
+            ProviderId::Custom,
         ]
     }
 }
@@ -392,6 +430,15 @@ pub type DefaultBundle = ResearchBundle;
 #[cfg(feature = "bundle-standard")]
 pub type DefaultBundle = StandardBundle;
 
+/// Assembly-period facade that extracts ~25 business-service `Arc` handles
+/// from the nucleus `Context` immediately after mounting.
+///
+/// This is the god-object that Phase 7b created `miumiu_bundle::boot` to
+/// replace. The new entry point returns a bare [`App`] + fibers; callers
+/// pull services on-demand via `app.context().service_key(...)`.
+///
+/// CoreComposition remains here for Phase 7b compatibility (Runtime::start
+/// and daemon still consume it). Phase 7c will remove it.
 pub struct CoreComposition {
     pub app: App,
     pub config: Arc<AppConfig>,
@@ -641,6 +688,54 @@ mod tests {
             composition.memory.is_some(),
             DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY)
         );
+        composition.app.shutdown().await.unwrap();
+    }
+
+    /// P0-D regression: the real daemon entry (`Runtime::start::<DefaultBundle>` ->
+    /// `CoreComposition::start::<DefaultBundle>`) must publish the durable
+    /// working-context store and the shadow-iteration sink. Previously these
+    /// plugins lived only in the (unused) miumiu-bundle boot path, so the daemon
+    /// started without them.
+    #[cfg(feature = "bundle-standard")]
+    #[tokio::test]
+    async fn default_bundle_mounts_working_context_and_shadow_sink() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": {
+                    "providers": {
+                        "openrouter": { "apiKey": "test", "baseUrl": "http://127.0.0.1:1" }
+                    },
+                    "routing": {
+                        "chat": { "provider": "openrouter", "model": "test/model" },
+                        "memory_dream": { "provider": "openrouter", "model": "test/model" },
+                        "memory_lawyer": { "provider": "openrouter", "model": "test/model" },
+                        "general": { "provider": "openrouter", "model": "test/model" }
+                    }
+                },
+                "agents": crate::runtime::config::AgentProfilesConfig::from_profile(
+                    DefaultBundle::default_profile()
+                )
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let composition = CoreComposition::start::<DefaultBundle>(&paths)
+            .await
+            .unwrap();
+        let ctx = composition.app.context();
+
+        // The durable, multi-run working-context store is reachable.
+        ctx.service_key(plugin_context::WORKING_CONTEXT)
+            .expect("DefaultBundle must mount the working-context store");
+        // The production shadow-iteration sink is reachable.
+        ctx.service_key(plugin_llm::SHADOW_SINK)
+            .expect("DefaultBundle must mount the shadow-iteration sink");
+
         composition.app.shutdown().await.unwrap();
     }
 

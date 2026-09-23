@@ -1,0 +1,17 @@
+[package]
+name = "plugin-log"
+version = "0.1.0"
+edition = "2021"
+description = "Releasable tracing sink / filter layer registry and the nucleus plugin that owns it"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+
+# Async traits for the Plugin impl
+async-trait = "0.1"
+
+# Tracing — the global subscriber stays in main.rs; this crate only owns
+# pluggable sink / filter layers and the registry that tracks them.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["registry", "std"] }

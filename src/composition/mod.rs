@@ -1,5 +1,5 @@
 pub mod bundle;
-mod plugins;
+pub mod plugins;
 pub mod services;
 
 pub use bundle::{

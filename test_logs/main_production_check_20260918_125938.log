@@ -1,0 +1,359 @@
+COMMAND: cargo test -p miumiu --lib custom_responses --locked --offline
+warning: unused import: `OperationId`
+  --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/extraction.rs:18:28
+   |
+18 | use crate::native_memory::{OperationId, RecordState, Scope, TemporalFacts};
+   |                            ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: type `context::types::StoredOperation` is more private than the item `storage::<impl context::ContextStore<'_>>::stored_operation`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/storage.rs:320:5
+    |
+320 | /     pub(crate) fn stored_operation(
+321 | |         &self,
+322 | |         operation: OperationId,
+323 | |     ) -> ContextResult<Option<StoredOperation>> {
+    | |_______________________________________________^ method `storage::<impl context::ContextStore<'_>>::stored_operation` is reachable at visibility `pub(crate)`
+    |
+note: but type `context::types::StoredOperation` is only usable at visibility `pub(in crate::native_memory::context)`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/types.rs:481:1
+    |
+481 | pub(super) struct StoredOperation {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `mmdb` (lib) generated 2 warnings (run `cargo fix --lib -p mmdb` to apply 1 suggestion)
+warning: unused import: `StepRecord`
+  --> crates/plugin-store/src/lib.rs:17:42
+   |
+17 |     ShadowIterationRecord, SkillPackage, StepRecord,
+   |                                          ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-store` (lib) generated 1 warning (run `cargo fix --lib -p plugin-store` to apply 1 suggestion)
+warning: unused import: `DirBuilderExt as _`
+  --> crates/plugin-context/src/filesystem_lease.rs:16:25
+   |
+16 | use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+   |                         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `EffectStatus`
+  --> crates/plugin-context/src/working_context.rs:23:55
+   |
+23 |     ActionItem, ArtifactRef, Blocker, DecisionRecord, EffectStatus, HistoryRef, MemoryRef,
+   |                                                       ^^^^^^^^^^^^
+
+warning: unused import: `ContextCoordinator`
+  --> crates/plugin-context/src/working_context_wiring.rs:29:5
+   |
+29 |     ContextCoordinator, FilesystemWorkingContextLease, WorkingContextStore, CONTEXT,
+   |     ^^^^^^^^^^^^^^^^^^
+
+warning: type `SnapshotContent<'_>` is more private than the item `watermark`
+   --> crates/plugin-context/src/working_context.rs:426:1
+    |
+426 | pub fn watermark(now_ms: i64, content: &SnapshotContent<'_>) -> String {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `watermark` is reachable at visibility `pub`
+    |
+note: but type `SnapshotContent<'_>` is only usable at visibility `pub(self)`
+   --> crates/plugin-context/src/working_context.rs:436:1
+    |
+436 | struct SnapshotContent<'a> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `plugin-context` (lib) generated 4 warnings (run `cargo fix --lib -p plugin-context` to apply 3 suggestions)
+warning: method `is_active` is never used
+    --> crates/plugin-llm/src/agent_loop.rs:1720:8
+     |
+1714 | impl PendingShadowGuard {
+     | ----------------------- method in this implementation
+...
+1720 |     fn is_active(&self) -> bool {
+     |        ^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-llm` (lib) generated 1 warning
+warning: unused import: `ExtensionCatalogPlugin`
+    --> crates/plugin-extensions/src/lib.rs:2239:17
+     |
+2239 |     use super::{ExtensionCatalogPlugin, SkillPackage};
+     |                 ^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-extensions` (lib) generated 1 warning (run `cargo fix --lib -p plugin-extensions` to apply 1 suggestion)
+warning: unused import: `LlmProviderPlugin`
+  --> src/composition/bundle.rs:49:78
+   |
+49 |     AgentRuntimePlugin, ConfigPlugin, ContextPlugin, ExtensionCatalogPlugin, LlmProviderPlugin,
+   |                                                                              ^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `AgentTurn`
+ --> src/runtime/chat_runtime.rs:2:33
+  |
+2 | use crate::agent::core::{Agent, AgentTurn};
+  |                                 ^^^^^^^^^
+
+warning: unused import: `crate::agent::factory::AgentFactory`
+ --> src/runtime/chat_runtime.rs:4:5
+  |
+4 | use crate::agent::factory::AgentFactory;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `PromptRequest` and `PromptRuntime`
+ --> src/runtime/chat_runtime.rs:8:28
+  |
+8 | use crate::agent::prompt::{PromptRequest, PromptRuntime};
+  |                            ^^^^^^^^^^^^^  ^^^^^^^^^^^^^
+
+warning: unused import: `crate::agent::types::AgentEvent`
+  --> src/runtime/chat_runtime.rs:13:5
+   |
+13 | use crate::agent::types::AgentEvent;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `PreparedTurnMemory` and `TerminalTurnRef`
+  --> src/runtime/chat_runtime.rs:21:57
+   |
+21 | use crate::memory::system::{AssistantMemory, BeginTurn, PreparedTurnMemory, TerminalTurnRef};
+   |                                                         ^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^
+
+warning: unused import: `ConversationProjector`
+  --> src/runtime/chat_runtime.rs:28:24
+   |
+28 |     ConversationEvent, ConversationProjector, ConversationStatus, ConversationTurnRecord,
+   |                        ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `RunGuard`, `RunPhase`, `RunRecord`, and `RunStatus`
+  --> src/runtime/chat_runtime.rs:33:28
+   |
+33 |     RunContext, RunEngine, RunGuard, RunKind, RunPhase, RunRecord, RunStatus,
+   |                            ^^^^^^^^           ^^^^^^^^  ^^^^^^^^^  ^^^^^^^^^
+
+warning: variant `OkMiss` is never constructed
+   --> src/runtime/daemon_e2e_shadow.rs:376:5
+    |
+371 | enum RspScript {
+    |      --------- variant in this enum
+...
+376 |     OkMiss,
+    |     ^^^^^^
+    |
+    = note: `RspScript` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `USAGE_WHITELIST` is never used
+    --> src/runtime/daemon_e2e_shadow.rs:1053:15
+     |
+1053 |         const USAGE_WHITELIST: [&str; 5] = [
+     |               ^^^^^^^^^^^^^^^
+
+warning: `miumiu` (lib test) generated 10 warnings (run `cargo fix --lib -p miumiu --tests` to apply 8 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.22s
+     Running unittests src/lib.rs (target/debug/deps/miumiu-e87581deb0557d97)
+
+running 3 tests
+test runtime::daemon_e2e_shadow::tests::custom_responses_posts_responses_with_input_and_session_header ... ok
+test runtime::daemon_e2e_shadow::tests::custom_responses_http_500_records_error_and_no_panic ... ok
+test runtime::daemon_e2e_shadow::tests::custom_responses_sse_interruption_records_error_and_keeps_text ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 205 filtered out; finished in 7.33s
+
+
+EXIT_CODE=0
+COMMAND: cargo test -p plugin-agents --lib --features miumiu-contracts/bundle-standard late_bound_sink_full_lifecycle --locked --offline
+warning: unused import: `OperationId`
+  --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/extraction.rs:18:28
+   |
+18 | use crate::native_memory::{OperationId, RecordState, Scope, TemporalFacts};
+   |                            ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: type `context::types::StoredOperation` is more private than the item `storage::<impl context::ContextStore<'_>>::stored_operation`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/storage.rs:320:5
+    |
+320 | /     pub(crate) fn stored_operation(
+321 | |         &self,
+322 | |         operation: OperationId,
+323 | |     ) -> ContextResult<Option<StoredOperation>> {
+    | |_______________________________________________^ method `storage::<impl context::ContextStore<'_>>::stored_operation` is reachable at visibility `pub(crate)`
+    |
+note: but type `context::types::StoredOperation` is only usable at visibility `pub(in crate::native_memory::context)`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/types.rs:481:1
+    |
+481 | pub(super) struct StoredOperation {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `mmdb` (lib) generated 2 warnings (run `cargo fix --lib -p mmdb` to apply 1 suggestion)
+warning: unused import: `StepRecord`
+  --> crates/plugin-store/src/lib.rs:17:42
+   |
+17 |     ShadowIterationRecord, SkillPackage, StepRecord,
+   |                                          ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-store` (lib) generated 1 warning (run `cargo fix --lib -p plugin-store` to apply 1 suggestion)
+warning: unused import: `DirBuilderExt as _`
+  --> crates/plugin-context/src/filesystem_lease.rs:16:25
+   |
+16 | use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+   |                         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `EffectStatus`
+  --> crates/plugin-context/src/working_context.rs:23:55
+   |
+23 |     ActionItem, ArtifactRef, Blocker, DecisionRecord, EffectStatus, HistoryRef, MemoryRef,
+   |                                                       ^^^^^^^^^^^^
+
+warning: unused import: `ContextCoordinator`
+  --> crates/plugin-context/src/working_context_wiring.rs:29:5
+   |
+29 |     ContextCoordinator, FilesystemWorkingContextLease, WorkingContextStore, CONTEXT,
+   |     ^^^^^^^^^^^^^^^^^^
+
+warning: type `SnapshotContent<'_>` is more private than the item `watermark`
+   --> crates/plugin-context/src/working_context.rs:426:1
+    |
+426 | pub fn watermark(now_ms: i64, content: &SnapshotContent<'_>) -> String {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `watermark` is reachable at visibility `pub`
+    |
+note: but type `SnapshotContent<'_>` is only usable at visibility `pub(self)`
+   --> crates/plugin-context/src/working_context.rs:436:1
+    |
+436 | struct SnapshotContent<'a> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `plugin-context` (lib) generated 4 warnings (run `cargo fix --lib -p plugin-context` to apply 3 suggestions)
+warning: method `is_active` is never used
+    --> crates/plugin-llm/src/agent_loop.rs:1720:8
+     |
+1714 | impl PendingShadowGuard {
+     | ----------------------- method in this implementation
+...
+1720 |     fn is_active(&self) -> bool {
+     |        ^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-llm` (lib) generated 1 warning
+   Compiling plugin-agents v0.1.0 (/Users/bytedance/Workspace/miumiu/crates/plugin-agents)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.04s
+     Running unittests src/lib.rs (target/debug/deps/plugin_agents-ed3882c54e733f45)
+
+running 1 test
+test shadow_disable_regression::late_bound_sink_full_lifecycle_bind_unbind_rebind ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.07s
+
+
+EXIT_CODE=0
+COMMAND: cargo test -p plugin-llm --test real_sse_shadow --features miumiu-contracts/bundle-standard --locked --offline
+warning: unused import: `OperationId`
+  --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/extraction.rs:18:28
+   |
+18 | use crate::native_memory::{OperationId, RecordState, Scope, TemporalFacts};
+   |                            ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: type `context::types::StoredOperation` is more private than the item `storage::<impl context::ContextStore<'_>>::stored_operation`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/storage.rs:320:5
+    |
+320 | /     pub(crate) fn stored_operation(
+321 | |         &self,
+322 | |         operation: OperationId,
+323 | |     ) -> ContextResult<Option<StoredOperation>> {
+    | |_______________________________________________^ method `storage::<impl context::ContextStore<'_>>::stored_operation` is reachable at visibility `pub(crate)`
+    |
+note: but type `context::types::StoredOperation` is only usable at visibility `pub(in crate::native_memory::context)`
+   --> /Users/bytedance/Workspace/mmdb/crates/mmdb/src/context/types.rs:481:1
+    |
+481 | pub(super) struct StoredOperation {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `mmdb` (lib) generated 2 warnings (run `cargo fix --lib -p mmdb` to apply 1 suggestion)
+warning: unused import: `StepRecord`
+  --> crates/plugin-store/src/lib.rs:17:42
+   |
+17 |     ShadowIterationRecord, SkillPackage, StepRecord,
+   |                                          ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-store` (lib) generated 1 warning (run `cargo fix --lib -p plugin-store` to apply 1 suggestion)
+warning: unused import: `DirBuilderExt as _`
+  --> crates/plugin-context/src/filesystem_lease.rs:16:25
+   |
+16 | use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+   |                         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `EffectStatus`
+  --> crates/plugin-context/src/working_context.rs:23:55
+   |
+23 |     ActionItem, ArtifactRef, Blocker, DecisionRecord, EffectStatus, HistoryRef, MemoryRef,
+   |                                                       ^^^^^^^^^^^^
+
+warning: unused import: `ContextCoordinator`
+  --> crates/plugin-context/src/working_context_wiring.rs:29:5
+   |
+29 |     ContextCoordinator, FilesystemWorkingContextLease, WorkingContextStore, CONTEXT,
+   |     ^^^^^^^^^^^^^^^^^^
+
+warning: type `SnapshotContent<'_>` is more private than the item `watermark`
+   --> crates/plugin-context/src/working_context.rs:426:1
+    |
+426 | pub fn watermark(now_ms: i64, content: &SnapshotContent<'_>) -> String {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `watermark` is reachable at visibility `pub`
+    |
+note: but type `SnapshotContent<'_>` is only usable at visibility `pub(self)`
+   --> crates/plugin-context/src/working_context.rs:436:1
+    |
+436 | struct SnapshotContent<'a> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: `plugin-context` (lib) generated 4 warnings (run `cargo fix --lib -p plugin-context` to apply 3 suggestions)
+warning: method `is_active` is never used
+    --> crates/plugin-llm/src/agent_loop.rs:1720:8
+     |
+1714 | impl PendingShadowGuard {
+     | ----------------------- method in this implementation
+...
+1720 |     fn is_active(&self) -> bool {
+     |        ^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plugin-llm` (lib) generated 1 warning
+   Compiling plugin-llm v0.1.0 (/Users/bytedance/Workspace/miumiu/crates/plugin-llm)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.98s
+     Running tests/real_sse_shadow.rs (target/debug/deps/real_sse_shadow-0a702e86545fb8fc)
+
+running 2 tests
+test canary_does_not_leak_into_persisted_outputs ... ok
+test real_sse_shadow_on_off_byte_identical_and_records_usage ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+
+
+EXIT_CODE=0
+COMMAND: cargo fmt --all -- --check
+
+EXIT_CODE=0

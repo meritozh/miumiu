@@ -1,0 +1,119 @@
+<html style="margin:0;padding:0;">
+<div style="width:100%;box-sizing:border-box;background:#f5f7fa;color:#172c42;padding:24px;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif;line-height:1.65;">
+<div style="max-width:1120px;margin:auto;">
+<p style="font-size:13px;letter-spacing:1px;color:#54667a;margin:0;">MIUMIU · 待审定架构 · 未实施</p>
+<h1 style="font-size:29px;margin:8px 0;line-height:1.3;">从“大 Runtime”到独立 Nucleus 插件</h1>
+<p style="font-size:16px;margin:8px 0 22px;">每个 <code>crates/plugin-*</code> 拥有实现、依赖和资源生命周期。bundle 只组合；daemon 只承载 HTTP、连接与顶层 App。</p>
+<div style="padding:16px 20px;background:#e3f2ee;border-left:4px solid #22715d;border-radius:6px;font-size:15px;">关键约束：公共契约不藏业务实现；跨插件不依赖具体实现；原始历史、checkpoint、权限衰减和 effectUnknown 安全语义不变。</div>
+<section style="margin-top:22px;padding:20px;border-radius:12px;background:#fff;border:1px solid #d7e0e9;">
+<h2 style="font-size:22px;margin:0 0 8px;">本轮修订 · Observability 统一语义，三信号独立实现</h2>
+<p style="font-size:15px;margin:8px 0;">建议三插件，而不是一个大 observability runtime。业务统一使用 Logger / Meter / Tracer 契约；bundle 一键组合，三个信号独立启停、配置、导出和释放。</p>
+<div style="padding:12px;background:#edf2f8;border-radius:6px;text-align:center;font-size:15px;"><strong>contracts::observability</strong><br>共享 Resource · TelemetryContext · 关联字段 · 传播与脱敏约定</div>
+<div style="text-align:center;color:#536479;font-size:14px;padding:8px;">独立 API ↓ 分别绑定实现（不是插件之间相互调用）</div>
+<div style="display:flex;flex-wrap:wrap;gap:12px;">
+<div style="flex:1 1 240px;min-width:0;padding:15px;box-sizing:border-box;background:#e8f2ec;border-radius:7px;"><strong>plugin-log / Logger</strong><br><span style="font-size:14px;">发生了什么？<br>结构化事件、级别与错误细节<br>独立 filter / sink / flush</span></div>
+<div style="flex:1 1 240px;min-width:0;padding:15px;box-sizing:border-box;background:#eaf0f8;border-radius:7px;"><strong>plugin-metrics / Meter</strong><br><span style="font-size:14px;">整体是否健康？<br>计数、活跃量、耗时分布<br>独立 aggregation / reader</span></div>
+<div style="flex:1 1 240px;min-width:0;padding:15px;box-sizing:border-box;background:#fff2d8;border-radius:7px;"><strong>plugin-trace / Tracer</strong><br><span style="font-size:14px;">这次慢/错在哪？<br>turn → model → tool → 子任务<br>独立 sampling / processor</span></div>
+</div>
+<p style="font-size:14px;color:#536479;">本地开发可只启用日志和本地指标；常驻 daemon 按需采样 trace；服务化排障可三信号全开、接可选 Collector。共享 context 不等于强制共用队列或失败域。</p>
+<div style="padding:12px;background:#f5f7fa;border-left:3px solid #6c8096;font-size:14px;">TaskBroker → <strong>plugin-tasks</strong>，属于任务控制面，不属于观测数据。TelemetryContext 也不等于持久化知识的 plugin-context。指标不使用 run_id / session_id / trace_id 作为无界 label。</div>
+<p style="font-size:13px;color:#63748a;">参考 OpenTelemetry 的独立 signals、共享 context propagation、API/SDK 分离原则：<a href="https://opentelemetry.io/docs/specs/otel/overview/" style="color:#236086;">官方架构说明</a>。三个 Rust 插件是本项目提案，并非标准强制目录结构。</p>
+<h3 style="font-size:18px;margin:18px 0 8px;">Provider 变更 · plugin-provider-custom</h3>
+<p style="font-size:14px;margin:0;">替代原专用 ZAI Anthropic-compatible 插件。Custom 建议显式配置协议、base_url、凭证引用、模型与实例 ID；首批协议候选为 OpenAI Chat Completions-compatible / Anthropic Messages-compatible。不承诺任意协议通用，旧 route 映射保持兼容；本轮只改方案。</p>
+</section>
+
+<h2 style="font-size:21px;margin:28px 0 6px;">01 · 编译依赖示意</h2>
+<p style="font-size:14px;color:#536479;margin:0 0 12px;">实线箭头指向被依赖方。按职责分组，不代表所有模块逐层依赖；省略通用第三方库。</p>
+<div style="background:white;border:1px solid #d7e0e9;border-radius:12px;padding:12px;overflow-x:auto;">
+<svg viewBox="0 0 1060 590" role="img" aria-label="编译依赖：daemon依赖bundle，bundle依赖插件，插件依赖契约，客户端只依赖wire；存储插件通过存储契约依赖MMDB。" style="width:100%;min-width:800px;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="dep" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#49637d"/></marker></defs>
+<g fill="none" stroke="#49637d" stroke-width="2" marker-end="url(#dep)">
+<path d="M420 78 L185 125"/><path d="M630 78 L845 125"/>
+<path d="M185 189 L185 247"/><path d="M845 189 L845 247"/>
+<path d="M330 157 L465 157 L465 363 L690 363"/>
+<path d="M185 311 L185 367"/>
+<path d="M845 311 L845 367"/>
+<path d="M330 399 L690 399"/>
+<path d="M185 431 L185 497"/>
+<path d="M330 529 L660 529 L660 418 L690 418"/>
+<path d="M845 431 L845 497"/>
+</g>
+<g font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif">
+<rect x="365" y="14" width="330" height="64" rx="9" fill="#172f49"/>
+<text x="530" y="41" text-anchor="middle" fill="white" font-size="17" font-weight="650">miumiu 根 package</text>
+<text x="530" y="63" text-anchor="middle" fill="#e5edf5" font-size="13">两个现有 bin target · 不重复计数</text>
+<rect x="40" y="125" width="290" height="64" rx="9" fill="#eaf0f8" stroke="#bacbdc"/>
+<text x="185" y="151" text-anchor="middle" fill="#172c42" font-size="17" font-weight="650">miumiu-daemon</text>
+<text x="185" y="174" text-anchor="middle" fill="#465b70" font-size="13">HTTP / SSE / setup / App 生命周期</text>
+<rect x="700" y="125" width="290" height="64" rx="9" fill="#eaf0f8" stroke="#bacbdc"/>
+<text x="845" y="151" text-anchor="middle" fill="#172c42" font-size="17" font-weight="650">CLI / TUI / Desktop</text>
+<text x="845" y="174" text-anchor="middle" fill="#465b70" font-size="13">客户端界面，不引用业务实现</text>
+<rect x="40" y="247" width="290" height="64" rx="9" fill="#eaf0f8" stroke="#bacbdc"/>
+<text x="185" y="273" text-anchor="middle" fill="#172c42" font-size="17" font-weight="650">miumiu-bundle</text>
+<text x="185" y="296" text-anchor="middle" fill="#465b70" font-size="13">factory / profile / 所选插件闭包</text>
+<rect x="700" y="247" width="290" height="64" rx="9" fill="#eaf0f8" stroke="#bacbdc"/>
+<text x="845" y="273" text-anchor="middle" fill="#172c42" font-size="17" font-weight="650">miumiu-daemon-client</text>
+<text x="845" y="296" text-anchor="middle" fill="#465b70" font-size="13">版本化 HTTP / SSE 与 wire DTO</text>
+<rect x="40" y="367" width="290" height="64" rx="9" fill="#dff1e9" stroke="#6eaa93"/>
+<text x="185" y="393" text-anchor="middle" fill="#185742" font-size="17" font-weight="650">独立 plugin-* 实现</text>
+<text x="185" y="416" text-anchor="middle" fill="#335c4e" font-size="13">各自 apply / inject / effects</text>
+<rect x="690" y="367" width="310" height="64" rx="9" fill="#fff2d8" stroke="#d6b773"/>
+<text x="845" y="393" text-anchor="middle" fill="#694b14" font-size="17" font-weight="650">miumiu-contracts</text>
+<text x="845" y="416" text-anchor="middle" fill="#6e5e3b" font-size="13">trait / DTO / typed key · 无业务状态</text>
+<rect x="40" y="497" width="290" height="70" rx="9" fill="#fff2d8" stroke="#d6b773"/>
+<text x="185" y="523" text-anchor="middle" fill="#694b14" font-size="16" font-weight="650">miumiu-storage-contracts</text>
+<text x="185" y="546" text-anchor="middle" fill="#6e5e3b" font-size="13">显式 MMDB lease / typed API 边界</text>
+<rect x="700" y="497" width="290" height="70" rx="9" fill="#f2f4f7" stroke="#bac4cf"/>
+<text x="845" y="523" text-anchor="middle" fill="#172c42" font-size="16" font-weight="650">miumiu-core + nucleus-core</text>
+<text x="845" y="546" text-anchor="middle" fill="#465b70" font-size="13">稳定纯数据 / Plugin 与 ServiceKey</text>
+<text x="202" y="224" fill="#465b70" font-size="13">装配</text>
+<text x="202" y="344" fill="#465b70" font-size="13">按 feature 选择</text>
+<text x="472" y="388" fill="#465b70" font-size="13">只引用契约</text>
+<text x="202" y="472" fill="#465b70" font-size="13">仅需原生存储的可信插件</text>
+<text x="862" y="344" fill="#465b70" font-size="13">wire</text>
+<text x="480" y="192" fill="#465b70" font-size="13">daemon 调用契约</text>
+</g></svg>
+<p style="margin:8px 12px;font-size:14px;color:#536479;">补充依赖：storage-contracts → MMDB；插件入口 → Nucleus；模型/工具适配 → rig-bridge。这些均不是插件实现之间的横向引用。图为目标边界示意，不是已经生成的 cargo tree。</p>
+</div>
+
+<h2 style="font-size:21px;margin:28px 0 6px;">02 · 启动顺序：业务恢复归各插件</h2>
+<p style="font-size:14px;color:#536479;margin:0 0 12px;">此处箭头表示时间先后，不是编译依赖。Nucleus 管声明依赖；各插件完成自己的初始化和恢复；bundle 只读检查后返回 BootedApp。</p>
+<div style="background:white;border:1px solid #d7e0e9;border-radius:12px;padding:12px;overflow-x:auto;">
+<svg viewBox="0 0 1060 218" role="img" aria-label="启动流程：基础服务，各能力插件各自完成注册与恢复，bundle只读检查，daemon开放业务入口。" style="width:100%;min-width:800px;height:auto;display:block;" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="next" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#22715d"/></marker></defs>
+<g stroke="#22715d" stroke-width="2" marker-end="url(#next)"><line x1="224" y1="76" x2="260" y2="76"/><line x1="540" y1="76" x2="578" y2="76"/><line x1="812" y1="76" x2="850" y2="76"/></g>
+<g font-family="-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif" text-anchor="middle">
+<rect x="10" y="28" width="214" height="100" rx="9" fill="#eaf0f8"/><text x="117" y="58" fill="#172c42" font-size="17" font-weight="650">基础依赖 Active</text><text x="117" y="85" fill="#465b70" font-size="14">config / store / tools</text><text x="117" y="110" fill="#465b70" font-size="14">Nucleus inject 管顺序</text>
+<rect x="260" y="28" width="280" height="100" rx="9" fill="#dff1e9" stroke="#6eaa93"/><text x="400" y="58" fill="#185742" font-size="17" font-weight="650">各业务插件自行完成</text><text x="400" y="85" fill="#335c4e" font-size="14">context / runs / sessions / workflow</text><text x="400" y="110" fill="#335c4e" font-size="14">注册 · 恢复 · 持有 disposer</text>
+<rect x="578" y="28" width="234" height="100" rx="9" fill="#fff2d8" stroke="#d6b773"/><text x="695" y="58" fill="#694b14" font-size="17" font-weight="650">bundle 只读检查</text><text x="695" y="85" fill="#6e5e3b" font-size="14">required fibers / services</text><text x="695" y="110" fill="#6e5e3b" font-size="14">通过后返回 BootedApp</text>
+<rect x="850" y="28" width="200" height="100" rx="9" fill="#eaf0f8"/><text x="950" y="58" fill="#172c42" font-size="17" font-weight="650">daemon 开放</text><text x="950" y="85" fill="#465b70" font-size="14">普通 HTTP / SSE 请求</text><text x="950" y="110" fill="#465b70" font-size="14">不执行任何业务恢复</text>
+<text x="530" y="166" fill="#694b14" font-size="15">action binding 归 context；session 恢复归 sessions；workflow reconciliation 归 workflow。</text>
+<text x="530" y="195" fill="#536479" font-size="14">需要等待贡献者的插件可使用本 crate 内部子插件/ready 条件，不汇总成中央协调服务。</text>
+</g></svg></div>
+
+<h2 style="font-size:21px;margin:28px 0 12px;">03 · 插件清单与关键归属</h2>
+<div style="display:flex;flex-wrap:wrap;gap:16px;align-items:stretch;">
+<div style="flex:1 1 300px;background:white;border:1px solid #d7e0e9;padding:18px;border-radius:10px;box-sizing:border-box;min-width:0;">
+<h3 style="font-size:18px;margin:0 0 10px;">16 · Host / 协调 / 观测插件</h3>
+<div style="font-family:ui-monospace,SFMono-Regular,monospace;font-size:14px;overflow-wrap:anywhere;">plugin-config<br>plugin-store<br>plugin-context<br>plugin-llm-registry<br>plugin-llm-router<br>plugin-sandbox<br>plugin-tools<br>plugin-metrics<br>plugin-trace<br>plugin-tasks<br>plugin-runs<br>plugin-prompts<br>plugin-agents<br>plugin-sessions<br>plugin-extensions<br>plugin-log</div>
+</div>
+<div style="flex:1 1 300px;background:white;border:1px solid #d7e0e9;padding:18px;border-radius:10px;box-sizing:border-box;min-width:0;">
+<h3 style="font-size:18px;margin:0 0 10px;">7 · Provider 插件</h3>
+<div style="font-family:ui-monospace,SFMono-Regular,monospace;font-size:14px;overflow-wrap:anywhere;">plugin-provider-codex<br>plugin-provider-anthropic<br>plugin-provider-openai<br>plugin-provider-openrouter<br>plugin-provider-deepseek<br>plugin-provider-zai<br>plugin-provider-custom</div>
+<p style="font-size:14px;color:#536479;margin:20px 0 0;">每个 provider 自带 Nucleus Plugin。提供模型 session，不反向依赖 agent loop；SDK bridge 的保真编译测试是实施关卡。</p>
+</div>
+<div style="flex:1 1 300px;background:white;border:1px solid #d7e0e9;padding:18px;border-radius:10px;box-sizing:border-box;min-width:0;">
+<h3 style="font-size:18px;margin:0 0 10px;">10 · Feature 插件</h3>
+<div style="font-family:ui-monospace,SFMono-Regular,monospace;font-size:14px;overflow-wrap:anywhere;">plugin-memory<br>plugin-graph<br>plugin-feature-workspace-read<br>plugin-feature-workspace-write<br>plugin-feature-shell<br>plugin-feature-web<br>plugin-feature-skills<br>plugin-feature-mcp<br>plugin-feature-delegate<br>plugin-feature-workflow</div>
+</div>
+</div>
+<div style="margin-top:16px;padding:18px;background:#fff2d8;border:1px solid #e0c88f;border-radius:10px;font-size:15px;">
+<strong>三条不可混淆的边界</strong><br>
+<strong>Log</strong>：bootstrap 只安装 router；插件拥有可撤销 sink/filter，原始历史不是诊断日志。<br>
+<strong>Session</strong>：自己拥有 turns、取消和 drain；SSE 连接由 daemon 管。<br>
+<strong>Context</strong>：自己拥有历史/checkpoint/action binding；memory 共享 lease，但不重开数据库。
+</div>
+<p style="font-size:14px;color:#536479;margin:20px 0 0;">目标清单为 33 个 plugin packages + 11 个非 plugin packages = 44 个 workspace packages。含根 miumiu package，不含外部 MMDB/Nucleus，不重复计两个 bin target。完整契约、迁移关卡与验收项见同目录 PLUGIN-CRATE-REFACTOR-PLAN.md。</p>
+<p style="font-size:13px;color:#63748a;margin:12px 0 0;">证据范围：MiuMiu 8d1f80a · Nucleus 7268142 · 已有 DeepSeek Harness 架构研究。此图是待审定提案；未生成目标 crate、未执行重构构建或端到端回归。</p>
+</div></div>
+</html>

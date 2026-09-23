@@ -1,0 +1,23 @@
+[package]
+name = "plugin-provider-custom"
+version = "0.1.0"
+edition = "2021"
+description = "Custom OpenAI-compatible Responses API provider: rig chat and run_agent"
+
+[dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-llm = { path = "../plugin-llm" }
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+
+# rig owns the Responses API wire protocol (POST /responses, SSE decoding,
+# tool-call accumulation). `providers::openai::ResponsesCompletionModel` speaks
+# the Responses API natively — not Chat Completions.
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
+
+reqwest = { version = "0.12", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+anyhow = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }

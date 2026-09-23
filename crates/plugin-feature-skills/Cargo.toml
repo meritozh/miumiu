@@ -1,0 +1,26 @@
+[package]
+name = "plugin-feature-skills"
+version = "0.1.0"
+edition = "2021"
+description = "Skills feature: load Agent Skills packages (SKILL.md frontmatter + contained scripts), disambiguate invocations, and register executable skill scripts as scoped tools."
+
+[dependencies]
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-tools = { path = "../plugin-tools" }
+
+# Async runtime (skill subprocess spawn + timeout)
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# Error handling
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"

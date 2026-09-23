@@ -1,0 +1,62 @@
+[package]
+name = "plugin-context"
+version = "0.1.0"
+edition = "2021"
+description = "Durable context coordination host plugin: mmdb history, replayable write intents, checkpoints, and the working-window coordinator"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-store = { path = "../plugin-store" }
+plugin-config = { path = "../plugin-config" }
+plugin-tools = { path = "../plugin-tools" }
+
+# NOTE: no `plugin-metrics` dependency. The shadow planner's metrics adapter
+# lives in `plugin-metrics` itself (implementing
+# `miumiu_contracts::observability::ShadowMetricObserver`); the assembly layer
+# routes observations through that narrow trait. Keeping this boundary prevents
+# an ordinary plugin from reaching into another plugin's concrete types.
+
+# Async memory history
+mmdb = { path = "../../../mmdb/crates/mmdb" }
+
+# rig owns the model wire protocol and the working-window message type.
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3.34"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jsonschema = "0.33"
+
+# Error handling
+anyhow = "1"
+
+# Advisory file locking for cross-instance CAS on the same root.
+fs2 = "0.4"
+
+# Identity hashing
+blake3 = "1"
+ulid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Image encoding for local snapshots
+base64 = "0.22"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+plugin-llm = { path = "../plugin-llm" }
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image", "test-utils"] }
+jsonschema = "0.33"

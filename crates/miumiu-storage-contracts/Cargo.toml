@@ -1,0 +1,16 @@
+[package]
+name = "miumiu-storage-contracts"
+version = "0.1.0"
+edition = "2021"
+description = "Storage integration boundary: MMDB-backed service contracts for trusted plugins"
+
+[dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-core = { path = "../miumiu-core" }
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+mmdb = { path = "../../../mmdb/crates/mmdb" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }

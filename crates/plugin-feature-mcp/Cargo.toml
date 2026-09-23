@@ -1,0 +1,42 @@
+[package]
+name = "plugin-feature-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP feature: client manager over stdio / streamable-http transports, tool discovery/reconnection state, and the exact MCP<->tool-registry reconciliation bridge."
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-config = { path = "../plugin-config" }
+plugin-store = { path = "../plugin-store" }
+plugin-extensions = { path = "../plugin-extensions" }
+plugin-graph = { path = "../plugin-graph" }
+
+# MCP protocol + transports
+rmcp = { version = "1.5", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+# rmcp 1.8 uses reqwest 0.13 for Streamable HTTP. Keep it explicitly aliased so
+# the transport can disable redirects without touching MiuMiu's reqwest 0.12.
+reqwest13 = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+http = "1"
+sse-stream = "0.2"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3.34"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Error handling
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

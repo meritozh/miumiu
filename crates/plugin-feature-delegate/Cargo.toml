@@ -1,0 +1,33 @@
+[package]
+name = "plugin-feature-delegate"
+version = "0.1.0"
+edition = "2021"
+description = "Delegate feature: the `delegate` tool that spawns a focused sub-agent (a durable child graph) and returns its final output, wired to the SubAgentRegistry for live progress."
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-agents = { path = "../plugin-agents" }
+plugin-graph = { path = "../plugin-graph" }
+plugin-feature-workflow = { path = "../plugin-feature-workflow" }
+plugin-config = { path = "../plugin-config" }
+plugin-prompts = { path = "../plugin-prompts" }
+
+# Async runtime + cancellation
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+async-trait = "0.1"
+
+# Serialization
+serde_json = "1"
+
+# Error handling
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

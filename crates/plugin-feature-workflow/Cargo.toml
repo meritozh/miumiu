@@ -1,0 +1,52 @@
+[package]
+name = "plugin-feature-workflow"
+version = "0.1.0"
+edition = "2021"
+description = "Workflow feature: durable workflow definitions, the Rhai script runtime, datasource/timer event sources, and the WorkflowRunner that loads scripts and executes steps through the graph engine + LLM router + memory."
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-store = { path = "../plugin-store" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-llm = { path = "../plugin-llm" }
+plugin-config = { path = "../plugin-config" }
+plugin-feature-memory = { path = "../plugin-feature-memory" }
+plugin-context = { path = "../plugin-context" }
+plugin-graph = { path = "../plugin-graph" }
+plugin-agents = { path = "../plugin-agents" }
+plugin-runs = { path = "../plugin-runs" }
+
+# Durable workflow state
+mmdb = { path = "../../../mmdb/crates/mmdb" }
+
+# Workflow scripting
+rhai = { version = "1", features = ["sync"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+tokio-util = { version = "0.7", features = ["io"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Time / identifiers
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Serialization extras
+serde_yaml = "0.9"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

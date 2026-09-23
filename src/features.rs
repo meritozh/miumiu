@@ -1,104 +1,17 @@
 //! Feature profiles are the sole source of agent capability scope.
+//!
+//! The profile constants and concrete bundle profiles were moved to
+//! miumiu-contracts (Phase 2). Re-exported here so existing
+//! `crate::features::*` paths keep working.
+
+pub use miumiu_contracts::features::{
+    compiled_default_profile, minimal_profile, research_profile, standard_profile,
+    standard_snapshot, worker_profile, worker_snapshot, EXTENSION_MCP, EXTENSION_SKILLS,
+    KNOWLEDGE_MEMORY, NETWORK_WEB, ORCHESTRATION_DELEGATE, ORCHESTRATION_WORKFLOW, PROCESS_SHELL,
+    WORKSPACE_READ, WORKSPACE_WRITE,
+};
 
 pub use miumiu_core::{
     FeatureId, FeatureInstance, FeatureInstanceId, FeatureProfile, FeatureProfileError,
     FeatureScopeId, FeatureSnapshot,
 };
-
-pub const WORKSPACE_READ: &str = "workspace/read";
-pub const WORKSPACE_WRITE: &str = "workspace/write";
-pub const PROCESS_SHELL: &str = "process/shell";
-pub const NETWORK_WEB: &str = "network/web";
-pub const KNOWLEDGE_MEMORY: &str = "knowledge/memory";
-pub const EXTENSION_SKILLS: &str = "extension/skills";
-pub const EXTENSION_MCP: &str = "extension/mcp";
-pub const ORCHESTRATION_DELEGATE: &str = "orchestration/delegate";
-pub const ORCHESTRATION_WORKFLOW: &str = "orchestration/workflow";
-
-fn profile(id: &str, features: &[&str]) -> FeatureProfile {
-    FeatureProfile {
-        id: id.to_string(),
-        revision: 1,
-        features: features
-            .iter()
-            .map(|feature| FeatureInstance {
-                id: FeatureInstanceId::new(*feature).expect("static feature id is valid"),
-                feature: FeatureId::new(*feature).expect("static feature id is valid"),
-                config: serde_json::Value::Null,
-            })
-            .collect(),
-    }
-}
-
-pub fn standard_profile() -> FeatureProfile {
-    profile(
-        "standard",
-        &[
-            WORKSPACE_READ,
-            WORKSPACE_WRITE,
-            PROCESS_SHELL,
-            NETWORK_WEB,
-            KNOWLEDGE_MEMORY,
-            EXTENSION_SKILLS,
-            EXTENSION_MCP,
-            ORCHESTRATION_DELEGATE,
-            ORCHESTRATION_WORKFLOW,
-        ],
-    )
-}
-
-pub fn minimal_profile() -> FeatureProfile {
-    profile("minimal", &[WORKSPACE_READ, WORKSPACE_WRITE])
-}
-
-pub fn research_profile() -> FeatureProfile {
-    profile(
-        "research",
-        &[
-            WORKSPACE_READ,
-            NETWORK_WEB,
-            KNOWLEDGE_MEMORY,
-            EXTENSION_SKILLS,
-        ],
-    )
-}
-
-#[cfg(feature = "bundle-standard")]
-pub fn compiled_default_profile() -> FeatureProfile {
-    standard_profile()
-}
-
-#[cfg(all(not(feature = "bundle-standard"), feature = "bundle-minimal"))]
-pub fn compiled_default_profile() -> FeatureProfile {
-    minimal_profile()
-}
-
-#[cfg(all(
-    not(feature = "bundle-standard"),
-    not(feature = "bundle-minimal"),
-    feature = "bundle-research"
-))]
-pub fn compiled_default_profile() -> FeatureProfile {
-    research_profile()
-}
-
-pub fn standard_snapshot() -> FeatureSnapshot {
-    standard_profile()
-        .snapshot()
-        .expect("the standard feature profile is valid")
-}
-
-pub fn worker_profile() -> FeatureProfile {
-    profile("worker", &[WORKSPACE_READ, WORKSPACE_WRITE])
-}
-
-pub fn worker_snapshot() -> FeatureSnapshot {
-    let parent = standard_snapshot();
-    let child = worker_profile()
-        .snapshot()
-        .expect("the worker feature profile is valid");
-    child
-        .ensure_attenuates(&parent)
-        .expect("the worker profile must attenuate the standard profile");
-    child
-}

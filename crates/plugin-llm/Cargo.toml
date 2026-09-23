@@ -1,0 +1,45 @@
+[package]
+name = "plugin-llm"
+version = "0.1.0"
+edition = "2021"
+description = "LLM runtime layer: model registry, route resolution with retry/circuit-breaking, provider adapter registry, the shared rig agent-loop driver, and rig<->wire type conversions"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+miumiu-storage-contracts = { path = "../miumiu-storage-contracts" }
+plugin-context = { path = "../plugin-context" }
+plugin-tools = { path = "../plugin-tools" }
+plugin-config = { path = "../plugin-config" }
+plugin-prompts = { path = "../plugin-prompts" }
+
+# Catalog refresh fetches models.dev.
+reqwest = { version = "0.12", features = ["json", "stream"] }
+
+# rig owns the model wire protocol (SSE, tool-call accumulation, messages).
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3.34"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Production request-segment digests for the shadow side-channel.
+blake3 = "1"
+
+# Logging
+tracing = "0.1"
+
+[dev-dependencies]
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image", "test-utils"] }
+tempfile = "3"
+plugin-metrics = { path = "../plugin-metrics" }

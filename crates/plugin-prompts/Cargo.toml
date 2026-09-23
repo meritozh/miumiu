@@ -1,0 +1,18 @@
+[package]
+name = "plugin-prompts"
+version = "0.1.0"
+edition = "2021"
+description = "Composable system/ephemeral prompt contribution runtime"
+
+[dependencies]
+nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+miumiu-core = { path = "../miumiu-core" }
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-config = { path = "../plugin-config" }
+plugin-sandbox = { path = "../plugin-sandbox" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake3 = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
