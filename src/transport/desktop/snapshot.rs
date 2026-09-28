@@ -2,13 +2,193 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::agent::subagent::{SubAgentInfo, SubAgentStatus};
+use crate::llm::registry::KeySource as BackendKeySource;
 use crate::runtime::conversation::ConversationTurnRecord;
 use crate::runtime::task_broker::{TaskInfo, TaskStatus};
 use crate::transport::tui::slash::SlashEntry;
-use crate::transport::tui::state::{
-    ChatTuiApp, DetailOverlay, ProviderSummary, SessionPickerEntry, SkillEntry,
-};
+use crate::transport::tui::state::{ChatTuiApp, DetailOverlay, SessionPickerEntry, SkillEntry};
 use crate::transport::tui::timeline::{build_timeline, TimelineBlock};
+
+/// Connection lifecycle observed by the desktop shell. The daemon is the only
+/// source of truth; this is presentation state over the HTTP/SSE link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionPhase {
+    Starting,
+    Ready,
+    Error,
+    Disconnected,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DesktopConnection {
+    pub(crate) phase: ConnectionPhase,
+    /// Safe, non-secret detail. Empty when ready.
+    pub(crate) message: String,
+}
+
+impl Default for DesktopConnection {
+    fn default() -> Self {
+        Self {
+            phase: ConnectionPhase::Starting,
+            message: "Starting MiuMiu…".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContextItemView {
+    pub(crate) label: String,
+    pub(crate) detail: String,
+}
+
+/// One of the backend's context layers. When the daemon does not expose a
+/// layer, `provided` is false and the UI shows "not provided" instead of
+/// fabricating statistics.
+#[derive(Debug, Clone)]
+pub(crate) struct ContextLayer {
+    pub(crate) title: &'static str,
+    pub(crate) provided: bool,
+    pub(crate) note: Option<String>,
+    pub(crate) items: Vec<ContextItemView>,
+    #[allow(
+        dead_code,
+        reason = "Displayed by the details panel when a layer exposes revision"
+    )]
+    pub(crate) revision: Option<u64>,
+    #[allow(
+        dead_code,
+        reason = "Displayed by the details panel when a layer exposes a watermark"
+    )]
+    pub(crate) watermark: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContextView {
+    pub(crate) stable: ContextLayer,
+    pub(crate) prefix: ContextLayer,
+    pub(crate) working: ContextLayer,
+}
+
+impl Default for ContextView {
+    fn default() -> Self {
+        Self {
+            stable: ContextLayer {
+                title: "L1 · Model window",
+                provided: false,
+                note: Some("hot model window not exposed to desktop".to_string()),
+                items: Vec::new(),
+                revision: None,
+                watermark: None,
+            },
+            prefix: ContextLayer {
+                title: "L3 · MMDB history",
+                provided: false,
+                note: Some("history window not loaded".to_string()),
+                items: Vec::new(),
+                revision: None,
+                watermark: None,
+            },
+            working: ContextLayer {
+                title: "L2 · Working context",
+                // The working-context snapshot has no independent daemon route
+                // yet; do not fabricate goal/plan/refs until one is added.
+                provided: false,
+                note: Some("working context snapshot not exposed to this daemon".to_string()),
+                items: Vec::new(),
+                revision: None,
+                watermark: None,
+            },
+        }
+    }
+}
+
+/// Prompt-cache observation. `None` means the provider did not report cache
+/// usage; never derive a hit rate from absence.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CacheObservation {
+    pub(crate) cached_input_tokens: Option<u64>,
+    pub(crate) input_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MemoryRecordView {
+    #[allow(dead_code, reason = "Surfaced in the memory detail panel")]
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) preview: String,
+    #[allow(dead_code, reason = "Surfaced in the memory detail panel")]
+    pub(crate) revision: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DesktopMemory {
+    pub(crate) records: Vec<MemoryRecordView>,
+    pub(crate) note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModelOptionView {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+}
+
+/// Mirror of `llm::registry::KeySource` without the wrapped env value, so the
+/// UI never sees a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeySource {
+    None,
+    Env,
+    Config,
+    Subscription,
+}
+
+impl From<BackendKeySource> for KeySource {
+    fn from(value: BackendKeySource) -> Self {
+        match value {
+            BackendKeySource::None => KeySource::None,
+            BackendKeySource::Env(_) => KeySource::Env,
+            BackendKeySource::Config => KeySource::Config,
+            BackendKeySource::Subscription => KeySource::Subscription,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModelRouteView {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) available: Vec<ModelOptionView>,
+    pub(crate) key_source: KeySource,
+}
+
+impl Default for ModelRouteView {
+    fn default() -> Self {
+        Self {
+            provider: String::new(),
+            model: String::new(),
+            available: Vec::new(),
+            key_source: KeySource::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RefreshFlags {
+    pub(crate) context: bool,
+    pub(crate) memory: bool,
+    pub(crate) route: bool,
+}
+
+/// Desktop-only presentation state that does not live in the shared TUI
+/// controller. The engine mutates this and merges it into the snapshot.
+#[derive(Clone, Default)]
+pub(crate) struct GuiExtras {
+    pub(crate) connection: DesktopConnection,
+    pub(crate) context: ContextView,
+    pub(crate) memory: DesktopMemory,
+    pub(crate) model_route: ModelRouteView,
+    pub(crate) refresh: RefreshFlags,
+}
 
 #[derive(Clone)]
 pub(crate) struct ChatSnapshot {
@@ -28,7 +208,6 @@ pub(crate) struct ChatSnapshot {
     pub activity: Arc<Vec<String>>,
     pub tasks: Arc<Vec<TaskInfo>>,
     pub sub_agents: Arc<Vec<SubAgentInfo>>,
-    pub providers: Arc<Vec<ProviderSummary>>,
     pub session_id: String,
     pub session_entries: Arc<Vec<SessionPickerEntry>>,
     pub session_matches: Arc<Vec<SessionPickerEntry>>,
@@ -62,16 +241,57 @@ pub(crate) struct ChatSnapshot {
         reason = "Retains active prompt context in the transport snapshot"
     )]
     pub active_agent: Option<String>,
-    pub active_model: Option<String>,
     pub skills: Arc<Vec<SkillEntry>>,
     pub quit_armed: bool,
     pub clear_armed: bool,
     pub work_summary: Option<String>,
     pub boot_error: Option<String>,
+    pub connection: DesktopConnection,
+    pub context: ContextView,
+    pub cache: CacheObservation,
+    pub memory: DesktopMemory,
+    pub model_route: ModelRouteView,
+    pub refresh: RefreshFlags,
+}
+
+/// Derive the model route view from the shared controller's bootstrap data.
+/// Never echoes API keys; only the key-source class is surfaced.
+pub(crate) fn model_route_from_app(app: &ChatTuiApp) -> ModelRouteView {
+    let (provider, model) = app
+        .chat_route
+        .as_ref()
+        .map(|route| (route.provider.clone(), route.model.clone()))
+        .unwrap_or_default();
+    let key_source = app
+        .providers
+        .iter()
+        .find(|p| p.id.as_route_name() == provider)
+        .map(|p| KeySource::from(p.key_source.clone()))
+        .unwrap_or(KeySource::None);
+    let available = app
+        .models
+        .iter()
+        .filter(|m| m.selectable)
+        .map(|m| ModelOptionView {
+            provider: m.info.provider.as_route_name().to_string(),
+            model: m.info.id.clone(),
+        })
+        .collect();
+    ModelRouteView {
+        provider,
+        model,
+        available,
+        key_source,
+    }
 }
 
 impl ChatSnapshot {
-    pub fn from_app(app: &ChatTuiApp, revision: u64, input_revision: u64) -> Self {
+    pub fn from_app(
+        app: &ChatTuiApp,
+        revision: u64,
+        input_revision: u64,
+        extras: &GuiExtras,
+    ) -> Self {
         let now = Instant::now();
         let blocks = build_timeline(&app.conversation);
         Self {
@@ -83,7 +303,6 @@ impl ChatSnapshot {
             activity: Arc::new(app.activity.clone()),
             tasks: Arc::new(app.tasks.clone()),
             sub_agents: Arc::new(app.sub_agents.clone()),
-            providers: Arc::new(app.providers.clone()),
             session_id: app.active_session.clone(),
             session_entries: Arc::new(app.session_picker_entries.clone()),
             session_matches: Arc::new(app.session_picker_matches.clone()),
@@ -106,7 +325,6 @@ impl ChatSnapshot {
             detail: app.detail_overlay.clone(),
             active_skill: app.active_skill.clone(),
             active_agent: app.active_agent.clone(),
-            active_model: app.active_chat_model(),
             skills: Arc::new(app.skills.clone()),
             quit_armed: app.quit_armed_until.is_some_and(|deadline| deadline >= now),
             clear_armed: app
@@ -114,7 +332,31 @@ impl ChatSnapshot {
                 .is_some_and(|deadline| deadline >= now),
             work_summary: work_summary(&app.tasks, &app.sub_agents),
             boot_error: None,
+            connection: extras.connection.clone(),
+            context: extras.context.clone(),
+            cache: CacheObservation {
+                cached_input_tokens: app.last_usage.as_ref().and_then(|u| u.cached_input_tokens),
+                input_tokens: app.last_usage.as_ref().map(|u| u.input_tokens),
+            },
+            memory: extras.memory.clone(),
+            model_route: if extras.model_route.provider.is_empty() {
+                model_route_from_app(app)
+            } else {
+                extras.model_route.clone()
+            },
+            refresh: extras.refresh,
         }
+    }
+
+    /// Initial snapshot shown while the engine is still connecting.
+    pub fn starting() -> Self {
+        let mut snap = Self::boot_error(String::new());
+        snap.boot_error = None;
+        snap.connection = DesktopConnection {
+            phase: ConnectionPhase::Starting,
+            message: "Starting MiuMiu…".to_string(),
+        };
+        snap
     }
 
     pub fn boot_error(message: String) -> Self {
@@ -127,7 +369,6 @@ impl ChatSnapshot {
             activity: Arc::new(Vec::new()),
             tasks: Arc::new(Vec::new()),
             sub_agents: Arc::new(Vec::new()),
-            providers: Arc::new(Vec::new()),
             session_id: String::new(),
             session_entries: Arc::new(Vec::new()),
             session_matches: Arc::new(Vec::new()),
@@ -150,12 +391,20 @@ impl ChatSnapshot {
             detail: None,
             active_skill: None,
             active_agent: None,
-            active_model: None,
             skills: Arc::new(Vec::new()),
             quit_armed: false,
             clear_armed: false,
             work_summary: None,
-            boot_error: Some(message),
+            boot_error: Some(message.clone()),
+            connection: DesktopConnection {
+                phase: ConnectionPhase::Error,
+                message,
+            },
+            context: ContextView::default(),
+            cache: CacheObservation::default(),
+            memory: DesktopMemory::default(),
+            model_route: ModelRouteView::default(),
+            refresh: RefreshFlags::default(),
         }
     }
 }
@@ -222,5 +471,30 @@ mod tests {
             error: None,
         }];
         assert_eq!(work_summary(&tasks, &[]).as_deref(), Some("1 task"));
+    }
+
+    #[test]
+    fn disconnected_phase_is_distinct_from_error() {
+        let conn = DesktopConnection {
+            phase: ConnectionPhase::Disconnected,
+            message: "bye".to_string(),
+        };
+        assert_eq!(conn.phase, ConnectionPhase::Disconnected);
+        assert_ne!(conn.phase, ConnectionPhase::Error);
+    }
+
+    #[test]
+    fn cache_none_when_no_usage_seen() {
+        let c = CacheObservation::default();
+        assert!(c.cached_input_tokens.is_none());
+        assert!(c.input_tokens.is_none());
+    }
+
+    #[test]
+    fn default_layers_are_not_provided() {
+        let ctx = ContextView::default();
+        assert!(!ctx.stable.provided);
+        assert!(!ctx.working.provided);
+        assert!(!ctx.prefix.provided);
     }
 }

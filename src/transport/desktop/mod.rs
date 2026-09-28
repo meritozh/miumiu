@@ -16,11 +16,16 @@ mod transcript;
 
 use std::sync::Arc;
 
-use gpui::{
+// gpui-kit is the longbridge facade: `gpui_kit::*` re-exports the pinned GPUI
+// runtime (gpui-pre 0.3.7), `gpui_kit::platform` is the platform crate,
+// `gpui_kit::component` the styled UI kit, and `gpui_kit::assets` the bundled
+// default icon assets. The UI source files keep their existing fully-qualified
+// `gpui::…` / `gpui_component::…` paths via the aliases each module sets up.
+use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::{
     px, size, App, AppContext as _, SharedString, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions,
 };
-use gpui_component::{Root, TitleBar};
 
 use crate::memory::paths::RuntimePaths;
 
@@ -30,11 +35,18 @@ struct ReopenState {
     engine: Option<EngineHandle>,
 }
 
-impl gpui::Global for ReopenState {}
+impl gpui_kit::Global for ReopenState {}
 
 /// Own the process main thread and open the desktop window.
 pub fn run() {
-    let paths = RuntimePaths::resolve(&RuntimePaths::default_root());
+    // Honor the same isolated root the daemon uses, so validation/fixture runs
+    // never touch the user's real ~/.miumiu. Falls back to the default root only
+    // when the env var is unset or empty.
+    let root = std::env::var("MIUMIU_DAEMON_DATA_ROOT")
+        .ok()
+        .filter(|root| !root.trim().is_empty())
+        .unwrap_or_else(RuntimePaths::default_root);
+    let paths = RuntimePaths::resolve(&root);
     if let Err(error) = paths.bootstrap_directories() {
         eprintln!("error: failed to create runtime directories: {error}");
         std::process::exit(1);
@@ -52,15 +64,15 @@ pub fn run() {
             .try_init();
     }
 
-    // This GPUI pin's macOS AccessKit adapter aborts in a nounwind ObjC
-    // method when accessibilityFrame hits a view with no NSWindow
-    // (accesskit_macos 0.26.3 `util.rs:58`). Zed ships the same pin with
-    // a11y off unless ZED_EXPERIMENTAL_A11Y=1.
-    let app = gpui::Application::new_inaccessible(gpui_platform::current_platform(false));
-    // TODO: .with_assets(gpui_component_assets::Assets) — upstream package
-    // gpui-component-assets does not exist; re-enable when upstream provides it.
+    // Keep accessibility OFF: the macOS AccessKit adapter in this GPUI line aborts
+    // in a nounwind ObjC method when accessibilityFrame hits a view with no
+    // NSWindow (accesskit_macos `util.rs`). Zed ships the same pin with a11y off
+    // unless ZED_EXPERIMENTAL_A11Y=1. `gpui_kit::application()` defaults to an
+    // accessible platform, so we keep the explicit inaccessible construction and
+    // only switch the types to the gpui-kit facade.
+    let app = gpui_kit::Application::new_inaccessible(gpui_kit::platform::current_platform(false));
     app.run(move |cx: &mut App| {
-        gpui_component::init(cx);
+        gpui_kit::init(cx);
         actions::init(cx);
         theme::apply(cx);
 
@@ -94,12 +106,13 @@ pub(super) fn window_options(cx: &App) -> WindowOptions {
         window_background: WindowBackgroundAppearance::Opaque,
         kind: WindowKind::Normal,
         app_id: Some("miumiu".into()),
-        window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Client),
+        window_decorations: cfg!(target_os = "linux")
+            .then_some(gpui_kit::WindowDecorations::Client),
         titlebar: Some(TitlebarOptions {
             title: Some(SharedString::from("MiuMiu")),
             appears_transparent: true,
             traffic_light_position: cfg!(target_os = "macos")
-                .then_some(gpui::point(px(9.0), px(9.0))),
+                .then_some(gpui_kit::point(px(9.0), px(9.0))),
         }),
         app_owns_titlebar_drag: true,
         ..TitleBar::window_options()

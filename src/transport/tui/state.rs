@@ -123,6 +123,12 @@ pub(crate) enum AppEvent {
         client_turn_id: u64,
         result: Result<()>,
     },
+    /// Streaming token usage for an in-flight chat turn. Carries the session it
+    /// was produced for so the desktop engine can drop it after a session switch.
+    Usage {
+        session: String,
+        usage: crate::agent::types::TokenUsage,
+    },
     Crossterm(crossterm::event::Event),
 }
 
@@ -180,6 +186,8 @@ pub(crate) struct ChatTuiApp {
     pub(crate) redo_inputs: Vec<String>,
     pub(crate) active_skill: Option<String>,
     pub(crate) active_agent: Option<String>,
+    /// Latest streaming usage for the current session; cleared on session switch.
+    pub(crate) last_usage: Option<crate::agent::types::TokenUsage>,
     pub(crate) thinking_visible: bool,
     pub(crate) selected_block: Option<String>,
     pub(crate) expansion_overrides: HashMap<String, bool>,

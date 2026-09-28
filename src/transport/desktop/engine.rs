@@ -9,14 +9,19 @@ use tokio::time::{sleep_until, Instant as TokioInstant};
 
 use crate::daemon::client::DaemonClient;
 use crate::memory::paths::RuntimePaths;
+use crate::runtime::context::ContextReadRequest;
 use crate::transport::tui::state::AppEvent;
 use crate::transport::tui::state::ChatTuiApp;
 
-use super::snapshot::ChatSnapshot;
+use super::snapshot::{
+    model_route_from_app, ChatSnapshot, ConnectionPhase, ContextItemView, ContextLayer,
+    ContextView, DesktopConnection, DesktopMemory, GuiExtras, MemoryRecordView,
+};
 
 const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum DesktopCommand {
     Submit,
     SetInput {
@@ -80,11 +85,33 @@ pub(crate) enum DesktopCommand {
     HistoryNext,
     RunSlash(String),
     Shutdown,
+    RefreshContext,
+    RefreshMemory,
+    RefreshModelRoute,
+    RetryConnection,
+    SelectModelRoute {
+        provider: String,
+        model: String,
+    },
+}
+
+/// Async refresh results. Long daemon calls run on spawned tasks so the main
+/// select! loop never blocks on I/O; each result carries the session it was
+/// issued against so stale results are dropped after a session switch.
+enum RefreshOutcome {
+    Context {
+        session: String,
+        result: Box<Result<ContextView, String>>,
+    },
+    Memory {
+        session: String,
+        result: Result<DesktopMemory, String>,
+    },
 }
 
 #[derive(Clone)]
 pub(crate) struct EngineHandle {
-    commands: mpsc::Sender<DesktopCommand>,
+    commands: mpsc::UnboundedSender<DesktopCommand>,
     snapshots: SnapshotBus,
 }
 
@@ -127,10 +154,12 @@ impl SnapshotBus {
 
 impl EngineHandle {
     pub fn start(paths: RuntimePaths) -> Result<Self> {
-        let (command_tx, command_rx) = mpsc::channel(64);
-        let (bus, notify_rx) = SnapshotBus::pair(Arc::new(ChatSnapshot::boot_error(
-            "Starting MiuMiu…".into(),
-        )));
+        // Unbounded so critical commands (Submit/Abort/Shutdown) are never
+        // dropped when the engine is briefly backlogged; the engine drains the
+        // channel in a tokio::select! loop, so real backpressure is bounded by
+        // the UI event rate.
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (bus, _notify_rx) = SnapshotBus::pair(Arc::new(ChatSnapshot::starting()));
         let bus_for_thread = bus.clone();
         let _thread: JoinHandle<()> = std::thread::Builder::new()
             .name("miumiu-engine".into())
@@ -154,12 +183,12 @@ impl EngineHandle {
             commands: command_tx,
             snapshots: bus,
         };
-        let _ = notify_rx;
         Ok(handle)
     }
 
     pub fn send(&self, command: DesktopCommand) {
-        let _ = self.commands.try_send(command);
+        // Unbounded send: never drops Submit/Abort/Shutdown.
+        let _ = self.commands.send(command);
     }
 
     pub fn current_snapshot(&self) -> Arc<ChatSnapshot> {
@@ -174,6 +203,7 @@ struct EngineState {
     bus: SnapshotBus,
     dirty: bool,
     next_publish: Option<Instant>,
+    gui: GuiExtras,
 }
 
 impl EngineState {
@@ -195,7 +225,8 @@ impl EngineState {
         self.revision = self.revision.saturating_add(1);
         self.dirty = false;
         self.next_publish = None;
-        let snapshot = ChatSnapshot::from_app(&self.app, self.revision, self.input_revision);
+        let snapshot =
+            ChatSnapshot::from_app(&self.app, self.revision, self.input_revision, &self.gui);
         self.bus.publish(Arc::new(snapshot));
     }
 
@@ -204,100 +235,338 @@ impl EngineState {
     }
 }
 
+async fn connect_once(paths: RuntimePaths) -> Result<ChatTuiApp> {
+    let daemon = Arc::new(DaemonClient::connect_or_start(&paths).await?);
+    let bootstrap = daemon.bootstrap().await?;
+    Ok(ChatTuiApp::new(daemon, bootstrap, paths))
+}
+
 async fn engine_loop(
     paths: RuntimePaths,
-    mut commands: mpsc::Receiver<DesktopCommand>,
+    mut commands: mpsc::UnboundedReceiver<DesktopCommand>,
     bus: SnapshotBus,
 ) {
-    let connection = async {
-        let daemon = Arc::new(DaemonClient::connect_or_start(&paths).await?);
-        let bootstrap = daemon.bootstrap().await?;
-        Ok::<_, anyhow::Error>(ChatTuiApp::new(daemon, bootstrap, paths))
-    }
-    .await;
-    let mut app = match connection {
-        Ok(app) => app,
-        Err(error) => {
-            bus.publish(Arc::new(ChatSnapshot::boot_error(error.to_string())));
-            while let Some(command) = commands.recv().await {
-                if matches!(command, DesktopCommand::Shutdown) {
-                    break;
+    'reconnect: loop {
+        let mut app = match connect_once(paths.clone()).await {
+            Ok(app) => app,
+            Err(error) => {
+                bus.publish(Arc::new(ChatSnapshot::boot_error(error.to_string())));
+                // Stay alive so the user can retry without restarting the app.
+                loop {
+                    match commands.recv().await {
+                        None | Some(DesktopCommand::Shutdown) => return,
+                        Some(DesktopCommand::RetryConnection) => continue 'reconnect,
+                        Some(_) => continue, // ignore other commands while disconnected
+                    }
                 }
             }
-            return;
-        }
-    };
-    app.restore_initial_session().await;
-    let _ = app.handle_sessions_command().await;
-    app.close_session_picker();
-    let (_discard_tx, discard_rx) = mpsc::channel(1);
-    let mut events_rx = std::mem::replace(&mut app.events_rx, discard_rx);
+        };
 
-    let mut state = EngineState {
-        app,
-        revision: 0,
-        input_revision: 0,
-        bus,
-        dirty: false,
-        next_publish: None,
-    };
-    state.flush();
+        app.restore_initial_session().await;
+        let _ = app.handle_sessions_command().await;
+        app.close_session_picker();
+        let (_discard_tx, discard_rx) = mpsc::channel(1);
+        let mut events_rx = std::mem::replace(&mut app.events_rx, discard_rx);
 
-    loop {
-        let confirmation_deadline = state.app.next_confirmation_deadline();
-        let coalesce_deadline = state.next_publish;
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(8);
 
-        tokio::select! {
-            command = commands.recv() => {
-                let Some(command) = command else { break };
-                if matches!(command, DesktopCommand::Shutdown) {
-                    if let Some(subscriber) = state.app.runtime_subscriber.take() { subscriber.abort(); }
-                    break;
+        let gui = GuiExtras {
+            connection: DesktopConnection {
+                phase: ConnectionPhase::Ready,
+                message: String::new(),
+            },
+            model_route: model_route_from_app(&app),
+            ..GuiExtras::default()
+        };
+        let mut state = EngineState {
+            app,
+            revision: 0,
+            input_revision: 0,
+            bus,
+            dirty: false,
+            next_publish: None,
+            gui,
+        };
+        state.flush();
+
+        // Kick off background refreshes so the panel is populated without
+        // blocking the first frame.
+        spawn_context_refresh(&state.app, refresh_tx.clone());
+        spawn_memory_refresh(&state.app, refresh_tx.clone());
+        // Cache observation (cached_input_tokens) arrives on the in-process
+        // AgentEvent::Progress stream owned by the TUI controller; it is not
+        // yet projected to the desktop bus, so gui.cache stays None until then.
+        // None is rendered as "cache: not reported" — never derive a hit rate.
+
+        loop {
+            let confirmation_deadline = state.app.next_confirmation_deadline();
+            let coalesce_deadline = state.next_publish;
+
+            tokio::select! {
+                command = commands.recv() => {
+                    let Some(command) = command else { break 'reconnect };
+                    if matches!(command, DesktopCommand::Shutdown) {
+                        if let Some(subscriber) = state.app.runtime_subscriber.take() { subscriber.abort(); }
+                        break 'reconnect;
+                    }
+                    let quit = apply_command(&mut state, command, refresh_tx.clone()).await;
+                    state.publish(false);
+                    if quit || state.app.should_quit {
+                        if let Some(subscriber) = state.app.runtime_subscriber.take() { subscriber.abort(); }
+                        break 'reconnect;
+                    }
                 }
-                let quit = apply_command(&mut state, command).await;
-                state.publish(false);
-                if quit || state.app.should_quit {
-                    if let Some(subscriber) = state.app.runtime_subscriber.take() { subscriber.abort(); }
-                    break;
+                event = events_rx.recv() => {
+                    let Some(event) = event else {
+                        state.gui.connection = DesktopConnection {
+                            phase: ConnectionPhase::Disconnected,
+                            message: "Disconnected from daemon".to_string(),
+                        };
+                        state.publish(false);
+                        break 'reconnect;
+                    };
+                    // A RuntimeResync after a reconnect must not clobber a
+                    // conversation the user is currently streaming into; defer
+                    // it until the turn settles.
+                    // Connection phase is driven by real SSE resync/unavailable
+                    // signals, not by the Retry button.
+                    match &event {
+                        AppEvent::RuntimeResync { .. } => {
+                            state.gui.connection = DesktopConnection {
+                                phase: ConnectionPhase::Ready,
+                                message: String::new(),
+                            };
+                        }
+                        AppEvent::DaemonUnavailable(msg) => {
+                            state.gui.connection = DesktopConnection {
+                                phase: ConnectionPhase::Disconnected,
+                                message: format!("disconnected: {msg}"),
+                            };
+                        }
+                        _ => {}
+                    }
+                    let defer_resync = matches!(event, AppEvent::RuntimeResync { .. }) && state.app.pending;
+                    let coalesce = matches!(
+                        event,
+                        AppEvent::Conversation(_)
+                    );
+                    if !defer_resync {
+                        if let Err(error) = state.app.handle_app_event(event).await {
+                            tracing::warn!("desktop event failed: {error}");
+                        }
+                    }
+                    state.publish(coalesce);
                 }
-            }
-            event = events_rx.recv() => {
-                let Some(event) = event else { break };
-                let coalesce = matches!(
-                    event,
-                    AppEvent::Conversation(_) | AppEvent::RuntimeResync { .. }
-                );
-                if let Err(error) = state.app.handle_app_event(event).await {
-                    tracing::warn!("desktop event failed: {error}");
+                outcome = refresh_rx.recv() => {
+                    if let Some(outcome) = outcome {
+                        apply_refresh_outcome(&mut state, outcome);
+                        state.publish(false);
+                    }
                 }
-                state.publish(coalesce);
-            }
-            _ = async {
-                if let Some(deadline) = confirmation_deadline {
-                    sleep_until(TokioInstant::from_std(deadline)).await;
-                } else {
-                    std::future::pending::<()>().await;
+                _ = async {
+                    if let Some(deadline) = confirmation_deadline {
+                        sleep_until(TokioInstant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    state.app.expire_confirmations(Instant::now());
+                    state.publish(false);
                 }
-            } => {
-                state.app.expire_confirmations(Instant::now());
-                state.publish(false);
-            }
-            _ = async {
-                if let Some(deadline) = coalesce_deadline {
-                    sleep_until(TokioInstant::from_std(deadline)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if state.dirty {
-                    state.flush();
+                _ = async {
+                    if let Some(deadline) = coalesce_deadline {
+                        sleep_until(TokioInstant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if state.dirty {
+                        state.flush();
+                    }
                 }
             }
         }
     }
 }
 
-async fn apply_command(state: &mut EngineState, command: DesktopCommand) -> bool {
+fn spawn_context_refresh(app: &ChatTuiApp, refresh_tx: mpsc::Sender<RefreshOutcome>) {
+    let daemon = app.daemon.clone();
+    let session = app.active_session.clone();
+    tokio::spawn(async move {
+        let result = read_context_layers(&daemon, &session).await;
+        let _ = refresh_tx
+            .send(RefreshOutcome::Context {
+                session,
+                result: Box::new(result),
+            })
+            .await;
+    });
+}
+
+fn spawn_memory_refresh(app: &ChatTuiApp, refresh_tx: mpsc::Sender<RefreshOutcome>) {
+    let daemon = app.daemon.clone();
+    let session = app.active_session.clone();
+    tokio::spawn(async move {
+        let result = read_memory_records(&daemon).await;
+        let _ = refresh_tx
+            .send(RefreshOutcome::Memory { session, result })
+            .await;
+    });
+}
+
+async fn read_context_layers(daemon: &DaemonClient, session: &str) -> Result<ContextView, String> {
+    // L3 = MMDB raw history authority, readable via /context/read.
+    let history = daemon
+        .read_context(&ContextReadRequest::History {
+            session: session.to_string(),
+            after: 0,
+            limit: 20,
+        })
+        .await;
+    let prefix = match history {
+        Ok(value) => {
+            // Surface real record summaries/sequences, not just a byte count.
+            let mut items: Vec<ContextItemView> = Vec::new();
+            if let Some(arr) = value.as_array() {
+                for (i, rec) in arr.iter().enumerate().take(5) {
+                    let seq = rec
+                        .get("sequence")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(i as u64);
+                    let kind = rec.get("kind").and_then(|v| v.as_str()).unwrap_or("record");
+                    let preview = rec
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| rec.get("summary").and_then(|v| v.as_str()))
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect::<String>();
+                    items.push(ContextItemView {
+                        label: format!("#{seq} {kind}"),
+                        detail: preview,
+                    });
+                }
+                if arr.is_empty() {
+                    items.push(ContextItemView {
+                        label: "mmdb history".to_string(),
+                        detail: "no records yet".to_string(),
+                    });
+                }
+            } else {
+                items.push(ContextItemView {
+                    label: "mmdb history".to_string(),
+                    detail: "history readable".to_string(),
+                });
+            }
+            ContextLayer {
+                title: "L3 · MMDB history",
+                provided: true,
+                note: None,
+                items,
+                revision: None,
+                watermark: None,
+            }
+        }
+        Err(error) => ContextLayer {
+            title: "L3 · MMDB history",
+            provided: false,
+            note: Some(format!("unavailable: {error}")),
+            items: Vec::new(),
+            revision: None,
+            watermark: None,
+        },
+    };
+    Ok(ContextView {
+        stable: ContextLayer {
+            title: "L1 · Model window",
+            provided: false,
+            note: Some("hot model window not exposed to desktop".to_string()),
+            items: Vec::new(),
+            revision: None,
+            watermark: None,
+        },
+        prefix,
+        working: ContextLayer {
+            title: "L2 · Working context",
+            provided: false,
+            note: Some("working context snapshot not exposed to desktop".to_string()),
+            items: Vec::new(),
+            revision: None,
+            watermark: None,
+        },
+    })
+}
+
+async fn read_memory_records(daemon: &DaemonClient) -> Result<DesktopMemory, String> {
+    use crate::memory::system::OperatorMemoryCommand;
+    match daemon
+        .execute_memory(&OperatorMemoryCommand::Recall {
+            query: String::new(),
+            limit: 20,
+        })
+        .await
+    {
+        Ok(crate::memory::system::MemoryResponse::Recall { batch }) => {
+            let records = batch
+                .citations
+                .into_iter()
+                .map(|c| MemoryRecordView {
+                    id: format!("{:?}", c.record),
+                    label: format!("{:?}", c.scope),
+                    preview: c.text.chars().take(160).collect(),
+                    revision: c.revision,
+                })
+                .collect();
+            Ok(DesktopMemory {
+                records,
+                note: None,
+            })
+        }
+        Ok(_) => Ok(DesktopMemory {
+            records: Vec::new(),
+            note: Some("no memories".to_string()),
+        }),
+        Err(error) => Ok(DesktopMemory {
+            records: Vec::new(),
+            note: Some(format!("memory unavailable: {error}")),
+        }),
+    }
+}
+
+fn apply_refresh_outcome(state: &mut EngineState, outcome: RefreshOutcome) {
+    match outcome {
+        RefreshOutcome::Context { session, result } => {
+            state.gui.refresh.context = false;
+            // Drop stale results after a session switch.
+            if session != state.app.active_session {
+                return;
+            }
+            match *result {
+                Ok(view) => state.gui.context = view,
+                Err(error) => {
+                    state.gui.context.prefix.note = Some(error);
+                }
+            }
+        }
+        RefreshOutcome::Memory { session, result } => {
+            state.gui.refresh.memory = false;
+            if session != state.app.active_session {
+                return;
+            }
+            match result {
+                Ok(mem) => state.gui.memory = mem,
+                Err(error) => state.gui.memory.note = Some(error),
+            }
+        }
+    }
+}
+
+async fn apply_command(
+    state: &mut EngineState,
+    command: DesktopCommand,
+    refresh_tx: mpsc::Sender<RefreshOutcome>,
+) -> bool {
     match command {
         DesktopCommand::Submit => {
             if state.app.confirm_armed() {
@@ -394,6 +663,41 @@ async fn apply_command(state: &mut EngineState, command: DesktopCommand) -> bool
             if state.app.should_quit {
                 return true;
             }
+        }
+        DesktopCommand::RefreshContext => {
+            state.gui.refresh.context = true;
+            spawn_context_refresh(&state.app, refresh_tx);
+        }
+        DesktopCommand::RefreshMemory => {
+            state.gui.refresh.memory = true;
+            spawn_memory_refresh(&state.app, refresh_tx.clone());
+        }
+        DesktopCommand::RefreshModelRoute => {
+            // Rebuild from the controller's bootstrap data so available/key_source
+            // are never blanked out by a partial refresh.
+            state.gui.refresh.route = true;
+            state.gui.model_route = model_route_from_app(&state.app);
+            state.gui.refresh.route = false;
+        }
+        DesktopCommand::SelectModelRoute { provider, model } => {
+            let daemon = state.app.daemon.clone();
+            if let Err(error) = daemon.set_chat_route(&provider, &model).await {
+                state
+                    .app
+                    .push_system_message(&format!("Could not switch model: {error}"));
+            } else {
+                state.gui.model_route.provider = provider;
+                state.gui.model_route.model = model;
+            }
+        }
+        DesktopCommand::RetryConnection => {
+            // Mark Starting; Ready is asserted only when the next RuntimeResync
+            // arrives. The runtime subscriber auto-retries the SSE stream.
+            state.gui.connection = DesktopConnection {
+                phase: ConnectionPhase::Starting,
+                message: "Reconnecting…".to_string(),
+            };
+            state.app.spawn_runtime_subscribers();
         }
         DesktopCommand::Shutdown => return true,
     }

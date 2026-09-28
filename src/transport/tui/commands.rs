@@ -1050,6 +1050,7 @@ impl ChatTuiApp {
         };
 
         self.active_session = id.to_string();
+        self.last_usage = None;
         self.tools = snapshot.tools;
         self.spawn_runtime_subscribers();
         self.ensure_known_session(id);

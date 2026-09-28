@@ -1,5 +1,9 @@
 use std::collections::HashMap;
 
+// gpui-kit facade aliases (mechanical shim — call sites keep gpui:: / gpui_component:: paths).
+use gpui_kit as gpui;
+use gpui_kit::component as gpui_component;
+
 use gpui::{
     div, prelude::FluentBuilder as _, px, App, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled,
@@ -116,7 +120,7 @@ pub fn render_block(
                                         .id(SharedString::from(format!("toggle-{key_toggle}")))
                                         .text_xs()
                                         .text_color(theme::text_ghost())
-                                        .child(if expanded { "hide" } else { "show" })
+                                        .child(if expanded { "收起" } else { "展开" })
                                         .on_click({
                                             let engine = engine.clone();
                                             move |_, _, _| {

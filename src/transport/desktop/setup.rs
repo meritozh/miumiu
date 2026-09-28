@@ -1,3 +1,7 @@
+// gpui-kit facade aliases (mechanical shim — call sites keep gpui:: / gpui_component:: paths).
+use gpui_kit as gpui;
+use gpui_kit::component as gpui_component;
+
 use gpui::{
     div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, IntoElement,
     ParentElement as _, Render, Styled, Subscription, Window,

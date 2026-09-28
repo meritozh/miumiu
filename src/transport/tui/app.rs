@@ -110,6 +110,7 @@ impl ChatTuiApp {
             redo_inputs: Vec::new(),
             active_skill: None,
             active_agent: None,
+            last_usage: None,
             thinking_visible: false,
             selected_block: None,
             expansion_overrides: std::collections::HashMap::new(),
@@ -348,6 +349,11 @@ impl ChatTuiApp {
                     if let Err(error) = result {
                         self.push_system_message(&format!("Turn failed: {error}"));
                     }
+                }
+            }
+            AppEvent::Usage { session, usage } => {
+                if session == self.active_session {
+                    self.last_usage = Some(usage);
                 }
             }
             AppEvent::Crossterm(ev) => match ev {
@@ -1197,6 +1203,7 @@ impl ChatTuiApp {
             self.redo_inputs.clear();
         }
         self.pending = true;
+        self.last_usage = None;
         self.next_client_turn_id = self.next_client_turn_id.wrapping_add(1);
         let client_turn_id = self.next_client_turn_id;
         self.pending_turn_id = Some(client_turn_id);
@@ -1237,6 +1244,14 @@ impl ChatTuiApp {
                         crate::agent::types::AgentEvent::Done { .. } => break,
                         crate::agent::types::AgentEvent::Error { message } => {
                             anyhow::bail!(message)
+                        }
+                        crate::agent::types::AgentEvent::Progress { usage, .. } => {
+                            let _ = events_tx
+                                .send(AppEvent::Usage {
+                                    session: session_id.clone(),
+                                    usage,
+                                })
+                                .await;
                         }
                         _ => {}
                     }

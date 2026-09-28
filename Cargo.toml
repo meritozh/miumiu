@@ -111,9 +111,7 @@ feature-delegate = ["feature-memory", "dep:plugin-feature-delegate"]
 feature-workflow = ["feature-memory", "plugin-graph/feature-workflow"]
 
 desktop = [
-    "dep:gpui",
-    "dep:gpui_platform",
-    "dep:gpui-component",
+    "dep:gpui-kit",
 ]
 
 [dependencies]
@@ -230,14 +228,14 @@ base64 = "0.22"
 # Workflow scripting
 rhai = { version = "1", features = ["sync"] }
 
-# Native desktop (optional; enabled by `--features desktop`)
-gpui = { git = "https://github.com/zed-industries/zed", optional = true }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"], optional = true }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", optional = true }
-# gpui-component-assets package does not exist in the upstream repo;
-# desktop feature is currently non-buildable upstream. Re-enable when
-# upstream provides the assets crate or assets are inlined.
-# gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", optional = true }
+# Native desktop (optional; enabled by `--features desktop`).
+# gpui-kit (longbridge) is the single facade that pins one matching GPUI
+# runtime — gpui-pre 0.3.7 + gpui-pre-platform 0.3.7 (font-kit, runtime_shaders)
+# — and bundles gpui-component plus the default icon assets (gpui-kit-assets).
+# It replaces the previous split of zed-git `gpui`/`gpui_platform` and
+# longbridge-git `gpui-component`, which resolved two incompatible GPUI runtimes
+# (zed gpui 0.2.2 vs longbridge gpui-pre) in one graph.
+gpui-kit = { version = "=0.7.0", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

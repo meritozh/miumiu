@@ -1,11 +1,21 @@
 //! Graphite workshop palette, lifted from Waku's token layer.
 //! Color is reserved for meaning. Coral is the wordmark and live pulses, not chrome.
 
+// gpui-kit facade aliases (mechanical shim — call sites keep gpui:: / gpui_component:: paths).
+use gpui_kit as gpui;
+use gpui_kit::component as gpui_component;
+
 use gpui::{hsla, px, rgb, App, Hsla};
 use gpui_component::{Theme, ThemeMode};
 
 /// Reading column width, matching Waku's transcript/composer measure.
 pub const CONTENT_MAX_WIDTH: f32 = 720.0;
+
+/// Left rail: workspace + session navigation + search.
+pub const SIDEBAR_WIDTH: f32 = 248.0;
+
+/// Right rail: collapsible runtime details (tasks/tools/context/memory/route).
+pub const PANEL_WIDTH: f32 = 300.0;
 
 pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);

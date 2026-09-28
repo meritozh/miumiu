@@ -1,42 +1,104 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit as gpui;
+use gpui_kit::component as gpui_component;
+
+use gpui::base::StyledExt as _;
 use gpui::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window,
 };
-use gpui_component::Root;
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     command::{Command, CommandGroup, CommandItem, CommandState},
     h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     list::ListItem,
     message_scroller::{MessageScroller, MessageScrollerState},
-    v_flex, ActiveTheme as _, Icon, IconName, StyledExt as _, TitleBar,
+    scroll::ScrollableElement as _,
+    v_flex, ActiveTheme as _, Icon, IconName, TitleBar,
 };
 
 use super::actions::{
     AbortTurn, CloseCommands, ConfirmArmed, ConfirmFile, ConfirmSlash, Escape, FileNext, FilePrev,
-    FocusComposer, HistoryNext, HistoryPrev, InspectSelection, Interrupt, NewSession, OpenCommands,
-    OpenSessions, QuitApp, SlashNext, SlashPrev, SubmitComposer, ToggleDetails, ToggleOperations,
-    ToggleSelection, ToggleSidebar, ToggleThinking, TranscriptDown, TranscriptUp,
+    FocusComposer, FocusSidebarSearch, HistoryNext, HistoryPrev, InspectSelection, Interrupt,
+    NewSession, OpenCommands, OpenSessions, QuitApp, SlashNext, SlashPrev, SubmitComposer,
+    ToggleDetails, ToggleOperations, ToggleSelection, ToggleSidebar, ToggleThinking,
+    TranscriptDown, TranscriptUp,
 };
+use super::details::{self, PanelSection};
 use super::engine::{DesktopCommand, EngineHandle};
-use super::snapshot::ChatSnapshot;
-use super::{details, theme, transcript};
+use super::snapshot::{ChatSnapshot, ConnectionPhase};
+use super::{theme, transcript};
+
+/// Which collapsible right-rail sections are expanded. Local UI state only.
+#[derive(Clone, Copy)]
+struct PanelOpen {
+    tasks: bool,
+    tools: bool,
+    context: bool,
+    memory: bool,
+    route: bool,
+    activity: bool,
+}
+
+impl Default for PanelOpen {
+    fn default() -> Self {
+        Self {
+            tasks: true,
+            tools: false,
+            context: true,
+            memory: false,
+            route: true,
+            activity: false,
+        }
+    }
+}
+
+impl PanelOpen {
+    fn get(self, section: PanelSection) -> bool {
+        match section {
+            PanelSection::Tasks => self.tasks,
+            PanelSection::Tools => self.tools,
+            PanelSection::Context => self.context,
+            PanelSection::Memory => self.memory,
+            PanelSection::Route => self.route,
+            PanelSection::Activity => self.activity,
+        }
+    }
+
+    fn set(&mut self, section: PanelSection, open: bool) {
+        match section {
+            PanelSection::Tasks => self.tasks = open,
+            PanelSection::Tools => self.tools = open,
+            PanelSection::Context => self.context = open,
+            PanelSection::Memory => self.memory = open,
+            PanelSection::Route => self.route = open,
+            PanelSection::Activity => self.activity = open,
+        }
+    }
+}
 
 pub struct Workspace {
     engine: EngineHandle,
     snapshot: Arc<ChatSnapshot>,
     composer: Entity<TextareaState>,
+    search: Entity<InputState>,
     scroller: Entity<MessageScrollerState>,
     palette: Entity<CommandState>,
     palette_open: bool,
     sidebar_visible: bool,
+    panel: PanelOpen,
     last_input_revision: u64,
     last_block_count: usize,
+    last_session_id: String,
+    /// Last composer text we pushed to the engine via `SetInput`. The local
+    /// Textarea owns IME/composition state, so we only `set_value` when the
+    /// backend text differs (history nav, slash/file completion, clear) rather
+    /// than on our own echo.
+    last_sent_input: String,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -46,10 +108,11 @@ impl Workspace {
         let snapshot = engine.current_snapshot();
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Message miumiu")
+                .placeholder("给 miumiu 发消息…（Enter 发送，Shift+Enter 换行）")
                 .auto_grow(1, 6)
                 .submit_on_enter(true)
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话…"));
         let scroller = cx.new(|cx| MessageScrollerState::new(snapshot.blocks.len().max(1), cx));
         let palette = cx.new(|cx| CommandState::new(window, cx));
         let focus = cx.focus_handle();
@@ -62,6 +125,7 @@ impl Workspace {
                 InputEvent::Change => {
                     let text = state.read(cx).value().to_string();
                     let cursor = text.chars().count();
+                    this.last_sent_input = text.clone();
                     this.engine.send(DesktopCommand::SetInput { text, cursor });
                 }
                 InputEvent::PressEnter { shift, .. } if !*shift => {
@@ -70,17 +134,29 @@ impl Workspace {
                 _ => {}
             },
         ));
+        subscriptions.push(
+            cx.subscribe_in(&search, window, |this, state, event, _window, cx| {
+                if let InputEvent::Change = event {
+                    let text = state.read(cx).value().to_string();
+                    this.engine.send(DesktopCommand::SessionQuery(text));
+                }
+            }),
+        );
 
         let workspace = Self {
             engine: engine.clone(),
             snapshot,
             composer,
+            search,
             scroller,
             palette,
             palette_open: false,
             sidebar_visible: true,
+            panel: PanelOpen::default(),
             last_input_revision: 0,
             last_block_count: 0,
+            last_session_id: String::new(),
+            last_sent_input: String::new(),
             focus,
             _subscriptions: subscriptions,
         };
@@ -120,19 +196,43 @@ impl Workspace {
             return;
         }
         let block_count = snap.blocks.len();
-        if block_count != self.last_block_count {
+        let session_changed = snap.session_id != self.last_session_id;
+        if session_changed {
+            // A different conversation: rebuild the list and follow the tail.
+            self.scroller
+                .update(cx, |state, cx| state.reset(block_count.max(1), cx));
+        } else if block_count > self.last_block_count {
+            // New blocks appended (user turn, tool call, assistant start).
+            // `append` keeps the current scroll anchor: if the user scrolled
+            // up we do not yank them back; if they followed the tail, they stay.
+            let delta = block_count - self.last_block_count;
             self.scroller.update(cx, |state, cx| {
-                state.reset(block_count.max(1), cx);
+                state.append(delta, cx);
             });
-            self.last_block_count = block_count;
+        } else if block_count < self.last_block_count {
+            // Trimmed/cleared within the same session: rebuild.
+            self.scroller
+                .update(cx, |state, cx| state.reset(block_count.max(1), cx));
         } else if snap.pending {
+            // Same block count, streaming growth inside rows: remeasure without
+            // disturbing the scroll anchor.
             self.scroller.update(cx, |state, cx| state.remeasure(cx));
         }
+        self.last_block_count = block_count;
+        self.last_session_id = snap.session_id.clone();
+
         if snap.input_revision != self.last_input_revision {
-            let text = snap.composer_text.clone();
-            self.composer.update(cx, |state, cx| {
-                state.set_value(text, window, cx);
-            });
+            // Only touch the Textarea when the backend changed the text out
+            // from under us (history recall, slash/file completion, clear).
+            // Our own typed echo has already been recorded in `last_sent_input`,
+            // so skipping `set_value` there keeps IME composition intact.
+            let incoming = snap.composer_text.clone();
+            if incoming != self.last_sent_input {
+                self.composer.update(cx, |state, cx| {
+                    state.set_value(incoming.clone(), window, cx);
+                });
+                self.last_sent_input = incoming;
+            }
             self.last_input_revision = snap.input_revision;
         }
         self.snapshot = snap;
@@ -183,19 +283,19 @@ impl Workspace {
                 .child(icon_tool(
                     "new-session",
                     IconName::Plus,
-                    "New session",
+                    "新建会话",
                     cx.listener(|this, _, _, _| this.send(DesktopCommand::NewSession)),
                 ))
                 .child(icon_tool(
                     "commands",
                     IconName::Search,
-                    "Commands",
+                    "命令面板",
                     cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
                 ))
                 .child(icon_tool(
                     "toggle-details",
                     IconName::PanelRight,
-                    "Runtime details",
+                    "运行详情",
                     cx.listener(|this, _, _, _| this.send(DesktopCommand::TogglePanel)),
                 )),
         )
@@ -209,13 +309,15 @@ impl Workspace {
             snap.session_matches.clone()
         };
         let current = snap.session_id.clone();
+        let total = snap.session_entries.len();
 
         v_flex()
             .size_full()
             .bg(theme::sidebar())
+            .child(self.render_connection_strip(cx))
             .child(
                 h_flex()
-                    .h(px(48.))
+                    .h(px(46.))
                     .px_3()
                     .items_center()
                     .justify_between()
@@ -224,22 +326,24 @@ impl Workspace {
                             .text_xs()
                             .font_medium()
                             .text_color(theme::text_muted())
-                            .child("Sessions"),
+                            .child(format!("当前工作区 · {total} 个会话")),
                     )
                     .child(icon_tool(
                         "sidebar-new",
                         IconName::Plus,
-                        "New session",
+                        "新建会话",
                         cx.listener(|this, _, _, _| this.send(DesktopCommand::NewSession)),
                     )),
             )
+            .child(div().px_2().pb_1().child(Input::new(&self.search)))
             .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
+                    .overflow_y_scrollbar()
                     .px_2()
                     .pb_3()
-                    .gap_1()
+                    .gap_0p5()
                     .when(entries.is_empty(), |el| {
                         el.child(
                             div()
@@ -247,7 +351,7 @@ impl Workspace {
                                 .pt_3()
                                 .text_sm()
                                 .text_color(theme::text_muted())
-                                .child("No conversations yet"),
+                                .child("没有匹配的会话"),
                         )
                     })
                     .children(entries.iter().map(|entry| {
@@ -258,50 +362,205 @@ impl Workspace {
                         } else {
                             entry.title.clone()
                         };
-                        div()
+                        let meta = if entry.live {
+                            "进行中".to_string()
+                        } else if entry.turn_count > 0 {
+                            format!("{} 轮", entry.turn_count)
+                        } else {
+                            String::new()
+                        };
+                        v_flex()
                             .id(SharedString::from(format!("session-{id}")))
-                            .h(px(32.))
                             .px_2()
+                            .py_1p5()
                             .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                            .gap_0p5()
                             .when(active, |row| row.bg(theme::overlay_strong()))
                             .hover(|row| row.bg(theme::overlay()))
                             .active(|row| row.opacity(0.8))
-                            .on_click(cx.listener(move |this, _, _, _| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.send(DesktopCommand::SelectSession(id.clone()));
+                                this.send(DesktopCommand::SessionQuery(String::new()));
+                                this.search.update(cx, |state, cx| {
+                                    state.set_value(String::new(), window, cx);
+                                });
                             }))
-                            .child(div().size(px(6.)).rounded_full().bg(if active {
-                                theme::accent()
-                            } else {
-                                theme::text_ghost()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(6.)).rounded_full().bg(if active {
+                                        theme::accent()
+                                    } else if entry.live {
+                                        theme::live()
+                                    } else {
+                                        theme::text_ghost()
+                                    }))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(if active {
+                                                theme::text()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .child(title),
+                                    ),
+                            )
+                            .when(!meta.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .pl(px(12.))
+                                        .text_xs()
+                                        .text_color(theme::text_ghost())
+                                        .child(meta),
+                                )
+                            })
+                    })),
+            )
+    }
+
+    fn render_connection_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = self.snapshot.clone();
+        let (color, label) = match snap.connection.phase {
+            ConnectionPhase::Ready => (theme::success(), "已连接".to_string()),
+            ConnectionPhase::Starting => (theme::live(), "正在连接…".to_string()),
+            ConnectionPhase::Error => (theme::error(), "连接错误".to_string()),
+            ConnectionPhase::Disconnected => (theme::warning(), "已断开".to_string()),
+        };
+        let show_retry = matches!(
+            snap.connection.phase,
+            ConnectionPhase::Error | ConnectionPhase::Disconnected
+        );
+        h_flex()
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py_1p5()
+            .child(div().size(px(7.)).rounded_full().bg(color))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(if snap.connection.message.is_empty() {
+                        label
+                    } else {
+                        snap.connection.message.clone()
+                    }),
+            )
+            .when(show_retry, |row| {
+                row.child(
+                    Button::new("retry-connection")
+                        .ghost()
+                        .compact()
+                        .label("重试")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.send(DesktopCommand::RetryConnection);
+                        })),
+                )
+            })
+    }
+
+    fn render_right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = self.snapshot.clone();
+        let engine = self.engine.clone();
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .px_2()
+            .py_2()
+            .gap_0p5()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme::text_ghost())
+                    .child("运行详情"),
+            )
+            .children(PanelSection::ALL.iter().map(move |&section| {
+                let open = self.panel.get(section);
+                let count = section.count(&snap);
+                let refresh = section_refresh(section);
+                let refreshing = section_refreshing(section, &snap);
+                v_flex()
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("section-{}", section.label())))
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .items_center()
+                            .gap_1p5()
+                            .hover(|row| row.bg(theme::overlay()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = !this.panel.get(section);
+                                this.panel.set(section, next);
+                                cx.notify();
                             }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_ghost())
+                                    .child(if open { "▾" } else { "▸" }),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
-                                    .truncate()
                                     .text_sm()
-                                    .text_color(if active {
-                                        theme::text()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .child(title),
+                                    .font_medium()
+                                    .text_color(theme::text_secondary())
+                                    .child(section.label()),
                             )
-                    })),
-            )
+                            .when_some(count, |row, n| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_ghost())
+                                        .child(n.to_string()),
+                                )
+                            })
+                            .when_some(refresh, |row, cmd| {
+                                row.child(
+                                    Button::new(format!("refresh-{}", section.label()))
+                                        .ghost()
+                                        .compact()
+                                        .label("↻")
+                                        .tooltip("刷新")
+                                        .loading(refreshing)
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.send(cmd.clone());
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(open, |body| {
+                        body.child(
+                            div()
+                                .px_2()
+                                .pb_2()
+                                .pt_0p5()
+                                .child(details::render_body(section, &snap, &engine, cx)),
+                        )
+                    })
+                    .into_any_element()
+            }))
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snapshot.clone();
         let can_send = !snap.composer_text.trim().is_empty() && !snap.pending;
-        let model = snap
-            .active_model
-            .as_deref()
-            .and_then(|model| model.rsplit('/').next())
-            .unwrap_or("model");
+        let model = format!("{}/{}", snap.model_route.provider, snap.model_route.model);
 
         v_flex()
             .flex_none()
@@ -328,17 +587,18 @@ impl Workspace {
                             .items_center()
                             .gap_1()
                             .child(
-                                div()
-                                    .h(px(22.))
-                                    .px_2()
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .bg(theme::overlay())
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(theme::text_secondary())
-                                    .child(model.to_string()),
+                                Button::new("model-chip")
+                                    .ghost()
+                                    .compact()
+                                    .label(model)
+                                    .tooltip("切换模型")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.snapshot.panel_visible {
+                                            this.send(DesktopCommand::TogglePanel);
+                                        }
+                                        this.panel.route = true;
+                                        cx.notify();
+                                    })),
                             )
                             .child(div().flex_1())
                             .child(self.render_send_or_stop(can_send, snap.pending, cx)),
@@ -472,9 +732,9 @@ impl Workspace {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
                     .child(
                         Command::new(&self.palette)
-                            .placeholder("Search commands…")
+                            .placeholder("搜索命令…")
                             .group(
-                                CommandGroup::new().label("Commands").items(
+                                CommandGroup::new().label("命令").items(
                                     crate::transport::tui::slash::SlashRegistry::new()
                                         .register_defaults(&skills)
                                         .entries()
@@ -580,6 +840,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.composer.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+    }
+    fn on_focus_sidebar_search(
+        &mut self,
+        _: &FocusSidebarSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_visible {
+            self.sidebar_visible = true;
+            cx.notify();
+        }
+        self.search.update(cx, |state, cx| {
             state.focus(window, cx);
         });
     }
@@ -702,7 +976,25 @@ fn session_title(snap: &ChatSnapshot) -> String {
         .find(|entry| entry.id == snap.session_id)
         .map(|entry| entry.title.clone())
         .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| "New session".into())
+        .unwrap_or_else(|| "新会话".into())
+}
+
+fn section_refresh(section: PanelSection) -> Option<DesktopCommand> {
+    match section {
+        PanelSection::Context => Some(DesktopCommand::RefreshContext),
+        PanelSection::Memory => Some(DesktopCommand::RefreshMemory),
+        PanelSection::Route => Some(DesktopCommand::RefreshModelRoute),
+        _ => None,
+    }
+}
+
+fn section_refreshing(section: PanelSection, snap: &ChatSnapshot) -> bool {
+    match section {
+        PanelSection::Context => snap.refresh.context,
+        PanelSection::Memory => snap.refresh.memory,
+        PanelSection::Route => snap.refresh.route,
+        _ => false,
+    }
 }
 
 fn icon_tool(
@@ -732,7 +1024,11 @@ fn empty_transcript(snap: &ChatSnapshot) -> impl IntoElement {
                     .text_sm()
                     .font_medium()
                     .text_color(theme::text())
-                    .child("Couldn't start"),
+                    .child(if error.starts_with("Starting") {
+                        "正在启动 MiuMiu…"
+                    } else {
+                        "启动失败"
+                    }),
             )
             .child(
                 div()
@@ -748,7 +1044,7 @@ fn empty_transcript(snap: &ChatSnapshot) -> impl IntoElement {
                 div()
                     .text_sm()
                     .text_color(theme::text_muted())
-                    .child("Ask miumiu anything"),
+                    .child("有什么可以帮你的？"),
             )
         })
 }
@@ -760,7 +1056,7 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snapshot.clone();
         let scroller = self.scroller.clone();
         let engine = self.engine.clone();
@@ -783,6 +1079,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_commands))
             .on_action(cx.listener(Self::on_close_commands))
             .on_action(cx.listener(Self::on_focus_composer))
+            .on_action(cx.listener(Self::on_focus_sidebar_search))
             .on_action(cx.listener(Self::on_abort))
             .on_action(cx.listener(Self::on_submit))
             .on_action(cx.listener(Self::on_escape))
@@ -815,7 +1112,7 @@ impl Render for Workspace {
                     .when(self.sidebar_visible, |el| {
                         el.child(
                             div()
-                                .w(px(240.))
+                                .w(px(theme::SIDEBAR_WIDTH))
                                 .h_full()
                                 .flex_none()
                                 .child(self.render_sidebar(cx)),
@@ -829,7 +1126,7 @@ impl Render for Workspace {
                             .h_full()
                             .bg(theme::surface())
                             .when(self.sidebar_visible, |el| {
-                                el.border_l_1().border_color(theme::sidebar_border())
+                                el.border_r_1().border_color(theme::sidebar_border())
                             })
                             .child(
                                 div()
@@ -871,21 +1168,18 @@ impl Render for Workspace {
                     .when(snap.panel_visible, |el| {
                         el.child(
                             div()
-                                .w(px(280.))
+                                .w(px(theme::PANEL_WIDTH))
                                 .h_full()
                                 .border_l_1()
                                 .border_color(theme::sidebar_border())
                                 .bg(theme::sidebar())
-                                .child(details::render(&snap, cx)),
+                                .child(self.render_right_panel(cx)),
                         )
                     }),
             )
             .when_some(snap.detail.as_ref(), |el, detail| {
-                el.child(details::render_overlay(detail, cx))
+                el.child(details::render_overlay(detail, self.engine.clone(), cx))
             })
             .child(self.render_palette(cx))
-            .children(Root::render_dialog_layer(window, cx))
-            .children(Root::render_sheet_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
     }
 }
