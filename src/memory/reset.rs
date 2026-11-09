@@ -96,6 +96,9 @@ pub fn commit_memory_reset(
             mmdb::StateStore::open_path(&preview.runtime_store_root, 0, &runtime_store_format())
         })
         .transpose()?;
+    if let Some(runtime) = runtime.as_ref() {
+        crate::work::validate_existing_storage(runtime)?;
+    }
     let receipt = commit_reset(
         &preview.plan,
         presented_digest,
@@ -124,6 +127,37 @@ mod tests {
     use super::*;
     use mmdb::native_memory::MemoryDatabase;
     use mmdb::StateStore;
+
+    #[test]
+    fn unknown_work_format_blocks_reset_before_changing_the_context_era() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let paths = RuntimePaths::resolve(root.join("client").to_str().unwrap());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
+        let old_era = database.era_id().to_string();
+        drop(database);
+        let state =
+            StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();
+        state
+            .put(
+                "runtime.work_v1",
+                "meta/schema",
+                serde_json::json!({"version":u32::MAX,"owner":"local-user"}),
+            )
+            .unwrap();
+        drop(state);
+        let preview = preview_memory_reset(&paths, &[]).unwrap();
+        let error = commit_memory_reset(&preview, preview.confirmation_digest(), &[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("work schema 4294967295 is unsupported"),
+            "{error}"
+        );
+        let database = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
+        assert_eq!(database.era_id().to_string(), old_era);
+    }
 
     #[test]
     fn exact_digest_replaces_the_closed_memory_store_and_retains_quarantine() {

@@ -253,7 +253,9 @@ impl ToolDyn for MiumiuTool {
                 self.snapshot.scope(),
                 self.snapshot.feature_digest(),
             )
+            .with_execution(self.snapshot.execution().cloned())
             .with_invocation_id(id.clone());
+            ctx.user_turn = self.context.as_ref().and_then(|c| c.user_turn()).cloned();
             if let Some(run_context) = run_context {
                 ctx = ctx.with_run(run_context);
             }

@@ -56,6 +56,7 @@ struct ActiveTurn {
 /// serializes `prompt` calls so two concurrent HTTP requests on the same
 /// session id can't interleave history.
 pub struct SessionAgent {
+    execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
     session_id: String,
     pub agent: Arc<Agent>,
     store: Arc<RuntimeStore>,
@@ -118,6 +119,7 @@ impl SessionRuntime {
         let memory = memory.filter(|_| memory_enabled);
         let memory_wakeup_tx = memory_wakeup_tx.filter(|_| memory_enabled);
         let default_session = Arc::new(SessionAgent {
+            execution: None,
             session_id: "default".to_string(),
             agent: Arc::new(builder.build("default")),
             store: store.clone(),
@@ -164,6 +166,7 @@ impl SessionRuntime {
     }
 
     pub async fn try_create_session(&self, id: &str) -> anyhow::Result<Arc<SessionAgent>> {
+        self.store.assert_chat_session(id)?;
         if id == self.default_session.session_id() {
             return Ok(self.default_session.clone());
         }
@@ -192,6 +195,7 @@ impl SessionRuntime {
             }
         }
         let session = Arc::new(SessionAgent {
+            execution: None,
             session_id: id.to_string(),
             agent: Arc::new(self.builder.build(id)),
             store: self.store.clone(),
@@ -214,16 +218,76 @@ impl SessionRuntime {
         Ok(session)
     }
 
-    pub async fn create_session(&self, id: &str) -> Arc<SessionAgent> {
-        loop {
-            match self.try_create_session(id).await {
-                Ok(session) => return session,
-                Err(error) => {
-                    tracing::debug!(session_id = id, "waiting for session capacity: {error}");
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-            }
+    pub(crate) async fn drain_execution_storage(&self) {
+        if let Some(context) = &self.context {
+            context.drain_storage_jobs().await;
         }
+    }
+
+    pub(crate) async fn run_work(
+        &self,
+        start: crate::work::execution::WorkExecutionStart,
+    ) -> anyhow::Result<crate::runtime::run::RunRecord> {
+        anyhow::ensure!(
+            self.context.is_some(),
+            "work execution requires persistent context"
+        );
+        let crate::work::execution::WorkExecutionStart {
+            run,
+            input,
+            scope,
+            started_at,
+        } = start;
+        let session_id = input.run.thread_id.clone();
+        let run_id = input.run.run_id.clone();
+        let session = SessionAgent {
+            execution: Some(scope.clone()),
+            session_id: session_id.clone(),
+            agent: Arc::new(self.builder.build_for_execution(&session_id, &scope)),
+            store: self.store.clone(),
+            memory: None,
+            context: self.context.clone(),
+            run_engine: self.run_engine.clone(),
+            prompts: self.prompts.clone(),
+            metrics: self.metrics.clone(),
+            conversation_tx: broadcast::channel(1024).0,
+            memory_wakeup_tx: None,
+            feature_snapshot: scope.handle().features().clone(),
+            prompt_lock: Mutex::new(()),
+            active_turn: std::sync::Mutex::new(None),
+            last_active: std::sync::atomic::AtomicU64::new(now_u64()),
+        };
+        let initial_turn = ConversationTurnRecord::for_execution(&input)?;
+        let parts = vec![ChatContentPart::text(input.model_text()?)];
+        let turn = session.agent.new_turn();
+        let result = session
+            .execute_and_finalize(
+                run,
+                TurnExecutionInput {
+                    human_input: None,
+                    model_parts: parts.clone(),
+                    canonical_user_parts: parts,
+                    canonical_user_text: String::new(),
+                    initial_turn,
+                    work: Some(input),
+                },
+                &turn,
+            )
+            .await;
+        let accounted = scope
+            .handle()
+            .finish_active(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
+            .await;
+        scope.revoke();
+        accounted?;
+        result?;
+        self.run_engine
+            .get_run(&run_id)?
+            .ok_or_else(|| anyhow::anyhow!("work run disappeared after termination"))
+    }
+
+    pub async fn create_session(&self, id: &str) -> anyhow::Result<Arc<SessionAgent>> {
+        self.try_create_session(id).await
     }
 
     pub async fn get_session(&self, id: &str) -> Option<Arc<SessionAgent>> {
@@ -281,6 +345,7 @@ impl SessionRuntime {
 }
 
 pub struct PreparedChatTurn {
+    human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
     context: RunContext,
     initial_turn: ConversationTurnRecord,
     agent_turn: AgentTurn,
@@ -300,6 +365,8 @@ struct TurnExecutionState {
 }
 
 struct TurnExecutionInput {
+    human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
+    work: Option<crate::runtime::execution::ExecutionInput>,
     model_parts: Vec<ChatContentPart>,
     canonical_user_text: String,
     canonical_user_parts: Vec<ChatContentPart>,
@@ -312,6 +379,17 @@ struct RecordedConversation {
 }
 
 impl PreparedChatTurn {
+    pub(crate) fn bind_human_input(
+        &mut self,
+        receipt: crate::runtime::chat_requests::HumanInputReceipt,
+    ) {
+        self.human_input = Some(receipt);
+    }
+
+    pub(crate) fn run_context(&self) -> &RunContext {
+        &self.context
+    }
+
     pub fn run_id(&self) -> &str {
         &self.context.run_id
     }
@@ -380,6 +458,7 @@ impl SessionAgent {
             &display_text,
         );
         PreparedChatTurn {
+            human_input: None,
             context,
             initial_turn,
             agent_turn: self.agent.new_turn(),
@@ -413,6 +492,24 @@ impl SessionAgent {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_some()
+    }
+
+    pub(crate) fn has_request(&self, request_id: &str) -> bool {
+        self.active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|a| a.request_id.as_deref() == Some(request_id))
+    }
+
+    pub(crate) fn release_reserved_request(&self, request_id: &str) {
+        let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|a| a.request_id.as_deref() == Some(request_id))
+        {
+            *active = None;
+        }
     }
 
     pub(crate) fn cancel_active_turn_request(&self, request_id: &str) -> bool {
@@ -479,6 +576,10 @@ impl SessionAgent {
         prepared: PreparedChatTurn,
         parts: Vec<ChatContentPart>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.execution.is_none(),
+            "ordinary chat cannot start work execution"
+        );
         let _guard = self.prompt_lock.lock().await;
         let _active_turn = ActiveTurnGuard::install_with_request(
             &self.active_turn,
@@ -492,6 +593,7 @@ impl SessionAgent {
         );
 
         let PreparedChatTurn {
+            human_input,
             context,
             mut initial_turn,
             agent_turn,
@@ -512,7 +614,7 @@ impl SessionAgent {
         let _ = self.conversation_tx.send(start_event);
         self.store.upsert_conversation_turn(&initial_turn).await?;
 
-        let mut run = match self.run_engine.begin(context).await {
+        let run = match self.run_engine.begin(context).await {
             Ok(run) => run,
             Err(error) => {
                 initial_turn.status = ConversationStatus::Failed;
@@ -530,19 +632,34 @@ impl SessionAgent {
                 return Err(error);
             }
         };
+        self.execute_and_finalize(
+            run,
+            TurnExecutionInput {
+                human_input,
+                work: None,
+                model_parts: parts,
+                canonical_user_text,
+                canonical_user_parts,
+                initial_turn,
+            },
+            &agent_turn,
+        )
+        .await
+    }
+
+    async fn execute_and_finalize(
+        &self,
+        mut run: RunGuard,
+        input: TurnExecutionInput,
+        agent_turn: &AgentTurn,
+    ) -> anyhow::Result<()> {
+        let turn_id = run.context().run_id.clone();
+        if input.work.is_some() {
+            self.store.cache_conversation_turn(&input.initial_turn)?;
+        }
         let mut execution_state = TurnExecutionState::default();
         let execution = self
-            .execute_turn(
-                &mut run,
-                TurnExecutionInput {
-                    model_parts: parts,
-                    canonical_user_text,
-                    canonical_user_parts,
-                    initial_turn,
-                },
-                &agent_turn,
-                &mut execution_state,
-            )
+            .execute_turn(&mut run, input, agent_turn, &mut execution_state)
             .await;
         let execution_error = execution.err();
         let finalization = match execution_error.as_ref() {
@@ -579,23 +696,55 @@ impl SessionAgent {
     ) -> anyhow::Result<()> {
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
-        let (history, epoch) = coordinator
-            .restore_window_at_epoch(&self.session_id)
-            .await?;
+        let (history, epoch) = if input.work.is_some() {
+            coordinator.restore_before_execution(run.context()).await?
+        } else {
+            coordinator
+                .restore_window_at_epoch(&self.session_id)
+                .await?
+        };
         self.agent.restore_model_window(history).await;
-        let context = coordinator
-            .begin_turn(
-                run.context().clone(),
-                input.canonical_user_parts.clone(),
-                input.initial_turn,
-                Some(self.conversation_tx.clone()),
-            )
-            .await?;
+        let context = if let Some(frame) = &input.work {
+            let execution = self
+                .execution
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
+                .handle();
+            coordinator
+                .begin_execution(
+                    frame,
+                    &execution,
+                    input.initial_turn,
+                    Some(self.conversation_tx.clone()),
+                )
+                .await?
+        } else {
+            coordinator
+                .begin_turn(
+                    run.context().clone(),
+                    input.canonical_user_parts.clone(),
+                    input.initial_turn,
+                    Some(self.conversation_tx.clone()),
+                )
+                .await?
+        };
         context
             .window_epoch
             .store(epoch, std::sync::atomic::Ordering::SeqCst);
+        let _human_lease = input
+            .human_input
+            .as_ref()
+            .map(|receipt| {
+                context.authorize_user(
+                    receipt,
+                    self.feature_scope(),
+                    agent_turn.abort_handle(),
+                    self.feature_snapshot.as_ref().clone(),
+                )
+            })
+            .transpose()?;
         let mut prefixes = Vec::new();
-        if self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY) {
+        if input.work.is_none() && self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY) {
             let (prefix, sources) = coordinator
                 .recall_prefix_with_sources(
                     &context.run,
@@ -613,8 +762,10 @@ impl SessionAgent {
                 session_id: self.session_id.clone(),
             },
         );
-        for contribution in prompt.ephemeral.into_iter().rev() {
-            prefixes.insert(0, ChatContentPart::text(contribution));
+        if input.work.is_none() {
+            for contribution in prompt.ephemeral.into_iter().rev() {
+                prefixes.insert(0, ChatContentPart::text(contribution));
+            }
         }
         ensure_turn_not_aborted(agent_turn)?;
         run.complete_step()?;
@@ -672,7 +823,13 @@ impl SessionAgent {
                 .execute_durable_turn(coordinator, run, input, agent_turn, execution_state)
                 .await;
         }
+        anyhow::ensure!(
+            input.work.is_none(),
+            "work execution requires persistent context"
+        );
         let TurnExecutionInput {
+            human_input: _,
+            work: _,
             model_parts,
             canonical_user_text,
             canonical_user_parts,
@@ -722,7 +879,7 @@ impl SessionAgent {
         let session_id = self.session_id.clone();
         let recorder_run_id = run_id.clone();
         let conversation_tx = self.conversation_tx.clone();
-        let mut recorder = tokio::spawn(async move {
+        let mut recorder = tokio::spawn(crate::runtime::blocking::inherit_round(async move {
             let mut projector = ConversationProjector::new(initial_turn);
             let mut terminal_event = None;
             let mut last_flush = std::time::Instant::now();
@@ -838,7 +995,7 @@ impl SessionAgent {
                 terminal_turn: projector.turn().clone(),
                 terminal_event,
             })
-        });
+        }));
 
         // This is the provider-invocation boundary. Native memory does not yet
         // expose an exposure ledger, so selected citations are not counted
@@ -1277,6 +1434,7 @@ pub struct Runtime {
     router: Arc<crate::llm::router::LlmRouter>,
     composition_app: nucleus_core::App,
     bundle_name: &'static str,
+    compiled_features: &'static [&'static str],
     pub(crate) store: Arc<RuntimeStore>,
     #[cfg(test)]
     pub(crate) memory: Option<Arc<AssistantMemory>>,
@@ -1314,6 +1472,7 @@ pub struct Runtime {
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
     session_runtime: Arc<SessionRuntime>,
+    work_services: Option<Arc<crate::composition::services::WorkRuntimeServices>>,
     /// Tracks spawned turn tasks (daemon SSE, TUI) so we can await their
     /// completion during graceful shutdown after sending abort signals.
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
@@ -1325,6 +1484,21 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub fn work(&self) -> crate::work::WorkResult<&Arc<crate::work::WorkRuntime>> {
+        if !self
+            .feature_snapshot()
+            .contains_feature_id(crate::features::ORCHESTRATION_WORK)
+        {
+            return Err(crate::work::WorkError::FeatureUnavailable);
+        }
+        self.work_services
+            .as_ref()
+            .map(|s| &s.runtime)
+            .ok_or(crate::work::WorkError::FeatureUnavailable)
+    }
+    pub(crate) fn work_intake(&self) -> Option<&Arc<crate::work::intake::WorkIntake>> {
+        self.work_services.as_ref().map(|s| &s.intake)
+    }
     pub fn context(&self) -> &Arc<ContextCoordinator> {
         &self.context
     }
@@ -1354,6 +1528,10 @@ impl Runtime {
 
     pub fn bundle_name(&self) -> &'static str {
         self.bundle_name
+    }
+
+    pub(crate) fn compiled_features(&self) -> &'static [&'static str] {
+        self.compiled_features
     }
 
     pub fn feature_snapshot(&self) -> &FeatureSnapshot {
@@ -1481,8 +1659,10 @@ impl Runtime {
         let task_broker = core.tasks;
 
         let runtime = Self {
+            work_services: core.work.clone(),
             composition_app,
             bundle_name: B::name(),
+            compiled_features: B::compiled_features(),
             store,
             context: core.context.clone(),
             router: core.router.clone(),
@@ -1873,7 +2053,7 @@ impl Runtime {
 
     /// Create a fresh session and return its agent. The caller is expected to
     /// keep the returned `Arc<SessionAgent>` (or look it up by id later).
-    pub async fn create_session(&self, id: &str) -> Arc<SessionAgent> {
+    pub async fn create_session(&self, id: &str) -> anyhow::Result<Arc<SessionAgent>> {
         self.session_runtime.create_session(id).await
     }
 
@@ -1936,18 +2116,28 @@ impl Runtime {
     }
 
     /// Graceful shutdown: flush database (WAL checkpoint), disconnect MCP
-    /// servers, and stop background tasks. Returns after cleanup completes or
-    /// `timeout` elapses, whichever comes first.
+    /// servers, and stop background tasks. Exceeding `timeout` is an error.
+    /// Work-owned blocking storage operations are always drained before return;
+    /// their final local cleanup can outlast the cooperative shutdown budget.
     pub async fn shutdown(&self, timeout: std::time::Duration) -> anyhow::Result<()> {
         anyhow::ensure!(!timeout.is_zero(), "shutdown timed out after {timeout:?}");
         tracing::info!("shutting down miumiu runtime");
 
+        let started = std::time::Instant::now();
+        // Signal foreground turns before draining shared context jobs.
+        self.abort_all_turns().await;
+        let work_result = if let Some(work) = &self.work_services {
+            work.driver
+                .stop(std::time::Duration::min(
+                    timeout.mul_f64(0.3),
+                    std::time::Duration::from_secs(5),
+                ))
+                .await
+        } else {
+            Ok(())
+        };
+        let remaining = timeout.saturating_sub(started.elapsed());
         let shutdown = async {
-            // 1. Abort all in-flight turns so they stop making LLM calls and
-            //    tool executions. This is cooperative: the AbortHook checks
-            //    the flag before each model call, tool call, and text delta.
-            self.abort_all_turns().await;
-
             // 2. Wait for tracked turn tasks to drain (with a generous
             //    sub-timeout so we don't block forever on stuck turns).
             let drain_timeout =
@@ -2035,11 +2225,14 @@ impl Runtime {
                 .map_err(|error| anyhow::anyhow!("composition shutdown failed: {error}"))?;
 
             tracing::info!("shutdown complete");
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         };
 
-        match tokio::time::timeout(timeout, shutdown).await {
-            Ok(result) => result,
+        match tokio::time::timeout(remaining, shutdown).await {
+            Ok(result) => {
+                result?;
+                work_result
+            }
             Err(_) => {
                 tracing::warn!("shutdown timed out after {:?}", timeout);
                 Err(anyhow::anyhow!("shutdown timed out after {timeout:?}"))
@@ -2123,6 +2316,7 @@ mod tests {
         observed: Arc<StdMutex<Option<RigMessage>>>,
     }
 
+    #[cfg(feature = "feature-workflow")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rhai_discarded_results_still_have_complete_originals_and_distinct_calls() {
         use crate::tools::types::{
@@ -2198,6 +2392,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "feature-memory")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_readonly_business_actions_in_one_graph_have_distinct_execution_identities() {
         use crate::runtime::context::{ActionArgument, ActionBinding};
@@ -2884,13 +3079,21 @@ mod tests {
 
         assert_eq!(runtime.plugins.len(), 1);
         assert_eq!(runtime.plugins[0].name, "demo-plugin");
-        let skill = runtime
-            .skills
-            .iter()
-            .find(|skill| skill.name == "demo-skill")
-            .unwrap();
-        assert_eq!(skill.invocation_name, "demo-plugin:demo-skill");
-        assert!(skill.boundary_root.is_some());
+        if runtime
+            .feature_snapshot()
+            .contains_feature_id(crate::features::EXTENSION_SKILLS)
+        {
+            let skill = runtime
+                .skills
+                .iter()
+                .find(|skill| skill.name == "demo-skill")
+                .unwrap();
+            assert_eq!(skill.invocation_name, "demo-plugin:demo-skill");
+            assert!(skill.boundary_root.is_some());
+        } else {
+            assert!(runtime.skills.is_empty());
+        }
+
         runtime
             .shutdown(std::time::Duration::from_secs(5))
             .await
@@ -2904,7 +3107,7 @@ mod tests {
         paths.bootstrap_directories().unwrap();
         let runtime = build_runtime(&tmp).await;
         let runtime_state = runtime.store.shared_state();
-        runtime.create_session("standalone-runtime").await;
+        runtime.create_session("standalone-runtime").await.unwrap();
         runtime
             .shutdown(std::time::Duration::from_secs(5))
             .await
@@ -2931,7 +3134,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
 
-        let s1 = runtime.create_session("sess-a").await;
+        let s1 = runtime.create_session("sess-a").await.unwrap();
         let s2 = runtime.get_session("sess-a").await.unwrap();
         assert!(Arc::ptr_eq(&s1, &s2));
     }
@@ -2947,7 +3150,7 @@ mod tests {
             let barrier = barrier.clone();
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                runtime.create_session("same-id").await
+                runtime.create_session("same-id").await.unwrap()
             }));
         }
 
@@ -3016,7 +3219,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn default_agent_exposes_all_builtin_tools_to_the_model() {
+    async fn default_agent_exposes_only_granted_builtin_tools_to_the_model() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         let tools = runtime
@@ -3027,19 +3230,27 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<std::collections::HashSet<_>>();
 
-        for name in [
-            "read",
-            "write",
-            "edit",
-            "glob",
-            "grep",
-            "shell",
-            "web_search",
-            "web_fetch",
-            "delegate",
+        for (name, feature) in [
+            ("read", crate::features::WORKSPACE_READ),
+            ("write", crate::features::WORKSPACE_WRITE),
+            ("edit", crate::features::WORKSPACE_WRITE),
+            ("glob", crate::features::WORKSPACE_READ),
+            ("grep", crate::features::WORKSPACE_READ),
+            ("shell", crate::features::PROCESS_SHELL),
+            ("web_search", crate::features::NETWORK_WEB),
+            ("web_fetch", crate::features::NETWORK_WEB),
+            ("delegate", crate::features::ORCHESTRATION_DELEGATE),
         ] {
-            assert!(tools.contains(name), "missing model tool: {name}");
+            assert_eq!(
+                tools.contains(name),
+                runtime.feature_snapshot().contains_feature_id(feature),
+                "model tool {name} must match the selected profile"
+            );
         }
+        runtime
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3047,8 +3258,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
 
-        let a = runtime.create_session("sess-a").await;
-        let b = runtime.create_session("sess-b").await;
+        let a = runtime.create_session("sess-a").await.unwrap();
+        let b = runtime.create_session("sess-b").await.unwrap();
         assert!(!Arc::ptr_eq(&a.agent, &b.agent));
     }
 
@@ -3057,7 +3268,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
 
-        runtime.create_session("sess-x").await;
+        runtime.create_session("sess-x").await.unwrap();
         assert!(runtime.drop_session("sess-x").await);
         assert!(runtime.get_session("sess-x").await.is_none());
         assert!(!runtime.drop_session("sess-x").await);
@@ -3206,8 +3417,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
 
-        let a = runtime.create_session("sess-a").await;
-        let b = runtime.create_session("sess-b").await;
+        let a = runtime.create_session("sess-a").await.unwrap();
+        let b = runtime.create_session("sess-b").await.unwrap();
 
         let mut rx_b = b.agent.subscribe();
         let count_a = a.agent.subscribe().len();
@@ -3234,6 +3445,7 @@ mod tests {
             AgentConfig::default(),
         ));
         let session = SessionAgent {
+            execution: None,
             session_id: "durable-session".to_string(),
             agent,
             store: runtime.store.clone(),
@@ -3316,6 +3528,7 @@ mod tests {
             AgentConfig::default(),
         ));
         let session = SessionAgent {
+            execution: None,
             session_id: "canonical-session".to_string(),
             agent: agent.clone(),
             store: runtime.store.clone(),
@@ -3375,6 +3588,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "feature-memory")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provider_augmentation_never_becomes_user_memory_evidence_or_recall_query() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3393,6 +3607,7 @@ mod tests {
 
         let observed = Arc::new(StdMutex::new(None));
         let session = SessionAgent {
+            execution: None,
             session_id: "raw-user-memory-session".to_string(),
             agent: Arc::new(Agent::new(
                 Arc::new(PromptCapturingRouter {
@@ -3481,6 +3696,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         let session = SessionAgent {
+            execution: None,
             session_id: "fast-session".to_string(),
             agent: Arc::new(Agent::new(
                 Arc::new(SuccessfulRouter),
@@ -3519,6 +3735,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         let session = SessionAgent {
+            execution: None,
             session_id: "tool-outcome-session".to_string(),
             agent: Arc::new(Agent::new(
                 Arc::new(ToolEventRouter),
@@ -3601,6 +3818,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         let session = SessionAgent {
+            execution: None,
             session_id: "terminal-order-session".to_string(),
             agent: Arc::new(Agent::new(
                 Arc::new(SuccessfulRouter),
@@ -3687,6 +3905,7 @@ mod tests {
         let runtime = build_runtime(&tmp).await;
         let entered = Arc::new(tokio::sync::Notify::new());
         let session = Arc::new(SessionAgent {
+            execution: None,
             session_id: "cancelled-session".to_string(),
             agent: Arc::new(Agent::new(
                 Arc::new(AbortWaitingRouter {
@@ -3811,6 +4030,7 @@ mod tests {
         ] {
             let session_id = format!("budget-{reason}");
             let session = SessionAgent {
+                execution: None,
                 session_id: session_id.clone(),
                 agent: Arc::new(Agent::new(
                     Arc::new(BudgetStoppedRouter(reason)),

@@ -2,13 +2,12 @@ use crate::features::{FeatureId, FeatureScopeId, PROCESS_SHELL};
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::sandbox::Sandbox;
 use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
-use std::process::Stdio;
+
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 120;
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 struct ShellHandler {
     sandbox: Arc<Sandbox>,
@@ -24,37 +23,22 @@ impl ToolHandler for ShellHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &ToolInvocationContext,
+        context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
         let (command, timeout_secs) = shell_arguments(input)?;
 
-        let started = Instant::now();
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), {
-            let mut cmd = tokio::process::Command::new("/bin/sh");
-            cmd.arg("-lc")
-                .arg(command)
-                .current_dir(self.sandbox.root())
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            cmd.output()
-        })
+        crate::tools::process::run(
+            command,
+            self.sandbox.root(),
+            Duration::from_secs(timeout_secs),
+            || {
+                context
+                    .execution
+                    .as_ref()
+                    .is_some_and(|handle| handle.stopped().is_some())
+            },
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("command timed out after {timeout_secs}s"))??;
-
-        let (stdout, stdout_truncated) = capped_output(&output.stdout);
-        let (stderr, stderr_truncated) = capped_output(&output.stderr);
-        Ok(serde_json::json!({
-            "command": command,
-            "exit_code": output.status.code(),
-            "success": output.status.success(),
-            "stdout": stdout,
-            "stderr": stderr,
-            "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated,
-            "duration_ms": started.elapsed().as_millis(),
-        }))
     }
 }
 
@@ -69,20 +53,6 @@ fn shell_arguments(input: &serde_json::Value) -> anyhow::Result<(&str, u64)> {
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, MAX_TIMEOUT_SECS);
     Ok((command, timeout))
-}
-
-fn capped_output(bytes: &[u8]) -> (String, bool) {
-    let truncated = bytes.len() > MAX_OUTPUT_BYTES;
-    let keep = if truncated {
-        &bytes[..MAX_OUTPUT_BYTES]
-    } else {
-        bytes
-    };
-    let mut text = String::from_utf8_lossy(keep).to_string();
-    if truncated {
-        text.push_str("\n... [truncated]");
-    }
-    (text, truncated)
 }
 
 pub fn register_shell_tools(
@@ -195,7 +165,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(result.success);
+        assert!(result.success, "{:?}", result.error);
         assert_eq!(result.output["success"].as_bool(), Some(true));
         assert!(result.output["stdout"]
             .as_str()

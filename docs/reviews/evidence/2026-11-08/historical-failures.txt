@@ -1,0 +1,99 @@
+整改过程中的失败片段（非最终工作树结果）
+每段附源日志 SHA-256。保留失败断言与编译器诊断，不把后续通过改写成此前已通过。
+
+MMDB 并发查询 / 尚未发布的版本
+源日志 SHA256: 0ab07a75c5902cb31491c19ec766e5aed760db4a5efdcbdd44e7af8ca180a3e5
+thread '<unnamed>' (95738776) panicked at crates/mmdb/tests/node_mutation_contract.rs:61:17:
+assertion failed: rows.iter().all(|n| n.metadata["state"] == "A")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'metadata_query_matches_one_prefix_of_ordered_commits' (95738445) panicked at crates/mmdb/tests/node_mutation_contract.rs:57:5:
+a scoped thread panicked
+
+
+failures:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.94s
+
+error: test failed, to rerun pass `-p mmdb --test node_mutation_contract`
+
+Nucleus HMR / 配置编辑未挂载新增行
+源日志 SHA256: 1760842fbc53ba2b29aee0dfeb2e6dc3696ff211b0d7696b9c05549b886219d4
+thread 'hmr_reload_on_file_change' (95745510) panicked at crates/nucleus-loader/tests/reconcile.rs:232:5:
+assertion `left == right` failed: new row mounted after edit
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s
+
+error: test failed, to rerun pass `-p nucleus-loader --test reconcile`
+
+MiuMiu desktop / 原固定工具链 1.97.1
+源日志 SHA256: c7aa984a7bdae211cc9ef31c2fe4b7c96455cf0291ca551d20949a29a59713e3
+error[E0658]: use of unstable library feature `result_option_map_or_default`
+   --> /Users/gaowanqiu/.cargo/registry/src/mirrors.ustc.edu.cn-38d0e5eb5da2abae/gpui-pre-macos-0.3.11/src/window.rs:896:14
+    |
+896 |             .map_or_default(|screen| screen.visibleFrame());
+    |              ^^^^^^^^^^^^^^
+error[E0658]: use of unstable library feature `result_option_map_or_default`
+   --> /Users/gaowanqiu/.cargo/registry/src/mirrors.ustc.edu.cn-38d0e5eb5da2abae/gpui-pre-macos-0.3.11/src/window.rs:957:14
+    |
+957 |             .map_or_default(|view| view.frame().size);
+    |              ^^^^^^^^^^^^^^
+error[E0658]: use of unstable library feature `result_option_map_or_default`
+    --> /Users/gaowanqiu/.cargo/registry/src/mirrors.ustc.edu.cn-38d0e5eb5da2abae/gpui-pre-macos-0.3.11/src/window.rs:1068:18
+     |
+1068 |                 .map_or_default(|screen| screen.frame());
+     |                  ^^^^^^^^^^^^^^
+
+MiuMiu HTTP / 缺少 Content-Type 的正向夹具
+源日志 SHA256: 79b433041d21630bb514da440a46a0be914b761df6005deeadf449a0d9f72c25
+thread 'tools::implementations::search_tools::tests::fetch_connects_only_to_the_pinned_peer_on_each_redirect' (95852403) panicked at src/tools/implementations/search_tools.rs:568:17:
+assertion failed: result.is_ok()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+test result: FAILED. 758 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 555.27s
+
+error: test failed, to rerun pass `-p miumiu --lib`
+
+minimal / 工作测试夹具缺少功能条件
+源日志 SHA256: a77c43f219a80fa5fc6c4049df3d3144385fd955fb9a73ff707b301332875dea
+error[E0433]: cannot find module or crate `integration_tests` in this scope
+  --> src/work/b1_tests.rs:41:17
+   |
+41 |     let mut r = integration_tests::create_request(f);
+   |                 ^^^^^^^^^^^^^^^^^ use of unresolved module or unlinked crate `integration_tests`
+
+工作图 / 父工作缺少图权限
+源日志 SHA256: 14e77ba3b99fbf377e5698218d96ba5ee419eb2240a6dc60f46bdf3fc0581ecd
+thread 'work::tests::execution_tests::work_goal_and_authorized_sources_survive_a_real_plan_revision' (95942202) panicked at src/work/execution_tests.rs:1219:10:
+called `Result::unwrap()` on an `Err` value: child provenance mismatch
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 773 filtered out; finished in 1.86s
+
+error: test failed, to rerun pass `--lib`
+
+工作图 / 错误测试边条件编码
+源日志 SHA256: 59f67558e86dcd25e9fd9b3c528524659b00d0418497124c408b7cca9d8bbe1d
+thread 'work::tests::execution_tests::work_goal_and_authorized_sources_survive_a_real_plan_revision' (95952582) panicked at src/work/execution_tests.rs:1235:9:
+called `Result::unwrap()` on an `Err` value: Error("invalid type: string \"always\", expected internally tagged enum EdgeWhen", line: 0, column: 0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 773 filtered out; finished in 26.36s
+
+error: test failed, to rerun pass `--lib`
+
+工作图 / 替代节点的输出契约不完整
+源日志 SHA256: 58b57b561ecc8c82c4dd353248ef1a41f1b4bff863fa082101afc73e3974c8b4
+thread 'work::tests::execution_tests::work_goal_and_authorized_sources_survive_a_real_plan_revision' (95973372) panicked at src/work/execution_tests.rs:1255:5:
+assertion `left == right` failed
+  left: Failed
+ right: Completed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 773 filtered out; finished in 29.58s
+
+error: test failed, to rerun pass `--lib`
+

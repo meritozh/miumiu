@@ -26,7 +26,7 @@ pub async fn run_daemon_loop(
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok());
             if let Some(p) = existing {
-                if pid_is_alive(p) {
+                if super::service::is_pid_alive(p) {
                     anyhow::bail!("daemon already running (pid {p})");
                 }
             }
@@ -57,6 +57,9 @@ pub async fn run_daemon_loop(
         }
     };
 
+    let memory_operator_capability =
+        crate::daemon::memory_wire::load_or_create_capability(&paths.memory_operator_capability())?;
+
     let runtime = Arc::new(
         crate::runtime::chat_runtime::Runtime::start::<crate::composition::DefaultBundle>(&paths)
             .await?,
@@ -83,10 +86,6 @@ pub async fn run_daemon_loop(
             );
         }
     }
-    if let Some(runner) = workflow_runner.clone() {
-        event_bus.start(runner);
-    }
-
     // Auth token: prefer explicit config, fall back to MIUMIU_DAEMON_TOKEN
     // env var so secrets don't have to live in the config file.
     let auth_token =
@@ -104,16 +103,29 @@ pub async fn run_daemon_loop(
             });
 
     let (tx, rx) = watch::channel(false);
-    let memory_operator_capability =
-        crate::daemon::memory_wire::load_or_create_capability(&paths.memory_operator_capability())?;
-    let server = crate::daemon::server::ChatServer::start_with_listener(
+    let server = match crate::daemon::server::ChatServer::start_with_listener(
         runtime.clone(),
         listener,
         auth_token,
         memory_operator_capability,
         rx,
     )
-    .await?;
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            if let Err(cleanup) = runtime.shutdown(std::time::Duration::from_secs(10)).await {
+                return Err(error.context(format!(
+                    "runtime cleanup after server startup failure: {cleanup}"
+                )));
+            }
+            return Err(error);
+        }
+    };
+
+    if let Some(runner) = workflow_runner.clone() {
+        event_bus.start(runner);
+    }
 
     tracing::info!("miumiu daemon started on port {}", server.port);
 
@@ -189,16 +201,18 @@ pub async fn run_daemon_loop(
 
     // Stop accepting requests and let in-flight HTTP work drain while the
     // runtime it depends on is still available.
-    if let Err(e) = server
+    let server_result = server
         .wait_for_shutdown(std::time::Duration::from_secs(SERVER_SHUTDOWN_TIMEOUT_SECS))
-        .await
-    {
+        .await;
+    if let Err(e) = &server_result {
         tracing::warn!("daemon server shutdown error: {e}");
     }
 
-    // Run cleanup: WAL checkpoint, MCP disconnect, etc.
+    // Cleanup still runs after a server failure, but a timed-out or failed
+    // work shutdown must reach the foreground process exit status.
     event_bus.shutdown().await;
-    if let Err(e) = runtime.shutdown(std::time::Duration::from_secs(10)).await {
+    let runtime_result = runtime.shutdown(std::time::Duration::from_secs(10)).await;
+    if let Err(e) = &runtime_result {
         tracing::warn!("runtime shutdown error: {e}");
     }
 
@@ -209,9 +223,9 @@ pub async fn run_daemon_loop(
             let _ = std::fs::remove_file(&paths.pid_file);
         }
     }
-    Ok(())
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    match (server_result, runtime_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(server), Err(runtime)) => Err(anyhow::anyhow!("{server}; {runtime}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
 }

@@ -33,6 +33,8 @@ use super::templates::{candidate_content_hash, template_content_hash};
 use super::validator::{validate_graph, validate_plan_revision};
 
 mod context_changes;
+mod work_recovery;
+pub(crate) use work_recovery::{reconcile_work_child, retire_parked_work_child};
 
 const MAX_RUN_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_RUN_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -114,6 +116,10 @@ pub enum EffectResolution {
 
 #[derive(Clone)]
 pub struct GraphEngine {
+    work: Option<(
+        super::model::WorkGraphOwner,
+        crate::runtime::execution::ExecutionHandle,
+    )>,
     store: GraphStore,
     executor: Arc<dyn GraphNodeExecutor>,
     /// Serializes whole-run drivers without blocking node-level cancellation.
@@ -133,6 +139,7 @@ pub struct GraphEngine {
 impl GraphEngine {
     pub fn new(store: GraphStore, executor: Arc<dyn GraphNodeExecutor>) -> Self {
         Self {
+            work: None,
             store,
             executor,
             drive_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -145,6 +152,31 @@ impl GraphEngine {
             feature_snapshot: Arc::new(RwLock::new(FeatureSnapshot::default())),
             context: None,
         }
+    }
+
+    pub(crate) fn with_work(
+        mut self,
+        owner: super::model::WorkGraphOwner,
+        lease: crate::runtime::execution::ExecutionHandle,
+    ) -> Self {
+        self.work = Some((owner, lease));
+        self
+    }
+    fn check_owner(&self, run: &GraphRun) -> anyhow::Result<()> {
+        match (&self.work, &run.work_owner) {
+            (None, None) => Ok(()),
+            (Some((owner, lease)), Some(found)) if owner == found => {
+                lease.validate_run(lease.run())
+            }
+            _ => anyhow::bail!("work-owned graph requires its owning work driver"),
+        }
+    }
+    pub(crate) fn authorize_graph_control(&self, id: &str) -> anyhow::Result<()> {
+        let stored = self
+            .store
+            .get_run(id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {id}"))?;
+        self.check_owner(&stored.value)
     }
 
     pub fn with_planner(mut self, planner: Arc<dyn GraphPlanner>) -> Self {
@@ -271,6 +303,7 @@ impl GraphEngine {
         validate_plan_revision(&plan)?;
 
         let run = GraphRun {
+            work_owner: self.work.as_ref().map(|(owner, _)| owner.clone()),
             context: request.context,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.clone(),
@@ -313,7 +346,12 @@ impl GraphEngine {
             }),
             created_at_ts: now,
         };
-        let stored = self.store.create_run(run, plan, event)?;
+        self.check_owner(&run)?;
+        let stored = if let Some((_, lease)) = &self.work {
+            lease.create_child(&self.store, run, plan, event)?
+        } else {
+            self.store.create_run(run, plan, event)?
+        };
         self.replace_cancellation_token(&run_id).await;
         if parent_cancellation.is_some_and(|cancellation| cancellation.is_cancelled()) {
             let _ = Box::pin(self.cancel(&run_id)).await;
@@ -346,42 +384,16 @@ impl GraphEngine {
         goal: impl Into<String>,
         inputs: Value,
     ) -> anyhow::Result<GraphRun> {
-        let planner = self
-            .planner
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("dynamic graph planner is not configured"))?;
-        let tool_snapshot = self.capture_tool_snapshot().await?;
         let features = self.feature_snapshot.read().await.clone();
         let thread_id = thread_id.into();
-        let goal = goal.into();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        let run_context = crate::runtime::run::RunContext::external(&thread_id, &run_id, &features);
-        let selected = self
-            .planner_context(
-                &run_context,
-                &super::model::GraphContextState {
-                    goal: goal.clone(),
-                    ..Default::default()
-                },
-            )
+        let run_context = crate::runtime::run::RunContext::external(
+            &thread_id,
+            &uuid::Uuid::new_v4().to_string(),
+            &features,
+        );
+        let (request, tool_snapshot) = self
+            .prepare_planned_run(run_context, goal.into(), inputs, Vec::new())
             .await?;
-        let graph = planner
-            .plan(InitialPlanRequest {
-                run: Some(run_context),
-                context: selected.clone(),
-                goal: goal.clone(),
-                inputs: inputs.clone(),
-                available_tools: self.available_tools(&tool_snapshot).await?,
-            })
-            .await?;
-        let mut request = GraphRunRequest::new(thread_id, graph, inputs);
-        request.run_id = Some(run_id);
-        request.context.goal = goal;
-        request.context.references = selected
-            .records
-            .iter()
-            .map(|record| record.header.pin.clone())
-            .collect();
         let engine = self.clone();
         let activity = self.driver_activity();
         let driver = tokio::spawn(async move {
@@ -394,6 +406,63 @@ impl GraphEngine {
         driver
             .await
             .map_err(|error| anyhow::anyhow!("graph run task failed: {error}"))?
+    }
+
+    /// The work driver owns dispatch. Bind its lease identity, inputs and
+    /// authorized references before publishing the initial plan.
+    pub(crate) async fn create_planned_work(
+        &self,
+        goal: String,
+        references: Vec<mmdb::context::RecordPin>,
+    ) -> anyhow::Result<GraphRun> {
+        let (_, lease) = self
+            .work
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("work lease required"))?;
+        lease.validate_run(lease.run())?;
+        let (request, tools) = self
+            .prepare_planned_run(lease.run().clone(), goal, json!({}), references)
+            .await?;
+        self.create_run_with_tool_snapshot(request, tools).await
+    }
+
+    async fn prepare_planned_run(
+        &self,
+        run: crate::runtime::run::RunContext,
+        goal: String,
+        inputs: Value,
+        references: Vec<mmdb::context::RecordPin>,
+    ) -> anyhow::Result<(GraphRunRequest, ToolSnapshot)> {
+        let planner = self
+            .planner
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("dynamic graph planner is not configured"))?;
+        let tools = self.capture_tool_snapshot().await?;
+        let mut state = super::model::GraphContextState {
+            goal,
+            references,
+            ..Default::default()
+        };
+        let selected = self.planner_context(&run, &state).await?;
+        state.references = selected
+            .references
+            .iter()
+            .cloned()
+            .chain(selected.records.iter().map(|r| r.header.pin.clone()))
+            .collect();
+        let graph = planner
+            .plan(InitialPlanRequest {
+                run: Some(run.clone()),
+                goal: state.goal.clone(),
+                context: selected,
+                inputs: inputs.clone(),
+                available_tools: self.available_tools(&tools).await?,
+            })
+            .await?;
+        let mut request = GraphRunRequest::new(run.thread_id, graph, inputs);
+        request.run_id = Some(run.run_id);
+        request.context = state;
+        Ok((request, tools))
     }
 
     pub fn run_to_completion(
@@ -414,7 +483,12 @@ impl GraphEngine {
         })
     }
 
+    pub(crate) async fn drive_work(&self, id: &str) -> anyhow::Result<GraphRun> {
+        anyhow::ensure!(self.work.is_some(), "work lease required");
+        self.drive_to_completion(id).await
+    }
     async fn drive_to_completion(&self, run_id: &str) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         let drive_lock = self.drive_lock(run_id).await;
         let _driver = drive_lock.lock().await;
         loop {
@@ -612,6 +686,7 @@ impl GraphEngine {
 
     /// Execute at most one durable graph node.
     pub async fn step(&self, run_id: &str) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         if let Some(snapshot) = self.store.get_run(run_id)? {
             if let Some(suspended) = self.suspend_for_snapshot_mismatch(&snapshot.value).await? {
                 return Ok(suspended);
@@ -726,17 +801,9 @@ impl GraphEngine {
     }
 
     pub async fn cancel(&self, run_id: &str) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         self.cancellation_token(run_id).await.cancel();
-        let child_run_ids = self
-            .store
-            .list_runs(usize::MAX)?
-            .into_iter()
-            .filter(|candidate| {
-                candidate.value.parent_run_id.as_deref() == Some(run_id)
-                    && !is_terminal(candidate.value.status)
-            })
-            .map(|candidate| candidate.value.run_id)
-            .collect::<Vec<_>>();
+        let child_run_ids = self.store.live_children(run_id)?;
         for child_run_id in child_run_ids {
             if let Err(error) = Box::pin(self.cancel(&child_run_id)).await {
                 tracing::warn!(
@@ -752,16 +819,7 @@ impl GraphEngine {
         // token while this cancellation waited for the run lock. Cancel the
         // current generation under the serialized state boundary as well.
         self.cancellation_token(run_id).await.cancel();
-        let late_child_run_ids = self
-            .store
-            .list_runs(usize::MAX)?
-            .into_iter()
-            .filter(|candidate| {
-                candidate.value.parent_run_id.as_deref() == Some(run_id)
-                    && !is_terminal(candidate.value.status)
-            })
-            .map(|candidate| candidate.value.run_id)
-            .collect::<Vec<_>>();
+        let late_child_run_ids = self.store.live_children(run_id)?;
         for child_run_id in late_child_run_ids {
             if let Err(error) = Box::pin(self.cancel(&child_run_id)).await {
                 tracing::warn!(
@@ -824,6 +882,7 @@ impl GraphEngine {
     }
 
     pub async fn suspend(&self, run_id: &str, reason: Value) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         let run_lock = self.run_lock(run_id).await;
         let _guard = run_lock.lock().await;
         let stored = self
@@ -867,6 +926,7 @@ impl GraphEngine {
     }
 
     pub async fn resume(&self, run_id: &str) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         let run_lock = self.run_lock(run_id).await;
         let _guard = run_lock.lock().await;
         let stored = self
@@ -982,6 +1042,7 @@ impl GraphEngine {
         approved: bool,
         payload: Value,
     ) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         let run_lock = self.run_lock(run_id).await;
         let _guard = run_lock.lock().await;
         let stored = self
@@ -1032,6 +1093,7 @@ impl GraphEngine {
         run_id: &str,
         resolution: EffectResolution,
     ) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         let run_lock = self.run_lock(run_id).await;
         let _guard = run_lock.lock().await;
         let stored = self
@@ -1190,7 +1252,9 @@ impl GraphEngine {
             ) {
                 continue;
             }
-            report.recovered_run_ids.push(stored.value.run_id.clone());
+            if stored.value.work_owner.is_none() {
+                report.recovered_run_ids.push(stored.value.run_id.clone());
+            }
             if stored.value.status == GraphRunStatus::Replanning {
                 self.fail_interrupted_replanning(stored)?;
                 continue;
@@ -1209,7 +1273,10 @@ impl GraphEngine {
                 )?;
                 continue;
             };
-            if execution.value.effect_class == EffectClass::NonIdempotentWrite {
+            if execution.value.effect_class == EffectClass::NonIdempotentWrite
+                || stored.value.work_owner.is_some()
+                    && execution.value.effect_class == EffectClass::IdempotentWrite
+            {
                 self.mark_recovery_effect_unknown(stored, execution)?;
                 report.effect_unknown += 1;
             } else {
@@ -1239,6 +1306,9 @@ impl GraphEngine {
                 continue;
             }
 
+            if stored.value.work_owner.is_some() {
+                continue;
+            }
             if let Some(reason) = self.inactive_ancestor_reason(&stored.value)? {
                 tracing::warn!(
                     run_id = %run_id,
@@ -1609,6 +1679,7 @@ impl GraphEngine {
                         stored.value.status,
                         EffectReceiptStatus::Committed
                             | EffectReceiptStatus::Unknown
+                            | EffectReceiptStatus::PartiallyCommitted
                             | EffectReceiptStatus::Compensated
                     )
                 })
@@ -1852,7 +1923,12 @@ impl GraphEngine {
                     idempotency_key: attempt.idempotency_key.clone(),
                 };
                 let cancellation = self.cancellation_token(&attempt.run.run_id).await;
-                let execute = self.executor.execute(request);
+                let lifetime = crate::runtime::blocking::Attempt {
+                    stop: cancellation.child_token(),
+                    ..Default::default()
+                };
+                let _cancel_on_drop = lifetime.stop.clone().drop_guard();
+                let execute = lifetime.scope(self.executor.execute(request));
                 let result = if let Some(timeout_ms) = attempt.node.timeout_ms {
                     tokio::select! {
                         _ = cancellation.cancelled() => {
@@ -1873,6 +1949,8 @@ impl GraphEngine {
                         result = execute => result,
                     }
                 };
+                lifetime.stop.cancel();
+                lifetime.jobs.drain().await;
                 let new_child_run_ids = match self.store.list_child_run_ids_for_execution(
                     &attempt.run.run_id,
                     &attempt.execution.execution_id,
@@ -3202,6 +3280,7 @@ impl GraphEngine {
         match (parent_run_id, parent_execution_id) {
             (None, None) => {}
             (Some(parent_run_id), Some(parent_execution_id)) => {
+                self.authorize_graph_control(parent_run_id)?;
                 let execution = self
                     .store
                     .get_node_execution(parent_run_id, parent_execution_id)?
@@ -4375,7 +4454,7 @@ fn retry_backoff(policy: &super::model::RetryPolicy, attempt: u32) -> Duration {
     Duration::from_millis(delay_ms.min(maximum))
 }
 
-fn is_terminal(status: GraphRunStatus) -> bool {
+pub(super) fn is_terminal(status: GraphRunStatus) -> bool {
     matches!(
         status,
         GraphRunStatus::Completed
@@ -4396,6 +4475,7 @@ fn context_run(run: &GraphRun) -> crate::runtime::run::RunContext {
         feature_digest: run.feature_digest.clone(),
         attempt: 1,
         kind: crate::runtime::run::RunKind::Task,
+        work: None,
     }
 }
 

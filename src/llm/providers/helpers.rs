@@ -26,6 +26,11 @@ pub async fn run_chat<M: CompletionModel>(
     let response = model.completion(request).await?;
     let output_tokens = response.usage.output_tokens;
     let mut msg = aggregate_to_assistant_message(&response.choice);
+    msg.usage = (response.usage.total_tokens > 0).then_some(crate::agent::types::TokenUsage {
+        input_tokens: response.usage.input_tokens,
+        output_tokens: response.usage.output_tokens,
+        total_tokens: response.usage.total_tokens,
+    });
     // Override stop_reason with Length detection if the model hit its limit.
     if msg.stop_reason == StopReason::Stop && is_likely_truncated(output_tokens, model_output_limit)
     {
@@ -68,6 +73,7 @@ pub fn aggregate_to_assistant_message(choice: &OneOrMany<RigAssistantContent>) -
     };
 
     AssistantMessage {
+        usage: None,
         content,
         tool_calls,
         stop_reason,

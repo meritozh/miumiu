@@ -31,6 +31,7 @@ const RIG_EPOCH_MAX_TURNS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlledStop {
+    Reported,
     Cancelled,
     Stalled,
     IterationLimit,
@@ -49,6 +50,7 @@ pub(crate) enum AgentLoopError {
 impl ControlledStop {
     pub(crate) fn stop_reason(self) -> Option<StopReason> {
         match self {
+            Self::Reported => Some(StopReason::Stop),
             Self::IterationLimit => Some(StopReason::IterationLimit),
             Self::TokenBudget => Some(StopReason::TokenBudget),
             Self::Deadline => Some(StopReason::Deadline),
@@ -58,6 +60,7 @@ impl ControlledStop {
 
     pub(crate) fn message(self) -> &'static str {
         match self {
+            Self::Reported => "execution report submitted",
             Self::Cancelled => "aborted by caller",
             Self::Stalled => "agent loop stalled on repetitive tool calls",
             Self::IterationLimit => "model iteration budget exhausted",
@@ -76,6 +79,7 @@ impl std::fmt::Display for ControlledStop {
 impl std::error::Error for ControlledStop {}
 
 pub(crate) struct AgentRunControl {
+    pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
     budget: AgentRunBudget,
     started_at: tokio::time::Instant,
     model_iterations: AtomicUsize,
@@ -86,11 +90,37 @@ pub(crate) struct AgentRunControl {
 impl AgentRunControl {
     pub(crate) fn new(budget: AgentRunBudget) -> Self {
         Self {
+            execution: None,
             budget,
             started_at: tokio::time::Instant::now(),
             model_iterations: AtomicUsize::new(0),
             usage: Mutex::new(TokenUsage::default()),
             stop: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_execution(
+        budget: AgentRunBudget,
+        execution: Option<crate::runtime::execution::ExecutionHandle>,
+    ) -> Self {
+        let mut control = Self::new(budget);
+        control.execution = execution;
+        control
+    }
+
+    pub(crate) async fn admit_model(
+        &self,
+        kind: crate::runtime::execution::ModelCallKind,
+        input: u64,
+        output: u64,
+    ) -> anyhow::Result<Option<crate::runtime::execution::ModelPermit>> {
+        match &self.execution {
+            Some(execution) => Ok(Some(
+                execution
+                    .model_call(self.model_iterations(), kind, input, output)
+                    .await?,
+            )),
+            None => Ok(None),
         }
     }
 
@@ -100,6 +130,13 @@ impl AgentRunControl {
         &self,
         aborted: bool,
     ) -> std::result::Result<(), ControlledStop> {
+        if let Some(stop) = self.execution.as_ref().and_then(|e| e.stopped()) {
+            return Err(self.stop(match stop {
+                crate::runtime::execution::ExecutionStop::Reported => ControlledStop::Reported,
+                crate::runtime::execution::ExecutionStop::Budget => ControlledStop::TokenBudget,
+                _ => ControlledStop::Cancelled,
+            }));
+        }
         if let Some(stop) = self.external_stop(aborted) {
             return Err(stop);
         }
@@ -186,12 +223,19 @@ pub(crate) async fn await_before_deadline<F>(
 where
     F: std::future::Future,
 {
-    let Some(deadline) = control.deadline() else {
-        return Ok(future.await);
+    let wait = async {
+        match control.deadline() {
+            Some(deadline) => tokio::time::timeout_at(deadline, future)
+                .await
+                .map_err(|_| control.stop(ControlledStop::Deadline)),
+            None => Ok(future.await),
+        }
     };
-    tokio::time::timeout_at(deadline, future)
-        .await
-        .map_err(|_| control.stop(ControlledStop::Deadline))
+    if let Some(lease) = &control.execution {
+        tokio::select! {biased; result=wait=>result, _=lease.stopped_signal()=>Err(control.external_stop(false).unwrap_or(ControlledStop::Cancelled))}
+    } else {
+        wait.await
+    }
 }
 
 /// Per-request hook: cooperative cancellation + repetitive-call detection.
@@ -353,6 +397,38 @@ pub struct AgentRunParams {
     pub explicit_context_budget: Option<usize>,
 }
 
+impl AgentRunParams {
+    pub(crate) fn validate_execution(&self) -> anyhow::Result<()> {
+        match (&self.control.execution, &self.run_context) {
+            (Some(execution), Some(run)) => {
+                execution.validate_run(run)?;
+                anyhow::ensure!(
+                    self.feature_scope == execution.scope()
+                        && self.feature_snapshot.as_ref() == execution.features().as_ref(),
+                    "model request uses another execution scope"
+                );
+                let context = self.context.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("work model request requires durable context")
+                })?;
+                execution.validate_identity(&context.run)?;
+            }
+            (None, run)
+                if !run.as_ref().is_some_and(|r| {
+                    r.kind == crate::runtime::run::RunKind::Work || r.work.is_some()
+                }) =>
+            {
+                anyhow::ensure!(
+                    !self.context.as_ref().is_some_and(|c| c.run.work.is_some()
+                        || c.run.kind == crate::runtime::run::RunKind::Work),
+                    "work context lacks authority"
+                );
+            }
+            _ => anyhow::bail!("work model request lacks its owning authority"),
+        }
+        Ok(())
+    }
+}
+
 /// What the agent loop produced for one turn.
 pub struct AgentRunOutput {
     /// Full accumulated conversation history (prior history + this turn's user,
@@ -371,11 +447,13 @@ where
     M::StreamingResponse:
         Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
 {
+    params.validate_execution()?;
     let guard = params.replay_guard.clone();
     let result = drive_model(model, params).await;
     result.map_err(|error| {
         if guard.load(Ordering::SeqCst) {
-            error.context(NonReplayableAgentError)
+            let cause = format!("{error:#}");
+            error.context(NonReplayableAgentError { cause })
         } else {
             error
         }
@@ -383,8 +461,10 @@ where
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("agent progress is durable; restarting the turn is unsafe")]
-pub struct NonReplayableAgentError;
+#[error("{cause}; this run has persisted progress and will not be restarted automatically")]
+pub struct NonReplayableAgentError {
+    cause: String,
+}
 
 async fn emit(params: &AgentRunParams, event: AgentEvent) -> Result<()> {
     if let Some(context) = &params.context {
@@ -480,6 +560,17 @@ where
                     None,
                 )
             };
+            let snapshot = if let Some(execution) = &params.control.execution {
+                params.registry.execution_snapshot(execution)
+            } else if let Some(handle) = params.context.as_ref().and_then(|c| c.user_turn()) {
+                params.registry.snapshot_for_user(
+                    params.feature_scope,
+                    &params.feature_snapshot,
+                    Some(handle),
+                )
+            } else {
+                snapshot
+            };
             let tools = snapshot
                 .list_tools()
                 .into_iter()
@@ -554,7 +645,7 @@ where
         };
         epoch_iterations += 1;
         // Even a persisted message start blocks whole-run retry/fallback.
-        if params.context.is_some() {
+        if params.context.is_some() || params.control.execution.is_some() {
             params.replay_guard.store(true, Ordering::SeqCst);
         }
         emit(&params, AgentEvent::TurnStart { turn }).await?;
@@ -562,6 +653,27 @@ where
             .last()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("empty model window"))?;
+        let estimated_input = WindowBudget::cost(&history, system.as_deref(), &tools)? as u64;
+        let output_bound = budget
+            .as_ref()
+            .map_or(params.model_output_limit as u64, |b| b.output_tokens as u64);
+        let permit = params
+            .control
+            .admit_model(
+                if params
+                    .control
+                    .execution
+                    .as_ref()
+                    .is_some_and(|h| h.run().kind == crate::runtime::run::RunKind::Subagent)
+                {
+                    crate::runtime::execution::ModelCallKind::Delegate
+                } else {
+                    crate::runtime::execution::ModelCallKind::Task
+                },
+                estimated_input,
+                output_bound,
+            )
+            .await?;
         let mut request = model
             .completion_request(prompt)
             .messages(history[..history.len() - 1].to_vec())
@@ -569,8 +681,8 @@ where
         if let Some(system) = system {
             request = request.preamble(system);
         }
-        if let Some(budget) = &budget {
-            request = request.max_tokens(budget.output_tokens as u64);
+        if output_bound > 0 {
+            request = request.max_tokens(output_bound);
         }
         let mut stream = match await_before_deadline(&params.control, request.stream()).await {
             Ok(stream) => stream?,
@@ -630,6 +742,22 @@ where
                 | StreamedAssistantContent::Final(_) => {}
             }
         }
+        let actual_usage = stream
+            .response
+            .as_ref()
+            .and_then(GetTokenUsage::token_usage)
+            .map(|tokens| TokenUsage {
+                input_tokens: tokens.input_tokens,
+                output_tokens: tokens.output_tokens,
+                total_tokens: tokens.total_tokens,
+            });
+        if let Some(permit) = permit {
+            permit.settle(actual_usage.clone()).await?;
+        }
+        if let Some(tokens) = actual_usage {
+            last_output_tokens = tokens.output_tokens;
+            params.control.record_usage(tokens);
+        }
         if let Some(stop) = params.control.external_stop(hook.aborted()) {
             return finish_controlled(
                 &params,
@@ -653,18 +781,6 @@ where
             meaningful || !calls.is_empty(),
             "model returned no text or tool calls"
         );
-        if let Some(tokens) = stream
-            .response
-            .as_ref()
-            .and_then(GetTokenUsage::token_usage)
-        {
-            params.control.record_usage(TokenUsage {
-                input_tokens: tokens.input_tokens,
-                output_tokens: tokens.output_tokens,
-                total_tokens: tokens.total_tokens,
-            });
-            last_output_tokens = tokens.output_tokens;
-        }
         let message = RigMessage::Assistant {
             id: stream.message_id.clone(),
             content: stream.choice.clone(),
@@ -702,6 +818,55 @@ where
             );
         }
         for call in calls {
+            if params.control.execution.as_ref().and_then(|e| e.stopped())
+                == Some(crate::runtime::execution::ExecutionStop::Reported)
+            {
+                // Every remaining provider call gets a truthful no-dispatch
+                // receipt, including hallucinated or repetitive tool names.
+                let identity = format!(
+                    "{}:{turn}:{}",
+                    params
+                        .run_context
+                        .as_ref()
+                        .map_or("agent", |run| run.run_id.as_str()),
+                    call.id
+                );
+                let effect = tool_snapshot
+                    .get(&call.function.name)
+                    .map(|t| t.effect)
+                    .unwrap_or_default();
+                emit(
+                    &params,
+                    AgentEvent::ToolStart {
+                        tool_name: call.function.name.clone(),
+                        tool_call_id: identity.clone(),
+                        arguments: call.function.arguments.clone(),
+                        effect_contract: effect,
+                        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    },
+                )
+                .await?;
+                let result =
+                    "tool was not dispatched because this execution already reported".to_string();
+                emit(
+                    &params,
+                    AgentEvent::ToolEnd {
+                        tool_name: call.function.name.clone(),
+                        tool_call_id: identity,
+                        result: result.clone(),
+                        success: false,
+                        outcome: crate::tools::types::ToolOutcome::RejectedBeforeDispatch,
+                        error: Some(result.clone()),
+                    },
+                )
+                .await?;
+                results.push(UserContent::ToolResult(ToolResult {
+                    id: call.id,
+                    call_id: call.call_id,
+                    content: ToolResultContent::from_tool_output(result),
+                }));
+                continue;
+            }
             if let Some(stop) = params.control.external_stop(hook.aborted()) {
                 if !results.is_empty() {
                     history.push(RigMessage::User {
@@ -771,6 +936,19 @@ where
         history.push(RigMessage::User {
             content: OneOrMany::many(results)?,
         });
+        if params.control.execution.as_ref().and_then(|e| e.stopped())
+            == Some(crate::runtime::execution::ExecutionStop::Reported)
+        {
+            return finish_controlled(
+                &params,
+                history,
+                ControlledStop::Reported,
+                epoch,
+                compacted_messages,
+                compaction_summary,
+            )
+            .await;
+        }
     }
 }
 

@@ -49,6 +49,40 @@ use crate::tools::registry::ToolRegistry;
 use crate::tools::types::ToolInvocationContext;
 
 #[derive(Clone)]
+struct ScriptExecution {
+    owner: crate::runtime::blocking::Attempt,
+    deadline: std::time::Instant,
+    runtime: tokio::runtime::Handle,
+}
+thread_local! {static SCRIPT: std::cell::RefCell<Option<ScriptExecution>> = const { std::cell::RefCell::new(None) };}
+impl ScriptExecution {
+    fn current() -> Self {
+        SCRIPT.with_borrow(|s| s.clone().expect("script execution scope"))
+    }
+    fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<ScriptExecution>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCRIPT.replace(self.0.take());
+            }
+        }
+        let _restore = Restore(SCRIPT.replace(Some(self.clone())));
+        let _runtime = self.runtime.enter();
+        f()
+    }
+    fn stopped(&self) -> bool {
+        self.owner.stop.is_cancelled() || std::time::Instant::now() >= self.deadline
+    }
+    fn block_on<T>(
+        &self,
+        job: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        anyhow::ensure!(!self.stopped(), "workflow stopped before dispatch");
+        self.runtime.block_on(self.owner.scope(job))
+    }
+}
+
+#[derive(Clone)]
 struct ScriptContext {
     context: Arc<ContextCoordinator>,
     run: RunContext,
@@ -130,30 +164,10 @@ impl RhaiWorkflowEngine {
         );
         let mut engine = Engine::new();
 
-        // Enforce a wall-clock time limit on script execution. Rhai calls
-        // on_progress periodically during evaluation. We use a thread-local
-        // start time set by execute_script() right before eval().
-        thread_local! {
-            static SCRIPT_START: std::cell::Cell<Option<std::time::Instant>> =
-                const { std::cell::Cell::new(None) };
-        }
-        let max_secs = Self::MAX_EXECUTION_SECS;
-        engine.on_progress(move |_ops| {
-            let exceeded = SCRIPT_START.with(|cell| {
-                cell.get()
-                    .map(|start| start.elapsed().as_secs() > max_secs)
-                    .unwrap_or(false)
-            });
-            if exceeded {
-                // Terminate by returning a Dynamic that wraps an error.
-                let err = rhai::EvalAltResult::ErrorTerminated(
-                    format!("script exceeded maximum execution time of {max_secs}s").into(),
-                    rhai::Position::NONE,
-                );
-                Some(Dynamic::from(err.to_string()))
-            } else {
-                None // continue execution
-            }
+        engine.on_progress(|_| {
+            ScriptExecution::current()
+                .stopped()
+                .then(|| Dynamic::from("workflow cancelled or exceeded maximum execution time"))
         });
 
         // Register ParallelTasks as a custom Rhai type.
@@ -183,7 +197,7 @@ impl RhaiWorkflowEngine {
                     }
                     AGENT_DEPTH.with(|c| c.set(current_depth + 1));
 
-                    let rt = tokio::runtime::Handle::current();
+                    let rt = ScriptExecution::current();
                     let registry = registry.clone();
                     let router = router.clone();
                     let context = context.clone();
@@ -217,7 +231,7 @@ impl RhaiWorkflowEngine {
             engine.register_fn(
                 "tool_call",
                 move |tool: String, args: Map| -> Result<Dynamic, Box<EvalAltResult>> {
-                    let rt = tokio::runtime::Handle::current();
+                    let rt = ScriptExecution::current();
                     let registry = registry.clone();
                     let context = context.clone();
                     let feature_snapshot = feature_snapshot.clone();
@@ -252,7 +266,7 @@ impl RhaiWorkflowEngine {
                             "knowledge/memory is not available in this feature scope".into()
                         );
                     }
-                    let rt = tokio::runtime::Handle::current();
+                    let rt = ScriptExecution::current();
                     let memory = memory.clone();
                     let context = context.clone();
                     let registry = registry.clone();
@@ -286,7 +300,7 @@ impl RhaiWorkflowEngine {
                             "knowledge/memory is not available in this feature scope".into()
                         );
                     }
-                    let rt = tokio::runtime::Handle::current();
+                    let rt = ScriptExecution::current();
                     let memory = memory.clone();
                     let context = context.clone();
                     let registry = registry.clone();
@@ -317,7 +331,7 @@ impl RhaiWorkflowEngine {
                             "knowledge/memory is not available in this feature scope".into()
                         );
                     }
-                    let rt = tokio::runtime::Handle::current();
+                    let rt = ScriptExecution::current();
                     let memory = memory.clone();
                     rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
                         .map_err(|e| format!("memory_write() failed: {e}").into())
@@ -337,7 +351,7 @@ impl RhaiWorkflowEngine {
                             "knowledge/memory is not available in this feature scope".into()
                         );
                     }
-                    let rt = tokio::runtime::Handle::current();
+                    let rt = ScriptExecution::current();
                     let memory = memory.clone();
                     rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
                         .map_err(|e| format!("memory_put() failed: {e}").into())
@@ -356,10 +370,15 @@ impl RhaiWorkflowEngine {
                     Self::MAX_SLEEP_SECS
                 );
             }
-            let rt = tokio::runtime::Handle::current();
-            rt.block_on(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(capped as u64)).await;
-            });
+            let scope=ScriptExecution::current();
+            scope.block_on(async {
+                tokio::select! {
+                    biased;
+                    _=scope.owner.stop.cancelled()=>anyhow::bail!("workflow cancelled"),
+                    _=tokio::time::sleep_until(scope.deadline.into())=>anyhow::bail!("workflow deadline reached"),
+                    _=tokio::time::sleep(std::time::Duration::from_secs(capped as u64))=>Ok(()),
+                }
+            }).map_err(|e|e.to_string())?;
             Ok(())
         });
 
@@ -423,9 +442,10 @@ impl RhaiWorkflowEngine {
                     let mut handles = Vec::with_capacity(n);
                     for fnptr in tasks {
                         let ctx_ref = &ctx;
-                        handles.push(
-                            s.spawn(move || fnptr.call_within_context::<Dynamic>(ctx_ref, ())),
-                        );
+                        let scope = ScriptExecution::current();
+                        handles.push(s.spawn(move || {
+                            scope.enter(|| fnptr.call_within_context::<Dynamic>(ctx_ref, ()))
+                        }));
                     }
                     handles
                         .into_iter()
@@ -466,8 +486,10 @@ impl RhaiWorkflowEngine {
                     for (i, fnptr) in tasks.into_iter().enumerate() {
                         let ctx_ref = &ctx;
                         let tx = tx.clone();
+                        let scope = ScriptExecution::current();
                         s.spawn(move || {
-                            let r = fnptr.call_within_context::<Dynamic>(ctx_ref, ());
+                            let r =
+                                scope.enter(|| fnptr.call_within_context::<Dynamic>(ctx_ref, ()));
                             let _ = tx.send((i, r));
                         });
                     }
@@ -504,8 +526,10 @@ impl RhaiWorkflowEngine {
                     for (i, fnptr) in tasks.into_iter().enumerate() {
                         let ctx_ref = &ctx;
                         let tx = tx.clone();
+                        let scope = ScriptExecution::current();
                         s.spawn(move || {
-                            let r = fnptr.call_within_context::<Dynamic>(ctx_ref, ());
+                            let r =
+                                scope.enter(|| fnptr.call_within_context::<Dynamic>(ctx_ref, ()));
                             let _ = tx.send((i, r));
                         });
                     }
@@ -619,41 +643,43 @@ impl RhaiWorkflowEngine {
         let name = script_name.to_string();
         let engine = self.engine.clone();
 
-        let result = tokio::task::spawn_blocking(move || {
-            // Set the thread-local script start time for the on_progress time limit.
-            thread_local! {
-                static SCRIPT_START: std::cell::Cell<Option<std::time::Instant>> =
-                    const { std::cell::Cell::new(None) };
-            }
-            SCRIPT_START.with(|cell| cell.set(Some(std::time::Instant::now())));
-
-            let eval_result = engine.eval::<Dynamic>(&script);
-
-            // Clear the start time.
-            SCRIPT_START.with(|cell| cell.set(None));
-
-            // Detect timeout: if on_progress terminated the script, the result
-            // will be a string containing the timeout message.
-            match eval_result {
-                Ok(dynamic) => {
-                    // Check if the dynamic is a timeout string.
-                    let is_timeout = if dynamic.type_name() == "string" {
-                        format!("{dynamic:?}").contains("exceeded maximum execution time")
-                    } else {
-                        false
-                    };
-                    if is_timeout {
-                        Err(anyhow::anyhow!(
-                            "workflow '{name}' timed out: exceeded maximum execution time"
-                        ))
-                    } else {
-                        Ok(dynamic)
+        let parent = crate::runtime::blocking::Attempt::current().unwrap_or_default();
+        let scope = ScriptExecution {
+            owner: crate::runtime::blocking::Attempt {
+                stop: parent.stop.child_token(),
+                jobs: parent.jobs.clone(),
+            },
+            runtime: tokio::runtime::Handle::current(),
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(Self::MAX_EXECUTION_SECS),
+        };
+        let _stop_on_drop = scope.owner.stop.clone().drop_guard();
+        let result = parent
+            .jobs
+            .run(move || {
+                let eval_result = scope.enter(|| engine.eval::<Dynamic>(&script));
+                // Detect timeout: if on_progress terminated the script, the result
+                // will be a string containing the timeout message.
+                match eval_result {
+                    Ok(dynamic) => {
+                        // Check if the dynamic is a timeout string.
+                        let is_timeout = if dynamic.type_name() == "string" {
+                            format!("{dynamic:?}").contains("exceeded maximum execution time")
+                        } else {
+                            false
+                        };
+                        if is_timeout {
+                            Err(anyhow::anyhow!(
+                                "workflow '{name}' timed out: exceeded maximum execution time"
+                            ))
+                        } else {
+                            Ok(dynamic)
+                        }
                     }
+                    Err(e) => Err(anyhow::anyhow!("workflow '{name}' error: {e}")),
                 }
-                Err(e) => Err(anyhow::anyhow!("workflow '{name}' error: {e}")),
-            }
-        })
-        .await??;
+            })
+            .await??;
 
         Ok(dynamic_to_json(result))
     }
@@ -1086,6 +1112,63 @@ mod tests {
         Actor, ClaimId, EvidenceId, MemoryDatabase, OperationId, RecordRef, Scope, TemporalFacts,
     };
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sleeping_script_cannot_dispatch_after_its_graph_attempt_stops() {
+        let temp = tempfile::tempdir().unwrap();
+        let database =
+            Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+        let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
+        let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+
+        let registry = Arc::new(ToolRegistry::new());
+        let features = Arc::new(crate::features::standard_snapshot());
+        let root = temp.path().join("checkout");
+        std::fs::create_dir(&root).unwrap();
+        let sandbox =
+            crate::tools::sandbox::Sandbox::new(root.clone(), Default::default()).unwrap();
+        let _registrations = crate::tools::implementations::file_tools::register_file_tools(
+            &registry,
+            FeatureScopeId::GLOBAL,
+            sandbox,
+        )
+        .unwrap();
+        let config = LlmConfig {
+            providers: Default::default(),
+            routing: Default::default(),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
+        };
+        let router = Arc::new(LlmRouter::new(Arc::new(
+            Registry::build(Vec::new(), &config).unwrap(),
+        )));
+        let engine = RhaiWorkflowEngine::new(
+            memory,
+            registry,
+            router,
+            FeatureScopeId::GLOBAL,
+            features.clone(),
+        );
+        let owner = crate::runtime::blocking::Attempt::default();
+        let task_owner = owner.clone();
+        let task = tokio::spawn(async move {
+            task_owner.scope(engine.execute_script(
+            r#"tool_call("write", #{path:"entered",content:"yes"}); sleep(30); tool_call("write", #{path:"late",content:"no"})"#,"cancel-probe")).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !root.join("entered").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        owner.stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), owner.jobs.drain())
+            .await
+            .unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert!(!root.join("late").exists());
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn context_inspect_tool_call_original_and_script_output_follow_source_purge() {
         let temp = tempfile::tempdir().unwrap();

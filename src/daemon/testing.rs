@@ -34,3 +34,49 @@ impl Drop for TestServer {
         self.server.abort_for_test();
     }
 }
+
+/// Uses the same sealed ingress admission and canonical history write as /chat.
+pub(crate) struct TestHumanTurn {
+    pub turn: Arc<crate::runtime::context::ContextTurn>,
+    pub aborted: Arc<std::sync::atomic::AtomicBool>,
+    _lease: Arc<crate::runtime::context::HumanTurnLease>,
+}
+pub(crate) async fn human_turn(
+    context: &Arc<crate::runtime::context::ContextCoordinator>,
+    session: &str,
+    text: &str,
+    features: &crate::features::FeatureSnapshot,
+    scope: crate::features::FeatureScopeId,
+) -> TestHumanTurn {
+    let run = crate::runtime::run::RunContext::chat(session, features);
+    let parts = vec![crate::llm::types::ChatContentPart::text(text)];
+    let receipt = crate::runtime::chat_requests::accept(
+        super::HumanMessageOrigin(()),
+        context.state.clone(),
+        crate::runtime::chat_requests::ChatRequestReceipt {
+            schema_version: 1,
+            session_id: session.into(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            run: run.clone(),
+            content_digest: crate::runtime::chat_requests::content_digest(&parts, &parts).unwrap(),
+        },
+    )
+    .unwrap();
+    let initial = crate::runtime::conversation::ConversationTurnRecord::new(
+        session,
+        &run.run_id,
+        crate::runtime::run::RunKind::Chat,
+        text,
+    );
+    let turn = context.begin_turn(run, parts, initial, None).await.unwrap();
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lease = turn
+        .authorize_user(&receipt, scope, aborted.clone(), features.clone())
+        .unwrap();
+    TestHumanTurn {
+        turn,
+        aborted,
+        _lease: lease,
+    }
+}

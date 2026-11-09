@@ -1,18 +1,21 @@
-use gpui::{
-    div, prelude::FluentBuilder as _, px, App, InteractiveElement as _, IntoElement,
-    ParentElement as _, Styled,
-};
-use gpui_component::{
+use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     scroll::ScrollableElement as _,
     v_flex, ActiveTheme as _, IconName, StyledExt as _,
 };
+use gpui_kit::{
+    div, prelude::FluentBuilder as _, px, App, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled,
+};
 
 use crate::agent::subagent::SubAgentStatus;
 use crate::llm::registry::KeySource;
 use crate::runtime::task_broker::TaskStatus;
-use crate::transport::tui::state::DetailOverlay;
+pub(crate) struct DetailOverlay {
+    pub title: String,
+    pub body: String,
+}
 
 use super::snapshot::ChatSnapshot;
 use super::theme;
@@ -168,7 +171,11 @@ fn empty(label: &'static str, cx: &mut App) -> impl IntoElement {
         .child(label)
 }
 
-pub fn render_overlay(detail: &DetailOverlay, cx: &mut App) -> impl IntoElement {
+pub fn render_overlay(
+    detail: &DetailOverlay,
+    close: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut App) + 'static,
+    cx: &mut App,
+) -> impl IntoElement {
     div()
         .absolute()
         .inset_0()
@@ -197,7 +204,7 @@ pub fn render_overlay(detail: &DetailOverlay, cx: &mut App) -> impl IntoElement 
                             Button::new("close-detail")
                                 .ghost()
                                 .icon(IconName::Close)
-                                .on_click(|_, _, _| {}),
+                                .on_click(close),
                         ),
                 )
                 .child(
@@ -211,4 +218,46 @@ pub fn render_overlay(detail: &DetailOverlay, cx: &mut App) -> impl IntoElement 
                         .child(detail.body.clone()),
                 ),
         )
+}
+
+/// Readable transcript details; raw protocol structs are not UI copy.
+pub(super) fn block_text(block: &crate::transport::timeline::TimelineBlock) -> String {
+    use crate::{
+        runtime::conversation::ConversationItemContent as Item,
+        transport::timeline::TimelineBlockKind as Block,
+    };
+    match &block.kind {
+        Block::Message { text, .. } | Block::Notice { text, .. } | Block::TurnError { text } => {
+            text.clone()
+        }
+        Block::Command {
+            command,
+            output,
+            exit_code,
+        } => format!(
+            "$ {command}\n\n{output}\n\nExit: {}",
+            exit_code.map_or("pending".into(), |v| v.to_string())
+        ),
+        Block::Workflow { name, output } => format!(
+            "{name}\n\n{}",
+            serde_json::to_string_pretty(output).unwrap_or_default()
+        ),
+        Block::Activity { items } => items
+            .iter()
+            .map(|i| match &i.content {
+                Item::UserMessage { text }
+                | Item::AssistantMessage { text }
+                | Item::Reasoning { text }
+                | Item::Notice { text, .. } => text.clone(),
+                Item::ToolCall {
+                    tool_name, summary, ..
+                } => format!("{tool_name}\n{summary}"),
+                Item::Command {
+                    command, output, ..
+                } => format!("$ {command}\n{output}"),
+                Item::Workflow { name, output } => format!("{name}\n{output}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
 }

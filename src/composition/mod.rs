@@ -6,3 +6,6 @@ pub use bundle::{
     Bundle, CoreComposition, DefaultBundle, MinimalBundle, ResearchBundle, StandardBundle,
 };
 pub(crate) use plugins::tool_contracts;
+
+#[cfg(feature = "feature-work")]
+mod work;

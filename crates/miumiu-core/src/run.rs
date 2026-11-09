@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::FeatureSnapshot;
+use crate::{FeatureSnapshot, WorkBinding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -10,6 +10,7 @@ pub enum RunKind {
     Workflow,
     Memory,
     Task,
+    Work,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,8 @@ pub struct RunContext {
     pub feature_digest: String,
     pub attempt: u32,
     pub kind: RunKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkBinding>,
 }
 
 impl RunContext {
@@ -48,6 +51,7 @@ impl RunContext {
             feature_digest: features.digest.clone(),
             attempt: 1,
             kind,
+            work: None,
         }
     }
 
@@ -70,6 +74,7 @@ impl RunContext {
             feature_digest: features.digest.clone(),
             attempt: 1,
             kind: RunKind::Task,
+            work: None,
         }
     }
 
@@ -84,6 +89,7 @@ impl RunContext {
             feature_digest: features.digest.clone(),
             attempt: 1,
             kind,
+            work: self.work,
         }
     }
 

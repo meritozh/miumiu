@@ -30,6 +30,7 @@ impl Default for SandboxLimits {
 /// `root`. Symlinks that escape the root are rejected.
 pub struct Sandbox {
     root: PathBuf,
+    directory: std::fs::File,
     limits: SandboxLimits,
 }
 
@@ -42,6 +43,7 @@ impl Sandbox {
             )
         })?;
         Ok(Arc::new(Self {
+            directory: std::fs::File::open(&canonical)?,
             root: canonical,
             limits,
         }))
@@ -49,6 +51,13 @@ impl Sandbox {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(super) fn open_regular(&self, resolved: &Path) -> anyhow::Result<std::fs::File> {
+        crate::rooted_file::open_regular(&self.directory, resolved.strip_prefix(&self.root)?)
+    }
+    pub(super) fn replace(&self, resolved: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        crate::rooted_file::replace(&self.directory, resolved.strip_prefix(&self.root)?, bytes)
     }
 
     pub fn limits(&self) -> SandboxLimits {

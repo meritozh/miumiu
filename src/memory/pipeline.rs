@@ -2214,6 +2214,7 @@ mod tests {
             };
             self.requests.lock().unwrap().push(request);
             Ok(AssistantMessage {
+                usage: None,
                 content: Some(response.to_string()),
                 tool_calls: Vec::new(),
                 stop_reason: StopReason::Stop,

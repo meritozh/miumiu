@@ -6,6 +6,7 @@ docs/superpowers/
 # Rust
 /target/
 Cargo.lock
+!/Cargo.lock
 
 # Compiled binary
 miumiu

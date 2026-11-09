@@ -1,0 +1,391 @@
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb-6a238a07c94d6b0c)
+running 193 tests
+test builder::tests::build_generates_fresh_ids_unless_overridden ... ok
+test dream::tests::reverting_reopen_repair_preserves_already_closed_output_and_restored_source ... ok
+test dream::tests::dream_proposal_rejects_self_referential_provenance ... ok
+test native_memory::tests::artifact_evidence_purge_closes_passage_and_derived_claim_lineage ... ok
+test native_memory::tests::artifact_inputs_are_bounded_before_any_partial_write ... ok
+test native_memory::tests::begin_turn_captures_raw_evidence_but_recalls_the_pre_turn_view ... ok
+test native_memory::tests::assistant_cannot_activate_claims_or_semantic_relations ... ok
+test native_memory::tests::adjudication_requires_real_authority_and_audits_the_structural_decision ... ok
+test native_memory::tests::artifact_recall_citations_carry_typed_provenance_and_locator ... ok
+test native_memory::tests::artifact_passage_batch_preserves_exact_text_locator_and_lineage ... ok
+test native_memory::tests::exact_format_mismatch_is_refused_before_fjall_opens_the_root ... ok
+test native_memory::tests::artifact_materialization_and_purge_are_linearized_at_the_blob_boundary ... ok
+test native_memory::tests::artifact_snapshot_is_exact_immutable_and_replay_safe ... ok
+test native_memory::context::tests::current_sources_guard_keeps_retraction_after_the_protected_commit ... ok
+test native_memory::context::tests::committed_history_survives_a_lost_acknowledgement_without_duplication ... ok
+test native_memory::context::checkpoints::tests::missing_and_stale_visibility_markers_do_not_restore_old_checkpoint_payloads ... ok
+test native_memory::context::tests::checksum_failure_is_reported_instead_of_returning_modified_source_bytes ... ok
+test native_memory::context::tests::current_sources_guard_rejects_stale_and_out_of_scope_sources_without_writing ... ok
+test native_memory::tests::canonical_purge_exactly_erases_dependent_relation_signal_payloads ... ok
+test native_memory::tests::claim_source_fanout_is_bounded_before_source_reads ... ok
+test native_memory::tests::correct_user_claim_atomically_supersedes_and_replaces_the_target ... ok
+test native_memory::tests::definition_retraction_stales_and_definition_purge_erases_dependent_signals ... ok
+test native_memory::tests::collection_purge_closes_artifact_evidence_and_derived_claim_lineage ... ok
+test native_memory::tests::fresh_store_gets_a_stable_era_and_foreign_roots_are_refused ... ok
+test native_memory::tests::evidence_authority_claim_cas_and_operation_replay_are_enforced ... ok
+test native_memory::tests::evidence_preserves_exact_bytes_while_rejecting_blank_input ... ok
+test native_memory::tests::evidence_over_lexical_term_budget_roundtrips_exactly_and_recalls_an_indexed_prefix ... ok
+test native_memory::tests::generic_capture_cannot_forge_artifact_evidence_and_purge_closes_lineage ... ok
+test native_memory::tests::generic_inspect_selects_head_or_an_exact_structural_revision ... ok
+test native_memory::tests::generic_retraction_cas_removes_recall_and_invalidates_dependents_once ... ok
+test native_memory::tests::memory_database_holds_an_exclusive_root_lease_for_its_lifetime ... ok
+test native_memory::tests::maximum_snapshot_metadata_operations_do_not_materialize_the_blob ... ok
+test native_memory::tests::observed_range_candidate_limit_keeps_the_newest_records ... ok
+test native_memory::tests::oversized_payload_is_rejected_before_any_durable_write ... ok
+test native_memory::tests::passage_ordinals_are_unique_across_batches_without_partial_write ... ok
+test native_memory::tests::pristine_marker_only_store_initializes_native_metadata_once ... ok
+test native_memory::tests::populated_store_with_missing_native_metadata_fails_closed ... ok
+test native_memory::tests::proposal_bundle_has_an_aggregate_alias_budget ... ok
+test native_memory::tests::private_digest_metadata_must_match_the_outer_store_era ... ok
+test native_memory::tests::proposal_bundle_has_an_aggregate_encoded_byte_budget ... ok
+test native_memory::tests::proposal_bundle_has_an_aggregate_dependency_edge_budget ... ok
+test native_memory::tests::proposal_drafts_are_not_recalled_and_operator_accept_maps_all_drafts_atomically ... ok
+test native_memory::tests::proposal_operator_reads_are_bounded_and_latest_review_is_directly_addressable ... ok
+test native_memory::tests::proposal_source_job_and_operation_replay_survive_reopen ... ok
+test native_memory::tests::purge_after_retraction_removes_every_descendant_payload_without_reinvalidating_it ... ok
+test native_memory::tests::purge_during_review_removes_entity_proposal_and_review_payloads_and_blocks_accept ... ok
+test native_memory::tests::purge_preview_expires_after_ten_minutes ... ok
+test native_memory::tests::purge_preview_makes_exact_payload_unavailable_and_invalidates_dependency_closure ... ok
+test native_memory::tests::recall_exposes_typed_evidence_truth_but_never_direct_assistant_utterances ... ok
+test native_memory::tests::operational_fingerprint_is_keyed_stable_and_store_specific ... ok
+test native_memory::tests::privacy_retraction_and_purge_do_not_refuse_more_than_4096_reverse_edges ... ok
+test native_memory::tests::recall_feedback_is_structured_idempotent_and_does_not_correct_memory ... ok
+test native_memory::tests::recall_feedback_kind_determines_whether_a_candidate_is_allowed ... ok
+test native_memory::tests::recall_rejects_an_unbounded_scope_set ... ok
+test native_memory::tests::relation_evaluator_definitions_are_operator_owned_versioned_and_idempotent ... ok
+test native_memory::tests::relation_kinds_enforce_endpoint_shapes_for_direct_and_proposed_writes ... ok
+test native_memory::tests::relation_profiles_pin_an_exact_evaluator_and_reject_duplicate_heads ... ok
+test native_memory::tests::relation_signal_and_activation_inputs_enforce_aggregate_bounds_and_uniqueness ... ok
+test state::tests::namespaced_batch_commits_terminal_state_and_outbox_atomically ... ok
+test native_memory::tests::relation_signal_owner_indexes_follow_evaluator_changes_exactly ... ok
+test state::tests::physical_page_budget_advances_across_deleted_records ... ok
+test state::tests::sparse_queue_rebuild_keeps_new_keys_behind_the_cursor_and_skips_old_tombstones ... ok
+test state::tests::standalone_state_store_holds_an_exclusive_root_lease ... ok
+test native_memory::tests::relation_signals_are_versioned_fixed_point_sidecars_with_computed_staleness ... ok
+test state::tests::standalone_state_store_never_adopts_another_applications_root ... ok
+test state::tests::standalone_state_store_refuses_unrecognized_non_empty_roots_without_adopting_them ... ok
+test state::tests::standalone_state_store_reopens_without_semantic_database ... ok
+test native_memory::tests::remember_user_claim_commits_assertion_and_user_note_as_one_idempotent_operation ... ok
+test native_memory::tests::review_findings_accept_only_exact_same_scope_sources_and_approve_fails_closed ... ok
+test native_memory::tests::reset_plan_recognizes_the_memory_database_outer_manifest ... ok
+test native_memory::tests::semantic_relation_identity_is_stable_across_cas_retraction ... ok
+test native_memory::tests::shadow_activation_is_one_hop_deterministic_structural_and_non_authoritative ... ok
+test store_format::tests::committed_retry_returns_the_original_receipt_without_reauthorizing ... ok
+test store_format::tests::exact_format_mismatch_is_refused_without_opening_store_contents ... ok
+test store_format::tests::format_descriptor_is_exact_bounded_and_never_supplies_the_store_epoch ... ok
+test store_format::tests::inspection_recognizes_an_empty_root ... ok
+test state::tests::duplicate_batch_keys_are_rejected_without_writes ... ok
+test state::tests::delete_then_recreate_rejects_stale_revision ... ok
+test store_format::tests::manifest_turns_an_empty_root_into_an_exact_managed_store ... ok
+test store_format::tests::non_empty_root_without_the_marker_is_unrecognized ... ok
+test store_format::tests::over_limit_reset_plan_fails_before_any_journal_or_rename ... ok
+test store_format::tests::reset_commit_holds_the_store_lease_before_validation ... ok
+test store_format::tests::ordinary_store_open_recovers_an_authorized_in_flight_reset ... ok
+test store_format::tests::reset_commit_rechecks_current_time_and_policy_before_publishing_intent ... ok
+test store_format::tests::reset_plan_detects_metadata_changed_after_planning ... ok
+test store_format::tests::reset_plan_expires_at_its_exact_deadline ... ok
+test store_format::tests::reset_plan_is_not_valid_before_its_issue_time ... ok
+test native_memory::tests::stale_recall_candidate_pin_marks_acceptance_stale_without_partial_writes ... ok
+test store_format::tests::reset_plan_rejects_a_ttl_that_rounds_to_zero_milliseconds ... ok
+test store_format::tests::reset_plan_rejects_a_symlink_target_without_following_it ... ok
+test store_format::tests::reset_plan_rejects_the_filesystem_root_before_marker_probe ... ok
+test store_format::tests::reset_commit_replaces_one_closed_store_and_quarantines_the_old_era ... ok
+test store_format::tests::reset_plan_requires_a_valid_managed_marker ... ok
+test store_format::tests::reset_plan_requires_the_presented_confirmation_digest ... ok
+test store_format::tests::reset_plan_rejects_home_and_workspace_like_roots ... ok
+test store_format::tests::reset_plan_rejects_overlapping_managed_targets ... ok
+test store_format::tests::reset_plan_resolves_and_revalidates_an_exact_managed_target ... ok
+test store_format::tests::reset_recovery_recreates_only_the_fresh_staging_side_after_quarantine ... ok
+test store_format::tests::reset_recovery_rejects_unsafe_staging_residue_after_install ... ok
+test store_format::tests::store_era_id_rejects_values_outside_the_ulid_bit_range ... ok
+test store_format::tests::reset_rejects_a_tampered_or_symlinked_journal ... ok
+test store_format::tests::store_lease_child_probe ... ok
+running 1 test
+test store_format::tests::store_lease_child_probe ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 192 filtered out; finished in 0.06s
+test store_format::tests::store_lease_excludes_a_second_same_root_handle_until_drop ... ok
+test store_format::tests::store_lease_excludes_a_second_process ... ok
+test store_format::tests::reset_snapshot_limits_accept_exact_boundaries_and_reject_one_over ... ok
+test state::tests::replace_prefix_rejects_entries_outside_prefix ... ok
+test state::tests::prefix_cursor_reads_only_live_entries_after_the_exclusive_key ... ok
+test store_format::tests::reset_retry_recovers_after_every_filesystem_transition ... ok
+test state::tests::state_is_tenant_scoped ... ok
+test state::tests::state_prefix_scan_handles_long_ff_suffix ... ok
+test native_memory::tests::stale_source_pin_prevents_any_proposal_change_from_applying ... ok
+test state::tests::state_rejects_oversized_encoded_keys ... ok
+test state::tests::state_round_trip_batch_and_replace_prefix ... ok
+test state::tests::state_revision_conflict_leaves_batch_unchanged ... ok
+test tests::agent_memory::applying_proposal_revalidates_edge_endpoints_before_unapplied_edge ... ok
+test native_memory::tests::symlink_store_roots_are_refused ... ok
+test tests::agent_memory::embedding_profile_fingerprint_is_full_deterministic_and_legacy_statuses_default_empty ... ok
+test native_memory::tests::unicode_lexical_and_time_recall_returns_revision_citations_and_ids_only_case ... ok
+test tests::agent_memory::cjk_lexical_recall_works_without_embeddings ... ok
+test tests::access_stats_merge_is_additive_idempotent_and_survives_reopen ... ok
+test native_memory::tests::utterances_never_support_claims_and_commitments_require_a_completed_terminal_turn ... ok
+test tests::access_stats_serialize_concurrent_increments_and_survive_reopen ... ok
+test tests::access_timestamp_is_monotonic_and_hard_delete_clears_stats ... ok
+test tests::agent_memory::concurrent_dream_maintenance_serializes_validation_apply_and_checkpoints ... ok
+test tests::agent_memory::derived_from_provenance_only_verifies_the_outgoing_derivative ... ok
+test tests::agent_memory::derived_from_self_loop_is_rejected_and_cannot_self_verify ... ok
+test tests::agent_memory::dream_outputs_remain_pending_through_projection_and_changed_staging_is_preserved ... ok
+test tests::agent_memory::concurrent_dream_reverts_have_one_terminal_winner ... ok
+test state::tests::standalone_state_store_refuses_a_semantic_memory_root ... ok
+test tests::agent_memory::dream_revert_refuses_to_erase_an_edited_output_node ... ok
+test tests::agent_memory::dream_revert_refuses_to_remove_an_edited_edge ... ok
+test tests::agent_memory::lexical_lifecycle_filter_propagates_node_storage_errors ... ok
+test tests::agent_memory::lawyer_rejects_out_of_scope_verdicts_with_configured_failure_mode ... ok
+test tests::agent_memory::dream_runs_are_provenanced_idempotent_and_reversible ... ok
+test tests::agent_memory::lawyer_can_gate_and_propose_but_stale_proposals_cannot_mutate ... ok
+test tests::agent_memory::failed_reprojection_hides_prior_vector_and_searchable_text ... ok
+test tests::agent_memory::lifecycle_filter_prevents_lexical_candidate_starvation_and_preserves_history ... ok
+test tests::agent_memory::multimodel_ingest_is_raw_first_retryable_and_lexically_searchable ... ok
+test tests::agent_memory::projection_currentness_tracks_content_and_profile_not_incidental_revision ... ok
+test tests::agent_memory::projection_result_does_not_overwrite_content_changed_during_client_wait ... ok
+test tests::agent_memory::reopen_migrates_legacy_schema_without_rewriting_raw_nodes ... ok
+test tests::agent_memory::recall_applies_temporal_causal_and_conflict_rules_before_models ... ok
+test tests::agent_memory::recall_builds_snapshot_after_remote_query_embedding_without_blocking_writes ... ok
+test tests::agent_memory::proposal_apply_and_reject_are_serializable ... ok
+test tests::agent_memory::proposal_revision_validation_and_node_update_are_serializable ... ok
+test tests::agent_memory::reopen_resumes_interrupted_multi_change_proposal_and_repairs_indexes ... ok
+test tests::agent_memory::reopen_repairs_incomplete_dream_staging ... ok
+test tests::agent_memory::retracting_pending_memory_keeps_its_historical_interval_empty ... ok
+test tests::agent_memory::vector_lifecycle_filter_and_similarity_threshold_apply_before_candidate_budget ... ok
+test tests::agent_memory::vector_lifecycle_filter_propagates_node_storage_errors ... ok
+test tests::agent_memory::retract_is_revision_checked_idempotent_and_persistent ... ok
+test tests::agent_memory::zero_norm_embeddings_are_rejected_for_nodes_and_recall_queries ... ok
+test tests::agent_memory::verified_filter_runs_before_candidate_budget_and_allows_owned_records ... ok
+test tests::async_text_paths_use_async_embedder ... ok
+test tests::agent_memory::zero_and_overflow_norm_projection_outputs_fail_without_aborting_raw_ingest ... ok
+test tests::auto_embeds_text_on_insert ... ok
+test tests::delete_removes_from_vector_search ... ok
+test tests::deleting_blob_node_releases_ref_and_gc_removes_bytes ... ok
+test tests::concurrent_retract_and_insert_are_serializable ... ok
+test tests::edge_labels_are_available_from_facade ... ok
+test tests::concurrent_retract_and_delete_never_resurrect_a_node ... ok
+test tests::execute_query_applies_registered_udf_score ... ok
+test tests::execute_query_async_does_not_block_polling_thread_on_sync_work ... ok
+test tests::execute_query_counts_rows_grouped_by_kind ... ok
+test tests::execute_query_async_matches_sync_facade ... ok
+test tests::execute_query_async_returns_pending_before_worker_finishes ... ok
+test tests::execute_query_embeds_text_vector_ref_with_configured_embedder ... ok
+test tests::execute_query_physical_applies_registered_udf_score ... ok
+test tests::execute_query_filters_updated_at_field ... ok
+test tests::execute_query_physical_matches_facade_for_udf_free_plan ... ok
+test tests::execute_query_projects_content_and_metadata_fields ... ok
+test tests::open_with_embedder_rejects_model_mismatch ... ok
+test tests::execute_query_projects_vector_score_field ... ok
+test tests::execute_query_scans_persisted_nodes_with_filter ... ok
+test tests::execute_query_uses_vector_and_graph_stores ... ok
+test tests::hybrid_search_alpha_one_equals_vector_only ... ok
+test tests::explicit_embedding_overrides_auto ... ok
+test tests::hybrid_search_promotes_neighbour_via_graph ... ok
+test tests::insert_blob_stores_artifact_and_reads_stream ... ok
+test tests::inlined_small_blob_refcount_works_uniformly_and_get_shortcircuits ... ok
+test tests::insert_text_without_embedder_errors ... ok
+test tests::insert_get_scan_delete_roundtrip ... ok
+test tests::insert_forces_tenant_from_config ... ok
+test tests::insert_rejects_vector_dim_mismatch_without_persisting_node ... ok
+test tests::metadata_lookup_is_exact_and_deterministically_ordered ... ok
+test tests::open_with_custom_model_persists_config ... ok
+test tests::inserting_node_with_existing_blob_reference_increments_refcount ... ok
+test tests::query_optimizer_stats_are_rebuilt_from_persisted_nodes ... ok
+test tests::record_access_and_delete_do_not_leave_orphan_stats ... ok
+test tests::vector_search_filtered_by_kind_and_time ... ok
+test tests::source_executor_runs_against_database_stores ... ok
+test tests::vector_search_returns_inserted_nodes_ranked ... ok
+test tests::vector_search_filtered_by_metadata_value ... ok
+test result: ok. 193 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 251.32s
+     Running tests/context_contract.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/context_contract-c94396cb528fb5d2)
+running 32 tests
+running 1 test
+test checkpoint_history_redaction_remains_conservative_for_unlisted_summary_input ... ok
+test history_crash_child ... ok
+test append_retries_preserve_identity_and_order_even_after_later_events ... ok
+test action_contract_enforces_authority_versions_conditions_and_one_preparation ... ok
+test correction_replaces_postings_and_retains_explicit_history ... ok
+test action_discovery_and_preparation_share_the_same_target_scope ... ok
+test concurrent_appends_allocate_one_session_order ... ok
+test current_validation_rejects_changed_dependencies_without_breaking_historical_reads ... ok
+test history_copies_old_object_and_type_pins_but_purge_blocks_object_copies ... ok
+test actual_process_interruption_leaves_no_partial_visible_history ... ok
+test history_copy_shares_the_aggregate_source_budget_including_its_new_root ... ok
+test checkpoint_parent_and_epoch_are_compared_atomically_and_survive_reopen ... ok
+test copied_history_tracks_source_availability_and_session_catalog_pages ... ok
+test chinese_terms_find_curated_context_without_embeddings ... ok
+test history_copy_reserves_new_root_depth_before_committing_an_unreadable_record ... ok
+test complete_large_history_is_searchable_across_chunks_and_query_pages ... ok
+test independent_harnesses_share_types_history_and_relations_after_reopen ... ok
+test incomplete_uploads_never_advance_history_and_can_be_cleaned ... ok
+test live_revision_keeps_checkpoint_derived_originals_and_pairs_the_completed_tool ... ok
+test private_sources_do_not_become_public_through_objects_or_relations ... ok
+test purged_sources_stay_unavailable_after_reopen_recovery_and_replay ... ok
+test session_and_child_run_checkpoints_keep_independent_cas_chains_across_reopen ... ok
+test relationship_cycles_are_bounded_and_inactive_endpoints_are_excluded ... ok
+test revisions_cannot_introduce_self_dependent_source_chains ... ok
+test relation_pages_apply_direction_scope_time_and_type_filters_without_stalling ... ok
+test source_and_property_validation_reject_cross_owner_or_wrong_type ... ok
+test source_validation_reserves_the_new_root_depth_and_aggregate_budget ... ok
+test tool_results_require_their_call_and_follow_its_purge_state ... ok
+test tool_results_link_historical_call_sources_and_still_follow_purge ... ok
+test type_versions_are_reused_and_old_instances_keep_their_schema ... ok
+test format_and_store_identity_prevent_accidental_adoption ... ok
+test reset_creates_a_new_context_era_without_importing_previous_history ... ok
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 99.40s
+     Running tests/node_mutation_contract.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/node_mutation_contract-c60e1213f0516258)
+running 3 tests
+running 1 test
+test concurrent_blob_refs_survive_gc_and_reopen ... ok
+test metadata_query_matches_one_prefix_of_ordered_commits ... ok
+test interrupted_multi_index_write_recovers_all_models ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.53s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_blob-62345ea5d782e625)
+running 15 tests
+test metadata::tests::encode_decode_roundtrip ... ok
+test fs::tests::hex_roundtrips ... ok
+test fs::tests::list_all_blobs_enumerates_split_dirs ... ok
+test fs::tests::small_blob_file_vs_chunked ... ok
+test tests::empty_store_gc_is_noop ... ok
+test metadata::tests::inc_ref_missing_is_notfound ... ok
+test tests::inc_ref_missing_is_notfound ... ok
+test tests::small_blob_put_stream_returns_inlined_small ... ok
+test tests::gc_clears_only_refcount_zero ... ok
+test tests::put_stream_deduplicates_and_refcounts_until_gc ... ok
+test tests::open_with_repair_removes_orphan_on_disk_blob ... ok
+test metadata::tests::iter_all_survives_reopen ... ok
+test metadata::tests::insert_get_inc_dec_remove ... ok
+test tests::reopen_survives_refcounts ... ok
+test tests::large_blob_is_chunked_and_readable_after_reopen ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_catalog-560e0403948e8f8c)
+running 3 tests
+test tests::model_registry_rejects_dimension_changes ... ok
+test tests::tenant_stats_track_node_kinds ... ok
+test tests::named_snapshots_are_unique_and_listed_by_name ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_core-9d8c52d65d49cf13)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_graph-1ca39f2f56c8d4ef)
+running 7 tests
+test tests::add_then_list_out ... ok
+test tests::label_filter_works ... ok
+test tests::in_edges_round_trip ... ok
+test tests::bfs_two_hop ... ok
+test tests::remove_drops_both_sides ... ok
+test tests::label_dictionary_enumerates_distinct_tenant_labels ... ok
+test tests::tenant_isolation ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.07s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_mmql-cbfe9e355d58b639)
+running 19 tests
+test tests::diagnostic_parser_reports_bad_kind_span ... ok
+test tests::diagnostic_parser_reports_missing_clause_span ... ok
+test tests::parses_relative_created_at_predicate ... ok
+test tests::parses_created_at_where_predicates ... ok
+test tests::parse_ast_preserves_recall_clauses_before_lowering ... ok
+test tests::parses_boolean_where_predicate_expression ... ok
+test tests::parses_graph_expand_and_udf_score_clause ... ok
+test tests::parses_parenthesized_score_expression_with_literal ... ok
+test tests::parses_embed_text_query ... ok
+test tests::parses_metadata_string_equality_predicates ... ok
+test tests::parses_recall_vector_query ... ok
+test tests::parses_connected_from_subquery_as_graph_filter ... ok
+test tests::parses_multiple_join_clauses_in_order ... ok
+test tests::parses_count_by_kind_aggregation ... ok
+test tests::parses_join_clause_on_node_id ... ok
+test tests::parses_join_clause_on_matching_metadata_field ... ok
+test tests::parses_return_projection_clause ... ok
+test tests::parses_similarity_decay_score_expression ... ok
+test tests::resolver_rejects_unknown_model_or_udf_before_lowering ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_query-c982fdc10a00b833)
+running 21 tests
+test tests::optimizer_costs_hash_vs_merge_join_strategy ... ok
+test tests::executor_filters_updated_at_field ... ok
+test tests::explain_uses_costed_merge_join_operator_name ... ok
+test tests::explain_reports_physical_plan_estimates_and_actual_rows ... ok
+test tests::physical_scan_filter_batches_records ... ok
+test tests::optimizer_pushes_filter_into_scan ... ok
+test tests::executor_projects_requested_fields ... ok
+test tests::explain_uses_histograms_for_filter_estimates ... ok
+test tests::histograms_estimate_filter_selectivity ... ok
+test tests::optimizer_enumerates_join_order_candidates_by_estimated_cost ... ok
+test tests::optimizer_reorders_scan_filters_after_score_preserving_vector_leaf ... ok
+test tests::executor_expands_graph_scores_with_udf_and_topks ... ok
+test tests::optimizer_applies_join_order_for_scan_only_node_id_chain ... ok
+test tests::executor_counts_rows_grouped_by_kind ... ok
+test tests::physical_graph_udf_topk_matches_recursive_executor ... ok
+test tests::graph_filter_keeps_its_output_semantics_after_optimization ... ok
+test tests::recall_builder_lowers_to_filtered_vector_topk ... ok
+test tests::source_executor_uses_hnsw_and_graph_source_operators ... ok
+test tests::source_executor_uses_range_scan_source_operator ... ok
+test tests::source_explain_uses_operator_instrumentation_without_reexecuting_sources ... ok
+test tests::topk_sorts_by_requested_field ... ok
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_storage-f6c3d63256122211)
+running 3 tests
+test keys::tests::tenants_are_isolated ... ok
+test keys::tests::time_keys_sort_lexicographically ... ok
+test keys::tests::roundtrip_id ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_udf-6acc801dcf5842db)
+running 5 tests
+test tests::sandbox_limits_have_safe_defaults ... ok
+test tests::register_udf_hashes_bytes_and_rejects_invalid_wasm ... ok
+test tests::duplicate_name_must_match_existing_definition ... ok
+test tests::runtime_executes_i64_udf_with_fuel ... ok
+test tests::runtime_stops_when_fuel_is_exhausted ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+     Running unittests src/lib.rs (/private/tmp/miu-remediation-mmdb-target/debug/deps/mmdb_vector-009c103629ecf330)
+running 18 tests
+test index::tests::low_level_search_limits_cannot_overflow ... ok
+test index::tests::snapshot_writes_hnsw_dump_files ... ok
+test index::tests::snapshot_reload_searches_dump_without_rebuild ... ok
+test store::tests::dim_mismatch_is_rejected ... ok
+test store::tests::delete_excludes_from_search ... ok
+test store::tests::search_with_filter_keeps_only_matching ... ok
+test store::tests::insert_then_search_returns_inserted_id ... ok
+test store::tests::zero_norm_and_non_normalizable_vectors_are_rejected_at_write_and_query_boundaries ... ok
+test store::tests::search_rejects_unbounded_result_limits_without_overflowing ... ok
+test store::tests::rebuild_after_reopen ... ok
+test store::tests::insert_batch_works ... ok
+test store::tests::persisted_zero_norm_vectors_are_defensively_excluded_from_exact_search ... ok
+test store::tests::empty_index_search_returns_empty ... ok
+test store::tests::top_k_orders_by_similarity ... ok
+test store::tests::insert_after_all_vectors_deleted_and_reopened_is_searchable ... ok
+test store::tests::tombstones_survive_reopen ... ok
+test store::tests::open_falls_back_to_rebuild_when_hnsw_snapshot_is_corrupt ... ok
+test store::tests::open_reloads_checkpointed_hnsw_snapshot ... ok
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s
+   Doc-tests mmdb
+running 1 test
+test crates/mmdb/src/lib.rs - (line 12) - compile ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+   Doc-tests mmdb_blob
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+   Doc-tests mmdb_catalog
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+   Doc-tests mmdb_core
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+   Doc-tests mmdb_graph
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests mmdb_mmql
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests mmdb_query
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests mmdb_storage
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+   Doc-tests mmdb_udf
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+   Doc-tests mmdb_vector
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

@@ -1,0 +1,356 @@
+{
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+  "final_inputs_verified": {
+    "miumiu": 201,
+    "mmdb": 83
+  },
+  "restored_source_trees": [
+    "reconstructed-initial",
+    "reconstructed-final"
+  ],
+  "source_overlay_sha256": "5326a55df19e51141e262467ab3eaf4eac436f79e1cc594ab167ba120cbcde2b",
+  "binaries": {
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b3-owned-hm5ftgob/build-6/miumiu": "1e91a79f883c8cbebf4119de6ee97db70d4a384e5231accbbf2e48af8e7f4a57",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b3-owned-hm5ftgob/build-6/MiuMiu B3.app/Contents/MacOS/miumiu-desktop": "26b703bd1feefb8066e5f7b58602d1313313f15af50bee2a4e89fa060ded06e9",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b3-owned-hm5ftgob/build-6/MiuMiu B3.app/Contents/Info.plist": "65ea6df0aab391444309e0b4d421cabb807590fd5d11b2b670b96078097dda8e",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/final-bins/miumiu": "ed99c472533dfa496c762be9801fbcde0b3a3fbdc68aa1d63680b9cca98b163a",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/final-bins/MiuMiu B4 Final.app/Contents/MacOS/miumiu-desktop": "f5c139d66a04d928590cc11321df542e5edae1eb10522e35eed90e0cb5a3d1b7",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/final-bins/MiuMiu B4 Final.app/Contents/Info.plist": "16baa17669a6fd12735b2ff4f4d5fac7b17d490b6c5554f64570a80a3069b20b",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/MiuMiu B4.app/Contents/Info.plist": "2db4fdc07223d65cbb170c0587bb4eb9eee17dd3f6923715cf6a48b34bafd357",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/MiuMiu B4.app/Contents/MacOS/miumiu-desktop": "26b703bd1feefb8066e5f7b58602d1313313f15af50bee2a4e89fa060ded06e9",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/MiuMiu B4 Pair Final.app/Contents/Info.plist": "9b408dd40cfb1dc8fdd2cf794bd1c0e7d3c8f5be812a61f1b6a2541e1bb1aed4",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/MiuMiu B4 Pair Final.app/Contents/MacOS/miumiu-desktop": "f5c139d66a04d928590cc11321df542e5edae1eb10522e35eed90e0cb5a3d1b7",
+    "/private/tmp/miumiu-a6-real-h2rjzccm/build-8/bin/miumiu": "408a3583df53ebe8e5872210b59efdd5605df832dc225bb69b1035246b0e1c1a",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b2-native-y2898qh0/build-7/miumiu": "8363523ada93200959fec90a5ae468df194cd8eba009df2c979d303217b30e2e",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/fault-miumiu": "bdd4af773d44a73292a441464a33bd76a9ecf24a8f3c4cdd707617dbe3841ce5",
+    "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/final-runs/fault-miumiu": "964f5cb371a81498369f937d4126539b0253f65d9f203d2fdd7c53317f6b4ff4",
+    "/tmp/miu-b2-ledger": "386f947532c4e0618e921fb95b447a56cc58455aae617892713a83bcbf3fc28c"
+  },
+  "context_reader_sha256": "af46d5adf81c5920c9bcd809e26bba7eb69f128e1f63ad4fff9f5bdf20811eae",
+  "endpoints": [
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/capability",
+      "port": 59290,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/capability-2",
+      "port": 62032,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/checkpoint",
+      "port": 57977,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/checkpoint-2",
+      "port": 59776,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/final-runs/checkpoint-final",
+      "port": 52209,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/final-runs/graph-uncapped-final",
+      "port": 52208,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/frozen",
+      "port": 59260,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/frozen-2",
+      "port": 61424,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/graph",
+      "port": 59005,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/graph-2",
+      "port": 60667,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/graph-uncapped",
+      "port": 62467,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/manual",
+      "port": 59244,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/manual-2",
+      "port": 59795,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/p1-origin",
+      "port": 56744,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/p1-restored",
+      "port": 63228,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/p1-startup-readiness",
+      "port": 55975,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/pair",
+      "port": 57912,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/pair-2",
+      "port": 59984,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/pair-final",
+      "port": 53837,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/receipted",
+      "port": 58808,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/receipted-2",
+      "port": 60665,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/refusal-A6",
+      "port": 62540,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/refusal-A6-final",
+      "port": 55580,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/refusal-B2",
+      "port": 62947,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/refusal-B2-final",
+      "port": 55849,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/reported",
+      "port": 59106,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/reported-2",
+      "port": 61411,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/reserved",
+      "port": 57979,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/written",
+      "port": 57978,
+      "listening": false
+    },
+    {
+      "root": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/written-2",
+      "port": 59780,
+      "listening": false
+    }
+  ],
+  "live_owned_processes": [],
+  "tests": {
+    "initial": {
+      "fmt": {
+        "args": [
+          "fmt",
+          "--all",
+          "--check"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "core": {
+        "args": [
+          "test",
+          "-p",
+          "miumiu-core",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": [
+          6,
+          0,
+          0
+        ]
+      },
+      "minimal": {
+        "args": [
+          "check",
+          "--no-default-features",
+          "--features",
+          "bundle-minimal",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "research": {
+        "args": [
+          "check",
+          "--no-default-features",
+          "--features",
+          "bundle-research",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "desktop-check": {
+        "args": [
+          "check",
+          "--features",
+          "desktop",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "default": {
+        "args": [
+          "test",
+          "--workspace",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": [
+          775,
+          0,
+          2
+        ]
+      },
+      "desktop": {
+        "args": [
+          "test",
+          "--workspace",
+          "--features",
+          "desktop",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": [
+          786,
+          0,
+          2
+        ]
+      }
+    },
+    "final/": {
+      "fmt": {
+        "args": [
+          "fmt",
+          "--all",
+          "--check"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "core": {
+        "args": [
+          "test",
+          "-p",
+          "miumiu-core",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": [
+          6,
+          0,
+          0
+        ]
+      },
+      "minimal": {
+        "args": [
+          "check",
+          "--no-default-features",
+          "--features",
+          "bundle-minimal",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "research": {
+        "args": [
+          "check",
+          "--no-default-features",
+          "--features",
+          "bundle-research",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "desktop-check": {
+        "args": [
+          "check",
+          "--features",
+          "desktop",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": []
+      },
+      "default": {
+        "args": [
+          "test",
+          "--workspace",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": [
+          776,
+          0,
+          2
+        ]
+      },
+      "desktop": {
+        "args": [
+          "test",
+          "--workspace",
+          "--features",
+          "desktop",
+          "--locked"
+        ],
+        "exit": 0,
+        "passed_failed_ignored": [
+          787,
+          0,
+          2
+        ]
+      }
+    }
+  }
+}

@@ -5339,6 +5339,7 @@ mod tests {
                     "runtime.runs",
                     run_id.as_bytes(),
                     serde_json::to_value(RunRecord {
+                        work: None,
                         schema_version: 1,
                         run_id: run_id.to_string(),
                         thread_id: "session-1".to_string(),

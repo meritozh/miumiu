@@ -5,10 +5,15 @@ pub use read::{ContextReadRequest, ContextSourcePage};
 mod actions;
 pub use actions::{ActionArgument, ActionBinding};
 mod recovery;
+mod session_index;
 #[cfg(test)]
 mod tests;
 mod tool;
 mod turn;
+mod user_turn;
+#[cfg(test)]
+pub(crate) use user_turn::HumanTurnLease;
+pub(crate) use user_turn::UserTurnHandle;
 mod window;
 pub use turn::ContextTurn;
 pub use window::{bounded_tool_output, WindowBudget};
@@ -52,11 +57,21 @@ pub(crate) struct UserHistory {
     pub turn: ConversationTurnRecord,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ExecutionHistory {
+    pub execution_input: crate::runtime::execution::ExecutionInput,
+    pub parts: Vec<ChatContentPart>,
+    pub turn: ConversationTurnRecord,
+}
+
 pub struct ContextCoordinator {
+    presentations: broadcast::Sender<ConversationEvent>,
     pub(crate) database: Arc<MemoryDatabase>,
     pub(crate) runtime: Arc<RuntimeStore>,
     pub(crate) state: Arc<StateStore>,
     write: Mutex<()>,
+    session_index_write: Mutex<()>,
+    blocking: Arc<crate::runtime::blocking::BlockingTasks>,
     action_registrations: std::sync::Mutex<Vec<actions::ActionRegistrations>>,
     #[cfg(test)]
     fail_ack: std::sync::atomic::AtomicBool,
@@ -83,6 +98,7 @@ impl ContextCoordinator {
                     "context.compact",
                     "context.action_bindings",
                     "context.action_completions",
+                    "context.dialogue_revision",
                 ] {
                     state.replace_prefix(namespace, [], Vec::new())?;
                 }
@@ -91,10 +107,13 @@ impl ContextCoordinator {
         }
         state.put("context.era", "current", era)?;
         let coordinator = Arc::new(Self {
+            presentations: broadcast::channel(1024).0,
             database,
             state: runtime.shared_state(),
             runtime,
             write: Mutex::new(()),
+            session_index_write: Mutex::new(()),
+            blocking: Arc::default(),
             action_registrations: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_ack: std::sync::atomic::AtomicBool::new(false),
@@ -103,6 +122,14 @@ impl ContextCoordinator {
         });
         coordinator.runtime.attach_context(&coordinator);
         Ok(coordinator)
+    }
+
+    pub(crate) fn subscribe_presentations(&self) -> broadcast::Receiver<ConversationEvent> {
+        self.presentations.subscribe()
+    }
+
+    pub(crate) async fn drain_storage_jobs(&self) {
+        self.blocking.drain().await;
     }
 
     pub(crate) fn access(&self, run: Option<&RunContext>, actor: Actor) -> ContextAccess {
@@ -122,7 +149,8 @@ impl ContextCoordinator {
         call: impl FnOnce(&ContextStore<'_>) -> ContextResult<T> + Send + 'static,
     ) -> anyhow::Result<T> {
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || call(&database.context(access)?))
+        self.blocking
+            .run(move || call(&database.context(access)?))
             .await?
             .map_err(Into::into)
     }
@@ -146,6 +174,20 @@ impl ContextCoordinator {
         payload: Value,
         sources: Vec<RecordPin>,
     ) -> anyhow::Result<WriteReceipt> {
+        let (receipt, _) = self
+            .append_timed(run, event_id, kind, payload, sources)
+            .await?;
+        Ok(receipt)
+    }
+
+    async fn append_timed(
+        &self,
+        run: &RunContext,
+        event_id: String,
+        kind: HistoryKind,
+        payload: Value,
+        sources: Vec<RecordPin>,
+    ) -> anyhow::Result<(WriteReceipt, u64)> {
         let _guard = self.write.lock().await;
         self.recover_pending_locked().await?;
         let access = self.access(Some(run), Actor::System);
@@ -179,15 +221,17 @@ impl ContextCoordinator {
         };
         let state = self.state.clone();
         let stored = intent.clone();
-        tokio::task::spawn_blocking(move || {
-            state.put(
-                NS_PENDING,
-                stored.operation.to_string(),
-                serde_json::to_value(stored)?,
-            )
-        })
-        .await??;
-        self.commit_intent(intent).await
+        self.blocking
+            .run(move || {
+                state.put(
+                    NS_PENDING,
+                    stored.operation.to_string(),
+                    serde_json::to_value(stored)?,
+                )
+            })
+            .await??;
+        let occurred_at_ms = intent.input.occurred_at_ms.max(0) as u64;
+        Ok((self.commit_intent(intent).await?, occurred_at_ms))
     }
 
     async fn commit_intent(&self, intent: HistoryIntent) -> anyhow::Result<WriteReceipt> {
@@ -196,6 +240,14 @@ impl ContextCoordinator {
             "history intent belongs to a retired context era"
         );
         let operation = intent.operation;
+        let session_change = if intent.input.kind == HistoryKind::Notice {
+            let value: Value = serde_json::from_str(&intent.payload)?;
+            (value.get("session_clear").and_then(Value::as_bool) == Some(true)
+                || value.get("disposition").is_some())
+            .then(|| intent.input.session.clone())
+        } else {
+            None
+        };
         let result = self
             .call(intent.access, move |store| {
                 store.append_history(operation, intent.input, intent.payload.as_bytes())
@@ -226,23 +278,49 @@ impl ContextCoordinator {
             anyhow::bail!("injected history acknowledgement loss");
         }
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || {
-            state.apply(
-                NS_PENDING,
-                vec![StateMutation::Delete {
-                    key: operation.to_string().into_bytes(),
-                    expected_revision: None,
-                }],
-            )
-        })
-        .await??;
+        let sequence = receipt.history_sequence.unwrap_or(0);
+        self.blocking
+            .run(move || {
+                let mut mutations = vec![mmdb::NamespacedStateMutation::new(
+                    NS_PENDING,
+                    StateMutation::Delete {
+                        key: operation.to_string().into_bytes(),
+                        expected_revision: None,
+                    },
+                )];
+                if let Some(session) = session_change {
+                    let prior = state.get("context.dialogue_revision", &session)?;
+                    let value = prior.as_ref().and_then(|e| e.value.as_u64()).unwrap_or(0);
+                    if sequence > value {
+                        mutations.push(mmdb::NamespacedStateMutation::new(
+                            "context.dialogue_revision",
+                            StateMutation::Put {
+                                key: session.into_bytes(),
+                                value: serde_json::json!(sequence),
+                                expected_revision: Some(prior.map_or(0, |e| e.revision)),
+                            },
+                        ));
+                    }
+                }
+                state.apply_namespaced(mutations)
+            })
+            .await??;
         Ok(receipt)
     }
 
     async fn recover_pending_locked(&self) -> anyhow::Result<usize> {
         let state = self.state.clone();
-        let pending =
-            tokio::task::spawn_blocking(move || state.scan_prefix(NS_PENDING, [], 64)).await??;
+        let pending = loop {
+            let state = state.clone();
+            let page = self
+                .blocking
+                .run(move || state.sparse_queue_head(NS_PENDING, 64, 256))
+                .await??;
+            if let Some(page) = page {
+                break page.entries;
+            }
+            tokio::task::yield_now().await;
+        };
         let count = pending.len();
         for entry in pending {
             match self.commit_intent(serde_json::from_value(entry.value)?).await {
@@ -263,10 +341,10 @@ impl ContextCoordinator {
         let _guard = self.write.lock().await;
         let history = self.recover_pending_locked().await?;
         let state = self.state.clone();
-        let pending = tokio::task::spawn_blocking(move || {
-            state.scan_prefix("context.pending_checkpoints", [], 64)
-        })
-        .await??;
+        let pending = self
+            .blocking
+            .run(move || state.scan_prefix("context.pending_checkpoints", [], 64))
+            .await??;
         anyhow::ensure!(pending.len() < 64, "checkpoint recovery batch exhausted");
         let count = pending.len();
         for entry in pending {
@@ -305,6 +383,11 @@ impl ContextCoordinator {
         turn: ConversationTurnRecord,
         events: Option<broadcast::Sender<ConversationEvent>>,
     ) -> anyhow::Result<Arc<ContextTurn>> {
+        anyhow::ensure!(
+            run.work.is_none() && run.kind != crate::runtime::run::RunKind::Work,
+            "work input requires its authority"
+        );
+        self.runtime.claim_chat_session(&run.thread_id)?;
         let epoch = self.availability_epoch().await?;
         let parts = self.snapshot_parts(parts).await?;
         let receipt = self
@@ -321,7 +404,9 @@ impl ContextCoordinator {
         let state = self.state.clone();
         let key = run.run_id.clone();
         let value = serde_json::to_value(&receipt)?;
-        tokio::task::spawn_blocking(move || state.put(NS_ANCHORS, key, value)).await??;
+        self.blocking
+            .run(move || state.put(NS_ANCHORS, key, value))
+            .await??;
         let mut turn = turn;
         if let Some(user) = turn.items.first_mut() {
             user.source = Some(receipt.pin.clone());
@@ -339,6 +424,97 @@ impl ContextCoordinator {
             parts,
             epoch,
         ))
+    }
+
+    /// A delegated prompt is a sourced execution notice in the existing work
+    /// session. It cannot create a human turn or acknowledge the root input.
+    pub(crate) async fn begin_work_child(
+        self: &Arc<Self>,
+        execution: &crate::runtime::execution::ExecutionHandle,
+        prompt: &str,
+        sources: Vec<RecordPin>,
+    ) -> anyhow::Result<Arc<ContextTurn>> {
+        use crate::runtime::conversation::{ConversationItemContent, NoticeLevel};
+        let run = execution.run();
+        execution.validate_run(run)?;
+        anyhow::ensure!(
+            run.kind == crate::runtime::run::RunKind::Subagent && run.work.is_some(),
+            "child work lease required"
+        );
+        let epoch = self.availability_epoch().await?;
+        let receipt=self.append_with_sources(run,format!("{}:delegate-input",run.run_id),HistoryKind::Notice,
+            serde_json::json!({"delegated_task":prompt,"rootRun":run.parent_run_id,"work":run.work}),sources.clone()).await?;
+        let mut turn = ConversationTurnRecord::new(&run.thread_id, &run.run_id, run.kind, prompt);
+        turn.items[0].source = Some(receipt.pin.clone());
+        turn.items[0].content = ConversationItemContent::Notice {
+            level: NoticeLevel::Info,
+            text: prompt.into(),
+        };
+        let turn = ContextTurn::new(
+            self.clone(),
+            run.clone(),
+            turn,
+            receipt,
+            None,
+            vec![ChatContentPart::text(prompt)],
+            epoch,
+        );
+        turn.add_context_sources(sources).await?;
+        Ok(turn)
+    }
+    pub(crate) async fn begin_execution(
+        self: &Arc<Self>,
+        input: &crate::runtime::execution::ExecutionInput,
+        execution: &crate::runtime::execution::ExecutionHandle,
+        mut turn: ConversationTurnRecord,
+        events: Option<broadcast::Sender<ConversationEvent>>,
+    ) -> anyhow::Result<Arc<ContextTurn>> {
+        execution.validate_input(input)?;
+        let stored_run = crate::runtime::run::RunEngine::new(self.runtime.clone())
+            .get_run(&input.run.run_id)?
+            .ok_or_else(|| anyhow::anyhow!("work run missing"))?;
+        turn.started_at_ts = stored_run.started_at_ts;
+        for item in &mut turn.items {
+            item.started_at_ts = stored_run.started_at_ts;
+            item.completed_at_ts = Some(stored_run.started_at_ts);
+        }
+        let epoch = self.availability_epoch().await?;
+        let parts = vec![ChatContentPart::text(input.model_text()?)];
+        let receipt = self
+            .append_with_sources(
+                &input.run,
+                format!("{}:work-input", input.run.run_id),
+                HistoryKind::Notice,
+                serde_json::to_value(ExecutionHistory {
+                    execution_input: input.clone(),
+                    parts: parts.clone(),
+                    turn: turn.clone(),
+                })?,
+                input.sources(),
+            )
+            .await?;
+        let state = self.state.clone();
+        let key = input.run.run_id.clone();
+        let value = serde_json::to_value(&receipt)?;
+        self.blocking
+            .run(move || state.put(NS_ANCHORS, key, value))
+            .await??;
+        if let Some(item) = turn.items.first_mut() {
+            item.source = Some(receipt.pin.clone());
+        }
+        self.runtime.cache_conversation_turn(&turn)?;
+        execution.inputs_delivered(receipt.pin.clone()).await?;
+        let context = ContextTurn::new(
+            self.clone(),
+            input.run.clone(),
+            turn,
+            receipt,
+            events,
+            parts,
+            epoch,
+        );
+        context.add_context_sources(input.sources()).await?;
+        Ok(context)
     }
 
     pub async fn recall(&self, run: &RunContext, text: String) -> anyhow::Result<ContextRecall> {
@@ -375,6 +551,14 @@ impl ContextCoordinator {
         self.state
             .put("context.compact", session, serde_json::json!(true))?;
         Ok(true)
+    }
+
+    pub(crate) fn dialogue_revision(&self, session: &str) -> anyhow::Result<u64> {
+        Ok(self
+            .state
+            .get("context.dialogue_revision", session)?
+            .and_then(|e| e.value.as_u64())
+            .unwrap_or(0))
     }
 
     pub(crate) async fn availability_epoch(&self) -> anyhow::Result<u64> {
@@ -460,8 +644,9 @@ impl ContextCoordinator {
             } = part
             {
                 let path = path.clone();
-                let (mime_type, data) =
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let (mime_type, data) = self
+                    .blocking
+                    .run(move || -> anyhow::Result<_> {
                         use std::io::Read;
                         let file = std::fs::File::open(&path)?;
                         let mut bytes = Vec::new();

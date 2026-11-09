@@ -87,17 +87,26 @@ fn persist_choices_impl(
     let _guard = CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let mut config: Value = match std::fs::read_to_string(&paths.config) {
-        Ok(raw) => serde_json::from_str(&raw).context("invalid existing configuration")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+    let (mut config, existing): (Value, bool) = match std::fs::read_to_string(&paths.config) {
+        Ok(raw) => (
+            serde_json::from_str(&raw).context("invalid existing configuration")?,
+            true,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (json!({}), false),
         Err(error) => return Err(error.into()),
     };
     let root = config
         .as_object_mut()
         .context("configuration must be an object")?;
-    root.entry("agents").or_insert(serde_json::to_value(
-        crate::runtime::config::AgentProfilesConfig::from_profile(DefaultBundle::default_profile()),
-    )?);
+    if !root.contains_key("agents") {
+        let template = DefaultBundle::default_profile();
+        let agents = if existing {
+            crate::runtime::config::AgentProfilesConfig::for_legacy_config(&template)?
+        } else {
+            crate::runtime::config::AgentProfilesConfig::from_profile(template)
+        };
+        root.insert("agents".into(), serde_json::to_value(agents)?);
+    }
     let llm = root.entry("llm").or_insert_with(|| json!({}));
     let llm = llm
         .as_object_mut()
@@ -300,6 +309,47 @@ mod tests {
             add_cua_mcp: false,
             cua_path: None,
         }
+    }
+
+    #[test]
+    fn setup_distinguishes_new_configs_legacy_grants_and_explicit_profiles() {
+        let fresh = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        let fresh_paths = RuntimePaths::resolve(fresh.path().to_str().unwrap());
+        let old_paths = RuntimePaths::resolve(old.path().to_str().unwrap());
+        std::fs::write(&old_paths.config, r#"{"customSetting":"keep"}"#).unwrap();
+        persist_valid_choices(&fresh_paths, &choices()).unwrap();
+        persist_valid_choices(&old_paths, &choices()).unwrap();
+        let read = |paths: &RuntimePaths| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap()
+        };
+        let new_config = read(&fresh_paths);
+        let old_config = read(&old_paths);
+        let new_agents: crate::runtime::config::AgentProfilesConfig =
+            serde_json::from_value(new_config["agents"].clone()).unwrap();
+        let old_agents: crate::runtime::config::AgentProfilesConfig =
+            serde_json::from_value(old_config["agents"].clone()).unwrap();
+        assert_eq!(
+            new_agents.default_snapshot().unwrap(),
+            DefaultBundle::default_profile().snapshot().unwrap()
+        );
+        assert!(!old_agents
+            .default_snapshot()
+            .unwrap()
+            .contains_feature_id(crate::features::ORCHESTRATION_WORK));
+        assert_eq!(old_agents.profiles[&old_agents.default_profile].revision, 1);
+        assert_eq!(old_config["customSetting"], "keep");
+        // A later model setup must not replace an explicitly saved profile,
+        // including its custom identity, revision, subset, and run budget.
+        let mut explicit = old_config;
+        let mut profile = crate::features::minimal_profile();
+        profile.id = "personal".into();
+        profile.revision = 41;
+        profile.features.truncate(1);
+        explicit["agents"] = json!({"defaultProfile":"personal","profiles":{"personal":profile},"runBudget":{"maxModelIterations":7}});
+        std::fs::write(&old_paths.config, explicit.to_string()).unwrap();
+        persist_valid_choices(&old_paths, &choices()).unwrap();
+        assert_eq!(read(&old_paths)["agents"], explicit["agents"]);
     }
 
     #[test]

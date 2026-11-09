@@ -35,6 +35,93 @@ const MAX_DAEMON_ERROR_BYTES: usize = 64 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// A desktop submission retains this identity until its outcome is known.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSubmission {
+    pub message_id: String,
+    pub canonical_message: String,
+    pub model_message: String,
+}
+impl ChatSubmission {
+    pub fn new(canonical_message: String, model_message: String) -> Self {
+        Self {
+            message_id: uuid::Uuid::new_v4().to_string(),
+            canonical_message,
+            model_message,
+        }
+    }
+}
+pub enum ChatResponse {
+    Stream {
+        request_id: String,
+        events: OwnedAgentEvents,
+    },
+    Existing(crate::daemon::protocol::ChatReplayReceipt),
+}
+pub struct OwnedAgentEvents {
+    receiver: Option<tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+impl OwnedAgentEvents {
+    pub async fn recv(&mut self) -> Option<Result<AgentEvent, String>> {
+        self.receiver.as_mut()?.recv().await
+    }
+    pub async fn shutdown(mut self) {
+        self.receiver.take();
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+    fn into_receiver(mut self) -> tokio::sync::mpsc::Receiver<Result<AgentEvent, String>> {
+        // Legacy terminal callers retain their receiver-owned cancellation.
+        self.task.take();
+        self.receiver.take().expect("live event receiver")
+    }
+}
+impl Drop for OwnedAgentEvents {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub struct OwnedRuntimeEvents {
+    receiver: Option<tokio::sync::mpsc::Receiver<Result<DaemonEvent, String>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+impl OwnedRuntimeEvents {
+    pub async fn recv(&mut self) -> Option<Result<DaemonEvent, String>> {
+        self.receiver.as_mut()?.recv().await
+    }
+    pub async fn shutdown(mut self) {
+        self.receiver.take();
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+}
+impl Drop for OwnedRuntimeEvents {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonClient {
     client: reqwest::Client,
@@ -424,13 +511,50 @@ impl DaemonClient {
         canonical_message: &str,
         model_message: &str,
     ) -> anyhow::Result<reqwest::Response> {
+        self.send_chat_submission(
+            session_id,
+            &ChatSubmission::new(canonical_message.into(), model_message.into()),
+        )
+        .await
+    }
+
+    pub async fn submit_chat(
+        &self,
+        session_id: &str,
+        submission: &ChatSubmission,
+    ) -> anyhow::Result<ChatResponse> {
+        let response = self.send_chat_submission(session_id, submission).await?;
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"))
+        {
+            return Ok(ChatResponse::Existing(self.decode_json(response).await?));
+        }
+        let request_id = response
+            .headers()
+            .get(DAEMON_REQUEST_ID_HEADER)
+            .context("missing request id")?
+            .to_str()?
+            .to_string();
+        let events = self.agent_event_connection(response, session_id.into())?;
+        Ok(ChatResponse::Stream { request_id, events })
+    }
+
+    async fn send_chat_submission(
+        &self,
+        session_id: &str,
+        submission: &ChatSubmission,
+    ) -> anyhow::Result<reqwest::Response> {
         let response =
             self.request(self.client.post(format!("{}/chat", self.base_url)).json(
                 &serde_json::json!({
                     "sessionId": session_id,
-                    "message": canonical_message,
-                    "canonicalMessage": canonical_message,
-                    "modelMessage": model_message,
+                    "messageId": submission.message_id,
+                    "message": submission.canonical_message,
+                    "canonicalMessage": submission.canonical_message,
+                    "modelMessage": submission.model_message,
                 }),
             ))
             .send()
@@ -484,6 +608,16 @@ impl DaemonClient {
         response: reqwest::Response,
         session_id: String,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>> {
+        Ok(self
+            .agent_event_connection(response, session_id)?
+            .into_receiver())
+    }
+
+    fn agent_event_connection(
+        &self,
+        response: reqwest::Response,
+        session_id: String,
+    ) -> anyhow::Result<OwnedAgentEvents> {
         let request_id = response
             .headers()
             .get(DAEMON_REQUEST_ID_HEADER)
@@ -493,7 +627,7 @@ impl DaemonClient {
             .to_string();
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let client = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut stream = response.bytes_stream();
             let mut decoder = SseDecoder::default();
             let mut terminal = false;
@@ -563,7 +697,10 @@ impl DaemonClient {
             }
             client.clear_chat_request(&session_id, &request_id);
         });
-        Ok(rx)
+        Ok(OwnedAgentEvents {
+            receiver: Some(rx),
+            task: Some(task),
+        })
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> anyhow::Result<()> {
@@ -584,7 +721,11 @@ impl DaemonClient {
         self.cancel_chat_request(session_id, &request_id).await
     }
 
-    async fn cancel_chat_request(&self, session_id: &str, request_id: &str) -> anyhow::Result<()> {
+    pub async fn cancel_chat_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> anyhow::Result<()> {
         let response = self
             .request(
                 self.client
@@ -680,9 +821,43 @@ impl DaemonClient {
         &self,
         session_id: &str,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<Result<DaemonEvent, String>>> {
+        let mut stream = self.owned_runtime_events(session_id).await?;
+        stream.task.take();
+        Ok(stream.receiver.take().expect("live receiver"))
+    }
+
+    pub async fn owned_runtime_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<OwnedRuntimeEvents> {
         let response = self.events(session_id).await?;
+        self.runtime_event_connection(response)
+    }
+
+    pub async fn owned_work_events(&self) -> anyhow::Result<OwnedRuntimeEvents> {
+        let response = self
+            .request(
+                self.client
+                    .get(format!("{}/v1/events", self.base_url))
+                    .query(&[("scope", "work")]),
+            )
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "daemon work event stream failed with HTTP {}",
+                response.status()
+            );
+        }
+        self.runtime_event_connection(response)
+    }
+
+    fn runtime_event_connection(
+        &self,
+        response: reqwest::Response,
+    ) -> anyhow::Result<OwnedRuntimeEvents> {
         let (tx, rx) = tokio::sync::mpsc::channel(256);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut stream = response.bytes_stream();
             let mut decoder = SseDecoder::default();
             loop {
@@ -723,7 +898,98 @@ impl DaemonClient {
                 }
             }
         });
-        Ok(rx)
+        Ok(OwnedRuntimeEvents {
+            receiver: Some(rx),
+            task: Some(task),
+        })
+    }
+
+    pub async fn work_create(
+        &self,
+        body: &crate::work::WorkCreateRequest,
+    ) -> anyhow::Result<crate::work::WorkReceipt> {
+        self.work_post("/v1/work-items", body.operation_id, body, None)
+            .await
+    }
+    pub async fn work_create_at(
+        &self,
+        body: &crate::work::WorkCreateRequest,
+        binding: &crate::work::WorkStoreBinding,
+    ) -> anyhow::Result<crate::work::WorkReceipt> {
+        self.work_post("/v1/work-items", body.operation_id, body, Some(binding))
+            .await
+    }
+    pub async fn work_command(
+        &self,
+        id: miumiu_core::WorkId,
+        body: &crate::work::WorkCommandRequest,
+    ) -> anyhow::Result<crate::work::WorkReceipt> {
+        self.work_post(
+            &format!("/v1/work-items/{id}/commands"),
+            body.operation_id,
+            body,
+            None,
+        )
+        .await
+    }
+    pub async fn work_command_at(
+        &self,
+        id: miumiu_core::WorkId,
+        body: &crate::work::WorkCommandRequest,
+        binding: &crate::work::WorkStoreBinding,
+    ) -> anyhow::Result<crate::work::WorkReceipt> {
+        self.work_post(
+            &format!("/v1/work-items/{id}/commands"),
+            body.operation_id,
+            body,
+            Some(binding),
+        )
+        .await
+    }
+    pub async fn read_work_notifications(
+        &self,
+        body: &crate::work::ReadNotifications,
+    ) -> anyhow::Result<crate::work::ReadNotificationsResult> {
+        self.read_work_notifications_at(body, None).await
+    }
+    pub async fn read_work_notifications_at(
+        &self,
+        body: &crate::work::ReadNotifications,
+        binding: Option<&crate::work::WorkStoreBinding>,
+    ) -> anyhow::Result<crate::work::ReadNotificationsResult> {
+        let mut request = self
+            .request(
+                self.client
+                    .post(format!("{}/v1/work-notifications/read", self.base_url)),
+            )
+            .header(DAEMON_REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
+            .json(body);
+        if let Some(binding) = binding {
+            request = request.header(
+                super::work_wire::WORK_STORE_HEADER,
+                serde_json::to_string(binding)?,
+            );
+        }
+        self.decode_json(request.send().await?).await
+    }
+    async fn work_post(
+        &self,
+        path: &str,
+        operation: OperationId,
+        body: &impl serde::Serialize,
+        binding: Option<&crate::work::WorkStoreBinding>,
+    ) -> anyhow::Result<crate::work::WorkReceipt> {
+        let mut request = self
+            .request(self.client.post(format!("{}{}", self.base_url, path)))
+            .header(DAEMON_REQUEST_ID_HEADER, operation.to_string())
+            .json(body);
+        if let Some(binding) = binding {
+            request = request.header(
+                super::work_wire::WORK_STORE_HEADER,
+                serde_json::to_string(binding)?,
+            );
+        }
+        self.decode_json(request.send().await?).await
     }
 
     pub async fn get_json<T: serde::de::DeserializeOwned>(

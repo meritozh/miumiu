@@ -1569,6 +1569,7 @@ mod tests {
         candidate_test: Option<CandidateTestRef>,
     ) {
         let run = GraphRun {
+            work_owner: None,
             context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),

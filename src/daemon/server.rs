@@ -164,12 +164,26 @@ async fn rate_limit_middleware(
 
     // Per-endpoint limit selection.
     let is_chat = path.starts_with("/chat");
-    let limit = if is_chat { 30 } else { 60 };
+    let is_work_read = req.method() == axum::http::Method::GET
+        && (path.starts_with("/v1/work-items") || path == "/v1/attention");
+    let limit = if is_chat {
+        30
+    } else if is_work_read {
+        180
+    } else {
+        60
+    };
 
     // --- Per-IP check (applies to every non-health endpoint) ---
     let ip_key = format!(
         "{}:ip:{}",
-        if is_chat { "chat" } else { "other" },
+        if is_chat {
+            "chat"
+        } else if is_work_read {
+            "work-read"
+        } else {
+            "other"
+        },
         client_ip
     );
     if let Err(retry_after) = limiter.check(&ip_key, limit) {
@@ -774,6 +788,8 @@ fn validate_template_inputs(
 
 #[derive(Deserialize)]
 struct ChatRequest {
+    #[serde(default, rename = "messageId")]
+    message_id: Option<String>,
     #[serde(default)]
     message: String,
     #[serde(default, rename = "canonicalMessage")]
@@ -992,7 +1008,8 @@ pub struct ChatServer {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EventStreamQuery {
-    session_id: String,
+    session_id: Option<String>,
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1096,6 +1113,11 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
         api_version: DAEMON_API_VERSION,
         process_id: std::process::id(),
         bundle_name: runtime.bundle_name().to_string(),
+        compiled_features: runtime
+            .compiled_features()
+            .iter()
+            .map(|id| (*id).into())
+            .collect(),
         data_root: runtime.paths().root.clone(),
         workspace_root: runtime.workspace_root().to_string_lossy().into_owned(),
         default_session_id: runtime.default_session().session_id().to_string(),
@@ -1118,7 +1140,7 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     .into_response();
     response.headers_mut().insert(
         HeaderName::from_static(DAEMON_API_VERSION_HEADER),
-        HeaderValue::from_static("1"),
+        HeaderValue::from(DAEMON_API_VERSION),
     );
     response
 }
@@ -1132,16 +1154,17 @@ async fn session_snapshot_handler(
         Ok(session) => session,
         Err(error) => return graph_operation_error("openSession", &error),
     };
-    let conversations = match runtime.store.load_conversation_turns(&session_id).await {
-        Ok(turns) => turns,
-        Err(error) => return internal_error("loadConversation", &error),
-    };
+    if let Some(intake) = runtime.work_intake() {
+        if let Err(error) = intake.repair_session(&session_id).await {
+            return internal_error("repairWorkReceipts", &error);
+        }
+    }
     match presentation::session_page(
         session_id,
-        &conversations,
+        &runtime.context,
         session.agent.tool_definitions(),
         query.cursor.as_deref(),
-    ) {
+    ).await {
         Ok(page) => Json(page).into_response(),
         Err(error) if error.downcast_ref::<presentation::StaleSessionCursor>().is_some() => {
             (StatusCode::CONFLICT, Json(json!({"error":"session changed during pagination; reload from the first page"}))).into_response()
@@ -2101,13 +2124,31 @@ async fn event_stream_handler(
     State(runtime): State<Arc<Runtime>>,
     Query(query): Query<EventStreamQuery>,
 ) -> Response {
-    let session = match runtime.try_create_session(&query.session_id).await {
+    if query.scope.as_deref() == Some("work") {
+        return work_event_stream(runtime).await;
+    }
+    if query.scope.as_deref().is_some_and(|scope| scope != "chat") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"unknown event scope"})),
+        )
+            .into_response();
+    }
+    let Some(session_id) = query.session_id else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"chat events require sessionId"})),
+        )
+            .into_response();
+    };
+    let session = match runtime.try_create_session(&session_id).await {
         Ok(session) => session,
         Err(error) => {
             return internal_error("openEventSession", &error);
         }
     };
     let mut conversation = session.subscribe_conversation();
+    let mut presentations = runtime.context.subscribe_presentations();
     let mut tasks = runtime.task_broker.subscribe();
     let mut sub_agents = runtime.sub_agents.subscribe();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
@@ -2137,6 +2178,12 @@ async fn event_stream_handler(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
+                    event = presentations.recv() => match event {
+                        Ok(event) if event.session_id()==_session_guard.session_id() => DaemonEventPayload::Conversation(event),
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
                     event = tasks.recv() => match event {
                         Ok(event) => DaemonEventPayload::Task(event),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
@@ -2155,6 +2202,72 @@ async fn event_stream_handler(
                 };
                 if tx.send(Ok(Event::default().event("runtime").data(data))).await.is_err() {
                     break;
+                }
+            }
+        })
+        .await;
+    Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response()
+}
+
+async fn work_event_stream(runtime: Arc<Runtime>) -> Response {
+    let work = match runtime.work() {
+        Ok(work) => work.clone(),
+        Err(error) => return super::work::failure(error),
+    };
+    // Subscribe before the first durable position. The watch is coalesced;
+    // durable Changes, not stream sequence, is the recovery authority.
+    let mut changed = work.subscribe_changes();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
+    runtime
+        .spawn_tracked(async move {
+            let mut previous = None;
+            let mut sequence = 0_u64;
+            let mut repair = tokio::time::interval(std::time::Duration::from_secs(5));
+            repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let initial = DaemonEvent {
+                sequence,
+                payload: DaemonEventPayload::ResyncRequired,
+            };
+            if tx
+                .send(Ok(Event::default()
+                    .event("runtime")
+                    .data(serde_json::to_string(&initial).unwrap_or_default())))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    change = changed.changed() => if change.is_err() { return; },
+                    _ = repair.tick() => {}
+                }
+                let owner = work.clone();
+                let position = work
+                    .blocking(move || owner.sync().map_err(Into::into))
+                    .await;
+                let payload = match position {
+                    Ok(sync) if previous.as_ref() == Some(&sync) => continue,
+                    Ok(sync) => {
+                        previous = Some(sync.clone());
+                        DaemonEventPayload::WorkChanged(sync)
+                    }
+                    Err(_) => {
+                        previous = None;
+                        DaemonEventPayload::ResyncRequired
+                    }
+                };
+                sequence = sequence.saturating_add(1);
+                let event = DaemonEvent { sequence, payload };
+                if tx
+                    .send(Ok(Event::default()
+                        .event("runtime")
+                        .data(serde_json::to_string(&event).unwrap_or_default())))
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
             }
         })
@@ -3674,6 +3787,10 @@ async fn chat_handler(
         }
     };
 
+    let message_id = body
+        .message_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let request_id = uuid::Uuid::new_v4().to_string();
     tracing::info!(
         request_id = %request_id,
@@ -3700,6 +3817,33 @@ async fn chat_handler(
     let req_id = request_id.clone();
     let sess_id = session_id.clone();
 
+    let canonical_parts = if canonical_message.is_empty() {
+        user_parts.clone()
+    } else {
+        vec![ChatContentPart::text(canonical_message)]
+    };
+    let model_parts = if model_message.is_empty() {
+        user_parts
+    } else {
+        vec![ChatContentPart::text(model_message)]
+    };
+    let digest = match crate::runtime::chat_requests::content_digest(&canonical_parts, &model_parts)
+    {
+        Ok(value) => value,
+        Err(error) => return internal_error("chatDigest", &error),
+    };
+    let state = runtime.store.shared_state();
+    match crate::runtime::chat_requests::lookup(&state, &session_id, &message_id, &digest) {
+        Ok(Some(receipt)) => return replay_chat_receipt(&runtime, &session, receipt).await,
+        Ok(None) => {}
+        Err(error) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error":error.to_string()})),
+            )
+                .into_response()
+        }
+    }
     // Acquire an SSE connection permit. If all slots are full, return 503
     // so the client knows to retry later rather than opening unbounded
     // connections that exhaust memory and file descriptors.
@@ -3720,24 +3864,35 @@ async fn chat_handler(
                 .into_response();
         }
     };
-    let canonical_parts = if canonical_message.is_empty() {
-        user_parts.clone()
-    } else {
-        vec![ChatContentPart::text(canonical_message)]
-    };
-    let model_parts = if model_message.is_empty() {
-        user_parts
-    } else {
-        vec![ChatContentPart::text(model_message)]
-    };
     let mut prepared = session.prepare_turn_parts(canonical_parts);
     prepared.bind_request_id(request_id.clone());
     if !session.try_reserve_turn(&prepared) {
+        // A concurrent copy may have reserved and committed the same request.
+        if let Ok(Some(receipt)) =
+            crate::runtime::chat_requests::lookup(&state, &session_id, &message_id, &digest)
+        {
+            return replay_chat_receipt(&runtime, &session, receipt).await;
+        }
         return (
             StatusCode::CONFLICT,
             Json(json!({ "error": "session already has a pending or active turn" })),
         )
             .into_response();
+    }
+    let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
+        schema_version: 1,
+        session_id: session_id.clone(),
+        message_id: message_id.clone(),
+        request_id: request_id.clone(),
+        run: prepared.run_context().clone(),
+        content_digest: digest,
+    };
+    match crate::runtime::chat_requests::accept(super::HumanMessageOrigin(()), state, receipt) {
+        Ok(admission) => prepared.bind_human_input(admission),
+        Err(error) => {
+            session.release_reserved_request(&request_id);
+            return internal_error("acceptChat", &error);
+        }
     }
     let subscriber = prepared.subscribe();
     let abort_handle = prepared.abort_handle();
@@ -3775,6 +3930,58 @@ async fn chat_handler(
             axum::http::header::HeaderName::from_static(DAEMON_REQUEST_ID_HEADER),
             value,
         );
+    }
+    if let Ok(value) = HeaderValue::from_str(&message_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-miumiu-message-id"), value);
+    }
+    response
+}
+
+async fn replay_chat_receipt(
+    runtime: &Runtime,
+    session: &SessionAgent,
+    receipt: crate::runtime::chat_requests::ChatRequestReceipt,
+) -> Response {
+    let run = match crate::runtime::run::RunEngine::new(runtime.store.clone())
+        .get_run(&receipt.run.run_id)
+    {
+        Ok(run) => run,
+        Err(error) => return internal_error("chatReceipt", &error),
+    };
+    let status = run.map(|r| r.status).unwrap_or_else(|| {
+        if session.has_request(&receipt.request_id) {
+            crate::runtime::run::RunStatus::Running
+        } else {
+            crate::runtime::run::RunStatus::Interrupted
+        }
+    });
+    let work_receipts = if let Some(intake) = runtime.work_intake() {
+        match intake
+            .receipts(&receipt.session_id, &receipt.message_id)
+            .await
+        {
+            Ok(receipts) => receipts,
+            Err(error) => return internal_error("workReceipts", &error),
+        }
+    } else {
+        vec![]
+    };
+    let request_id = receipt.request_id.clone();
+    let message_id = receipt.message_id.clone();
+    let mut response = Json(json!({"request":receipt, "status":status,
+        "sessionRead":{"sessionId":session.session_id()}, "workReceipts":work_receipts}))
+    .into_response();
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(DAEMON_REQUEST_ID_HEADER), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&message_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-miumiu-message-id"), value);
     }
     response
 }
@@ -4053,6 +4260,7 @@ impl ChatServer {
         let rate_limiter = RateLimiter::new(60); // 60-second sliding window
 
         let app = Router::new()
+            .merge(super::work::routes())
             .route("/health", get(health_handler))
             .route("/metrics", get(metrics_handler))
             .route("/reload", post(reload_handler))
@@ -4262,7 +4470,11 @@ mod tests {
             "transport-test"
         }
         fn default_profile() -> crate::features::FeatureProfile {
-            crate::features::minimal_profile()
+            let mut profile = crate::features::minimal_profile();
+            profile
+                .features
+                .retain(|instance| instance.feature.as_str() == crate::features::WORKSPACE_READ);
+            profile
         }
         fn source(paths: crate::memory::paths::RuntimePaths) -> nucleus_core::StaticSource {
             <crate::composition::DefaultBundle as crate::composition::Bundle>::source(paths)
@@ -4285,7 +4497,6 @@ mod tests {
                 "miumiu.agents",
                 "miumiu.extensions",
                 "miumiu.feature.workspace-read",
-                "miumiu.feature.workspace-write",
                 "miumiu.sessions",
             ]
             .into_iter()
@@ -4293,10 +4504,7 @@ mod tests {
             .collect()
         }
         fn compiled_features() -> &'static [&'static str] {
-            &[
-                crate::features::WORKSPACE_READ,
-                crate::features::WORKSPACE_WRITE,
-            ]
+            &[crate::features::WORKSPACE_READ]
         }
         fn compiled_providers() -> &'static [crate::llm::types::ProviderId] {
             &[crate::llm::types::ProviderId::OpenRouter]
@@ -4309,7 +4517,7 @@ mod tests {
         paths.bootstrap_directories().unwrap();
         std::fs::write(&paths.config, json!({
             "workspaceRoot":temp.path(),
-            "agents":crate::runtime::config::AgentProfilesConfig::from_profile(crate::features::minimal_profile()),
+            "agents":crate::runtime::config::AgentProfilesConfig::from_profile(<TransportTestBundle as crate::composition::Bundle>::default_profile()),
             "llm":{"providers":{
                 "openrouter":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1"},
                 "openai":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1","models":{"transport-openai":{"name":"Transport OpenAI","limit":{"context":32768,"output":1024}}}}
@@ -4322,6 +4530,88 @@ mod tests {
         }).to_string()).unwrap();
         let runtime = Arc::new(Runtime::start::<TransportTestBundle>(&paths).await.unwrap());
         (temp, runtime)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_message_identity_replays_receipt_and_conflicting_body_never_starts_another_run() {
+        use crate::daemon::client::{ChatResponse, ChatSubmission};
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let session = server.client.create_session().await.unwrap();
+        let submission = ChatSubmission::new(
+            "Only this is the human original.".into(),
+            "Expanded reference text is not human authority.".into(),
+        );
+        let response = server
+            .client
+            .submit_chat(&session, &submission)
+            .await
+            .unwrap();
+        let request_id = match response {
+            ChatResponse::Stream {
+                request_id,
+                mut events,
+            } => {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while events.recv().await.is_some() {}
+                })
+                .await
+                .unwrap();
+                events.shutdown().await;
+                request_id
+            }
+            _ => panic!("first request must stream"),
+        };
+        let first = match server
+            .client
+            .submit_chat(&session, &submission)
+            .await
+            .unwrap()
+        {
+            ChatResponse::Existing(receipt) => receipt,
+            _ => panic!("duplicate must be JSON receipt"),
+        };
+        assert_eq!(first.request.request_id, request_id);
+        let mut conflict = submission.clone();
+        conflict.canonical_message.push('!');
+        assert!(server
+            .client
+            .submit_chat(&session, &conflict)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("409"));
+        let turns = runtime
+            .store
+            .load_conversation_turns(&session)
+            .await
+            .unwrap();
+        assert_eq!(
+            turns
+                .iter()
+                .filter(|t| t.run_kind == crate::runtime::run::RunKind::Chat)
+                .count(),
+            1
+        );
+        assert!(
+            matches!(&turns[0].items[0].content,crate::runtime::conversation::ConversationItemContent::UserMessage{text} if text==&submission.canonical_message)
+        );
+        let fresh = ChatSubmission::new(
+            submission.canonical_message.clone(),
+            submission.model_message.clone(),
+        );
+        match server.client.submit_chat(&session, &fresh).await.unwrap() {
+            ChatResponse::Stream {
+                request_id: second,
+                events,
+            } => {
+                assert_ne!(second, request_id);
+                events.shutdown().await;
+            }
+            _ => panic!("new identity with identical content is a new request"),
+        }
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5152,7 +5442,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let session = runtime.create_session("cancel-me").await;
+        let session = runtime.create_session("cancel-me").await.unwrap();
         assert!(!session.cancel_active_turn());
         let mut prepared = session.prepare_turn("cancel this");
         prepared.bind_request_id("request-1".to_string());
@@ -5346,64 +5636,95 @@ mod tests {
             AgentEvent::ToolEnd { success: true, .. }
         ));
 
-        let effect_file = temp.path().join("command-effects.txt");
-        let command = format!("printf x >> '{}'", effect_file.display());
-        let direct = ToolExecuteRequest {
-            operation_id: "direct-effect-once".into(),
-            session_id: "default".into(),
-            tool: "shell".into(),
-            input: json!({"command": command}),
-        };
-        assert_eq!(
-            execute_tool_handler(State(runtime.clone()), Json(direct.clone()))
+        if runtime
+            .feature_snapshot()
+            .contains_feature_id(crate::features::PROCESS_SHELL)
+        {
+            let effect_file = temp.path().join("command-effects.txt");
+            let command = format!("printf x >> '{}'", effect_file.display());
+            let direct = ToolExecuteRequest {
+                operation_id: "direct-effect-once".into(),
+                session_id: "default".into(),
+                tool: "shell".into(),
+                input: json!({"command": command}),
+            };
+            assert_eq!(
+                execute_tool_handler(State(runtime.clone()), Json(direct.clone()))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            let session_command = crate::daemon::protocol::SessionCommandRequest {
+                operation_id: "session-effect-once".into(),
+                command: crate::daemon::protocol::SessionCommand::Shell {
+                    input: format!("!{command}"),
+                },
+            };
+            assert_eq!(
+                session_command_handler(
+                    State(runtime.clone()),
+                    Path("default".into()),
+                    Json(session_command.clone())
+                )
                 .await
                 .status(),
-            StatusCode::OK
-        );
-        let session_command = crate::daemon::protocol::SessionCommandRequest {
-            operation_id: "session-effect-once".into(),
-            command: crate::daemon::protocol::SessionCommand::Shell {
-                input: format!("!{command}"),
-            },
-        };
-        assert_eq!(
-            session_command_handler(
+                StatusCode::OK
+            );
+            assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "xx");
+            assert_eq!(
+                session_clear_handler(State(runtime.clone()), Path("default".into()))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                execute_tool_handler(State(runtime.clone()), Json(direct))
+                    .await
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                session_command_handler(
+                    State(runtime.clone()),
+                    Path("default".into()),
+                    Json(session_command)
+                )
+                .await
+                .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                std::fs::read_to_string(&effect_file).unwrap(),
+                "xx",
+                "clearing context must never rerun external effects"
+            );
+        } else {
+            let response = execute_tool_handler(
                 State(runtime.clone()),
-                Path("default".into()),
-                Json(session_command.clone())
+                Json(ToolExecuteRequest {
+                    operation_id: "disabled-shell".into(),
+                    session_id: "default".into(),
+                    tool: "shell".into(),
+                    input: json!({"command": "exit 0"}),
+                }),
             )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "xx");
-        assert_eq!(
-            session_clear_handler(State(runtime.clone()), Path("default".into()))
+            .await;
+            let body = axum::body::to_bytes(response.into_body(), 8192)
                 .await
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            execute_tool_handler(State(runtime.clone()), Json(direct))
+                .unwrap();
+            let result: ToolExecuteResponse = serde_json::from_slice(&body).unwrap();
+            assert!(!result.result.success);
+            assert_eq!(
+                result.result.outcome,
+                crate::tools::types::ToolOutcome::RejectedBeforeDispatch
+            );
+            assert!(runtime
+                .store
+                .get_tool_call("disabled-shell")
                 .await
-                .status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(
-            session_command_handler(
-                State(runtime.clone()),
-                Path("default".into()),
-                Json(session_command)
-            )
-            .await
-            .status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(
-            std::fs::read_to_string(&effect_file).unwrap(),
-            "xx",
-            "clearing context must never rerun external effects"
-        );
+                .unwrap()
+                .is_none());
+        }
 
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
@@ -5452,13 +5773,34 @@ mod tests {
             })
             .unwrap();
         let response = memory_operator_handler(State(runtime.clone()), Json(request)).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        let memory_enabled = runtime
+            .feature_snapshot()
+            .contains_feature_id(crate::features::KNOWLEDGE_MEMORY);
+        assert_eq!(
+            response.status(),
+            if memory_enabled {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            }
+        );
         let body = axum::body::to_bytes(response.into_body(), MAX_MEMORY_OPERATOR_JSON_BYTES)
             .await
             .unwrap();
         let response: MemoryOperatorResponseV1 = serde_json::from_slice(&body).unwrap();
-        let response = response.into_application().unwrap();
-        assert!(matches!(response, MemoryResponse::Remembered { .. }));
+        if memory_enabled {
+            assert!(matches!(
+                response.into_application().unwrap(),
+                MemoryResponse::Remembered { .. }
+            ));
+        } else {
+            assert!(response
+                .into_application()
+                .err()
+                .expect("memory must be unavailable")
+                .to_string()
+                .contains("not available in this bundle"));
+        }
         runtime
             .shutdown(std::time::Duration::from_secs(5))
             .await
@@ -5593,51 +5935,60 @@ mod tests {
         }
         assert_eq!(bytes, expected);
 
-        let graph: crate::runtime::graph::model::GraphDefinition = serde_json::from_value(json!({
-            "graphId":"http-constraint-plan", "entryNodeId":"ready", "terminalNodeIds":["ready"],
-            "nodes":[{"nodeId":"ready", "kind":"guard", "predicate":{"op":"truthy", "value":{"source":"literal","value":true}}}]
-        })).unwrap();
-        let run = runtime
-            .graph_engine()
-            .unwrap()
-            .create_run(crate::runtime::graph::GraphRunRequest::new(
-                "http-constraints",
-                graph,
-                json!({}),
-            ))
+        if runtime.graph_engine_if_available().is_some() {
+            let graph: crate::runtime::graph::model::GraphDefinition = serde_json::from_value(json!({
+                "graphId":"http-constraint-plan", "entryNodeId":"ready", "terminalNodeIds":["ready"],
+                "nodes":[{"nodeId":"ready", "kind":"guard", "predicate":{"op":"truthy", "value":{"source":"literal","value":true}}}]
+            })).unwrap();
+            let run = runtime
+                .graph_engine()
+                .unwrap()
+                .create_run(crate::runtime::graph::GraphRunRequest::new(
+                    "http-constraints",
+                    graph,
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            let updated = crate::daemon::client::post_graph_constraints(
+                server.port,
+                None,
+                &capability,
+                &run.run_id,
+                0,
+                &["read only".into()],
+            )
             .await
             .unwrap();
-        let updated = crate::daemon::client::post_graph_constraints(
-            server.port,
-            None,
-            &capability,
-            &run.run_id,
-            0,
-            &["read only".into()],
-        )
-        .await
-        .unwrap();
-        assert_eq!(updated.context.constraint_revision, 1);
-        assert_eq!(updated.context.constraints, vec!["read only"]);
-        assert!(crate::daemon::client::post_graph_constraints(
-            server.port,
-            None,
-            &capability,
-            &run.run_id,
-            0,
-            &["stale replacement".into()]
-        )
-        .await
-        .is_err());
-        let retained = runtime
-            .graph_engine()
-            .unwrap()
-            .store()
-            .get_run(&run.run_id)
-            .unwrap()
-            .unwrap()
-            .value;
-        assert_eq!(retained.context.constraints, vec!["read only"]);
+            assert_eq!(updated.context.constraint_revision, 1);
+            assert_eq!(updated.context.constraints, vec!["read only"]);
+            assert!(crate::daemon::client::post_graph_constraints(
+                server.port,
+                None,
+                &capability,
+                &run.run_id,
+                0,
+                &["stale replacement".into()]
+            )
+            .await
+            .is_err());
+            let retained = runtime
+                .graph_engine()
+                .unwrap()
+                .store()
+                .get_run(&run.run_id)
+                .unwrap()
+                .unwrap()
+                .value;
+            assert_eq!(retained.context.constraints, vec!["read only"]);
+        } else {
+            assert!(runtime
+                .graph_engine()
+                .err()
+                .expect("graph must be absent")
+                .to_string()
+                .contains("not available"));
+        }
 
         // Send only the headers for a declared-oversized body. Authentication
         // must answer before waiting for or buffering any of those bytes.
@@ -5714,99 +6065,113 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(accepted.status(), reqwest::StatusCode::OK);
+        if runtime
+            .feature_snapshot()
+            .contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
+        {
+            assert_eq!(accepted.status(), reqwest::StatusCode::OK);
 
-        let create_operation = mmdb::native_memory::OperationId::new();
-        let created = crate::daemon::client::post_memory_operator(
-            server.port,
-            None,
-            &capability,
-            &OperatorMemoryCommand::CreateArtifactCollection {
-                operation_id: create_operation,
-                label: "stream test".to_string(),
-            },
-        )
-        .await
-        .unwrap();
-        let MemoryResponse::ArtifactCollectionCreated {
-            receipt: collection,
-        } = created
-        else {
-            panic!("expected artifact collection response")
-        };
-        let input = temp.path().join("snapshot.input");
-        let exact = b"streamed exact artifact bytes";
-        std::fs::write(&input, exact).unwrap();
-        let incompatible_operation = mmdb::native_memory::OperationId::new();
-        let incompatible_upload = client
-            .post(format!(
-                "http://127.0.0.1:{}/memory/artifacts/snapshots",
-                server.port
-            ))
-            .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
-            .header(MEMORY_API_VERSION_HEADER, "miumiu.memory-operator.v2")
-            .header(MEMORY_REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
-            .header(
-                MEMORY_OPERATION_ID_HEADER,
-                incompatible_operation.to_string(),
+            let create_operation = mmdb::native_memory::OperationId::new();
+            let created = crate::daemon::client::post_memory_operator(
+                server.port,
+                None,
+                &capability,
+                &OperatorMemoryCommand::CreateArtifactCollection {
+                    operation_id: create_operation,
+                    label: "stream test".to_string(),
+                },
             )
-            .header(
-                MEMORY_COLLECTION_ID_HEADER,
-                crate::runtime::memory_record::record_ref_label(
-                    mmdb::native_memory::RecordRef::ArtifactCollection(collection.id),
-                ),
-            )
-            .header(
-                MEMORY_EXPECTED_REVISION_HEADER,
-                collection.availability_revision,
-            )
-            .header(
-                MEMORY_OBSERVED_AT_HEADER,
-                incompatible_operation.0.timestamp_ms(),
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(exact.to_vec())
-            .send()
             .await
             .unwrap();
-        assert_eq!(
-            incompatible_upload.status(),
-            reqwest::StatusCode::BAD_REQUEST
-        );
-        let import_operation = mmdb::native_memory::OperationId::new();
-        let imported = crate::daemon::client::post_artifact_snapshot(
-            server.port,
-            None,
-            &capability,
-            import_operation,
-            collection.id,
-            collection.availability_revision,
-            import_operation.0.timestamp_ms() as i64,
-            "application/octet-stream",
-            &input,
-        )
-        .await
-        .unwrap();
-        let MemoryResponse::ArtifactSnapshotImported { receipt: snapshot } = imported else {
-            panic!("expected artifact snapshot response")
-        };
-        let output = temp.path().join("snapshot.output");
-        let downloaded = crate::daemon::client::download_artifact_snapshot(
-            server.port,
-            None,
-            &capability,
-            snapshot.id,
-            &output,
-        )
-        .await
-        .unwrap();
-        assert_eq!(downloaded.byte_len, exact.len() as u64);
-        assert_eq!(std::fs::read(&output).unwrap(), exact);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+            let MemoryResponse::ArtifactCollectionCreated {
+                receipt: collection,
+            } = created
+            else {
+                panic!("expected artifact collection response")
+            };
+            let input = temp.path().join("snapshot.input");
+            let exact = b"streamed exact artifact bytes";
+            std::fs::write(&input, exact).unwrap();
+            let incompatible_operation = mmdb::native_memory::OperationId::new();
+            let incompatible_upload = client
+                .post(format!(
+                    "http://127.0.0.1:{}/memory/artifacts/snapshots",
+                    server.port
+                ))
+                .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
+                .header(MEMORY_API_VERSION_HEADER, "miumiu.memory-operator.v2")
+                .header(MEMORY_REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
+                .header(
+                    MEMORY_OPERATION_ID_HEADER,
+                    incompatible_operation.to_string(),
+                )
+                .header(
+                    MEMORY_COLLECTION_ID_HEADER,
+                    crate::runtime::memory_record::record_ref_label(
+                        mmdb::native_memory::RecordRef::ArtifactCollection(collection.id),
+                    ),
+                )
+                .header(
+                    MEMORY_EXPECTED_REVISION_HEADER,
+                    collection.availability_revision,
+                )
+                .header(
+                    MEMORY_OBSERVED_AT_HEADER,
+                    incompatible_operation.0.timestamp_ms(),
+                )
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(exact.to_vec())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                incompatible_upload.status(),
+                reqwest::StatusCode::BAD_REQUEST
+            );
+            let import_operation = mmdb::native_memory::OperationId::new();
+            let imported = crate::daemon::client::post_artifact_snapshot(
+                server.port,
+                None,
+                &capability,
+                import_operation,
+                collection.id,
+                collection.availability_revision,
+                import_operation.0.timestamp_ms() as i64,
+                "application/octet-stream",
+                &input,
+            )
+            .await
+            .unwrap();
+            let MemoryResponse::ArtifactSnapshotImported { receipt: snapshot } = imported else {
+                panic!("expected artifact snapshot response")
+            };
+            let output = temp.path().join("snapshot.output");
+            let downloaded = crate::daemon::client::download_artifact_snapshot(
+                server.port,
+                None,
+                &capability,
+                snapshot.id,
+                &output,
+            )
+            .await
+            .unwrap();
+            assert_eq!(downloaded.byte_len, exact.len() as u64);
+            assert_eq!(std::fs::read(&output).unwrap(), exact);
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        } else {
+            assert_eq!(accepted.status(), reqwest::StatusCode::CONFLICT);
+            let response: MemoryOperatorResponseV1 = accepted.json().await.unwrap();
+            assert!(response
+                .into_application()
+                .err()
+                .expect("memory must be unavailable")
+                .to_string()
+                .contains("not available in this bundle"));
+        }
 
         let chat_bucket_url = format!("http://127.0.0.1:{}/chat/not-a-route", server.port);
         for index in 0..30 {

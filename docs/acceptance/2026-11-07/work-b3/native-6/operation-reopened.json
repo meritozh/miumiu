@@ -1,0 +1,13 @@
+{
+  "status": "accepted",
+  "receipt": {
+    "operation_id": "01M6T10D64BJ1VZJNG435Y092Q",
+    "work_id": "130363d5-9d29-452e-b1dd-8cb0e33f11de",
+    "revision": 11,
+    "event_sequence": 11,
+    "change_cursor": 96,
+    "input_sequence": null,
+    "delivery_version": null,
+    "attention": null
+  }
+}

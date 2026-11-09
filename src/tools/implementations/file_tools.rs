@@ -20,16 +20,12 @@ impl ToolHandler for ReadHandler {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing path"))?;
         let resolved = self.sandbox.jail(path)?;
-        let meta = std::fs::symlink_metadata(&resolved)?;
-        if !meta.file_type().is_file() {
-            anyhow::bail!("not a regular file: {}", resolved.display());
-        }
-
+        let file = self.sandbox.open_regular(&resolved)?;
+        let meta = file.metadata()?;
         let max = self.sandbox.limits().max_read_bytes as usize;
         let file_size = meta.len() as usize;
         let truncated = file_size > max;
 
-        let file = std::fs::File::open(&resolved)?;
         let mut content = String::new();
         let bytes_to_read = if truncated { max } else { file_size };
         file.take(bytes_to_read as u64)
@@ -84,21 +80,7 @@ impl ToolHandler for WriteHandler {
         }
 
         let resolved = self.sandbox.jail(path)?;
-        // Guard against writing to special files (devices, pipes, etc.) if they
-        // somehow exist inside the workspace boundary.
-        if resolved.exists() {
-            let meta = std::fs::symlink_metadata(&resolved)?;
-            if !meta.is_file() {
-                anyhow::bail!(
-                    "refusing to write to non-regular file: {}",
-                    resolved.display()
-                );
-            }
-        }
-        if let Some(parent) = resolved.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        atomic_write(&resolved, content.as_bytes())?;
+        self.sandbox.replace(&resolved, content.as_bytes())?;
         Ok(serde_json::json!({ "ok": true }))
     }
 }
@@ -123,14 +105,12 @@ impl ToolHandler for EditHandler {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing newText"))?;
         let resolved = self.sandbox.jail(path)?;
-        // Guard against reading from special files inside the workspace.
-        if resolved.exists() {
-            let meta = std::fs::symlink_metadata(&resolved)?;
-            if !meta.is_file() {
-                anyhow::bail!("refusing to edit non-regular file: {}", resolved.display());
-            }
-        }
-        let content = std::fs::read_to_string(&resolved)?;
+        let file = self.sandbox.open_regular(&resolved)?;
+        let mut content = String::new();
+        let limit = self.sandbox.limits().max_read_bytes;
+        file.take(limit.saturating_add(1))
+            .read_to_string(&mut content)?;
+        anyhow::ensure!(content.len() as u64 <= limit, "edit exceeds max_read_bytes");
         if !content.contains(old_text) {
             anyhow::bail!("oldText not found in {}", resolved.display());
         }
@@ -143,7 +123,7 @@ impl ToolHandler for EditHandler {
                 max
             );
         }
-        atomic_write(&resolved, new_content.as_bytes())?;
+        self.sandbox.replace(&resolved, new_content.as_bytes())?;
         Ok(serde_json::json!({ "ok": true }))
     }
 }
@@ -382,15 +362,6 @@ fn grep_file(
             }
         }
     }
-    Ok(())
-}
-
-fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
-    let tmp = dir.join(format!(".{file_name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, target)?;
     Ok(())
 }
 
@@ -681,6 +652,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("max_write_bytes"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn write_and_edit_do_not_follow_temp_links_or_publish_partial_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(external.path(), b"sentinel").unwrap();
+        std::os::unix::fs::symlink(external.path(), dir.path().join(".out.tmp")).unwrap();
+        let sb = fresh_sandbox(&dir);
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..12 {
+            let sandbox = sb.clone();
+            tasks.spawn(async move {
+                WriteHandler { sandbox }
+                    .execute(
+                        &serde_json::json!({"path":"out","content":format!("record-{i}")}),
+                        &context(),
+                    )
+                    .await
+                    .unwrap();
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        EditHandler { sandbox: sb }
+            .execute(
+                &serde_json::json!({"path":"out","oldText":"record-","newText":"value-"}),
+                &context(),
+            )
+            .await
+            .unwrap();
+        let path = dir.path().join("out");
+        assert!(path.symlink_metadata().unwrap().is_file());
+        let value = std::fs::read_to_string(path).unwrap();
+        assert!((0..12).any(|i| value == format!("value-{i}")));
+        assert_eq!(std::fs::read(external.path()).unwrap(), b"sentinel");
     }
 
     #[tokio::test]

@@ -1,26 +1,25 @@
-//! Native GPUI desktop shell for MiuMiu.
-//!
-//! The TUI `ChatTuiApp` remains the session controller. This module owns the
-//! window, projects a snapshot of that controller, and sends commands back
-//! through a dedicated tokio engine thread — the same split Waku uses between
-//! a GPU UI thread and a background agent runtime.
+//! Native gpui-kit desktop with an application-owned daemon connection.
 
 mod actions;
 mod app;
 mod details;
 mod engine;
+mod outbox;
+mod session;
 mod setup;
+mod setup_job;
 mod snapshot;
 mod theme;
 mod transcript;
+mod work;
 
 use std::sync::Arc;
 
-use gpui::{
+use gpui_kit::component::TitleBar;
+use gpui_kit::{
     px, size, App, AppContext as _, SharedString, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions,
 };
-use gpui_component::{Root, TitleBar};
 
 use crate::memory::paths::RuntimePaths;
 
@@ -28,13 +27,18 @@ pub(crate) use engine::EngineHandle;
 
 struct ReopenState {
     engine: Option<EngineHandle>,
+    paths: RuntimePaths,
 }
 
-impl gpui::Global for ReopenState {}
+impl gpui_kit::Global for ReopenState {}
 
 /// Own the process main thread and open the desktop window.
 pub fn run() {
-    let paths = RuntimePaths::resolve(&RuntimePaths::default_root());
+    let root = std::env::var("MIUMIU_DESKTOP_DATA_ROOT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(RuntimePaths::default_root);
+    let paths = RuntimePaths::resolve(&root);
     if let Err(error) = paths.bootstrap_directories() {
         eprintln!("error: failed to create runtime directories: {error}");
         std::process::exit(1);
@@ -52,20 +56,40 @@ pub fn run() {
             .try_init();
     }
 
-    // This GPUI pin's macOS AccessKit adapter aborts in a nounwind ObjC
-    // method when accessibilityFrame hits a view with no NSWindow
-    // (accesskit_macos 0.26.3 `util.rs:58`). Zed ships the same pin with
-    // a11y off unless ZED_EXPERIMENTAL_A11Y=1.
-    let app = gpui::Application::new_inaccessible(gpui_platform::current_platform(false))
-        .with_assets(gpui_component_assets::Assets);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() && cx.has_global::<ReopenState>() {
+            let state = cx.global::<ReopenState>();
+            if let Some(engine) = state.engine.clone() {
+                open_chat_window(engine, cx);
+            } else {
+                open_setup_window(state.paths.clone(), cx);
+            }
+        } else if let Some(window) = cx.windows().first().copied() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+        cx.activate(true);
+    });
     app.run(move |cx: &mut App| {
-        gpui_component::init(cx);
+        gpui_kit::init(cx);
         actions::init(cx);
         theme::apply(cx);
 
-        cx.set_global(ReopenState { engine: None });
+        cx.set_global(ReopenState {
+            engine: None,
+            paths: paths.clone(),
+        });
+        cx.on_app_quit(|cx| {
+            let engine = cx.global::<ReopenState>().engine.clone();
+            cx.background_executor().spawn(async move {
+                if let Some(engine) = engine {
+                    engine.shutdown();
+                }
+            })
+        })
+        .detach();
 
-        let needs_setup = crate::transport::tui::launchboard::config_needs_setup(&paths);
+        let needs_setup = crate::transport::setup::config_needs_setup(&paths);
         if needs_setup {
             open_setup_window(paths.clone(), cx);
         } else {
@@ -93,12 +117,13 @@ pub(super) fn window_options(cx: &App) -> WindowOptions {
         window_background: WindowBackgroundAppearance::Opaque,
         kind: WindowKind::Normal,
         app_id: Some("miumiu".into()),
-        window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Client),
+        window_decorations: cfg!(target_os = "linux")
+            .then_some(gpui_kit::WindowDecorations::Client),
         titlebar: Some(TitlebarOptions {
             title: Some(SharedString::from("MiuMiu")),
             appears_transparent: true,
             traffic_light_position: cfg!(target_os = "macos")
-                .then_some(gpui::point(px(9.0), px(9.0))),
+                .then_some(gpui_kit::point(px(9.0), px(9.0))),
         }),
         app_owns_titlebar_drag: true,
         ..TitleBar::window_options()
@@ -106,27 +131,16 @@ pub(super) fn window_options(cx: &App) -> WindowOptions {
 }
 
 fn open_chat_window(engine: EngineHandle, cx: &mut App) {
-    let options = window_options(cx);
-    cx.spawn(async move |cx| {
-        cx.open_window(options, |window, cx| {
-            let workspace = cx.new(|cx| app::Workspace::new(engine, window, cx));
-            cx.new(|cx| Root::new(workspace, window, cx))
-        })
-        .expect("failed to open MiuMiu window");
+    gpui_kit::open_window(window_options(cx), cx, |window, cx| {
+        cx.new(|cx| app::Workspace::new(engine, window, cx))
     })
-    .detach();
+    .expect("failed to open MiuMiu window");
 }
-
 fn open_setup_window(paths: RuntimePaths, cx: &mut App) {
-    let options = window_options(cx);
-    cx.spawn(async move |cx| {
-        cx.open_window(options, |window, cx| {
-            let setup = cx.new(|cx| setup::SetupView::new(paths, window, cx));
-            cx.new(|cx| Root::new(setup, window, cx))
-        })
-        .expect("failed to open MiuMiu setup window");
+    gpui_kit::open_window(window_options(cx), cx, |window, cx| {
+        cx.new(|cx| setup::SetupView::new(paths, window, cx))
     })
-    .detach();
+    .expect("failed to open MiuMiu setup window");
 }
 
 pub(super) fn open_chat_after_setup(paths: RuntimePaths, cx: &mut App) {

@@ -2,9 +2,7 @@ use super::*;
 use crate::agent::types::AgentEvent;
 use crate::llm::providers::convert::chat_message_to_rig;
 use crate::llm::types::ChatMessage;
-use crate::runtime::conversation::{
-    ConversationDisposition, ConversationProjector, ConversationStatus,
-};
+use crate::runtime::conversation::ConversationDisposition;
 use crate::runtime::run::{RunKind, RunRecord, RunStatus};
 use crate::tools::types::ToolOutcome as RuntimeOutcome;
 use rig_core::completion::{AssistantContent, Message};
@@ -15,14 +13,15 @@ use std::collections::{BTreeMap, HashMap};
 const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
-struct SessionView {
-    after: u64,
+pub(super) struct SessionView {
+    pub(super) after: u64,
     changed_at: u64,
-    dispositions: HashMap<String, ConversationDisposition>,
+    pub(super) dispositions: HashMap<String, ConversationDisposition>,
 }
 
 impl ContextCoordinator {
     pub(crate) async fn clear_session_view(&self, session: &str) -> anyhow::Result<()> {
+        self.runtime.claim_chat_session(session)?;
         let run = RunContext::chat(session, &crate::features::FeatureSnapshot::default());
         self.append(
             &run,
@@ -40,6 +39,7 @@ impl ContextCoordinator {
         run_id: &str,
         disposition: ConversationDisposition,
     ) -> anyhow::Result<()> {
+        self.runtime.claim_chat_session(session)?;
         let run = RunContext::chat(session, &crate::features::FeatureSnapshot::default());
         self.append(
             &run,
@@ -51,7 +51,7 @@ impl ContextCoordinator {
         Ok(())
     }
 
-    async fn session_view(&self, session: &str) -> anyhow::Result<SessionView> {
+    pub(super) async fn session_view(&self, session: &str) -> anyhow::Result<SessionView> {
         let mut view = SessionView::default();
         let mut cursor = 0;
         loop {
@@ -178,7 +178,7 @@ impl ContextCoordinator {
 
     /// Read one event without making a large original an unbounded UI/model
     /// allocation. The exact bytes remain available through read_payload.
-    async fn event_value(&self, header: &RecordHeader) -> anyhow::Result<Option<Value>> {
+    pub(super) async fn event_value(&self, header: &RecordHeader) -> anyhow::Result<Option<Value>> {
         if header.state != mmdb::native_memory::RecordState::Active {
             return Err(ContextError::Unavailable(header.pin.record.clone()).into());
         }
@@ -202,119 +202,21 @@ impl ContextCoordinator {
     }
 
     pub async fn conversation(&self, session: &str) -> anyhow::Result<Vec<ConversationTurnRecord>> {
-        let view = self.session_view(session).await?;
-        let cached = self
-            .runtime
-            .cached_conversation_turns(session)
-            .await?
-            .into_iter()
-            .map(|turn| (turn.run_id.clone(), turn))
-            .collect::<HashMap<_, _>>();
-        let mut projectors: Vec<ConversationProjector> = Vec::new();
-        let mut by_run = HashMap::new();
-        let mut cursor = view.after;
-        loop {
-            let page = self.history(session, cursor, 100).await?;
-            for header in page.entries {
-                let Some(history) = &header.history else {
-                    continue;
-                };
-                let run_id = header.provenance.run.clone().unwrap_or_default();
-                let value = match self.event_value(&header).await {
-                    Ok(value) => value,
-                    Err(error) if unavailable(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                if let Some(value) = value.as_ref().and_then(|value| value.get("presentation")) {
-                    let mut turn: ConversationTurnRecord = serde_json::from_value(value.clone())?;
-                    // Point previews at the exact readable presentation being
-                    // projected, even if a later presentation was purged.
-                    for item in &mut turn.items {
-                        if item.source.is_none() {
-                            item.source = Some(header.pin.clone());
-                        }
-                    }
-                    if let Some(index) = by_run.get(&turn.run_id).copied() {
-                        projectors[index] = ConversationProjector::new(turn);
-                    } else {
-                        by_run.insert(turn.run_id.clone(), projectors.len());
-                        projectors.push(ConversationProjector::new(turn));
-                    }
-                    continue;
+        for _ in 0..3 {
+            let index = self.session_reader(session).await?;
+            let turns = async {
+                let mut turns = Vec::with_capacity(index.len());
+                for row in 0..index.len() {
+                    turns.push(index.turn(row).await?);
                 }
-                match &history.kind {
-                    HistoryKind::UserMessage => {
-                        let mut turn = if let Some(value) = value {
-                            serde_json::from_value::<UserHistory>(value)?.turn
-                        } else {
-                            let mut turn = ConversationTurnRecord::new(session, &run_id, cached.get(&run_id).map_or(RunKind::Chat, |turn| turn.run_kind),
-                                format!("Large original input ({} bytes). Open its source to read the complete content.", header.payload.bytes));
-                            turn.started_at_ts = header.temporal.observed_at_ms.max(0) as u64;
-                            turn
-                        };
-                        if let Some(item) = turn.items.first_mut() {
-                            item.source = Some(header.pin);
-                        }
-                        by_run.insert(turn.run_id.clone(), projectors.len());
-                        projectors.push(ConversationProjector::new(turn));
-                    }
-                    HistoryKind::AssistantTerminal { .. } => {}
-                    _ => {
-                        let Some(index) = by_run.get(&run_id).copied() else {
-                            continue;
-                        };
-                        let event = value
-                            .and_then(|value| serde_json::from_value::<AgentEvent>(value).ok());
-                        if let Some(event) = event {
-                            let message_id = match &history.kind {
-                                HistoryKind::AssistantStarted { message_id } => {
-                                    Some(message_id.clone())
-                                }
-                                _ => None,
-                            };
-                            projectors[index].apply_saved_event(event, header.pin, message_id);
-                        } else if let HistoryKind::ToolResult { call_id, outcome } = &history.kind {
-                            projectors[index].apply_saved_event(AgentEvent::ToolEnd {
-                                tool_name: "tool".into(), tool_call_id: call_id.clone(),
-                                result: serde_json::json!({ "original_bytes": header.payload.bytes, "source": header.pin }).to_string(),
-                                success: *outcome == ToolOutcome::Succeeded,
-                                outcome: runtime_outcome(*outcome), error: None,
-                            }, header.pin, None);
-                        }
-                    }
-                }
+                Ok(turns)
             }
-            match page.next_sequence {
-                Some(next) => cursor = next,
-                None => break,
+            .await;
+            if index.current().await? {
+                return turns;
             }
         }
-        Ok(projectors
-            .into_iter()
-            .map(|projector| {
-                let mut turn = projector.turn().clone();
-                // Status/disposition belong to execution state, never restore its
-                // old content after a source has been retracted or purged.
-                if let Some(cache) = cached.get(&turn.run_id) {
-                    turn.status = cache.status;
-                    turn.disposition = cache.disposition;
-                    turn.completed_at_ts = cache.completed_at_ts;
-                    turn.error = cache.error.clone();
-                    for item in &mut turn.items {
-                        if item.status == ConversationStatus::Running
-                            && turn.status != ConversationStatus::Running
-                        {
-                            item.status = turn.status;
-                            item.completed_at_ts = turn.completed_at_ts;
-                        }
-                    }
-                }
-                if let Some(disposition) = view.dispositions.get(&turn.run_id) {
-                    turn.disposition = *disposition;
-                }
-                turn
-            })
-            .collect())
+        anyhow::bail!("conversation changed repeatedly during read")
     }
 
     /// Reconstruct a protocol-valid working view. This only reads originals;
@@ -330,7 +232,7 @@ impl ContextCoordinator {
         for _ in 0..3 {
             let epoch = self.availability_epoch().await?;
             let messages = self
-                .restore_available_window(session, MAX_RESTORE_BYTES, None)
+                .restore_available_window(session, MAX_RESTORE_BYTES, None, None)
                 .await?;
             if self.availability_epoch().await? == epoch {
                 return Ok((messages, epoch));
@@ -349,7 +251,12 @@ impl ContextCoordinator {
         for _ in 0..3 {
             let epoch = self.availability_epoch().await?;
             let messages = self
-                .restore_available_window(&run.thread_id, MAX_RESTORE_BYTES, Some(&run.run_id))
+                .restore_available_window(
+                    &run.thread_id,
+                    MAX_RESTORE_BYTES,
+                    Some(&run.run_id),
+                    None,
+                )
                 .await?;
             if self.availability_epoch().await? == epoch {
                 return Ok((messages, epoch));
@@ -358,11 +265,33 @@ impl ContextCoordinator {
         anyhow::bail!("context changed repeatedly during child window recovery")
     }
 
+    pub(crate) async fn restore_before_execution(
+        &self,
+        run: &RunContext,
+    ) -> anyhow::Result<(Vec<Message>, u64)> {
+        for _ in 0..3 {
+            let epoch = self.availability_epoch().await?;
+            let messages = self
+                .restore_available_window(
+                    &run.thread_id,
+                    MAX_RESTORE_BYTES,
+                    None,
+                    Some(&run.run_id),
+                )
+                .await?;
+            if epoch == self.availability_epoch().await? {
+                return Ok((messages, epoch));
+            }
+        }
+        anyhow::bail!("context changed repeatedly during work input recovery")
+    }
+
     pub(super) async fn restore_available_window(
         &self,
         session: &str,
         max_bytes: usize,
         run: Option<&str>,
+        exclude_run: Option<&str>,
     ) -> anyhow::Result<Vec<Message>> {
         let view = self.session_view(session).await?;
         let access = self.access(None, Actor::System);
@@ -420,6 +349,9 @@ impl ContextCoordinator {
                 }) {
                     continue;
                 }
+                if exclude_run.is_some_and(|run| header.provenance.run.as_deref() == Some(run)) {
+                    continue;
+                }
                 if run.map_or(header.provenance.parent_run.is_some(), |run| {
                     header.provenance.run.as_deref() != Some(run)
                 }) {
@@ -434,7 +366,12 @@ impl ContextCoordinator {
                     Err(error) => return Err(error),
                 };
                 match &history.kind {
-                    HistoryKind::UserMessage => {
+                    HistoryKind::UserMessage | HistoryKind::Notice
+                        if matches!(history.kind, HistoryKind::UserMessage)
+                            || value
+                                .as_ref()
+                                .is_some_and(|v| v.get("execution_input").is_some()) =>
+                    {
                         if let Some(value) = value {
                             let user: UserHistory = serde_json::from_value(value)?;
                             let message = chat_message_to_rig(&ChatMessage::UserParts(user.parts))?;
@@ -561,9 +498,11 @@ impl ContextCoordinator {
                 })
                 .await?;
             for session_id in sessions.sessions {
-                self.runtime
-                    .ensure_chat_session(&session_id, "chat")
-                    .await?;
+                if self.runtime.is_chat_session(&session_id)? {
+                    self.runtime
+                        .ensure_chat_session(&session_id, "chat")
+                        .await?;
+                }
                 let mut pending_messages = BTreeMap::new();
                 let mut pending_tools = BTreeMap::new();
                 let mut cursor = 0;
@@ -626,8 +565,15 @@ impl ContextCoordinator {
                         recovered += 1;
                         continue;
                     }
-                    let event = AgentEvent::ToolEnd { tool_name, tool_call_id: call_id.clone(), result: String::new(), success: false,
-                    outcome: RuntimeOutcome::EffectUnknown, error: Some("process interrupted after dispatch intent; reconcile the existing effect before retrying".into()) };
+                    let interrupted_reason="process interrupted after dispatch intent; reconcile the existing effect before retrying";
+                    let event = AgentEvent::ToolEnd {
+                        tool_name,
+                        tool_call_id: call_id.clone(),
+                        result: String::new(),
+                        success: false,
+                        outcome: RuntimeOutcome::EffectUnknown,
+                        error: Some(interrupted_reason.into()),
+                    };
                     let original = self
                         .append(
                             &run,
@@ -640,7 +586,7 @@ impl ContextCoordinator {
                         )
                         .await;
                     let reason = match original {
-                        Ok(_) => "interrupted before durable result",
+                        Ok(_) => interrupted_reason,
                         Err(error)
                             if unavailable(&error)
                                 || matches!(
@@ -800,7 +746,8 @@ impl ContextCoordinator {
                 .map(|run| run.feature_digest.clone())
                 .unwrap_or_default(),
             attempt: 1,
-            kind: RunKind::Chat,
+            kind: stored.as_ref().map_or(RunKind::Chat, |run| run.kind),
+            work: stored.as_ref().and_then(|run| run.work),
         }))
     }
 }
@@ -832,17 +779,48 @@ fn flush_pending(
     Ok(bytes)
 }
 
-fn unavailable(error: &anyhow::Error) -> bool {
+pub(super) fn unavailable(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ContextError>()
         .is_some_and(|error| matches!(error, ContextError::Unavailable(_)))
 }
 
-fn runtime_outcome(outcome: ToolOutcome) -> RuntimeOutcome {
+pub(super) fn runtime_outcome(outcome: ToolOutcome) -> RuntimeOutcome {
     match outcome {
         ToolOutcome::Succeeded => RuntimeOutcome::Succeeded,
         ToolOutcome::RejectedBeforeDispatch => RuntimeOutcome::RejectedBeforeDispatch,
         ToolOutcome::FailedNoEffect => RuntimeOutcome::FailedNoEffect,
         ToolOutcome::EffectUnknown => RuntimeOutcome::EffectUnknown,
+    }
+}
+
+// Generic presentation remains a context capability; it knows no work state.
+impl ContextCoordinator {
+    pub(crate) async fn present_receipt(
+        &self,
+        turn: &ConversationTurnRecord,
+        sources: Vec<RecordPin>,
+    ) -> anyhow::Result<WriteReceipt> {
+        let run = crate::runtime::run::RunContext::external(
+            &turn.session_id,
+            &turn.run_id,
+            &crate::features::FeatureSnapshot::default(),
+        );
+        let receipt = self
+            .append_with_sources(
+                &run,
+                format!("{}:receipt", turn.run_id),
+                mmdb::context::HistoryKind::Notice,
+                serde_json::json!({"presentation":turn}),
+                sources,
+            )
+            .await?;
+        self.runtime.cache_conversation_turn(turn)?;
+        let _ = self.presentations.send(ConversationEvent::TurnStarted {
+            session_id: turn.session_id.clone(),
+            run_id: turn.run_id.clone(),
+            turn: turn.clone(),
+        });
+        Ok(receipt)
     }
 }

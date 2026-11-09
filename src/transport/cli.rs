@@ -10,6 +10,14 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Create, observe and control persistent research work.
+    Work {
+        /// Select an isolated daemon data root; defaults to ~/.miumiu.
+        #[arg(long)]
+        data_root: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        subcommand: super::work::WorkCommands,
+    },
     Chat {
         #[arg(long)]
         plain: bool,

@@ -53,7 +53,7 @@ impl WindowBudget {
         (self.input_tokens / 4 / calls.max(1)).max(128)
     }
 
-    fn cost(
+    pub(crate) fn cost(
         history: &[Message],
         system: Option<&str>,
         tools: &[ToolDefinition],
@@ -223,6 +223,13 @@ impl ContextTurn {
             request = request.preamble(system.to_owned());
         }
         control.before_completion(aborted.load(Ordering::SeqCst))?;
+        let permit = control
+            .admit_model(
+                crate::runtime::execution::ModelCallKind::Checkpoint,
+                WindowBudget::cost(saving_view, system, &[])? as u64 + 256,
+                budget.checkpoint_tokens as u64,
+            )
+            .await?;
         let mut stream = await_before_deadline(control, request.stream()).await??;
         while let Some(item) = await_before_deadline(control, stream.next()).await? {
             item?;
@@ -230,16 +237,20 @@ impl ContextTurn {
                 return Err(stop.into());
             }
         }
-        if let Some(usage) = stream
+        let actual_usage = stream
             .response
             .as_ref()
             .and_then(GetTokenUsage::token_usage)
-        {
-            control.record_usage(TokenUsage {
+            .map(|usage| TokenUsage {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 total_tokens: usage.total_tokens,
             });
+        if let Some(permit) = permit {
+            permit.settle(actual_usage.clone()).await?;
+        }
+        if let Some(usage) = actual_usage {
+            control.record_usage(usage);
         }
         let text = stream
             .choice
@@ -358,14 +369,16 @@ impl ContextTurn {
             input: input.clone(),
             operation,
         })?;
-        tokio::task::spawn_blocking(move || {
-            state.put(
-                "context.pending_checkpoints",
-                operation.to_string(),
-                pending,
-            )
-        })
-        .await??;
+        self.coordinator
+            .blocking
+            .run(move || {
+                state.put(
+                    "context.pending_checkpoints",
+                    operation.to_string(),
+                    pending,
+                )
+            })
+            .await??;
         let receipt = self
             .coordinator
             .call(access.clone(), move |store| {
@@ -378,16 +391,18 @@ impl ContextTurn {
             .call(access, move |store| store.read(&pin))
             .await?;
         let state = self.coordinator.state.clone();
-        tokio::task::spawn_blocking(move || {
-            state.apply(
-                "context.pending_checkpoints",
-                vec![StateMutation::Delete {
-                    key: operation.to_string().into_bytes(),
-                    expected_revision: None,
-                }],
-            )
-        })
-        .await??;
+        self.coordinator
+            .blocking
+            .run(move || {
+                state.apply(
+                    "context.pending_checkpoints",
+                    vec![StateMutation::Delete {
+                        key: operation.to_string().into_bytes(),
+                        expected_revision: None,
+                    }],
+                )
+            })
+            .await??;
         Ok(serde_json::to_value(record)?)
     }
 }

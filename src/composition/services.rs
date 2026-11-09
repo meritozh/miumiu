@@ -84,3 +84,10 @@ pub(crate) struct McpRuntimeServices {
 }
 
 pub(crate) const MCP: ServiceKey<McpRuntimeServices> = ServiceKey::new("miumiu/mcp");
+
+pub(crate) struct WorkRuntimeServices {
+    pub intake: Arc<crate::work::intake::WorkIntake>,
+    pub runtime: Arc<crate::work::WorkRuntime>,
+    pub driver: Arc<crate::work::driver::WorkDriver>,
+}
+pub(crate) const WORK: ServiceKey<WorkRuntimeServices> = ServiceKey::new("miumiu/work");

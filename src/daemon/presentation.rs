@@ -199,125 +199,103 @@ impl Write for SnapshotHash {
     }
 }
 
-pub(super) fn session_page(
+pub(super) async fn session_page(
     session_id: String,
-    turns: &[ConversationTurnRecord],
+    context: &crate::runtime::context::ContextCoordinator,
     tools: Vec<crate::agent::types::AgentTool>,
     cursor: Option<&str>,
 ) -> anyhow::Result<SessionSnapshot> {
-    // Hash through a writer: checking consistency must not serialize the entire
-    // history into another potentially huge allocation.
+    let reader = context.session_reader(&session_id).await?;
     let mut hash = SnapshotHash(blake3::Hasher::new());
-    serde_json::to_writer(&mut hash, &tools)?;
-    for turn in turns {
-        serde_json::to_writer(
-            &mut hash,
-            &(
-                &turn.session_id,
-                &turn.run_id,
-                turn.schema_version,
-                turn.run_kind,
-                turn.status,
-                turn.disposition,
-                &turn.error,
-                turn.items.len(),
-            ),
-        )?;
-        for item in &turn.items {
-            // Replay currently regenerates item wall-clock timestamps. Identity,
-            // revision, source and content are the stable view contract.
-            serde_json::to_writer(
-                &mut hash,
-                &(
-                    &item.item_id,
-                    item.sequence,
-                    item.revision,
-                    item.status,
-                    &item.source,
-                    &item.content,
-                ),
-            )?;
-        }
-    }
-    let digest = hash.0.finalize().to_hex().to_string();
-    let (mut turn_index, mut item_index) = if let Some(cursor) = cursor {
-        anyhow::ensure!(cursor.len() <= 128, "invalid session cursor");
-        let parts: Vec<_> = cursor.split(':').collect();
-        anyhow::ensure!(parts.len() == 3, "invalid session cursor");
-        if parts[0] != digest {
-            return Err(StaleSessionCursor.into());
-        }
-        (parts[1].parse::<usize>()?, parts[2].parse::<usize>()?)
-    } else {
-        (0, 0)
-    };
-    anyhow::ensure!(turn_index <= turns.len(), "invalid session cursor position");
-    anyhow::ensure!(
-        turns
-            .get(turn_index)
-            .map_or(item_index == 0, |turn| item_index < turn.items.len().max(1)),
-        "invalid item cursor position"
-    );
-    let mut page = SessionSnapshot {
-        session_id,
-        conversations: Vec::new(),
-        tools: if cursor.is_none() { tools } else { Vec::new() },
-        next_cursor: None,
-    };
-    // Leave space for the cursor even when the page ends exactly at the budget.
-    let budget = MAX_SESSION_PAGE_BYTES - 512;
-    anyhow::ensure!(
-        limited_json(&page, budget)?.is_some(),
-        "tool catalog exceeds session page budget"
-    );
-    let mut count = 0;
-    while let Some(turn) = turns.get(turn_index) {
-        let mut fragment = turn_header(turn);
-        while item_index < turn.items.len() && count < MAX_PAGE_ITEMS {
-            let item = item_preview(&turn.items[item_index], &turn.session_id, &turn.run_id);
-            fragment.items.push(item);
-            page.conversations.push(fragment);
-            let fits = limited_json(&page, budget)?.is_some();
-            fragment = page.conversations.pop().expect("candidate fragment");
-            if !fits {
-                fragment.items.pop();
-                anyhow::ensure!(
-                    count > 0 || !page.tools.is_empty(),
-                    "one conversation item exceeds session page budget"
-                );
-                if !fragment.items.is_empty() {
-                    page.conversations.push(fragment);
+    serde_json::to_writer(&mut hash, &(reader.token()?, &tools))?;
+    let page = async {
+        let digest = hash.0.finalize().to_hex().to_string();
+        let (mut turn_index, mut item_index) = if let Some(cursor) = cursor {
+            anyhow::ensure!(cursor.len() <= 128, "invalid session cursor");
+            let parts: Vec<_> = cursor.split(':').collect();
+            anyhow::ensure!(parts.len() == 3, "invalid session cursor");
+            if parts[0] != digest {
+                return Err(StaleSessionCursor.into());
+            }
+            (parts[1].parse::<usize>()?, parts[2].parse::<usize>()?)
+        } else {
+            (0, 0)
+        };
+        anyhow::ensure!(
+            turn_index <= reader.len() && (turn_index < reader.len() || item_index == 0),
+            "invalid session cursor position"
+        );
+        let mut page = SessionSnapshot {
+            session_id,
+            conversations: Vec::new(),
+            tools: if cursor.is_none() { tools } else { Vec::new() },
+            next_cursor: None,
+        };
+        // Leave space for the cursor even when the page ends exactly at the budget.
+        let budget = MAX_SESSION_PAGE_BYTES - 512;
+        anyhow::ensure!(
+            limited_json(&page, budget)?.is_some(),
+            "tool catalog exceeds session page budget"
+        );
+        let mut count = 0;
+        while turn_index < reader.len() {
+            let turn = reader.turn(turn_index).await?;
+            anyhow::ensure!(
+                item_index < turn.items.len().max(1),
+                "invalid item cursor position"
+            );
+            let mut fragment = turn_header(&turn);
+            while item_index < turn.items.len() && count < MAX_PAGE_ITEMS {
+                let item = item_preview(&turn.items[item_index], &turn.session_id, &turn.run_id);
+                fragment.items.push(item);
+                page.conversations.push(fragment);
+                let fits = limited_json(&page, budget)?.is_some();
+                fragment = page.conversations.pop().expect("candidate fragment");
+                if !fits {
+                    fragment.items.pop();
+                    anyhow::ensure!(
+                        count > 0 || !page.tools.is_empty(),
+                        "one conversation item exceeds session page budget"
+                    );
+                    if !fragment.items.is_empty() {
+                        page.conversations.push(fragment);
+                    }
+                    page.next_cursor = Some(format!("{digest}:{turn_index}:{item_index}"));
+                    return Ok(page);
                 }
-                page.next_cursor = Some(format!("{digest}:{turn_index}:{item_index}"));
+                count += 1;
+                item_index += 1;
+            }
+            let completed = item_index == turn.items.len();
+            if !fragment.items.is_empty() || turn.items.is_empty() {
+                page.conversations.push(fragment);
+                // Empty turns count as rows and also consume the page budget.
+                if turn.items.is_empty() {
+                    count += 1;
+                    anyhow::ensure!(
+                        limited_json(&page, budget)?.is_some(),
+                        "empty turn metadata exceeds session page budget"
+                    );
+                }
+            }
+            if completed {
+                turn_index += 1;
+                item_index = 0;
+            }
+            if count >= MAX_PAGE_ITEMS {
+                if turn_index < reader.len() {
+                    page.next_cursor = Some(format!("{digest}:{turn_index}:{item_index}"));
+                }
                 return Ok(page);
             }
-            count += 1;
-            item_index += 1;
         }
-        let completed = item_index == turn.items.len();
-        if !fragment.items.is_empty() || turn.items.is_empty() {
-            page.conversations.push(fragment);
-            // Empty turns count as rows and also consume the page budget.
-            if turn.items.is_empty() {
-                count += 1;
-                anyhow::ensure!(
-                    limited_json(&page, budget)?.is_some(),
-                    "empty turn metadata exceeds session page budget"
-                );
-            }
-        }
-        if completed {
-            turn_index += 1;
-            item_index = 0;
-        }
-        if count >= MAX_PAGE_ITEMS {
-            if turn_index < turns.len() {
-                page.next_cursor = Some(format!("{digest}:{turn_index}:{item_index}"));
-            }
-            return Ok(page);
-        }
+        Ok(page)
     }
-    Ok(page)
+    .await;
+    if !reader.current().await? {
+        return Err(StaleSessionCursor.into());
+    }
+    page
 }
 
 pub(super) fn runtime_event(sequence: u64, mut payload: DaemonEventPayload) -> DaemonEvent {

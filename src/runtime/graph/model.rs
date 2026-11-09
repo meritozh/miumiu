@@ -343,6 +343,8 @@ pub struct GraphContextState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PlannerContext {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<mmdb::context::RecordPin>,
     pub goal: String,
     pub constraints: Vec<String>,
     pub constraint_revision: u64,
@@ -403,9 +405,28 @@ pub struct CandidateTestRef {
     pub content_hash: String,
 }
 
+/// Durable provenance only. Dispatch additionally requires a live work lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkGraphOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_roles: Option<std::collections::BTreeMap<String, crate::tools::types::WorkToolRole>>,
+    pub tools: std::collections::BTreeSet<String>,
+    pub mode: crate::work::WorkOrchestration,
+    pub binding: miumiu_core::WorkBinding,
+    pub root_run_id: String,
+    pub invocation_id: String,
+    pub spec_revision: u64,
+    pub control_revision: u64,
+    pub environment_id: Option<String>,
+    pub request_digest: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_owner: Option<WorkGraphOwner>,
     #[serde(default)]
     pub context: GraphContextState,
     #[serde(default = "graph_schema_version")]
@@ -520,6 +541,7 @@ pub enum EffectReceiptStatus {
     Committed,
     Unknown,
     NotCommitted,
+    PartiallyCommitted,
     Compensated,
 }
 

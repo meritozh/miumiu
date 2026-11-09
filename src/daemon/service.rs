@@ -66,8 +66,9 @@ fn read_pid_file(paths: &RuntimePaths) -> Option<u32> {
         .and_then(|s| s.trim().parse::<u32>().ok())
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+pub(super) fn is_pid_alive(pid: u32) -> bool {
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 pub fn service_status(paths: &RuntimePaths) -> ServiceStatusResult {
@@ -293,8 +294,15 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
         };
     }
 
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
+    if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
+        return ServiceStopResult {
+            stopped: false,
+            pid: Some(pid),
+            reason: Some(format!(
+                "cannot signal daemon {pid}: {}",
+                std::io::Error::last_os_error()
+            )),
+        };
     }
 
     // Poll for graceful exit.

@@ -17,6 +17,8 @@ struct RegisteredTool {
 #[derive(Default)]
 struct RegistryState {
     next_generation: u64,
+    next_scope: u64,
+    component_scopes: HashMap<u64, FeatureScopeId>,
     tools: HashMap<(FeatureScopeId, String), RegisteredTool>,
 }
 
@@ -108,9 +110,37 @@ pub struct ToolSetSnapshot {
     generation: u64,
     feature_digest: String,
     tools: Arc<BTreeMap<String, RegisteredTool>>,
+    execution: Option<crate::runtime::execution::ExecutionHandle>,
+    user_turn: Option<crate::runtime::context::UserTurnHandle>,
 }
 
 impl ToolSetSnapshot {
+    pub(crate) fn execution(&self) -> Option<&crate::runtime::execution::ExecutionHandle> {
+        self.execution.as_ref()
+    }
+    pub(crate) fn for_child(
+        &self,
+        child: crate::runtime::execution::ExecutionHandle,
+    ) -> anyhow::Result<Self> {
+        let root = self
+            .execution
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing root authority"))?;
+        child.validate_root(root.run())?;
+        let mut snapshot = self.clone();
+        Arc::make_mut(&mut snapshot.tools).retain(|name, _| child.permits_tool(name));
+        snapshot.execution = Some(child);
+        snapshot.user_turn = None;
+        Ok(snapshot)
+    }
+    pub(crate) fn for_graph_tool(&self, name: &str) -> anyhow::Result<Self> {
+        let mut snapshot = self.clone();
+        if let Some(execution) = &self.execution {
+            snapshot.execution = Some(execution.for_node_tool(name)?);
+            Arc::make_mut(&mut snapshot.tools).retain(|n, _| n == name);
+        }
+        Ok(snapshot)
+    }
     pub fn scope(&self) -> FeatureScopeId {
         self.scope
     }
@@ -168,6 +198,64 @@ impl ToolSetSnapshot {
                 )),
             });
         };
+        if tool.tool.handler.requires_user_turn() {
+            let authorization = match (&self.user_turn, &context.user_turn) {
+                (Some(expected), Some(actual))
+                    if expected.message_id() == actual.message_id()
+                        && expected.run().run_id == actual.run().run_id
+                        && context.tool_snapshot().is_none()
+                        && context.graph.is_none()
+                        && context.execution.is_none() =>
+                {
+                    actual.validate(self.scope, context.run.as_ref()).await
+                }
+                _ => Err(anyhow::anyhow!(
+                    "tool requires an admitted root human turn; nested dispatch is forbidden"
+                )),
+            };
+            if let Err(error) = authorization {
+                return Ok(ToolResult {
+                    context_sources: Vec::new(),
+                    success: false,
+                    output: serde_json::Value::Null,
+                    outcome: ToolOutcome::RejectedBeforeDispatch,
+                    error: Some(error.to_string()),
+                });
+            }
+        }
+        let admission = match (&self.execution, &context.execution, &context.run) {
+            (Some(expected), Some(actual), Some(run)) if expected.same_authority(actual) => {
+                expected.admit_tool(run, tool_name, input).await
+            }
+            (None, None, run)
+                if !run.as_ref().is_some_and(|run| {
+                    run.work.is_some() || run.kind == crate::runtime::run::RunKind::Work
+                }) =>
+            {
+                Ok(())
+            }
+            _ => Err(anyhow::anyhow!(
+                "work tool dispatch requires its owning execution authority"
+            )),
+        };
+        if let Err(error) = admission {
+            return Ok(ToolResult {
+                context_sources: Vec::new(),
+                success: false,
+                output: serde_json::Value::Null,
+                outcome: ToolOutcome::RejectedBeforeDispatch,
+                error: Some(error.to_string()),
+            });
+        }
+        if crate::runtime::blocking::Attempt::current().is_some_and(|a| a.stop.is_cancelled()) {
+            return Ok(ToolResult {
+                context_sources: Vec::new(),
+                success: false,
+                output: serde_json::Value::Null,
+                outcome: ToolOutcome::RejectedBeforeDispatch,
+                error: Some("attempt cancelled before dispatch".into()),
+            });
+        }
         let context = context.clone().with_tool_snapshot(self.clone());
         execute_tool(&tool.tool, input, &context).await
     }
@@ -176,6 +264,61 @@ impl ToolSetSnapshot {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn allocate_scope(&self) -> FeatureScopeId {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.next_scope = state
+            .next_scope
+            .checked_add(1)
+            .expect("feature scope space exhausted");
+        FeatureScopeId::new(state.next_scope)
+    }
+
+    /// Nucleus scope numbers are owner identities, not feature scope numbers.
+    pub(crate) fn scope_for_component(&self, owner: u64) -> FeatureScopeId {
+        if owner == 0 {
+            return FeatureScopeId::GLOBAL;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(scope) = state.component_scopes.get(&owner) {
+            return *scope;
+        }
+        state.next_scope = state
+            .next_scope
+            .checked_add(1)
+            .expect("feature scope space exhausted");
+        let scope = FeatureScopeId::new(state.next_scope);
+        state.component_scopes.insert(owner, scope);
+        scope
+    }
+
+    pub(crate) fn execution_snapshot(
+        &self,
+        execution: &crate::runtime::execution::ExecutionHandle,
+    ) -> ToolSetSnapshot {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let tools = state
+            .tools
+            .iter()
+            .filter(|((scope, name), entry)| {
+                *scope == execution.scope()
+                    && !entry.tool.handler.requires_user_turn()
+                    && execution.permits_tool(name)
+                    && execution
+                        .features()
+                        .contains_instance(&entry.feature_instance, &entry.tool.feature)
+            })
+            .map(|((_, name), entry)| (name.clone(), entry.clone()))
+            .collect();
+        ToolSetSnapshot {
+            scope: execution.scope(),
+            generation: state.next_generation,
+            feature_digest: execution.features().digest.clone(),
+            tools: Arc::new(tools),
+            execution: Some(execution.clone()),
+            user_turn: None,
+        }
     }
 
     pub fn register_scoped(
@@ -197,6 +340,7 @@ impl ToolRegistry {
             .state
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        state.next_scope = state.next_scope.max(scope.get());
         let key = (scope, tool.name.clone());
         anyhow::ensure!(
             !state.tools.contains_key(&key),
@@ -326,10 +470,21 @@ impl ToolRegistry {
     }
 
     pub fn snapshot(&self, scope: FeatureScopeId, features: &FeatureSnapshot) -> ToolSetSnapshot {
+        self.snapshot_for_user(scope, features, None)
+    }
+
+    pub(crate) fn snapshot_for_user(
+        &self,
+        scope: FeatureScopeId,
+        features: &FeatureSnapshot,
+        user_turn: Option<&crate::runtime::context::UserTurnHandle>,
+    ) -> ToolSetSnapshot {
+        let user_turn = user_turn.filter(|h| h.is_live());
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
         let mut tools = BTreeMap::new();
         for ((entry_scope, name), entry) in &state.tools {
             if *entry_scope == FeatureScopeId::GLOBAL
+                && (!entry.tool.handler.requires_user_turn() || user_turn.is_some())
                 && features.contains_instance(&entry.feature_instance, &entry.tool.feature)
             {
                 tools.insert(name.clone(), entry.clone());
@@ -338,6 +493,7 @@ impl ToolRegistry {
         if scope != FeatureScopeId::GLOBAL {
             for ((entry_scope, name), entry) in &state.tools {
                 if *entry_scope == scope
+                    && (!entry.tool.handler.requires_user_turn() || user_turn.is_some())
                     && features.contains_instance(&entry.feature_instance, &entry.tool.feature)
                 {
                     tools.insert(name.clone(), entry.clone());
@@ -349,6 +505,8 @@ impl ToolRegistry {
             generation: state.next_generation,
             feature_digest: features.digest.clone(),
             tools: Arc::new(tools),
+            execution: None,
+            user_turn: user_turn.cloned(),
         }
     }
 
@@ -379,7 +537,11 @@ async fn execute_tool(
             context_sources: Vec::new(),
             success: false,
             output: serde_json::Value::Null,
-            outcome: ToolOutcome::dispatched_failure(tool.effect),
+            outcome: if error.is::<crate::tools::types::NoToolEffect>() {
+                ToolOutcome::FailedNoEffect
+            } else {
+                ToolOutcome::dispatched_failure(tool.effect)
+            },
             error: Some(error.to_string()),
         }),
         Err(payload) => {

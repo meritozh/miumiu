@@ -150,6 +150,10 @@ fn validate_json_pointers(pointers: &[String], label: &str) -> anyhow::Result<()
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvocationContext {
     #[serde(skip)]
+    pub(crate) user_turn: Option<crate::runtime::context::UserTurnHandle>,
+    #[serde(skip)]
+    pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
+    #[serde(skip)]
     pub feature_scope: FeatureScopeId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_digest: Option<String>,
@@ -171,6 +175,8 @@ impl ToolInvocationContext {
     pub fn new(feature_scope: FeatureScopeId, features: &FeatureSnapshot) -> Self {
         Self {
             feature_scope,
+            execution: None,
+            user_turn: None,
             feature_digest: Some(features.digest.clone()),
             run: None,
             graph: None,
@@ -186,6 +192,8 @@ impl ToolInvocationContext {
     pub(crate) fn from_snapshot(scope: FeatureScopeId, feature_digest: &str) -> Self {
         Self {
             feature_scope: scope,
+            execution: None,
+            user_turn: None,
             feature_digest: Some(feature_digest.to_string()),
             run: None,
             graph: None,
@@ -211,6 +219,14 @@ impl ToolInvocationContext {
 
     pub fn with_run(mut self, run: RunContext) -> Self {
         self.run = Some(run);
+        self
+    }
+
+    pub(crate) fn with_execution(
+        mut self,
+        execution: Option<crate::runtime::execution::ExecutionHandle>,
+    ) -> Self {
+        self.execution = execution;
         self
     }
 
@@ -273,6 +289,37 @@ impl GraphToolInvocationContext {
     }
 }
 
+/// Persisted with a work-scoped tool's effect contract. This describes effects
+/// for delegation and restart; possession of a role by itself grants nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkToolRole {
+    Local,
+    Source,
+    ChildExecution,
+    ExternalWrite,
+    #[serde(other)]
+    Unknown,
+}
+impl WorkToolRole {
+    pub(crate) fn delegatable(self) -> bool {
+        matches!(self, Self::Source | Self::ExternalWrite)
+    }
+    // Only used to interpret receipts/child manifests written before roles existed.
+    pub(crate) fn legacy(name: &str) -> Self {
+        match name {
+            "context" | "read_file" | "web_search" | "web_fetch" | "project_list"
+            | "project_read" => Self::Source,
+            "work_graph" | "delegate" => Self::ChildExecution,
+            "project_edit" | "project_write" | "shell" => Self::ExternalWrite,
+            "code_evidence" | "work_save_artifact" | "work_report" | "work_request_input" => {
+                Self::Local
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Explicit external-effect contract for a tool.
 ///
 /// `effect_class` controls retry safety. The capability flags describe which
@@ -281,6 +328,8 @@ impl GraphToolInvocationContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolEffectContract {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_role: Option<WorkToolRole>,
     pub effect_class: EffectClass,
     pub supports_idempotency_key: bool,
     pub supports_reconciliation: bool,
@@ -291,6 +340,7 @@ impl ToolEffectContract {
     pub const fn new(effect_class: EffectClass) -> Self {
         Self {
             effect_class,
+            work_role: None,
             supports_idempotency_key: false,
             supports_reconciliation: false,
             supports_compensation: false,
@@ -384,9 +434,26 @@ impl ToolOutcome {
     }
 }
 
+/// A trusted handler may use this only before performing any effects. Ordinary
+/// handler errors remain uncertain for writes; messages never determine outcome.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct NoToolEffect(#[source] anyhow::Error);
+
+impl NoToolEffect {
+    pub(crate) fn new(error: impl Into<anyhow::Error>) -> Self {
+        Self(error.into())
+    }
+}
+
 /// Async handler trait — the actual logic a tool executes.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
+    /// Frontend tools are visible only to a live admitted human root turn.
+    fn requires_user_turn(&self) -> bool {
+        false
+    }
+
     /// Arguments that identify an external effect. Implementations normalize
     /// the same defaults as execution and omit execution-only controls.
     fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {

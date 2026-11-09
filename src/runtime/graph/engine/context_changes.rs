@@ -15,8 +15,16 @@ impl GraphEngine {
             goal: state.goal.clone(),
             constraints: state.constraints.clone(),
             constraint_revision: state.constraint_revision,
+            references: if self.work.is_some() {
+                state.references.clone()
+            } else {
+                Vec::new()
+            },
             records: Vec::new(),
         };
+        if self.work.is_some() {
+            return Ok(selected);
+        }
         if !self
             .feature_snapshot
             .read()
@@ -50,6 +58,7 @@ impl GraphEngine {
         expected_revision: u64,
         constraints: Vec<String>,
     ) -> anyhow::Result<GraphRun> {
+        self.authorize_graph_control(run_id)?;
         anyhow::ensure!(
             constraints.len() <= 32 && constraints.iter().all(|value| !value.trim().is_empty()),
             "constraints must contain at most 32 non-empty entries"
@@ -262,6 +271,7 @@ impl GraphEngine {
                 .iter()
                 .map(|record| record.header.pin.clone())
                 .collect::<Vec<_>>();
+            references.extend(selected.references.iter().cloned());
             if let ReplanCause::NewEvidence { sources, .. } = &cause {
                 references.extend(sources.clone());
             }

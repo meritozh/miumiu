@@ -70,6 +70,7 @@ pub struct AgentTool {
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
+    pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
     pub system_prompt: String,
     pub run_budget: AgentRunBudget,
     /// Soft cap on estimated tokens in the conversation history before old
@@ -94,6 +95,7 @@ pub struct AgentRunBudget {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            execution: None,
             system_prompt: String::new(),
             run_budget: AgentRunBudget::default(),
             max_context_tokens: None,

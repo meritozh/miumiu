@@ -1,0 +1,46 @@
+{
+  "at": "2026-11-05T17:22:06.294551+00:00",
+  "final_build": "build-3/source-manifest.json",
+  "live_source_hashes_match": {
+    "miumiu": 189,
+    "mmdb": 83
+  },
+  "mmdb_matches_a4": 83,
+  "changes_since_full_desktop_test_build": [
+    {
+      "repository": "miumiu",
+      "path": "src/transport/desktop/app.rs",
+      "before": "6f6d7e3ade25bf14ba2fec0a9d4dce006669fb683e35a1a1de8a05cef0eb69f7",
+      "after": "cb4c7c88885c5088395a01e528c33ab582381930f664d0435ecf91d1240510b2"
+    },
+    {
+      "repository": "miumiu",
+      "path": "src/work/tests.rs",
+      "before": "1da52fc7def4a1549215913b13d1d128f123dc7899e15e4c0b482eaf1f624614",
+      "after": "0f1280355559bcd5ffbb4cc8575a92d715868f9858de58a5c490cfde04b5791f"
+    }
+  ],
+  "default_tests": {
+    "passed": 736,
+    "final_no_run_same_test_binary": true
+  },
+  "desktop_work_tests": {
+    "passed": 771,
+    "source": "verification-2/source.json",
+    "subsequent_changes": "Only the feature-work test module gate and the native constructor initialization shown in final-checks/ and window-reopen-fix/; constructor validated by build-3/native/03 and 04."
+  },
+  "final_native": {
+    "same_work_views_and_usage_after_second_cold_start_and_window_reopens": true,
+    "same_notifications_and_read_state": true,
+    "same_single_ordinary_turn": true,
+    "chat_window_reopen_visually_verified": [
+      "build-3/native/03-chat-after-window-reopen.png",
+      "build-3/native/04-work-window-rebuilt-chat.png"
+    ],
+    "owned_app_and_daemon_closed": true
+  },
+  "manual_native_checks_remaining": [
+    "Chinese IME composition and candidate Enter",
+    "Split divider drag and minimum-width list/detail navigation"
+  ]
+}

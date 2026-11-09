@@ -74,12 +74,27 @@ pub struct GraphStore {
 }
 
 impl GraphStore {
+    pub(crate) fn belongs_to(&self, runtime: &Arc<RuntimeStore>) -> bool {
+        Arc::ptr_eq(&self.store, runtime)
+    }
     pub fn new(store: Arc<RuntimeStore>) -> Self {
         Self { store }
     }
 
     /// Atomically create a run, its initial immutable plan, and its first event.
     pub fn create_run(
+        &self,
+        run: GraphRun,
+        plan: PlanRevision,
+        event: RunEvent,
+    ) -> Result<Stored<GraphRun>> {
+        anyhow::ensure!(
+            run.work_owner.is_none(),
+            "work graph creation requires a live lease"
+        );
+        self.insert_run(run, plan, event)
+    }
+    pub(crate) fn insert_run(
         &self,
         run: GraphRun,
         plan: PlanRevision,
@@ -112,7 +127,22 @@ impl GraphStore {
                 0,
             )?);
         }
-        self.apply(mutations, "create graph run")?;
+        if let Some(owner) = &run.work_owner {
+            mutations.push(put_mutation(
+                work_child_key(owner, &run.run_id),
+                &run.run_id,
+                0,
+            )?);
+            let state = self.store.state();
+            let mut writes = mutations
+                .into_iter()
+                .map(|m| mmdb::NamespacedStateMutation::new(GRAPH_STATE_NAMESPACE, m))
+                .collect::<Vec<_>>();
+            writes.extend(crate::work::graph_format_fence(state)?);
+            state.apply_namespaced(writes)?;
+        } else {
+            self.apply(mutations, "create graph run")?;
+        }
 
         Ok(Stored {
             value: run,
@@ -132,15 +162,24 @@ impl GraphStore {
         effect: Option<CasWrite<EffectReceipt>>,
         events: Vec<RunEvent>,
     ) -> Result<Stored<GraphRun>> {
-        let current = self.current_run_for_update(&run)?;
+        let mutations = self.checkpoint_mutations(&run, &node, effect.as_ref(), &events)?;
+        self.apply(mutations, "commit graph checkpoint")?;
+        Ok(Stored {
+            value: run.value,
+            revision: run.expected_revision.saturating_add(1),
+        })
+    }
 
-        validate_checkpoint(
-            &current.value,
-            &run.value,
-            &node.value,
-            effect.as_ref(),
-            &events,
-        )?;
+    pub(super) fn checkpoint_mutations(
+        &self,
+        run: &CasWrite<GraphRun>,
+        node: &CasWrite<NodeExecution>,
+        effect: Option<&CasWrite<EffectReceipt>>,
+        events: &[RunEvent],
+    ) -> Result<Vec<StateMutation>> {
+        let current = self.current_run_for_update(run)?;
+
+        validate_checkpoint(&current.value, &run.value, &node.value, effect, events)?;
 
         let mut mutations = vec![
             put_mutation(
@@ -154,7 +193,7 @@ impl GraphStore {
                 node.expected_revision,
             )?,
         ];
-        if let Some(effect) = effect.as_ref() {
+        if let Some(effect) = effect {
             mutations.push(put_mutation(
                 effect_key(&effect.value.run_id, &effect.value.effect_key),
                 &effect.value,
@@ -162,14 +201,9 @@ impl GraphStore {
             )?);
         }
         append_run_updated_index_transition(&mut mutations, &current.value, &run.value)?;
-        append_event_mutations(&mut mutations, &events)?;
+        append_event_mutations(&mut mutations, events)?;
 
-        self.apply(mutations, "commit graph checkpoint")?;
-
-        Ok(Stored {
-            value: run.value,
-            revision: run.expected_revision.saturating_add(1),
-        })
+        Ok(mutations)
     }
 
     /// Atomically update a run and append one or more events without creating
@@ -179,13 +213,26 @@ impl GraphStore {
         run: CasWrite<GraphRun>,
         events: Vec<RunEvent>,
     ) -> Result<Stored<GraphRun>> {
-        let current = self.current_run_for_update(&run)?;
+        let mutations = self.run_event_mutations(&run, &events)?;
+        self.apply(mutations, "commit graph run events")?;
+        Ok(Stored {
+            value: run.value,
+            revision: run.expected_revision.saturating_add(1),
+        })
+    }
+
+    pub(super) fn run_event_mutations(
+        &self,
+        run: &CasWrite<GraphRun>,
+        events: &[RunEvent],
+    ) -> Result<Vec<StateMutation>> {
+        let current = self.current_run_for_update(run)?;
         if run.value.active_plan_revision != current.value.active_plan_revision {
             anyhow::bail!(
                 "run-only transition cannot change active plan revision; use create_plan_and_activate"
             );
         }
-        validate_run_transition(&current.value, &run.value, &events)?;
+        validate_run_transition(&current.value, &run.value, events)?;
 
         let mut mutations = vec![put_mutation(
             run_key(&run.value.run_id),
@@ -193,13 +240,8 @@ impl GraphStore {
             run.expected_revision,
         )?];
         append_run_updated_index_transition(&mut mutations, &current.value, &run.value)?;
-        append_event_mutations(&mut mutations, &events)?;
-        self.apply(mutations, "commit graph run events")?;
-
-        Ok(Stored {
-            value: run.value,
-            revision: run.expected_revision.saturating_add(1),
-        })
+        append_event_mutations(&mut mutations, events)?;
+        Ok(mutations)
     }
 
     /// Atomically insert an immutable plan revision, activate it on the run,
@@ -257,6 +299,22 @@ impl GraphStore {
             value: run.value,
             revision: run.expected_revision.saturating_add(1),
         })
+    }
+
+    pub(crate) fn work_children(
+        &self,
+        work: miumiu_core::WorkId,
+        cycle: u64,
+    ) -> Result<Vec<GraphRun>> {
+        let prefix = format!("work-child/{work}/{cycle}/");
+        let ids = self.scan::<String>(prefix.as_bytes(), 129, "list work child graphs")?;
+        ids.into_iter()
+            .map(|id| {
+                self.get_run(&id.value)?
+                    .map(|row| row.value)
+                    .ok_or_else(|| anyhow::anyhow!("missing indexed work child"))
+            })
+            .collect()
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<Option<Stored<GraphRun>>> {
@@ -455,6 +513,70 @@ impl GraphStore {
                 .then_with(|| left.value.execution_id.cmp(&right.value.execution_id))
         });
         Ok(nodes)
+    }
+
+    /// Seek the parent prefix rather than visiting every unrelated graph.
+    /// Old stores are repaired once, in bounded pages. Parentage is immutable
+    /// and new children write the index in their creation batch.
+    pub(super) fn live_children(&self, parent: &str) -> Result<Vec<String>> {
+        let state = self.store.state();
+        const READY: &[u8] = b"meta/parent-index-ready-v1";
+        if state.get(GRAPH_STATE_NAMESPACE, READY)?.is_none() {
+            let mut after = None;
+            loop {
+                let page = state.scan_page_after(
+                    GRAPH_STATE_NAMESPACE,
+                    b"run/",
+                    after.as_deref(),
+                    100,
+                    256,
+                )?;
+                let mut fixes = Vec::new();
+                for entry in page.entries {
+                    let run: GraphRun = serde_json::from_value(entry.value)?;
+                    if let (Some(p), Some(e)) = (&run.parent_run_id, &run.parent_execution_id) {
+                        fixes.push(unconditional_put_mutation(
+                            child_execution_key(p, e, &run.run_id),
+                            &run.run_id,
+                        )?);
+                    }
+                }
+                if !fixes.is_empty() {
+                    self.apply(fixes, "backfill child graph index")?;
+                }
+                match page.next_after {
+                    Some(k) => after = Some(k),
+                    None => break,
+                }
+            }
+            state.put(GRAPH_STATE_NAMESPACE, READY, serde_json::json!(true))?;
+        }
+        let prefix = format!("child-execution/{}/", encode_segment(parent)).into_bytes();
+        let mut after = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = state.scan_page_after(
+                GRAPH_STATE_NAMESPACE,
+                &prefix,
+                after.as_deref(),
+                100,
+                256,
+            )?;
+            for entry in page.entries {
+                let id = serde_json::from_value::<String>(entry.value)?;
+                if self.get_run(&id)?.is_some_and(|r| {
+                    r.value.parent_run_id.as_deref() == Some(parent)
+                        && !super::engine::is_terminal(r.value.status)
+                }) {
+                    ids.push(id);
+                }
+            }
+            match page.next_after {
+                Some(k) => after = Some(k),
+                None => break,
+            }
+        }
+        Ok(ids)
     }
 
     /// Child roots created by one exact parent node attempt.
@@ -854,6 +976,14 @@ impl GraphStore {
     }
 }
 
+fn work_child_key(owner: &super::model::WorkGraphOwner, run: &str) -> Vec<u8> {
+    format!(
+        "work-child/{}/{}/{}",
+        owner.binding.work_id, owner.binding.cycle_no, run
+    )
+    .into_bytes()
+}
+
 fn validate_create_run(run: &GraphRun, plan: &PlanRevision, event: &RunEvent) -> Result<()> {
     require_non_empty("run_id", &run.run_id)?;
     require_non_empty("thread_id", &run.thread_id)?;
@@ -988,7 +1118,8 @@ fn validate_run_transition(current: &GraphRun, run: &GraphRun, events: &[RunEven
     if run.run_id != current.run_id {
         anyhow::bail!("transition cannot change graph run identity");
     }
-    if run.thread_id != current.thread_id
+    if run.work_owner != current.work_owner
+        || run.thread_id != current.thread_id
         || run.parent_run_id != current.parent_run_id
         || run.parent_execution_id != current.parent_execution_id
         || run.template != current.template
@@ -1301,6 +1432,7 @@ mod tests {
 
     fn initial_records(run_id: &str) -> (GraphRun, PlanRevision, RunEvent) {
         let run = GraphRun {
+            work_owner: None,
             context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),

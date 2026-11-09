@@ -5,17 +5,58 @@ workflow state, and semantic memory stay under the local MiuMiu data directory.
 Remote LLM providers and configured MCP servers are external execution
 dependencies.
 
+Project-wide development principles: [Development Guidelines](DEVELOPMENT.md).
+These govern architecture design, implementation, refactoring, testing, and
+code review across the repository.
+
 Product baseline: [Graph Context and Dynamic Workflow](FEATURES.md). Context
 contract: [Continuous Context and Dynamic Workflows](CONTEXT-DESIGN.md). The
 [2026-09-09 acceptance evidence](CONTEXT-ACCEPTANCE.md) describes the recorded
 pre-integration run and is not a new acceptance claim for this merge.
+
+Planned persistent-work behavior is described in the [work lifecycle plan](WORK-LIFECYCLE-PLAN.md),
+with modules, execution contracts, and delivery batches in the
+[implementation plan](WORK-LIFECYCLE-IMPLEMENTATION.md). A1 implements the work
+domain and transaction foundation in `src/work`, with stable identities in
+`miumiu-core` and source-validity protection in MMDB. Its [validation record](acceptance/2026-11-03/work-a1/README.md)
+covers domain behavior and persistence. A2 ([validation record](acceptance/2026-11-04/work-a2/README.md)) connects a work-owned root execution
+to the existing Session runtime. A3 adds explicit CLI admission, scoped research
+tools, durable originals and artifact versions, report settlement, and a
+daemon-owned driver. Its [validation record](acceptance/2026-11-04/work-a3/README.md) binds the tested
+source and binary to a real Codex research, CLI acceptance, and cold reopen.
+A4 implements natural-language intake and follow-up in the gpui-kit 0.9.0 desktop.
+Its independent protocol actor replaces the former ChatTuiApp wrapper; native
+entities own drafts and focus, while the application owns cancellable subscriptions
+and joins the connection thread on exit. The [A4 validation record](acceptance/2026-11-04/work-a4/README.md)
+binds passing source checks and real desktop workflows to their actual builds;
+native Chinese IME composition still needs manual verification in that batch.
+A5 implements desktop work management, exact-version review and durable in-app
+notifications. Its [validation record](acceptance/2026-11-05/work-a5/README.md)
+binds passing automated checks and the main native workflows to their builds;
+Chinese IME composition, divider dragging and minimum-width navigation were pending at the end of A5. A6 implements new-template activation and
+early storage compatibility checks. Its [validation record](acceptance/2026-11-06/work-a6/README.md)
+separates real model/API cases, fixed-old-binary experiments and automated
+checks. After unlock, a desktop assignment reached human acceptance at spec 3,
+delivery 2. A second work item created with the desktop form completed under its
+on-delivery policy. The two earlier runs interrupted by provider stream failures
+retain their unknown usage. The user verified Chinese IME candidate confirmation, divider resizing and
+minimum-width navigation on build-7, completing local P1 acceptance. The [native validation record](acceptance/2026-11-06/work-a6/native/README.md) binds each observation to its build.
+B1 binds each coding assignment to a detached checkout at a resolved Git revision.
+The daemon records preparation before invoking Git and checks repository and directory identity on reuse.
+The execution scope owns the checkout-specific file tools and optional host shell. The process owner drains both pipes, controls the process group and records physical outcomes separately from work cancellation.
+Frozen code artifacts carry the patch, file fingerprints and applicable validation receipt. Delivery and acceptance recheck the version. Explicit cleanup preserves the independently stored delivery.
+See the [B1 validation record](acceptance/2026-11-06/work-b1/README.md) for shutdown, crash, stale acceptance and old-reader experiments.
+B2 stores the owning work, assignment, parent call, tool grant and checkout identity with a work-owned Graph. The WorkDriver issues a live child lease. The child uses the checkout-specific tools and charges model calls to the work budget. Standalone Graph recovery skips these runs. Approvals and observations of uncertain effects go through the owning work, tied to a plan revision and node attempt. A partial effect retains its own receipt, and the root owns delivery. See the [B2 validation record](acceptance/2026-11-07/work-b2/README.md).
+B3 admits new work only after Run/context and configured Graph recovery finish. A new cycle may resume from an unclaimed reservation, a settled continuation report, or a proven ready node in the same work-owned Graph. The driver checks the current mandate, pinned sources, checkout and cumulative budget, then rotates the assignment generation once. The resumed root can drive only the proven child; a general shell command is not a substitute for that plan. Legacy cycles retain explicit resume. See the [B3 validation record](acceptance/2026-11-07/work-b3/README.md).
+B4 verified the P2 delivery path against isolated data roots, including two concurrent checkouts, desktop acceptance of each frozen delivery, and rollback from a closed P1 backup. Conversation items now use the observed time of their persisted event for both live projection and historical reads. Legacy chat sources therefore retain their original times across repeated reads and daemon restarts. See the [fault matrix, rollback exercise and build records](acceptance/2026-11-07/work-b4/README.md).
+TUI work interaction is outside the desktop scope.
 
 ## Architecture
 
 MiuMiu separates its control plane from its data plane.
 
 ```text
-CLI / TUI / plain chat
+Desktop / CLI / TUI / plain chat
         |
         | versioned HTTP commands + SSE events
         v
@@ -39,6 +80,7 @@ Domain runtimes
   |-- Prompt Runtime
   |-- Agent Factory / Session Runtime
   |-- Run / Graph Runtime
+  |-- Work Runtime / Driver (optional)
   `-- Memory / Skills / MCP / Workflow
 ```
 
@@ -72,6 +114,7 @@ The repository is a Cargo workspace:
 | [`llm`](../src/llm/) | Catalog, route registry, adapter registry, and provider implementations |
 | [`tools`](../src/tools/) | Scoped tool registry, immutable snapshots, sandbox, and handlers |
 | [`runtime`](../src/runtime/) | Session facade, durable run state, graph execution, and storage |
+| [`work`](../src/work/) | Work commands, transaction ownership, execution admission, and cumulative usage |
 | [`memory`](../src/memory/) | Evidence-first semantic memory and projection worker |
 | [`skills`](../src/skills/) | Skill package loading and tool registration |
 | [`mcp`](../src/mcp/) | MCP connections and generation-safe tool reconciliation |
@@ -91,9 +134,9 @@ remains a valid verification target.
 
 | Bundle | Agent capabilities |
 |---|---|
-| `StandardBundle` | Full local assistant |
+| `StandardBundle` | Full local assistant; persistent work in the A6 candidate |
 | `MinimalBundle` | Chat plus workspace read/write |
-| `ResearchBundle` | Workspace read, web, memory, and skills |
+| `ResearchBundle` | Workspace read, web, memory, skills; persistent work in the A6 candidate |
 
 Build examples:
 
@@ -123,6 +166,7 @@ feature-skills
 feature-mcp
 feature-delegate
 feature-workflow
+feature-work  # included by standard/research in the A6 implementation
 ```
 
 `Bundle` supplies the static plugin source, mount list, built-in profile,
@@ -133,7 +177,9 @@ returning.
 
 ## Feature Scope
 
-Feature profiles are the only source of Agent capabilities.
+Feature profiles are the only source of Agent capabilities. This existing
+revision 1 profile remains valid and does not gain work permission merely by
+loading it in A6; new standard/research templates use revision 2.
 
 ```json
 {
@@ -253,6 +299,110 @@ when `network/web` is present.
 [`SessionRuntime`](../src/runtime/chat_runtime.rs) owns the default and named
 sessions. Semantic recall and capture run only when the session profile contains
 `knowledge/memory`.
+
+Work-owned root execution uses the same Session turn, model loop, checkpoint,
+and terminal persistence paths. `WorkEngine` reserves a `RunKind::Work` run in
+the work transaction, then `RunEngine` grants its unique start claim. A durable
+work binding alone grants no execution rights: a process-local `ExecutionScope`
+owns tool registrations, the exact input manifest, and dispatch authority.
+A tool grant records its operation role. Child grants, recovery authorization
+and dispatch use that role; older receipts are decoded conservatively. Goal-based
+work graphs save the original goal and authorized source pins with the first
+plan and carry them into later revisions. Standalone graphs can select
+knowledge using their own scope.
+
+Work commands and model/tool admission share the work control gate; already
+admitted results can settle after a pause. Model calls and checkpoints share
+the cumulative work ledger, which retains unknown usage and interrupted active
+intervals for reconciliation.
+
+Chat and work claim one durable session owner before writing. Ordinary chat
+creation now returns `Result`, and chat clear/undo cannot mutate a work session.
+Work inputs persist as versioned system Notices with source references, remain
+Notices through recovery and conversation projection, and cannot authorize user
+commands. Work execution stays crate-private; the transport-facing `WorkRuntime`
+coordinates original text, idempotent requests and domain commands.
+
+The `feature-work` build capability exposes `orchestration/work` only when the
+selected profile grants it. A6 includes the capability in standard/research
+builds and revision 2 templates for newly created configurations; existing
+explicit profiles retain their original grants. Existing configurations without
+`agents` receive frozen revision 1 grants during loose loading or model setup,
+while strict runtime loading still requires valid profiles. Minimal and generic
+worker profiles remain revision 1. The daemon negotiates API version 2 and retains `/v1` resource URLs;
+`miumiu work` and the desktop use these authenticated work resources.
+Mutation commands carry an operation ID and expected revision; observation and
+export do not schedule execution. Front chat exposes `work_query` and `work_intake`
+only through a leased root human turn. The handle binds the durable canonical input,
+message, Run, context era and feature scope; worker, Graph, sub-agent and nested
+execution do not receive it. `WorkIntake` freezes one bounded proposal per message,
+uses server-derived operation identities, and repairs durable Notice receipts.
+Incremental amendments preserve omitted fields. Accept/Answer use the exact
+versions presented before that human turn; a fresh lookup cannot upgrade consent.
+Desktop `work` entities retain drafts, focus and the exact work/question/delivery
+versions being reviewed. Their application-owned actor shares the desktop engine's
+runtime, survives chat navigation, and keeps bounded list/detail/body caches. A
+frozen local operation journal records request identity, body, versions and store
+binding before submission. Reopening only queries unresolved receipts; explicit
+retry uses the original request, and store replacement or cursor rollback
+quarantines old operations. Read-only reconciliation maps an intake identity to
+its exact domain command receipt without replaying the intake.
+
+`WorkInbox` owns notification identity, pending/resolved status, read state,
+unread counts and its independent projection revision. Work changes and their
+notifications share one StateStore transaction. Read acknowledgements do not
+advance work or authorize execution. First initialization backfills only current
+pending questions, deliveries and recovery facts. Global work SSE uses durable
+change and inbox counters, with a periodic O(1) repair check; it creates no chat
+session and stays quiet while counters are unchanged. The desktop uses bounded
+change pages after invalidation and retains reviewed versions during refresh.
+
+Presentation reads distinguish structured note text from verbatim history.
+Raw export retains the immutable pin's original bytes, length and SHA-256;
+a temporary file is published only after integrity verification. Execution
+inspection checks the work/run binding and paginates run steps. Explicit internal
+session purposes are claimed before writes, and ordinary chat listings exclude
+those durable owners. Legacy backfill uses actual content receipts and history
+sessions, preserving existing human claims and unknown sessions. Composition
+prepares those owners before ordinary-chat recovery, including when work
+execution is disabled. Chat recovery and chat admission use the same complete
+ownership predicate, so internal content cannot be reclassified as conversation.
+
+Before publishing the opened runtime store to recovery plugins, composition
+calls the work module's read-only work/inbox format check, even if work execution
+is disabled. Offline memory reset uses the same check. Unknown versions and
+missing or malformed metadata are rejected without initializing work indices
+or notifications. Opening the underlying store can still change physical
+storage files; this check promises no work-level recovery writes.
+
+Downgrade is unsupported for every directory containing work data. The fixed
+pre-work binary rejects a stored `RunKind::Work`, but can start against a queued
+work with no run and perform ordinary recovery writes. Use a consistent
+pre-upgrade backup in a separate directory; retain the newer work history.
+
+`WorkContext` saves bounded original text and immutable artifact versions in
+MMDB through recoverable write intents. Ownership and source checks apply again
+on reads and reports. The research tool set grants read-only source directories
+and exact web origins, including every redirect. Work context access is limited
+to records owned by that work; saved notes retain provenance. `work_save_artifact`,
+`work_report` and `work_request_input` have explicit operation grants.
+
+One `WorkDriver`, owned by Nucleus, holds 1–4 execution slots. Each owns one
+work's root, child executions and outstanding blocking jobs. A slot is released
+after those resources drain; waiting for one checkout's shell does not block
+other slots. When both queues have candidates, an answered work alternates
+with the oldest ordinary work. Both queues preserve their admission order. A
+worker receives current control status only after execution admission succeeds;
+old pause wording is historical input, while each dispatch remains guarded. A
+successful report seals business dispatch, records later same-response tools as
+not dispatched, and ends the run without a further model call. The driver only
+settles delivery after matching durable report-tool and Run terminal receipts.
+Startup never replays an interrupted model request. A proven continuation starts a new Run from durable facts; without such a checkpoint, the work remains held. Explicit resume only clears the shutdown-related recovery reasons. Shutdown closes
+admission, persists recovery requirements, drains tasks and tracked work/context storage
+writes, then releases the owner. Blocking write leases outlive cancelled async
+callers; context history and checkpoint jobs participate in the same drain
+contract. A timeout or failed recovery write still joins
+local tasks and returns an error; unknown remote usage/effects remain recorded.
 
 Agent runs are completion-driven and have no model-iteration, token, or
 wall-clock limit by default. Rig's finite 32-turn loop is an internal epoch:
@@ -398,6 +548,18 @@ The supplied bundles mount each feature under the instance ID matching its
 feature ID. Other instance IDs are rejected before runtime stores open; the
 core snapshot and registry types retain exact instance identity support.
 
+To grant work explicitly to an existing profile, add
+`{"id":"orchestration/work","feature":"orchestration/work","config":null}`
+to that profile's `features`, increment its `revision`, preserve all other
+configuration, and explicitly restart the daemon. The desktop distinguishes a
+missing build capability from a missing profile grant and shows the configuration
+path. Existing mandates and execution snapshots do not gain permissions; pre-B3 cycles still require explicit continuation after restart. This upgrade changes
+only the configuration selected by its owner, never all existing profiles.
+
+`work.maxActiveWork` is a daemon-wide integer from 1 to 4 (default 1).
+It takes effect at startup; values outside the range and non-integer values
+fail configuration validation. Each work retains its own cumulative budget.
+
 `agents.runBudget` is optional. Omitting the object, or any individual field,
 leaves that dimension unlimited.
 
@@ -414,8 +576,12 @@ The binary supports:
 `GET /health` reports Bundle name and the active feature profile identity,
 digest, and feature list. Endpoints for unavailable optional capabilities
 return `feature_unavailable` rather than constructing hidden fallback services.
-`POST /chat/{session_id}/cancel` explicitly cancels an active chat turn; SSE
-disconnect alone does not.
+`POST /chat/{session_id}/cancel` explicitly cancels the matching active request;
+SSE disconnect alone does not. `/chat` accepts a stable `messageId` with separate
+canonical and model inputs. First admission streams SSE; an identical retry returns
+the original Run and durable receipt as JSON, and a changed payload conflicts.
+The desktop persists unresolved submissions before sending, restores them for
+explicit receipt retrieval, and never restarts an interrupted model automatically.
 
 The versioned client control plane starts with `GET /v1/bootstrap`, which
 returns the daemon identity, data root, active Feature Profile, routes, tools,
@@ -452,6 +618,11 @@ cargo check -p miumiu --no-default-features --features bundle-research
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-MiuMiu pins the Nucleus lifecycle dependency. The context integration uses the
-sibling `../mmdb` workspace, including its versioned context, checkpoint and
-redaction contracts. Validate both workspaces together.
+MiuMiu builds against **two sibling checkouts**, `../mmdb` and
+`../nucleus`. Cargo.lock pins registry dependencies; it does not pin the
+contents of a path dependency. The product uses Rust 1.99.1, while MMDB and
+Nucleus are independently tested with 1.97.1. To reproduce the November 8
+review, run `bash tools/verify-architecture.sh` from the MiuMiu root. It
+verifies all three source fingerprints before starting tests. See the
+[review and results](reviews/2026-11-07-three-repository-architecture-review.html#remediation)
+for the exact inputs and limits of that run.

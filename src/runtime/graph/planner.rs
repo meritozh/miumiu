@@ -173,6 +173,7 @@ pub trait GraphPlanner: Send + Sync {
 }
 
 pub struct LlmGraphPlanner {
+    execution: Option<crate::runtime::execution::ExecutionHandle>,
     router: Arc<LlmRouter>,
     policy: PlannerPolicy,
     context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
@@ -181,6 +182,7 @@ pub struct LlmGraphPlanner {
 impl LlmGraphPlanner {
     pub fn new(router: Arc<LlmRouter>) -> Self {
         Self {
+            execution: None,
             router,
             policy: PlannerPolicy::default(),
             context: None,
@@ -189,12 +191,22 @@ impl LlmGraphPlanner {
 
     pub fn with_policy(router: Arc<LlmRouter>, policy: PlannerPolicy) -> Self {
         Self {
+            execution: None,
             router,
             policy,
             context: None,
         }
     }
 
+    pub(crate) fn for_work(
+        router: Arc<LlmRouter>,
+        execution: crate::runtime::execution::ExecutionHandle,
+    ) -> Self {
+        let mut planner = Self::new(router);
+        planner.execution = Some(execution);
+        planner.policy.max_output_tokens = 4096;
+        planner
+    }
     pub fn with_context(
         mut self,
         context: Arc<crate::runtime::context::ContextCoordinator>,
@@ -224,17 +236,27 @@ impl LlmGraphPlanner {
                 serde_json::json!({ "model_request": { "system": system_prompt, "user": prompt, "max_tokens": self.policy.max_output_tokens, "task": "general" } }), sources.clone())
                 .await.map_err(GraphPlannerError::Llm)?;
         }
-        let result = self
-            .router
-            .chat(ChatRequest {
-                messages: vec![ChatMessage::User(prompt)],
-                task_type: TaskType::General,
-                system_prompt: Some(system_prompt.to_string()),
-                max_tokens: Some(self.policy.max_output_tokens),
-                temperature: Some(0.0),
-                tools: Vec::new(),
-            })
-            .await;
+        let request = ChatRequest {
+            messages: vec![ChatMessage::User(prompt)],
+            task_type: TaskType::General,
+            system_prompt: Some(system_prompt.to_string()),
+            max_tokens: Some(self.policy.max_output_tokens),
+            temperature: Some(0.0),
+            tools: Vec::new(),
+        };
+        let result = match &self.execution {
+            Some(lease) => {
+                self.router
+                    .work_chat(
+                        lease,
+                        crate::runtime::execution::ModelCallKind::Planner,
+                        format!("{}:planner:{history_id}", lease.run().run_id),
+                        request,
+                    )
+                    .await
+            }
+            None => self.router.chat(request).await,
+        };
         if let (Some(context), Some(run)) = (&self.context, run) {
             let payload = match &result {
                 Ok(message) => serde_json::json!({ "model_response": message }),
@@ -291,6 +313,7 @@ impl GraphPlanner for LlmGraphPlanner {
                     .records
                     .iter()
                     .map(|record| record.header.pin.clone())
+                    .chain(request.context.references.iter().cloned())
                     .collect(),
             )
             .await?;
@@ -1393,6 +1416,7 @@ fn replan_sources(request: &ReplanRequest) -> Vec<mmdb::context::RecordPin> {
         .iter()
         .map(|record| record.header.pin.clone())
         .collect::<Vec<_>>();
+    sources.extend(request.context.references.iter().cloned());
     if let super::model::ReplanCause::NewEvidence {
         sources: evidence, ..
     } = &request.cause

@@ -1,0 +1,590 @@
+{
+  "desktop": {
+    "store_identity": "e97f0b4f-b282-47d9-8752-e4ddf055492f",
+    "minimum_change_cursor": 19,
+    "draft_key": "direct/d3ccd0be-9485-43a8-936f-de251ec333be",
+    "request": {
+      "kind": "command",
+      "request": {
+        "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+        "body": {
+          "operation_id": "01M6T4ZG57YQN39WX2BKXV9A9R",
+          "expected_revision": 6,
+          "text": "验收已阅读的交付 1，工作轮次 1，要求版本 1。",
+          "action": {
+            "kind": "accept",
+            "cycle_no": 1,
+            "spec_revision": 1,
+            "delivery_version": 1
+          }
+        }
+      }
+    },
+    "outcome": {
+      "status": "accepted",
+      "receipt": {
+        "operation_id": "01M6T4ZG57YQN39WX2BKXV9A9R",
+        "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+        "revision": 7,
+        "event_sequence": 7,
+        "change_cursor": 20,
+        "input_sequence": null,
+        "delivery_version": null,
+        "attention": null
+      }
+    },
+    "quarantined": false
+  },
+  "operation": {
+    "status": "accepted",
+    "receipt": {
+      "operation_id": "01M6T4ZG57YQN39WX2BKXV9A9R",
+      "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+      "revision": 7,
+      "event_sequence": 7,
+      "change_cursor": 20,
+      "input_sequence": null,
+      "delivery_version": null,
+      "attention": null
+    }
+  },
+  "events": {
+    "kind": "events",
+    "value": {
+      "items": [
+        {
+          "operation_id": "6ZVJZZVN6RP8ZXSX97G4MVEB5V",
+          "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+          "sequence": 1,
+          "revision": 1,
+          "change_cursor": 8,
+          "cycle_no": 1,
+          "spec_revision": 1,
+          "control_revision": 1,
+          "assignment": null,
+          "run_id": null,
+          "input_sequence": 1,
+          "delivery_version": null,
+          "attention": null,
+          "kind": "created",
+          "source": {
+            "record": {
+              "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+              "owner": "local-user",
+              "kind": "history",
+              "id": "01M6T4V35JX0NAWR1G00T48YMA"
+            },
+            "revision": 1
+          },
+          "at_ms": 1794026343873
+        },
+        {
+          "operation_id": "37E4PBR9N6TRPD8GZTMQP32MSN",
+          "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+          "sequence": 2,
+          "revision": 2,
+          "change_cursor": 9,
+          "cycle_no": 1,
+          "spec_revision": 1,
+          "control_revision": 1,
+          "assignment": {
+            "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+            "cycle_no": 1,
+            "assignment_id": "0df891ba-ddf2-455c-bcde-12df18534b59",
+            "assignment_generation": 1
+          },
+          "run_id": null,
+          "input_sequence": null,
+          "delivery_version": null,
+          "attention": null,
+          "kind": "assigned",
+          "source": null,
+          "at_ms": 1794026344830
+        },
+        {
+          "operation_id": "1JFQBQSQEQZCXQRNYSJ2TWPTZW",
+          "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+          "sequence": 3,
+          "revision": 3,
+          "change_cursor": 10,
+          "cycle_no": 1,
+          "spec_revision": 1,
+          "control_revision": 1,
+          "assignment": {
+            "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+            "cycle_no": 1,
+            "assignment_id": "0df891ba-ddf2-455c-bcde-12df18534b59",
+            "assignment_generation": 1
+          },
+          "run_id": "e22be01e-3aa0-4699-8d40-2ca4b1bb2e80",
+          "input_sequence": null,
+          "delivery_version": null,
+          "attention": null,
+          "kind": "round_reserved",
+          "source": null,
+          "at_ms": 1794026344867
+        },
+        {
+          "operation_id": "3WNQD4J5S3W7JV7ABKQ75611VK",
+          "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+          "sequence": 4,
+          "revision": 4,
+          "change_cursor": 13,
+          "cycle_no": 1,
+          "spec_revision": 1,
+          "control_revision": 1,
+          "assignment": {
+            "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+            "cycle_no": 1,
+            "assignment_id": "0df891ba-ddf2-455c-bcde-12df18534b59",
+            "assignment_generation": 1
+          },
+          "run_id": "e22be01e-3aa0-4699-8d40-2ca4b1bb2e80",
+          "input_sequence": null,
+          "delivery_version": null,
+          "attention": null,
+          "kind": "inputs_delivered",
+          "source": {
+            "record": {
+              "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+              "owner": "local-user",
+              "kind": "history",
+              "id": "01M6T4V4MG4Z3PK0HBA0NG1770"
+            },
+            "revision": 1
+          },
+          "at_ms": 1794026345221
+        },
+        {
+          "operation_id": "5PHDZSXD94JVHQ7HQAV57W3DJP",
+          "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+          "sequence": 5,
+          "revision": 5,
+          "change_cursor": 15,
+          "cycle_no": 1,
+          "spec_revision": 1,
+          "control_revision": 1,
+          "assignment": {
+            "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+            "cycle_no": 1,
+            "assignment_id": "0df891ba-ddf2-455c-bcde-12df18534b59",
+            "assignment_generation": 1
+          },
+          "run_id": "e22be01e-3aa0-4699-8d40-2ca4b1bb2e80",
+          "input_sequence": null,
+          "delivery_version": null,
+          "attention": null,
+          "kind": "report_proposed",
+          "source": {
+            "record": {
+              "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+              "owner": "local-user",
+              "kind": "history",
+              "id": "01M6T4WTWQ3JWBPRX3EJ88Z0BA"
+            },
+            "revision": 1
+          },
+          "at_ms": 1794026400995
+        },
+        {
+          "operation_id": "2WWWXNEYBHQYS63ETC8W939F0K",
+          "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+          "sequence": 6,
+          "revision": 6,
+          "change_cursor": 16,
+          "cycle_no": 1,
+          "spec_revision": 1,
+          "control_revision": 1,
+          "assignment": {
+            "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+            "cycle_no": 1,
+            "assignment_id": "0df891ba-ddf2-455c-bcde-12df18534b59",
+            "assignment_generation": 1
+          },
+          "run_id": "e22be01e-3aa0-4699-8d40-2ca4b1bb2e80",
+          "input_sequence": null,
+          "delivery_version": 1,
+          "attention": null,
+          "kind": "round_finished",
+          "source": {
+            "record": {
+              "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+              "owner": "local-user",
+              "kind": "history",
+              "id": "01M6T4WTWQ3JWBPRX3EJ88Z0BA"
+            },
+            "revision": 1
+          },
+          "at_ms": 1794026402082
+        },
+        {
+          "operation_id": "4E67VTH1S1RHSECNYDRECJP6QJ",
+          "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+          "sequence": 7,
+          "revision": 7,
+          "change_cursor": 20,
+          "cycle_no": 1,
+          "spec_revision": 1,
+          "control_revision": 1,
+          "assignment": {
+            "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+            "cycle_no": 1,
+            "assignment_id": "0df891ba-ddf2-455c-bcde-12df18534b59",
+            "assignment_generation": 1
+          },
+          "run_id": null,
+          "input_sequence": null,
+          "delivery_version": null,
+          "attention": null,
+          "kind": "accepted",
+          "source": {
+            "record": {
+              "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+              "owner": "local-user",
+              "kind": "history",
+              "id": "01M6T4ZG98Y2VTWHPM541KR8N3"
+            },
+            "revision": 1
+          },
+          "at_ms": 1794026488188
+        }
+      ],
+      "next": null
+    }
+  },
+  "detail": {
+    "environment": {
+      "work": "d3ccd0be-9485-43a8-936f-de251ec333be",
+      "id": "17e1bed2-69df-446f-81dd-64741d01c72e",
+      "directory": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/pair-final/data/work-environments/17e1bed2-69df-446f-81dd-64741d01c72e",
+      "repository": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/pair-final/workspace/sample",
+      "common_git_dir": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/pair-final/workspace/sample/.git",
+      "base": "8e827b84b956d65aa647fb951052d2d9c9077a5a",
+      "status": "ready",
+      "common_identity": [
+        16777234,
+        280799511
+      ],
+      "identity": [
+        16777234,
+        280800928
+      ],
+      "confirmed_version": "bc38b430497a6b8bcec566abd3e93fff8ef1271f5cd38cdbf304ccbcddcb4e88"
+    },
+    "view": {
+      "usage": {
+        "model_calls": 5,
+        "input_tokens": 25684,
+        "output_tokens": 683,
+        "total_tokens": 26367,
+        "reserved_tokens": 0,
+        "unsettled_calls": 0,
+        "active_ms": 56960,
+        "open_segments": 0
+      },
+      "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+      "revision": 7,
+      "cycle_no": 1,
+      "spec": {
+        "revision": 1,
+        "definition": {
+          "goal": {
+            "record": {
+              "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+              "owner": "local-user",
+              "kind": "object",
+              "id": "01M6T4V395S5JV6BBPWDJYZH4Y"
+            },
+            "revision": 1
+          },
+          "constraints": [],
+          "requirements": [
+            {
+              "key": "requirement-1",
+              "description": {
+                "record": {
+                  "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+                  "owner": "local-user",
+                  "kind": "object",
+                  "id": "01M6T4V3C496WZ34W0XZX9VYQB"
+                },
+                "revision": 1
+              }
+            }
+          ],
+          "completion": "human_review",
+          "mandate": {
+            "orchestration": [
+              "graph",
+              "delegate"
+            ],
+            "resources": [
+              {
+                "kind": "work_artifacts"
+              },
+              {
+                "kind": "coding_project",
+                "repository": "/private/var/folders/3x/m2j06zgx36x91rfd1lx059bh0000gn/T/miu-b4-owned-3jl9k1an/pair-final/workspace/sample",
+                "base": "8e827b84b956d65aa647fb951052d2d9c9077a5a",
+                "shell": true
+              }
+            ],
+            "actions": [
+              "read",
+              "save_artifact",
+              "modify_files",
+              "execute_shell"
+            ],
+            "features": {
+              "profileId": "standard",
+              "profileRevision": 2,
+              "digest": "ff2f4a5ffc4472a72b3ce0fc121a5315503b8566dac90805822991ddd80bd3c7",
+              "grants": {
+                "extension/mcp": {
+                  "feature": "extension/mcp",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "extension/skills": {
+                  "feature": "extension/skills",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "knowledge/memory": {
+                  "feature": "knowledge/memory",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "network/web": {
+                  "feature": "network/web",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "orchestration/delegate": {
+                  "feature": "orchestration/delegate",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "orchestration/work": {
+                  "feature": "orchestration/work",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "orchestration/workflow": {
+                  "feature": "orchestration/workflow",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "process/shell": {
+                  "feature": "process/shell",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "workspace/read": {
+                  "feature": "workspace/read",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                },
+                "workspace/write": {
+                  "feature": "workspace/write",
+                  "configDigest": "03f88b99c3d8073bba8948d6e762aac443b265f606cc05abd4d172f03a4def6a"
+                }
+              }
+            },
+            "budget": {
+              "max_model_calls": 30,
+              "max_tokens": 600000,
+              "max_active_ms": 360000
+            }
+          }
+        },
+        "authorization_source": {
+          "record": {
+            "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+            "owner": "local-user",
+            "kind": "history",
+            "id": "01M6T4V35JX0NAWR1G00T48YMA"
+          },
+          "revision": 1
+        }
+      },
+      "phase": "completed",
+      "control_revision": 1,
+      "pause": null,
+      "outcome": {
+        "kind": "completed",
+        "completion": {
+          "delivery_version": 1,
+          "spec_revision": 1,
+          "method": "human_review",
+          "at_ms": 1794026488188
+        }
+      },
+      "recovery": [],
+      "active_run": null,
+      "stop_requested": false,
+      "execution_sealed": false,
+      "assignment": {
+        "work_id": "d3ccd0be-9485-43a8-936f-de251ec333be",
+        "cycle_no": 1,
+        "assignment_id": "0df891ba-ddf2-455c-bcde-12df18534b59",
+        "assignment_generation": 1
+      },
+      "pending_inputs": 0,
+      "attention": null,
+      "current_delivery": 1,
+      "sources_available": true,
+      "related_work": null,
+      "created_at_ms": 1794026343873,
+      "updated_at_ms": 1794026488188
+    },
+    "goal": {
+      "pin": {
+        "record": {
+          "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+          "owner": "local-user",
+          "kind": "object",
+          "id": "01M6T4V395S5JV6BBPWDJYZH4Y"
+        },
+        "revision": 1
+      },
+      "text": "在自己副本执行这两个命令后交付。第一步使用 shell 执行一次（不可重放，timeoutSecs=60）：printf '%s\\n' plum > value.txt && printf '%s\\n' plum >> once.txt && date +%s && sleep 22 && date +%s 。第二步 shell 设置 verify=true 执行只读命令：test \"$(cat value.txt)\" = plum && test \"$(cat once.txt)\" = plum && test \"$(wc -l < once.txt | tr -d ' ')\" = 1 。用 code_evidence 冻结并将返回的 report_artifacts 原样用于 work_report next=deliver。不要委派或建图。",
+      "total_bytes": 514,
+      "next_offset": null,
+      "unavailable": null
+    },
+    "requirements": [
+      {
+        "pin": {
+          "record": {
+            "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+            "owner": "local-user",
+            "kind": "object",
+            "id": "01M6T4V3C496WZ34W0XZX9VYQB"
+          },
+          "revision": 1
+        },
+        "text": "提交当前副本的冻结代码证据",
+        "total_bytes": 39,
+        "next_offset": null,
+        "unavailable": null
+      }
+    ],
+    "constraints": [],
+    "attention": null,
+    "question": null,
+    "choices": [],
+    "delivery": {
+      "version": 1,
+      "cycle_no": 1,
+      "spec_revision": 1,
+      "run_id": "e22be01e-3aa0-4699-8d40-2ca4b1bb2e80",
+      "report": {
+        "record": {
+          "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+          "owner": "local-user",
+          "kind": "history",
+          "id": "01M6T4WTWQ3JWBPRX3EJ88Z0BA"
+        },
+        "revision": 1
+      },
+      "artifacts": [
+        {
+          "requirement": "requirement-1",
+          "artifact": {
+            "record": {
+              "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+              "owner": "local-user",
+              "kind": "history",
+              "id": "01M6T4WJSKEKN5ZH9JDPH67N8N"
+            },
+            "revision": 1
+          },
+          "evidence": [
+            {
+              "record": {
+                "era": "01M6T3E65GKVZ6D5KWHPQ3NN47",
+                "owner": "local-user",
+                "kind": "object",
+                "id": "01M6T4V395S5JV6BBPWDJYZH4Y"
+              },
+              "revision": 1
+            }
+          ]
+        }
+      ],
+      "created_at_ms": 1794026402082
+    },
+    "actions": [
+      {
+        "action": "append",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "amend",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "pause",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "resume",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "cancel",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "answer",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "answer_and_resume",
+        "available": false,
+        "reason": "work or referenced work record was not found",
+        "remaining_recovery": []
+      },
+      {
+        "action": "accept",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "archive_environment",
+        "available": true,
+        "reason": null,
+        "remaining_recovery": []
+      },
+      {
+        "action": "clean_environment",
+        "available": false,
+        "reason": "当前环境状态不允许此操作",
+        "remaining_recovery": []
+      },
+      {
+        "action": "retry",
+        "available": false,
+        "reason": "work is blocked: work has ended",
+        "remaining_recovery": []
+      },
+      {
+        "action": "reopen",
+        "available": true,
+        "reason": null,
+        "remaining_recovery": []
+      }
+    ],
+    "sync": {
+      "store_identity": "e97f0b4f-b282-47d9-8752-e4ddf055492f",
+      "change_cursor": 20,
+      "inbox_revision": 10
+    }
+  },
+  "reopened_pid": 33297
+}

@@ -1,20 +1,22 @@
-use gpui::{
-    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, IntoElement,
-    ParentElement as _, Render, Styled, Subscription, Window,
-};
-use gpui_component::{
+use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputContentType, InputState},
     v_flex, ActiveTheme as _, Disableable as _, Selectable as _, StyledExt as _, TitleBar,
 };
+use gpui_kit::{
+    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, IntoElement,
+    ParentElement as _, Render, Styled, Subscription, Window,
+};
 
+use crate::daemon::protocol::SetupRequest as SetupChoices;
 use crate::daemon::setup::setup_providers;
 use crate::llm::codex;
 use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
-use crate::transport::tui::launchboard::{
-    default_model_for_provider, detect_computer_use_driver, persist_setup_choices, SetupChoices,
+use crate::transport::setup::{
+    default_model_for as default_model_for_provider,
+    detect_cua_driver as detect_computer_use_driver,
 };
 
 use super::theme;
@@ -38,7 +40,9 @@ pub struct SetupView {
     model: Entity<InputState>,
     add_cua: bool,
     cua_path: Option<std::path::PathBuf>,
-    _show_key: bool,
+    busy: bool,
+    job: Option<super::setup_job::SetupJob>,
+    _operation: Option<gpui_kit::Task<()>>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -60,7 +64,9 @@ impl SetupView {
             model,
             add_cua: false,
             cua_path: detect_computer_use_driver(),
-            _show_key: false,
+            busy: false,
+            job: None,
+            _operation: None,
             error: None,
             _subscriptions: Vec::new(),
         }
@@ -117,35 +123,114 @@ impl SetupView {
         if model.trim().is_empty() {
             model = default_model_for_provider(provider).to_string();
         }
-        if let Err(error) = persist_setup_choices(
-            &self.paths,
-            &SetupChoices {
-                provider,
-                api_key,
-                base_url,
-                model,
-                add_cua_mcp: self.add_cua,
-                cua_path: self.cua_path.clone(),
-            },
-        ) {
-            self.error = Some(error.to_string());
-            cx.notify();
+        if self.busy {
             return;
         }
+        let choices = SetupChoices {
+            provider,
+            api_key,
+            base_url,
+            model,
+            add_cua_mcp: self.add_cua,
+            cua_path: self.cua_path.clone(),
+        };
         let paths = self.paths.clone();
-        window.remove_window();
-        super::open_chat_after_setup(paths, cx);
+        self.busy = true;
+        cx.notify();
+        let started = super::setup_job::SetupJob::start(move |stop| async move {
+            tokio::select! {
+                _=stop.cancelled()=>anyhow::bail!("Setup cancelled"),
+                result=async {
+                    let client=crate::daemon::client::DaemonClient::connect_for_setup(&paths).await?;
+                    let result=client.apply_setup(&choices).await?;
+                    anyhow::ensure!(result.saved,"Setup was not saved");
+                    anyhow::ensure!(!result.restart_required,"Configuration saved. Restart the daemon to apply it.");
+                    Ok::<_,anyhow::Error>(paths)
+                }=>result,
+            }
+        });
+        let (owner, job) = match started {
+            Ok(value) => value,
+            Err(error) => {
+                self.busy = false;
+                self.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.job = Some(owner);
+        self._operation = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Setup connection closed")));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                this.job.take();
+                match result {
+                    Ok(paths) => {
+                        window.remove_window();
+                        super::open_chat_after_setup(paths, cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     fn connect_codex(&mut self, cx: &mut Context<Self>) {
-        match codex::login() {
-            Ok(_) => {
-                self.error = None;
-                self.step = Step::Model;
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        if self.busy {
+            return;
         }
+        self.busy = true;
         cx.notify();
+        let started = super::setup_job::SetupJob::start(|stop| async move {
+            let binary = codex::binary()
+                .ok_or_else(|| anyhow::anyhow!("Install Codex CLI to connect this provider"))?;
+            let mut child = tokio::process::Command::new(binary)
+                .arg("login")
+                .kill_on_drop(true)
+                .spawn()?;
+            let status = tokio::select! {
+                _=stop.cancelled()=>{child.kill().await?;let _=child.wait().await;anyhow::bail!("Login cancelled");},
+                result=child.wait()=>result?,
+            };
+            anyhow::ensure!(status.success(), "Codex login exited with {status}");
+            anyhow::ensure!(
+                codex::status().chatgpt_logged_in,
+                "Codex login has not completed"
+            );
+            Ok(())
+        });
+        let (owner, job) = match started {
+            Ok(value) => value,
+            Err(error) => {
+                self.busy = false;
+                self.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.job = Some(owner);
+        self._operation = Some(cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Login connection closed")));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.job.take();
+                match result {
+                    Ok(_) => {
+                        this.error = None;
+                        this.step = Step::Model;
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
     }
 }
 
@@ -209,7 +294,7 @@ impl Render for SetupView {
                                             .gap_3()
                                             .child(div().child("Codex uses `codex login` instead of an API key."))
                                             .child(
-                                                Button::new("codex-login")
+                                                Button::new("codex-login").disabled(self.busy)
                                                     .primary()
                                                     .label("Connect Codex…")
                                                     .on_click(cx.listener(|this, _, _, cx| this.connect_codex(cx))),
@@ -265,11 +350,11 @@ impl Render for SetupView {
                                         Button::new("back")
                                             .ghost()
                                             .label("Back")
-                                            .disabled(self.step == Step::Welcome)
+                                            .disabled(self.busy || self.step == Step::Welcome)
                                             .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
                                     )
                                     .child(
-                                        Button::new("next")
+                                        Button::new("next").disabled(self.busy)
                                             .primary()
                                             .label(if self.step == Step::Ready {
                                                 "Start chatting"

@@ -110,6 +110,41 @@ pub struct LlmRouter {
 }
 
 impl LlmRouter {
+    /// One admitted request, one provider attempt. A lost reply leaves usage
+    /// unknown and cannot be retried through an unmetered fallback route.
+    pub(crate) async fn work_chat(
+        &self,
+        lease: &crate::runtime::execution::ExecutionHandle,
+        kind: crate::runtime::execution::ModelCallKind,
+        id: String,
+        request: ChatRequest,
+    ) -> anyhow::Result<AssistantMessage> {
+        let max = request
+            .max_tokens
+            .ok_or_else(|| anyhow::anyhow!("bounded work output required"))?;
+        let (routed, key) = require_keyed_route(&self.registry, request.task_type)?;
+        let adapter = self
+            .adapters
+            .get(routed.provider.id)
+            .ok_or_else(|| anyhow::anyhow!("missing work model adapter"))?;
+        let permit = lease
+            .reserve_call(
+                id,
+                kind,
+                serde_json::to_vec(&request)?.len() as u64,
+                u64::from(max),
+            )
+            .await?;
+        let response = tokio::select! {
+            biased;
+            reply=adapter.chat(&routed,&key,request)=>reply,
+            stopped=lease.stopped_signal()=>Err(stopped.into()),
+        };
+        permit
+            .settle(response.as_ref().ok().and_then(|r| r.usage.clone()))
+            .await?;
+        response
+    }
     pub fn new(registry: Arc<Registry>) -> Self {
         let adapters = Arc::new(LlmAdapterRegistry::new());
         let registrations = builtin_adapters()
@@ -365,7 +400,12 @@ impl LlmRouterTrait for LlmRouter {
     }
 
     async fn run_agent(&self, mut params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
-        let task = TaskType::Chat;
+        params.validate_execution()?;
+        let task = if params.control.execution.is_some() {
+            TaskType::General
+        } else {
+            TaskType::Chat
+        };
 
         // Resolve primary route.
         let (routed, api_key) = match require_keyed_route(&self.registry, task) {
@@ -600,7 +640,7 @@ where
                 circuit.record_failure();
                 let transient = is_transient_error(&e);
                 tracing::warn!(
-                    "{task:?} attempt {attempt} on {provider_name} failed (transient={transient}): {e}"
+                    "{task:?} attempt {attempt} on {provider_name} failed (transient={transient}): {e:#}"
                 );
                 if !transient {
                     return Err(e);

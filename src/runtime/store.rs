@@ -73,11 +73,20 @@ pub struct ToolCallEntry {
     pub completed_at_ts: Option<u64>,
 }
 
+pub(crate) struct ToolReceiptFact {
+    pub role: crate::tools::types::WorkToolRole,
+    pub id: String,
+    pub name: String,
+    pub outcome: Option<ToolOutcome>,
+    pub terminal: bool,
+}
+
 /// Opaque authority to replace one durable running conversation with its
 /// terminal projection. Runtime storage details never cross this interface.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TerminalConversationCommit {
     state_identity: usize,
+    session_id: String,
     key: Vec<u8>,
     expected_revision: u64,
     value: Value,
@@ -185,6 +194,20 @@ pub struct RuntimeStore {
     context: Arc<std::sync::RwLock<std::sync::Weak<crate::runtime::context::ContextCoordinator>>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "purpose", rename_all = "snake_case")]
+pub(crate) enum InternalSessionPurpose {
+    WorkContent { work_id: miumiu_core::WorkId },
+    WorkIntake,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SessionOwner {
+    Work(miumiu_core::WorkId),
+    Internal(InternalSessionPurpose),
+}
+
 impl RuntimeStore {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         Ok(Self::new(Arc::new(StateStore::open_path(
@@ -265,6 +288,7 @@ impl RuntimeStore {
         );
         Ok(TerminalConversationCommit {
             state_identity: state_identity(&self.state),
+            session_id: turn.session_id.clone(),
             key,
             expected_revision: running.revision,
             value: serde_json::to_value(turn)?,
@@ -288,7 +312,7 @@ impl RuntimeStore {
                 .all(|mutation| mutation.namespace() != NS_CONVERSATION_TURNS),
             "memory mutations cannot write the runtime conversation namespace"
         );
-        let mut mutations = Vec::with_capacity(memory_mutations.len() + 1);
+        let mut mutations = vec![turn_view_changed(&commit.session_id)];
         mutations.push(NamespacedStateMutation::new(
             NS_CONVERSATION_TURNS,
             StateMutation::Put {
@@ -353,6 +377,7 @@ impl RuntimeStore {
         Ok(Some(RecoveredTerminalTurn {
             state_commit: TerminalConversationCommit {
                 state_identity: state_identity(state),
+                session_id: session_id.into(),
                 key: entry.key,
                 expected_revision: entry.revision,
                 value: serde_json::to_value(conversation)?,
@@ -558,7 +583,172 @@ impl RuntimeStore {
         Ok(runtime_run(state, run_id)?.is_some_and(|run| run.status != RunStatus::Running))
     }
 
+    /// Missing legacy ownership is unclaimed. A durable JSON null is an
+    /// ordinary chat claim; a WorkId is an immutable work claim.
+    pub(crate) fn work_session_owner(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<miumiu_core::WorkId>> {
+        Ok(self
+            .state
+            .get("runtime.work_sessions", session_id)?
+            .map(|entry| serde_json::from_value::<Option<SessionOwner>>(entry.value))
+            .transpose()?
+            .flatten()
+            .and_then(|owner| match owner {
+                SessionOwner::Work(id) => Some(id),
+                SessionOwner::Internal(_) => None,
+            }))
+    }
+
+    /// Unclaimed legacy history and durable ordinary claims may be recovered
+    /// as chat. Execution and internal-content ownership both exclude it.
+    pub(crate) fn is_chat_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .state
+            .get("runtime.work_sessions", session_id)?
+            .is_none_or(|e| e.value.is_null()))
+    }
+
+    pub(crate) fn assert_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_chat_session(session_id)?,
+            "session is owned by persistent work"
+        );
+        Ok(())
+    }
+
+    /// Claims the session before any ordinary history mutation, so a racing
+    /// work reservation cannot take it over between checking and writing.
+    pub(crate) fn claim_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
+        match self.state.get("runtime.work_sessions", session_id)? {
+            Some(entry) => {
+                let owner: Option<SessionOwner> = serde_json::from_value(entry.value)?;
+                anyhow::ensure!(owner.is_none(), "session is owned by persistent work");
+            }
+            None => match self
+                .state
+                .apply_namespaced(vec![NamespacedStateMutation::new(
+                    "runtime.work_sessions",
+                    StateMutation::Put {
+                        key: session_id.as_bytes().to_vec(),
+                        value: serde_json::Value::Null,
+                        expected_revision: Some(0),
+                    },
+                )]) {
+                Ok(()) => {}
+                Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
+                    self.assert_chat_session(session_id)?
+                }
+                Err(error) => return Err(error.into()),
+            },
+        }
+        self.state.confirm_durable()?;
+        Ok(())
+    }
+
+    /// The same immutable claim row excludes both ordinary chat and worker
+    /// reservations. Register before writing an internal history original.
+    pub(crate) fn claim_internal_session(
+        &self,
+        session_id: &str,
+        purpose: InternalSessionPurpose,
+    ) -> anyhow::Result<()> {
+        let value = serde_json::to_value(&purpose)?;
+        if let Some(entry) = self.state.get("runtime.work_sessions", session_id)? {
+            anyhow::ensure!(entry.value == value, "session already has another owner");
+        } else {
+            anyhow::ensure!(
+                self.state.get(NS_CHAT_SESSIONS, session_id)?.is_none(),
+                "session already belongs to chat"
+            );
+            match self.state.apply(
+                "runtime.work_sessions",
+                vec![StateMutation::Put {
+                    key: session_id.as_bytes().to_vec(),
+                    value: value.clone(),
+                    expected_revision: Some(0),
+                }],
+            ) {
+                Ok(()) => {}
+                Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
+                    anyhow::ensure!(
+                        self.state
+                            .get("runtime.work_sessions", session_id)?
+                            .is_some_and(|e| e.value == value),
+                        "session ownership changed"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.state.confirm_durable()?;
+        Ok(())
+    }
+
+    /// Allocate an opaque session for this internal purpose. A human session
+    /// whose name happens to resemble an old work prefix remains untouched.
+    pub(crate) fn internal_session(
+        &self,
+        purpose: InternalSessionPurpose,
+    ) -> anyhow::Result<String> {
+        const NS: &str = "runtime.internal_sessions_v1";
+        let key = serde_json::to_string(&purpose)?;
+        for _ in 0..8 {
+            if let Some(entry) = self.state.get(NS, &key)? {
+                let session: String = serde_json::from_value(entry.value)?;
+                self.claim_internal_session(&session, purpose.clone())?;
+                return Ok(session);
+            }
+            let session = format!("internal-{}", uuid::Uuid::new_v4());
+            let writes = vec![
+                NamespacedStateMutation::new(
+                    "runtime.work_sessions",
+                    StateMutation::Put {
+                        key: session.as_bytes().to_vec(),
+                        value: serde_json::to_value(&purpose)?,
+                        expected_revision: Some(0),
+                    },
+                ),
+                NamespacedStateMutation::new(
+                    NS,
+                    StateMutation::Put {
+                        key: key.as_bytes().to_vec(),
+                        value: serde_json::to_value(&session)?,
+                        expected_revision: Some(0),
+                    },
+                ),
+            ];
+            match self.state.apply_namespaced(writes) {
+                Ok(()) => {
+                    self.state.confirm_durable()?;
+                    return Ok(session);
+                }
+                Err(mmdb::core::Error::StateRevisionConflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!("internal session allocation is busy")
+    }
+
+    pub(crate) fn backfill_internal_session(
+        &self,
+        session_id: &str,
+        purpose: InternalSessionPurpose,
+    ) -> anyhow::Result<()> {
+        if self
+            .state
+            .get("runtime.work_sessions", session_id)?
+            .is_some()
+            || self.state.get(NS_CHAT_SESSIONS, session_id)?.is_some()
+        {
+            return Ok(());
+        }
+        self.claim_internal_session(session_id, purpose)
+    }
+
     pub async fn ensure_chat_session(&self, session_id: &str, source: &str) -> anyhow::Result<()> {
+        self.claim_chat_session(session_id)?;
         let now = now_u64();
         let mut session = self
             .get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
@@ -659,6 +849,20 @@ impl RuntimeStore {
         turn_id: &str,
         messages: &[ChatMessage],
     ) -> anyhow::Result<()> {
+        let work_owner = self.work_session_owner(session_id)?;
+        if let Some(owner) = work_owner {
+            let run = runtime_run(&self.state, turn_id)?
+                .ok_or_else(|| anyhow::anyhow!("work run missing"))?;
+            anyhow::ensure!(
+                run.thread_id == session_id
+                    && run.kind == crate::runtime::run::RunKind::Work
+                    && run.work.is_some_and(|binding| binding.work_id == owner),
+                "message write is not owned by this work"
+            );
+        }
+        if work_owner.is_none() {
+            self.claim_chat_session(session_id)?;
+        }
         let prefix = scoped_prefix(session_id);
         let entries = messages
             .iter()
@@ -678,6 +882,9 @@ impl RuntimeStore {
         self.state
             .replace_prefix(NS_CHAT_MESSAGES, &prefix, entries)?;
 
+        if work_owner.is_some() {
+            return Ok(());
+        }
         self.ensure_chat_session(session_id, "chat").await?;
         if let Some(mut session) =
             self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
@@ -728,6 +935,7 @@ impl RuntimeStore {
         run_id: &str,
         messages: Option<(&str, &[ChatMessage])>,
     ) -> anyhow::Result<bool> {
+        self.claim_chat_session(session_id)?;
         let turn_key = conversation_turn_key_from_ids(session_id, run_id);
         let Some(turn_entry) = self.state.get(NS_CONVERSATION_TURNS, &turn_key)? else {
             return Ok(false);
@@ -750,6 +958,7 @@ impl RuntimeStore {
             },
         )];
 
+        mutations.push(turn_view_changed(session_id));
         if let Some((history_turn_id, messages)) = messages {
             let prefix = scoped_prefix(session_id);
             let mut existing = self
@@ -1090,7 +1299,13 @@ impl RuntimeStore {
             }
         }
 
-        let mut sessions = sessions.into_values().collect::<Vec<_>>();
+        let mut visible = Vec::new();
+        for session in sessions.into_values() {
+            if self.is_chat_session(&session.session_id)? {
+                visible.push(session);
+            }
+        }
+        let mut sessions = visible;
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ts));
         sessions.truncate(limit);
         if let Some(context) = self.context() {
@@ -1155,6 +1370,44 @@ impl RuntimeStore {
         Ok(call)
     }
 
+    /// Bounded receipt facts, without loading model-visible arguments or results.
+    pub(crate) fn tool_receipts(
+        &self,
+        turn_id: &str,
+        after: Option<&[u8]>,
+    ) -> anyhow::Result<(Vec<ToolReceiptFact>, Option<Vec<u8>>)> {
+        let prefix = scoped_prefix(turn_id);
+        anyhow::ensure!(
+            after.is_none_or(|a| a.starts_with(&prefix)),
+            "invalid tool receipt cursor"
+        );
+        let page = self
+            .state
+            .scan_page_after(NS_TOOL_CALLS_BY_TURN, &prefix, after, 50, 200)?;
+        let mut facts = Vec::new();
+        for index in page.entries {
+            let id: String = serde_json::from_value(index.value)?;
+            let call: ToolCallEntry = self
+                .get_state(NS_TOOL_CALLS, id.as_bytes())?
+                .ok_or_else(|| anyhow::anyhow!("tool receipt index has no call"))?;
+            anyhow::ensure!(
+                call.turn_id == turn_id,
+                "tool receipt belongs to another turn"
+            );
+            facts.push(ToolReceiptFact {
+                role: call
+                    .effect_contract
+                    .work_role
+                    .unwrap_or_else(|| crate::tools::types::WorkToolRole::legacy(&call.tool_name)),
+                id,
+                name: call.tool_name,
+                outcome: call.outcome,
+                terminal: call.completed_at_ts.is_some(),
+            });
+        }
+        Ok((facts, page.next_after))
+    }
+
     /// Stable identifiers for terminal tool receipts belonging to one turn.
     /// Running calls are deliberately excluded because they have no truthful
     /// outcome yet and therefore cannot be captured as memory evidence.
@@ -1178,7 +1431,18 @@ impl RuntimeStore {
         &self,
         turn: &ConversationTurnRecord,
     ) -> anyhow::Result<()> {
-        self.put_state(NS_CONVERSATION_TURNS, &conversation_turn_key(turn), turn)
+        self.state.apply_namespaced(vec![
+            turn_view_changed(&turn.session_id),
+            NamespacedStateMutation::new(
+                NS_CONVERSATION_TURNS,
+                StateMutation::Put {
+                    key: conversation_turn_key(turn),
+                    value: serde_json::to_value(turn)?,
+                    expected_revision: None,
+                },
+            ),
+        ])?;
+        Ok(())
     }
 
     pub async fn load_conversation_turns(
@@ -1206,11 +1470,14 @@ impl RuntimeStore {
         run_id: &str,
     ) -> anyhow::Result<Option<ConversationTurnRecord>> {
         if let Some(context) = self.context() {
-            return Ok(context
-                .conversation(session_id)
-                .await?
-                .into_iter()
-                .find(|turn| turn.run_id == run_id));
+            for _ in 0..3 {
+                let reader = context.session_reader(session_id).await?;
+                let turn = reader.find(run_id).await;
+                if reader.current().await? {
+                    return turn;
+                }
+            }
+            anyhow::bail!("conversation changed repeatedly while locating turn");
         }
         self.cached_conversation_turn(session_id, run_id).await
     }
@@ -1232,6 +1499,7 @@ impl RuntimeStore {
         run_id: &str,
         disposition: ConversationDisposition,
     ) -> anyhow::Result<bool> {
+        self.claim_chat_session(session_id)?;
         let Some(mut turn) = self.get_conversation_turn(session_id, run_id).await? else {
             return Ok(false);
         };
@@ -1246,6 +1514,7 @@ impl RuntimeStore {
     }
 
     pub async fn clear_conversation_turns(&self, session_id: &str) -> anyhow::Result<()> {
+        self.claim_chat_session(session_id)?;
         if let Some(context) = self.context() {
             context.clear_session_view(session_id).await?;
         }
@@ -1260,6 +1529,7 @@ impl RuntimeStore {
         &self,
         session_id: &str,
     ) -> anyhow::Result<()> {
+        self.claim_chat_session(session_id)?;
         if let Some(context) = self.context() {
             context.clear_session_view(session_id).await?;
         }
@@ -1447,6 +1717,17 @@ impl RuntimeStore {
     }
 }
 
+/// The entry revision advances in the very same commit as the turn status.
+fn turn_view_changed(session: &str) -> NamespacedStateMutation {
+    NamespacedStateMutation::new(
+        "runtime.session_view_revision",
+        StateMutation::Put {
+            key: session.as_bytes().to_vec(),
+            value: Value::Null,
+            expected_revision: None,
+        },
+    )
+}
 fn scoped_prefix(scope: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(4 + scope.len());
     key.extend_from_slice(&(scope.len() as u32).to_be_bytes());

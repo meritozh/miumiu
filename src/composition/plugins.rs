@@ -141,6 +141,8 @@ impl Plugin for StorePlugin {
         let paths = ctx.service_key(services::PATHS)?;
         let store = RuntimeStore::open(&paths.runtime_store_dir)
             .map_err(|error| apply_error(self.name(), error))?;
+        crate::work::validate_existing_storage(store.state())
+            .map_err(|error| apply_error(self.name(), error))?;
         ctx.provide_key(services::STORE, Arc::new(store)).await
     }
 }
@@ -387,6 +389,15 @@ impl Plugin for RunPlugin {
 
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
         let store = ctx.service_key(services::STORE)?;
+        // Catalog migration must precede chat recovery; otherwise legacy work
+        // originals could acquire an ordinary-chat claim before WorkPlugin.
+        #[cfg(feature = "feature-work")]
+        crate::work::WorkContext::prepare_session_ownership(
+            &store,
+            &ctx.service_key(services::CONTEXT)?.database,
+            "local-user",
+        )
+        .map_err(|error| apply_error(self.name(), error))?;
         let runs = Arc::new(RunEngine::new(store));
         let recovery = runs
             .recover_incomplete()
@@ -462,9 +473,9 @@ impl Plugin for MemoryPlugin {
         let store = ctx.service_key(services::STORE)?;
         let router = ctx.service_key(services::LLM_ROUTER)?;
         let coordinator = ctx.service_key(services::CONTEXT)?;
-        let registration = ctx
-            .service_key(services::TOOLS)?
-            .register_scoped(FeatureScopeId::new(ctx.scope()), coordinator.tool())
+        let tools = ctx.service_key(services::TOOLS)?;
+        let registration = tools
+            .register_scoped(tools.scope_for_component(ctx.scope()), coordinator.tool())
             .map_err(|error| apply_error(self.name(), error))?;
         ctx.effect_fn(move || async move {
             drop(registration);
@@ -671,7 +682,7 @@ async fn register_feature_tools(
     {
         registrations.push(
             registry
-                .register_scoped(crate::features::FeatureScopeId::new(ctx.scope()), tool)
+                .register_scoped(registry.scope_for_component(ctx.scope()), tool)
                 .map_err(|error| apply_error("tool feature", error))?,
         );
     }
@@ -1051,7 +1062,7 @@ impl Plugin for SkillsFeaturePlugin {
         let registrations = crate::skills::register_skill_tools(
             &packages,
             &tools,
-            FeatureScopeId::new(ctx.scope()),
+            tools.scope_for_component(ctx.scope()),
         )
         .map_err(|error| apply_error(self.name(), error))?;
         if let Some(graph) = ctx.try_service_key(services::GRAPH_RUNTIME) {
@@ -1112,7 +1123,7 @@ impl Plugin for DelegateFeaturePlugin {
             FeatureId::new(ORCHESTRATION_DELEGATE).expect("static feature id is valid")
         );
         let registration = tools
-            .register_scoped(FeatureScopeId::new(ctx.scope()), tool)
+            .register_scoped(tools.scope_for_component(ctx.scope()), tool)
             .map_err(|error| apply_error(self.name(), error))?;
         let features = config
             .agents
@@ -1205,7 +1216,7 @@ impl Plugin for McpFeaturePlugin {
             .map_err(|error| apply_error(self.name(), error))?;
         let bridge = Arc::new(McpToolBridge::new(
             manager.clone(),
-            FeatureScopeId::new(ctx.scope()),
+            tools.scope_for_component(ctx.scope()),
         ));
         bridge
             .reconcile(&tools)

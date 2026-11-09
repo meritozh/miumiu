@@ -104,6 +104,11 @@ impl Agent {
         }
     }
 
+    /// Installed by the execution owner before this Agent is shared.
+    pub(crate) fn set_system_prompt(&mut self, prompt: String) {
+        self.config.system_prompt = prompt;
+    }
+
     /// Snapshot of currently exposed tool definitions.
     pub fn tool_definitions(&self) -> Vec<AgentTool> {
         list_tool_definitions(
@@ -296,6 +301,14 @@ impl Agent {
         context: Option<Arc<crate::runtime::context::ContextTurn>>,
         turn: &AgentTurn,
     ) -> anyhow::Result<()> {
+        match (&self.config.execution, &run_context) {
+            (Some(execution), Some(run)) => execution.validate_run(run)?,
+            (None, run)
+                if !run.as_ref().is_some_and(|r| {
+                    r.work.is_some() || r.kind == crate::runtime::run::RunKind::Work
+                }) => {}
+            _ => anyhow::bail!("work execution requires its owning authority"),
+        }
         let prompt = match chat_message_to_rig(&model_user_message) {
             Ok(message) => message,
             Err(error) => {
@@ -342,13 +355,19 @@ impl Agent {
         };
 
         let model_prompt_value = serde_json::to_value(&prompt)?;
+        let child = run_context.as_ref().is_some_and(|run| {
+            run.work.is_some() && run.kind == crate::runtime::run::RunKind::Subagent
+        });
         let params = AgentRunParams {
             system_prompt,
             history,
             prompt,
             canonical_prompt: canonical_prompt.clone(),
             registry: self.registry.clone(),
-            control: Arc::new(AgentRunControl::new(self.config.run_budget.clone())),
+            control: Arc::new(AgentRunControl::with_execution(
+                self.config.run_budget.clone(),
+                self.config.execution.clone(),
+            )),
             max_context_messages: MAX_CONTEXT_MESSAGES,
             max_context_tokens: self.config.max_context_tokens,
             aborted: turn.aborted.clone(),
@@ -508,6 +527,9 @@ impl Agent {
                     }
                 }
                 let incomplete = match output.stop_reason {
+                    ref reason if child && *reason != crate::llm::types::StopReason::Stop => {
+                        Some("delegate ended without a complete response")
+                    }
                     crate::llm::types::StopReason::ToolCalls => Some("iteration limit reached"),
                     crate::llm::types::StopReason::IterationLimit => {
                         Some("model iteration budget exhausted")

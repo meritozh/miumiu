@@ -120,6 +120,17 @@ pub struct ConversationTurnRecord {
 }
 
 impl ConversationTurnRecord {
+    pub(crate) fn for_execution(
+        input: &crate::runtime::execution::ExecutionInput,
+    ) -> anyhow::Result<Self> {
+        let mut turn = Self::new(&input.run.thread_id, &input.run.run_id, RunKind::Work, "");
+        turn.items[0].content = ConversationItemContent::Notice {
+            level: NoticeLevel::Info,
+            text: input.model_text()?,
+        };
+        Ok(turn)
+    }
+
     pub fn new(
         session_id: impl Into<String>,
         run_id: impl Into<String>,
@@ -128,7 +139,16 @@ impl ConversationTurnRecord {
     ) -> Self {
         let session_id = session_id.into();
         let run_id = run_id.into();
-        let started_at_ts = now_u64();
+        Self::new_at(session_id, run_id, run_kind, user_text, now_u64())
+    }
+
+    pub(crate) fn new_at(
+        session_id: String,
+        run_id: String,
+        run_kind: RunKind,
+        user_text: impl Into<String>,
+        started_at_ts: u64,
+    ) -> Self {
         Self {
             schema_version: CONVERSATION_SCHEMA_VERSION,
             session_id,
@@ -320,6 +340,7 @@ struct ActiveTool {
 pub struct ConversationProjector {
     projection: ConversationProjection,
     next_sequence: u64,
+    event_at_ms: u64,
     active_assistant: Option<ActiveItem>,
     active_reasoning: Option<ActiveItem>,
     active_tools: HashMap<String, ActiveTool>,
@@ -337,6 +358,7 @@ impl ConversationProjector {
             .unwrap_or(0)
             + 1;
         Self {
+            event_at_ms: turn.started_at_ts,
             projection: ConversationProjection::new(turn),
             next_sequence,
             active_assistant: None,
@@ -357,14 +379,29 @@ impl ConversationProjector {
         source: mmdb::context::RecordPin,
         message_id: Option<String>,
     ) -> Vec<ConversationEvent> {
+        self.apply_saved_event_at(event, source, message_id, now_u64())
+    }
+
+    pub(crate) fn apply_saved_event_at(
+        &mut self,
+        event: AgentEvent,
+        source: mmdb::context::RecordPin,
+        message_id: Option<String>,
+        occurred_at_ms: u64,
+    ) -> Vec<ConversationEvent> {
         self.source = Some(source);
         if matches!(event, AgentEvent::TurnStart { .. }) {
             self.message_id = message_id;
         }
-        self.apply_agent_event(event)
+        self.apply_event_at(event, occurred_at_ms)
     }
 
     pub fn apply_agent_event(&mut self, event: AgentEvent) -> Vec<ConversationEvent> {
+        self.apply_event_at(event, now_u64())
+    }
+
+    fn apply_event_at(&mut self, event: AgentEvent, occurred_at_ms: u64) -> Vec<ConversationEvent> {
+        self.event_at_ms = occurred_at_ms;
         let mut events = Vec::new();
         match event {
             AgentEvent::TextDelta { delta } => {
@@ -464,7 +501,7 @@ impl ConversationProjector {
                     } else {
                         ConversationStatus::Failed
                     };
-                    item.completed_at_ts = Some(now_u64());
+                    item.completed_at_ts = Some(self.event_at_ms);
                     item.content = ConversationItemContent::ToolCall {
                         tool_call_id,
                         tool_name,
@@ -502,6 +539,7 @@ impl ConversationProjector {
     }
 
     pub fn interrupt(&mut self, error: impl Into<String>) -> Vec<ConversationEvent> {
+        self.event_at_ms = now_u64();
         let mut events = Vec::new();
         self.finish_assistant(ConversationStatus::Interrupted, &mut events);
         self.finish_reasoning(ConversationStatus::Interrupted, &mut events);
@@ -613,7 +651,7 @@ impl ConversationProjector {
         };
         item.revision += 1;
         item.status = status;
-        item.completed_at_ts = Some(now_u64());
+        item.completed_at_ts = Some(self.event_at_ms);
         self.emit(
             ConversationEvent::ItemCompleted {
                 session_id: self.turn().session_id.clone(),
@@ -636,7 +674,7 @@ impl ConversationProjector {
                 session_id: self.turn().session_id.clone(),
                 run_id: self.turn().run_id.clone(),
                 status,
-                completed_at_ts: now_u64(),
+                completed_at_ts: self.event_at_ms,
                 error,
                 usage,
             },
@@ -692,7 +730,7 @@ impl ConversationProjector {
             sequence,
             revision: 1,
             status: ConversationStatus::Running,
-            started_at_ts: now_u64(),
+            started_at_ts: self.event_at_ms,
             completed_at_ts: None,
             content,
         }

@@ -635,6 +635,7 @@ impl WorkflowRunner {
         run_id: String,
         should_drive: bool,
     ) -> anyhow::Result<()> {
+        self.graph_engine.authorize_graph_control(&run_id)?;
         let workflow_summary = self
             .store
             .get_state::<WorkflowRunSummary>(NS_WORKFLOW_RUNS, run_id.as_bytes())?;
@@ -2445,6 +2446,7 @@ mod tests {
 
     fn graph_run(run_id: &str, status: GraphRunStatus, error: Option<String>) -> GraphRun {
         GraphRun {
+            work_owner: None,
             context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),

@@ -11,7 +11,7 @@ use crate::runtime::store::{ChatSessionSummary, ChatTurnEntry, ToolCallEntry};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::skills::SkillPackage;
 
-pub const DAEMON_API_VERSION: u32 = 1;
+pub const DAEMON_API_VERSION: u32 = 2;
 pub const DAEMON_API_VERSION_HEADER: &str = "x-miumiu-api-version";
 pub const DAEMON_REQUEST_ID_HEADER: &str = "x-miumiu-request-id";
 /// Transport budgets are independent of the size of durable originals.
@@ -85,6 +85,9 @@ pub struct DaemonBootstrap {
     pub api_version: u32,
     pub process_id: u32,
     pub bundle_name: String,
+    /// Empty for older API v2 daemons that did not publish build capabilities.
+    #[serde(default)]
+    pub compiled_features: Vec<String>,
     pub data_root: String,
     pub workspace_root: String,
     pub default_session_id: String,
@@ -234,6 +237,7 @@ pub enum DaemonEventPayload {
     Conversation(ConversationEvent),
     Task(TaskEvent),
     SubAgent(SubAgentEvent),
+    WorkChanged(crate::work::WorkSync),
     ResyncRequired,
 }
 
@@ -290,6 +294,11 @@ pub(crate) async fn bootstrap_for_test(
         api_version: DAEMON_API_VERSION,
         process_id: std::process::id(),
         bundle_name: runtime.bundle_name().to_string(),
+        compiled_features: runtime
+            .compiled_features()
+            .iter()
+            .map(|id| (*id).into())
+            .collect(),
         data_root: runtime.paths().root.clone(),
         workspace_root: runtime.workspace_root().to_string_lossy().into_owned(),
         default_session_id: runtime.default_session().session_id().to_string(),
@@ -316,4 +325,14 @@ pub(crate) async fn bootstrap_for_test(
         workflows: Vec::new(),
         rhai_workflows: Vec::new(),
     }
+}
+
+/// Duplicate /chat responses identify the original Run and durable receipts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReplayReceipt {
+    pub request: crate::runtime::chat_requests::ChatRequestReceipt,
+    pub status: crate::runtime::run::RunStatus,
+    pub session_read: serde_json::Value,
+    pub work_receipts: Vec<serde_json::Value>,
 }

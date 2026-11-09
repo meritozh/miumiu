@@ -23,7 +23,6 @@ pub enum ConfigError {
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub llm: crate::llm::types::LlmConfig,
-    #[serde(default)]
     pub agents: AgentProfilesConfig,
     /// Filesystem root that the LLM-driven file tools (`read`, `write`, `edit`,
     /// `glob`, `grep`) are allowed to touch. If unset, defaults to the process
@@ -39,9 +38,22 @@ pub struct AppConfig {
     #[serde(default)]
     pub workflows: WorkflowsConfig,
     #[serde(default)]
+    pub work: WorkConfig,
+    #[serde(default)]
     pub standing_orders: Vec<serde_json::Value>,
     #[serde(default)]
     pub daemon: DaemonConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct WorkConfig {
+    pub max_active_work: usize,
+}
+impl Default for WorkConfig {
+    fn default() -> Self {
+        Self { max_active_work: 1 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +92,21 @@ impl AgentRunBudgetConfig {
 }
 
 impl AgentProfilesConfig {
+    /// Existing pre-profile configurations retain their original bundle grants.
+    /// Only a newly created configuration receives the current template.
+    pub(crate) fn for_legacy_config(
+        bundle_profile: &crate::features::FeatureProfile,
+    ) -> Result<Self, ConfigError> {
+        crate::features::legacy_profile(&bundle_profile.id)
+            .map(Self::from_profile)
+            .ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "existing configuration requires an explicit agents section for profile `{}`",
+                    bundle_profile.id
+                ))
+            })
+    }
+
     pub fn from_profile(profile: crate::features::FeatureProfile) -> Self {
         Self {
             default_profile: profile.id.clone(),
@@ -263,6 +290,22 @@ pub fn load_plugins_config(paths: &RuntimePaths) -> Result<PluginsConfig, Config
 
 /// Read only daemon connection settings for local CLI forwarding. This path
 /// does not validate LLM credentials or mutate a missing configuration file.
+fn work_config(parsed: &serde_json::Value) -> Result<WorkConfig, ConfigError> {
+    let work: WorkConfig = parsed
+        .get("work")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::Validation(format!("work configuration: {e}")))?
+        .unwrap_or_default();
+    if !(1..=4).contains(&work.max_active_work) {
+        return Err(ConfigError::Validation(
+            "work.maxActiveWork must be an integer between 1 and 4".into(),
+        ));
+    }
+    Ok(work)
+}
+
 pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigError> {
     let raw = match std::fs::read_to_string(&paths.config) {
         Ok(content) => content,
@@ -276,6 +319,7 @@ pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigEr
             path: paths.config.clone(),
             reason: error.to_string(),
         })?;
+    work_config(&parsed)?;
     let config: DaemonConfig = parsed
         .get("daemon")
         .cloned()
@@ -342,6 +386,7 @@ fn stub_config_json(default_profile: &crate::features::FeatureProfile) -> serde_
         "plugins": {
             "paths": []
         },
+        "work":{"maxActiveWork":1},
         "workflows": {
             "paths": [],
             "tickIntervalSecs": 60
@@ -426,14 +471,16 @@ fn load_config_impl(
                 .to_string(),
         ));
     }
-    let agents: AgentProfilesConfig = agents_value
+    let agents: AgentProfilesConfig = match agents_value
         .map(serde_json::from_value)
         .transpose()
         .map_err(|error| ConfigError::InvalidJson {
             path: paths.config.clone(),
             reason: format!("agents config: {error}"),
-        })?
-        .unwrap_or_else(|| AgentProfilesConfig::from_profile(default_profile.clone()));
+        })? {
+        Some(agents) => agents,
+        None => AgentProfilesConfig::for_legacy_config(default_profile)?,
+    };
     agents.validate()?;
     let workspace_root = parsed
         .get("workspaceRoot")
@@ -495,6 +542,7 @@ fn load_config_impl(
         })?
         .unwrap_or_default();
 
+    let work = work_config(&parsed)?;
     let daemon: DaemonConfig = parsed
         .get("daemon")
         .cloned()
@@ -617,6 +665,7 @@ fn load_config_impl(
         skills,
         plugins,
         workflows,
+        work,
         standing_orders,
         daemon,
     })))
@@ -703,6 +752,12 @@ mod tests {
         match result {
             LoadConfigResult::Ok(config) => {
                 assert_eq!(config.llm.routing.len(), 4);
+                let snapshot = config.agents.default_snapshot().unwrap();
+                assert!(!snapshot.contains_feature_id(crate::features::ORCHESTRATION_WORK));
+                assert_eq!(
+                    config.agents.profiles[&config.agents.default_profile].revision,
+                    1
+                );
             }
             LoadConfigResult::StubWritten { .. } => panic!("expected Ok, got StubWritten"),
         }
@@ -721,6 +776,16 @@ mod tests {
         match result {
             LoadConfigResult::StubWritten { path } => {
                 assert!(std::path::Path::new(&path).exists());
+                let saved: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                let agents: AgentProfilesConfig =
+                    serde_json::from_value(saved["agents"].clone()).unwrap();
+                assert_eq!(
+                    agents.default_snapshot().unwrap(),
+                    crate::features::compiled_default_profile()
+                        .snapshot()
+                        .unwrap()
+                );
             }
             LoadConfigResult::Ok(_) => panic!("expected StubWritten, got Ok"),
         }

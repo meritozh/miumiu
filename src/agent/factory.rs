@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::agent::core::Agent;
@@ -15,7 +14,6 @@ pub struct AgentFactory {
     prompts: Arc<PromptRuntime>,
     default_features: Arc<FeatureSnapshot>,
     run_budget: AgentRunBudget,
-    next_scope: AtomicU64,
 }
 
 impl AgentFactory {
@@ -32,7 +30,6 @@ impl AgentFactory {
             prompts,
             default_features,
             run_budget,
-            next_scope: AtomicU64::new(1),
         }
     }
 
@@ -45,7 +42,39 @@ impl AgentFactory {
         session_id: &str,
         feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Agent {
-        let feature_scope = FeatureScopeId::new(self.next_scope.fetch_add(1, Ordering::Relaxed));
+        self.build_bound(
+            session_id,
+            self.tools.allocate_scope(),
+            feature_snapshot,
+            None,
+        )
+    }
+
+    pub(crate) fn build_for_execution(
+        &self,
+        session_id: &str,
+        scope: &crate::runtime::execution::ExecutionScope,
+    ) -> Agent {
+        let handle = scope.handle();
+        let mut agent = self.build_bound(
+            session_id,
+            handle.scope(),
+            handle.features().clone(),
+            Some(handle),
+        );
+        if let Some(prompt) = scope.prompt() {
+            agent.set_system_prompt(prompt);
+        }
+        agent
+    }
+
+    fn build_bound(
+        &self,
+        session_id: &str,
+        feature_scope: FeatureScopeId,
+        feature_snapshot: Arc<FeatureSnapshot>,
+        execution: Option<crate::runtime::execution::ExecutionHandle>,
+    ) -> Agent {
         let prompt = self.prompts.render(
             feature_scope,
             &feature_snapshot,
@@ -58,9 +87,14 @@ impl AgentFactory {
             self.tools.clone(),
             AgentConfig {
                 system_prompt: prompt.system,
-                run_budget: self.run_budget.clone(),
+                run_budget: if execution.is_some() {
+                    AgentRunBudget::default()
+                } else {
+                    self.run_budget.clone()
+                },
                 feature_scope,
                 feature_snapshot,
+                execution,
                 ..Default::default()
             },
         )

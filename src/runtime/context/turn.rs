@@ -4,6 +4,7 @@ use crate::runtime::conversation::{ConversationProjector, ConversationStatus};
 use rig_core::completion::Message;
 
 pub struct ContextTurn {
+    pub(super) user_turn: std::sync::OnceLock<super::UserTurnHandle>,
     pub(crate) coordinator: Arc<ContextCoordinator>,
     pub run: RunContext,
     pub user: WriteReceipt,
@@ -37,6 +38,7 @@ impl ContextTurn {
         let last_sequence = user.history_sequence.unwrap_or(0);
         let last_source = Some(user.pin.clone());
         Arc::new(Self {
+            user_turn: std::sync::OnceLock::new(),
             coordinator,
             run,
             user,
@@ -183,9 +185,9 @@ impl ContextTurn {
         } else {
             sources
         };
-        let receipt = self
+        let (receipt, occurred_at_ms) = self
             .coordinator
-            .append_with_sources(
+            .append_timed(
                 &self.run,
                 event_id,
                 kind,
@@ -248,7 +250,10 @@ impl ContextTurn {
             _ => {}
         }
         let message_id = state.active_message.clone();
-        let updates = state.projector.apply_saved_event(event, source, message_id);
+        let updates =
+            state
+                .projector
+                .apply_saved_event_at(event, source, message_id, occurred_at_ms);
         let mut running = state.projector.turn().clone();
         if running.status != ConversationStatus::Running {
             running.status = ConversationStatus::Running;

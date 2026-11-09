@@ -1,891 +1,754 @@
-use std::sync::Arc;
-use std::time::Duration;
-
-use gpui::{
-    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window,
+//! Native window state. Only explicit input acknowledgements may clear a draft;
+//! remote snapshots never replace the editor or its selection.
+use super::{
+    actions::*,
+    details::{self, DetailOverlay},
+    engine::{DesktopCommand, EngineHandle},
+    snapshot::ChatSnapshot,
+    theme,
+    transcript::{self, RowAction},
 };
-use gpui_component::Root;
-use gpui_component::{
+use crate::daemon::client::ChatSubmission;
+use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     command::{Command, CommandGroup, CommandItem, CommandState},
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
-    list::ListItem,
     message_scroller::{MessageScroller, MessageScrollerState},
-    v_flex, ActiveTheme as _, Icon, IconName, StyledExt as _, TitleBar,
+    scroll::ScrollableElement as _,
+    v_flex, ActiveTheme as _, Disableable as _, Selectable as _, StyledExt as _, TitleBar,
 };
-
-use super::actions::{
-    AbortTurn, CloseCommands, ConfirmArmed, ConfirmFile, ConfirmSlash, Escape, FileNext, FilePrev,
-    FocusComposer, HistoryNext, HistoryPrev, InspectSelection, Interrupt, NewSession, OpenCommands,
-    OpenSessions, QuitApp, SlashNext, SlashPrev, SubmitComposer, ToggleDetails, ToggleOperations,
-    ToggleSelection, ToggleSidebar, ToggleThinking, TranscriptDown, TranscriptUp,
+use gpui_kit::{
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled,
+    Subscription, Task, Window,
 };
-use super::engine::{DesktopCommand, EngineHandle};
-use super::snapshot::ChatSnapshot;
-use super::{details, theme, transcript};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
-pub struct Workspace {
-    engine: EngineHandle,
-    snapshot: Arc<ChatSnapshot>,
-    composer: Entity<TextareaState>,
-    scroller: Entity<MessageScrollerState>,
-    palette: Entity<CommandState>,
-    palette_open: bool,
-    sidebar_visible: bool,
-    last_input_revision: u64,
-    last_block_count: usize,
-    focus: FocusHandle,
-    _subscriptions: Vec<Subscription>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Chat,
+    Work,
+    Notifications,
 }
 
+struct Flight {
+    id: String,
+    revision: u64,
+    text: String,
+}
+struct Draft {
+    editor: Entity<TextareaState>,
+    revision: u64,
+    flight: Option<Flight>,
+    _subscription: Subscription,
+}
+pub struct Workspace {
+    engine: EngineHandle,
+    work: Entity<super::work::WorkWorkspace>,
+    section: Section,
+    _work_observer: Subscription,
+    _work_events: Subscription,
+    snapshot: Arc<ChatSnapshot>,
+    drafts: HashMap<String, Draft>,
+    scroller: Entity<MessageScrollerState>,
+    palette: Entity<CommandState>,
+    focus: FocusHandle,
+    palette_open: bool,
+    sidebar: bool,
+    panel: bool,
+    thinking: bool,
+    operations: bool,
+    expansion: HashMap<String, bool>,
+    selected: Option<String>,
+    detail: Option<DetailOverlay>,
+    selected_skill: Option<String>,
+    error: Option<String>,
+    clear_armed: bool,
+    _pump: Option<Task<()>>,
+}
 impl Workspace {
     pub fn new(engine: EngineHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snapshot = engine.current_snapshot();
-        let composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Message miumiu")
-                .auto_grow(1, 6)
-                .submit_on_enter(true)
+        // A reopened window can start with an already populated snapshot.
+        // The virtual list must know those rows before any later update arrives.
+        let scroller = cx.new(|cx| MessageScrollerState::new(snapshot.blocks.len(), cx));
+        let work = cx.new(|cx| super::work::WorkWorkspace::new(engine.work(), window, cx));
+        let work_observer = cx.observe(&work, |_, _, cx| cx.notify());
+        let work_events = cx.subscribe(&work, |this, _, _: &super::work::WorkViewEvent, cx| {
+            this.section = Section::Work;
+            cx.notify();
         });
-        let scroller = cx.new(|cx| MessageScrollerState::new(snapshot.blocks.len().max(1), cx));
-        let palette = cx.new(|cx| CommandState::new(window, cx));
-        let focus = cx.focus_handle();
-
-        let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe_in(
-            &composer,
-            window,
-            |this, state, event, _window, cx| match event {
-                InputEvent::Change => {
-                    let text = state.read(cx).value().to_string();
-                    let cursor = text.chars().count();
-                    this.engine.send(DesktopCommand::SetInput { text, cursor });
-                }
-                InputEvent::PressEnter { shift, .. } if !*shift => {
-                    this.engine.send(DesktopCommand::Submit);
-                }
-                _ => {}
-            },
-        ));
-
-        let workspace = Self {
+        let mut this = Self {
             engine: engine.clone(),
+            work,
+            section: Section::Chat,
+            _work_observer: work_observer,
+            _work_events: work_events,
             snapshot,
-            composer,
+            drafts: HashMap::new(),
             scroller,
-            palette,
+            palette: cx.new(|cx| CommandState::new(window, cx)),
+            focus: cx.focus_handle(),
             palette_open: false,
-            sidebar_visible: true,
-            last_input_revision: 0,
-            last_block_count: 0,
-            focus,
-            _subscriptions: subscriptions,
+            sidebar: true,
+            panel: false,
+            thinking: false,
+            operations: false,
+            expansion: HashMap::new(),
+            selected: None,
+            detail: None,
+            selected_skill: None,
+            error: None,
+            clear_armed: false,
+            _pump: None,
         };
-
-        workspace.spawn_snapshot_pump(window, cx);
-        workspace
-    }
-
-    fn spawn_snapshot_pump(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let engine = self.engine.clone();
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(32))
-                .await;
-            let snap = engine.current_snapshot();
-            let quit = this
-                .update_in(cx, |this, window, cx| {
-                    this.apply_snapshot(snap, window, cx);
-                    this.snapshot.should_quit
-                })
-                .unwrap_or(true);
-            if quit {
-                let _ = this.update_in(cx, |_, _, cx| cx.quit());
-                break;
+        this.ensure_draft(window, cx);
+        this.focus_editor(window, cx);
+        let mut updates = engine.snapshots();
+        this._pump = Some(cx.spawn_in(window, async move |this, cx| {
+            while updates.changed().await.is_ok() {
+                let snapshot = updates.borrow_and_update().clone();
+                if this
+                    .update_in(cx, |this, window, cx| this.apply(snapshot, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
             }
-        })
-        .detach();
+        }));
+        this
     }
-
-    fn apply_snapshot(
-        &mut self,
-        snap: Arc<ChatSnapshot>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if Arc::ptr_eq(&self.snapshot, &snap) {
-            return;
+    fn navigate(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = section;
+        self.palette_open = false;
+        self.detail = None;
+        self.work.update(cx, |work, cx| {
+            if section == Section::Chat {
+                work.hide(cx);
+            } else {
+                work.show(section == Section::Notifications, window, cx);
+            }
+        });
+        if section == Section::Chat {
+            self.focus_editor(window, cx);
         }
-        let block_count = snap.blocks.len();
-        if block_count != self.last_block_count {
-            self.scroller.update(cx, |state, cx| {
-                state.reset(block_count.max(1), cx);
-            });
-            self.last_block_count = block_count;
-        } else if snap.pending {
-            self.scroller.update(cx, |state, cx| state.remeasure(cx));
-        }
-        if snap.input_revision != self.last_input_revision {
-            let text = snap.composer_text.clone();
-            self.composer.update(cx, |state, cx| {
-                state.set_value(text, window, cx);
-            });
-            self.last_input_revision = snap.input_revision;
-        }
-        self.snapshot = snap;
         cx.notify();
     }
-
-    fn send(&self, command: DesktopCommand) {
-        self.engine.send(command);
-    }
-
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.snapshot.clone();
-        let title = session_title(&snap);
-        TitleBar::new().child(
-            h_flex()
-                .id("titlebar-content")
-                .w_full()
-                .h_full()
-                .items_center()
-                .gap_2()
-                .pr_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(theme::accent())
-                        .child("miumiu"),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_shrink(1.0)
-                        .truncate()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(theme::text())
-                        .child(title),
-                )
-                .when_some(snap.work_summary.clone(), |el, summary| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(summary),
+    fn navigation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let unread = self.work.read(cx).unread();
+        h_flex()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children(
+                [
+                    (Section::Chat, "聊天".to_owned()),
+                    (Section::Work, "工作".to_owned()),
+                    (
+                        Section::Notifications,
+                        if unread > 0 {
+                            format!("通知 · {unread}")
+                        } else {
+                            "通知".into()
+                        },
+                    ),
+                ]
+                .into_iter()
+                .map(|(section, label)| {
+                    Button::new(match section {
+                        Section::Chat => "section-chat",
+                        Section::Work => "section-work",
+                        Section::Notifications => "section-notifications",
+                    })
+                    .ghost()
+                    .label(label)
+                    .selected(self.section == section)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.navigate(section, window, cx)),
                     )
-                })
-                .child(div().flex_1())
-                .child(icon_tool(
-                    "new-session",
-                    IconName::Plus,
-                    "New session",
-                    cx.listener(|this, _, _, _| this.send(DesktopCommand::NewSession)),
-                ))
-                .child(icon_tool(
-                    "commands",
-                    IconName::Search,
-                    "Commands",
-                    cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
-                ))
-                .child(icon_tool(
-                    "toggle-details",
-                    IconName::PanelRight,
-                    "Runtime details",
-                    cx.listener(|this, _, _, _| this.send(DesktopCommand::TogglePanel)),
-                )),
-        )
+                }),
+            )
     }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.snapshot.clone();
-        let entries = if snap.session_matches.is_empty() {
-            snap.session_entries.clone()
-        } else {
-            snap.session_matches.clone()
+    fn ensure_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.snapshot.session_id.clone();
+        if self.drafts.contains_key(&session) {
+            return;
+        }
+        let restore = self
+            .snapshot
+            .submission
+            .as_ref()
+            .filter(|s| !s.accepted && s.retryable)
+            .cloned();
+        let editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Message miumiu")
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+        });
+        if let Some(state) = &restore {
+            editor.update(cx, |e, cx| e.set_value(state.canonical.clone(), window, cx));
+        }
+        let target = session.clone();
+        let subscription =
+            cx.subscribe_in(
+                &editor,
+                window,
+                move |this, _, event, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(draft) = this.drafts.get_mut(&target) {
+                            draft.revision += 1;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { shift, .. } if !*shift => {
+                        if this.snapshot.session_id == target {
+                            this.submit(window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            );
+        self.drafts.insert(
+            session,
+            Draft {
+                editor,
+                revision: restore.as_ref().map_or(0, |s| s.draft_revision),
+                flight: restore.map(|s| Flight {
+                    id: s.message_id,
+                    revision: s.draft_revision,
+                    text: s.canonical,
+                }),
+                _subscription: subscription,
+            },
+        );
+    }
+    fn apply(&mut self, snapshot: Arc<ChatSnapshot>, window: &mut Window, cx: &mut Context<Self>) {
+        if snapshot.revision <= self.snapshot.revision {
+            return;
+        }
+        let switched = self.snapshot.session_id != snapshot.session_id;
+        let count = snapshot.blocks.len();
+        if let Some(rejected) = &snapshot.rejected_message {
+            for draft in self.drafts.values_mut() {
+                if draft.flight.as_ref().is_some_and(|f| &f.id == rejected) {
+                    draft.flight = None;
+                }
+            }
+        }
+        if let Some(state) = &snapshot.submission {
+            if state.error.is_some() && !state.retryable {
+                if let Some(draft) = self.drafts.get_mut(&snapshot.session_id) {
+                    if draft
+                        .flight
+                        .as_ref()
+                        .is_some_and(|f| f.id == state.message_id)
+                    {
+                        draft.flight = None;
+                    }
+                }
+            }
+            if state.accepted {
+                if let Some(draft) = self.drafts.get_mut(&snapshot.session_id) {
+                    if let Some(flight) = &draft.flight {
+                        if flight.id == state.message_id && flight.revision == state.draft_revision
+                        {
+                            if draft.revision == flight.revision
+                                && draft.editor.read(cx).value().as_str() == flight.text
+                            {
+                                draft
+                                    .editor
+                                    .update(cx, |editor, cx| editor.set_value("", window, cx));
+                            }
+                            draft.flight = None;
+                        }
+                    }
+                }
+            }
+        }
+        let old_count = self.snapshot.blocks.len();
+        self.snapshot = snapshot;
+        self.ensure_draft(window, cx);
+        self.scroller.update(cx, |state, cx| {
+            if switched || old_count != count {
+                state.reset(count, cx);
+            } else {
+                state.remeasure(cx);
+            }
+        });
+        if switched {
+            self.selected = None;
+            self.detail = None;
+            self.clear_armed = false;
+            self.focus_editor(window, cx);
+        }
+        cx.notify();
+    }
+    fn dispatch(&mut self, command: DesktopCommand, cx: &mut Context<Self>) -> bool {
+        match self.engine.send(command) {
+            Ok(()) => {
+                self.error = None;
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                false
+            }
+        }
+    }
+    fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != Section::Chat
+            || self.snapshot.session_id.is_empty()
+            || !self.snapshot.connected
+            || self.snapshot.pending()
+        {
+            return;
+        }
+        let draft = &self.drafts[&self.snapshot.session_id];
+        if draft.flight.is_some() {
+            self.error =
+                Some("The previous submission needs a receipt. Use Retry to check it.".into());
+            cx.notify();
+            return;
+        }
+        let text = draft.editor.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let revision = draft.revision;
+        let submission = ChatSubmission::new(text.clone(), text.clone());
+        let id = submission.message_id.clone();
+        let command = DesktopCommand::Submit {
+            session: self.snapshot.session_id.clone(),
+            generation: self.snapshot.generation,
+            draft_revision: revision,
+            submission,
+            skill: self.selected_skill.clone(),
         };
-        let current = snap.session_id.clone();
-
+        if self.dispatch(command, cx) {
+            self.drafts
+                .get_mut(&self.snapshot.session_id)
+                .unwrap()
+                .flight = Some(Flight { id, revision, text });
+        }
+    }
+    fn abort(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = &self.snapshot.submission {
+            self.dispatch(
+                DesktopCommand::Abort {
+                    session: self.snapshot.session_id.clone(),
+                    message_id: state.message_id.clone(),
+                },
+                cx,
+            );
+        }
+    }
+    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != Section::Chat {
+            return;
+        }
+        self.drafts[&self.snapshot.session_id]
+            .editor
+            .update(cx, |e, cx| e.focus(window, cx));
+    }
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.clear_armed {
+            self.dispatch(
+                DesktopCommand::Clear {
+                    session: self.snapshot.session_id.clone(),
+                    generation: self.snapshot.generation,
+                },
+                cx,
+            );
+            self.clear_armed = false;
+        } else {
+            self.clear_armed = true;
+            cx.notify();
+        }
+    }
+    fn row_action(&mut self, action: RowAction, cx: &mut Context<Self>) {
+        match action {
+            RowAction::Select(key) => self.selected = Some(key),
+            RowAction::Toggle(key) => {
+                if let Some(block) = self.snapshot.blocks.iter().find(|b| b.key == key) {
+                    let expanded = block.expanded(&self.expansion, self.operations, self.thinking);
+                    self.expansion.insert(key, !expanded);
+                }
+            }
+        }
+        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        cx.notify();
+    }
+    fn inspect(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = &self.selected {
+            if let Some(block) = self.snapshot.blocks.iter().find(|b| &b.key == key) {
+                self.detail = Some(DetailOverlay {
+                    title: block.summary(),
+                    body: details::block_text(block),
+                });
+            }
+        }
+        cx.notify();
+    }
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .size_full()
+            .w(px(224.))
+            .h_full()
+            .flex_none()
             .bg(theme::sidebar())
+            .border_r_1()
+            .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .h(px(48.))
-                    .px_3()
-                    .items_center()
+                    .p_3()
                     .justify_between()
+                    .child(div().font_medium().child("Sessions"))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(theme::text_muted())
-                            .child("Sessions"),
-                    )
-                    .child(icon_tool(
-                        "sidebar-new",
-                        IconName::Plus,
-                        "New session",
-                        cx.listener(|this, _, _, _| this.send(DesktopCommand::NewSession)),
-                    )),
+                        Button::new("new-session")
+                            .ghost()
+                            .label("New")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(DesktopCommand::NewSession, cx);
+                            })),
+                    ),
             )
             .child(
                 v_flex()
+                    .id("sessions")
                     .flex_1()
                     .min_h_0()
+                    .overflow_y_scrollbar()
                     .px_2()
-                    .pb_3()
                     .gap_1()
-                    .when(entries.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .pt_3()
-                                .text_sm()
-                                .text_color(theme::text_muted())
-                                .child("No conversations yet"),
-                        )
-                    })
-                    .children(entries.iter().map(|entry| {
-                        let id = entry.id.clone();
-                        let active = id == current;
-                        let title = if entry.title.is_empty() {
-                            short_id(&id)
-                        } else {
-                            entry.title.clone()
-                        };
-                        div()
-                            .id(SharedString::from(format!("session-{id}")))
-                            .h(px(32.))
-                            .px_2()
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(active, |row| row.bg(theme::overlay_strong()))
-                            .hover(|row| row.bg(theme::overlay()))
-                            .active(|row| row.opacity(0.8))
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.send(DesktopCommand::SelectSession(id.clone()));
-                            }))
-                            .child(div().size(px(6.)).rounded_full().bg(if active {
-                                theme::accent()
+                    .children(self.snapshot.sessions.iter().map(|session| {
+                        let id = session.session_id.clone();
+                        let selected = id == self.snapshot.session_id;
+                        Button::new(format!("session-{id}"))
+                            .ghost()
+                            .w_full()
+                            .label(if session.title.is_empty() {
+                                "New session".into()
                             } else {
-                                theme::text_ghost()
+                                session.title.clone()
+                            })
+                            .when(selected, |b| b.bg(cx.theme().secondary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch(DesktopCommand::SelectSession(id.clone()), cx);
                             }))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(if active {
-                                        theme::text()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .child(title),
-                            )
                     })),
             )
     }
-
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.snapshot.clone();
-        let can_send = !snap.composer_text.trim().is_empty() && !snap.pending;
-        let model = snap
-            .active_model
-            .as_deref()
-            .and_then(|model| model.rsplit('/').next())
-            .unwrap_or("model");
-
+    fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let draft = &self.drafts[&self.snapshot.session_id];
+        let pending = self.snapshot.pending();
+        let error = self
+            .error
+            .clone()
+            .or_else(|| {
+                self.snapshot
+                    .submission
+                    .as_ref()
+                    .and_then(|s| s.error.clone())
+            })
+            .or_else(|| self.snapshot.error.clone())
+            .filter(|error| !self.snapshot.blocks.iter().any(|b| matches!(&b.kind, crate::transport::timeline::TimelineBlockKind::TurnError { text } if text == error)));
         v_flex()
-            .flex_none()
-            .px(px(20.))
-            .pb(px(16.))
-            .pt(px(4.))
             .w_full()
-            .child(self.render_completion_popup(cx))
+            .max_w(px(theme::CONTENT_MAX_WIDTH))
+            .mx_auto()
+            .p_4()
+            .gap_2()
+            .when_some(error, |el, error| {
+                el.child(div().text_sm().text_color(theme::error()).child(error))
+            })
+            .when(
+                self.snapshot
+                    .submission
+                    .as_ref()
+                    .is_some_and(|s| s.error.is_some() && s.retryable && !s.running),
+                |el| {
+                    el.child(
+                        Button::new("retry-message")
+                            .label("Retry / check receipt")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(
+                                    DesktopCommand::Retry {
+                                        session: this.snapshot.session_id.clone(),
+                                        generation: this.snapshot.generation,
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                },
+            )
+            .when(self.clear_armed, |el| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .child("Clear this conversation? Existing work remains available."),
+                        )
+                        .child(
+                            Button::new("confirm-clear")
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
+                        )
+                        .child(
+                            Button::new("cancel-clear")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_armed = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(Textarea::new(&draft.editor).aria_label("Message miumiu"))
             .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(theme::CONTENT_MAX_WIDTH))
-                    .mx_auto()
-                    .rounded(px(13.))
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::composer())
-                    .py(px(10.))
-                    .child(Textarea::new(&self.composer).appearance(false).h(px(56.)))
+                h_flex()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .mt(px(8.))
-                            .px(px(10.))
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .h(px(22.))
-                                    .px_2()
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .bg(theme::overlay())
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(theme::text_secondary())
-                                    .child(model.to_string()),
+                        Button::new("composer-options")
+                            .ghost()
+                            .label(
+                                self.snapshot
+                                    .active_model
+                                    .clone()
+                                    .unwrap_or_else(|| "Commands…".into()),
                             )
-                            .child(div().flex_1())
-                            .child(self.render_send_or_stop(can_send, snap.pending, cx)),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_palette(window, cx)),
+                            ),
+                    )
+                    .when_some(self.selected_skill.clone(), |el, skill| {
+                        el.child(
+                            Button::new("clear-skill")
+                                .ghost()
+                                .label(format!("{skill} ×"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.selected_skill = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Shift+Enter for a new line"),
+                    )
+                    .child(
+                        Button::new("send-message")
+                            .primary()
+                            .label(if pending { "Stop" } else { "Send" })
+                            .disabled(
+                                !pending
+                                    && (!self.snapshot.connected
+                                        || draft.editor.read(cx).value().trim().is_empty()
+                                        || draft.flight.is_some()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if pending {
+                                    this.abort(cx)
+                                } else {
+                                    this.submit(window, cx)
+                                }
+                            })),
                     ),
             )
     }
-
-    fn render_send_or_stop(
-        &self,
-        can_send: bool,
-        pending: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (fill, glyph, action) = if pending {
-            (
-                theme::overlay_strong(),
-                theme::text(),
-                DesktopCommand::Abort,
-            )
-        } else {
-            (
-                if can_send {
-                    theme::inverse()
-                } else {
-                    theme::overlay_strong()
-                },
-                if can_send {
-                    theme::on_inverse()
-                } else {
-                    theme::text_ghost()
-                },
-                DesktopCommand::Submit,
-            )
-        };
-        div()
-            .id("send-or-stop")
-            .size(px(26.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(fill)
-            .hover(|el| el.opacity(0.9))
-            .active(|el| el.opacity(0.8))
-            .child(
-                Icon::new(if pending {
-                    IconName::Pause
-                } else {
-                    IconName::ArrowUp
-                })
-                .text_color(glyph),
-            )
-            .on_click(cx.listener(move |this, _, _, _| this.send(action.clone())))
-    }
-
-    fn render_completion_popup(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.snapshot.clone();
-        if snap.slash_visible {
-            return v_flex()
-                .w_full()
-                .max_h(px(240.))
-                .rounded(px(13.))
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::raised())
-                .p_1()
-                .children(snap.slash_matches.iter().enumerate().map(|(ix, entry)| {
-                    let selected = ix == snap.slash_selected;
-                    ListItem::new(format!("slash-{}", entry.name))
-                        .selected(selected)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().font_medium().child(format!("/{}", entry.name)))
-                                .child(
-                                    div()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(entry.description.clone()),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.send(DesktopCommand::ConfirmSlash);
-                        }))
-                }))
-                .into_any_element();
-        }
-        if snap.file_visible {
-            return v_flex()
-                .w_full()
-                .max_h(px(240.))
-                .rounded(px(13.))
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::raised())
-                .p_1()
-                .children(snap.file_matches.iter().enumerate().map(|(ix, path)| {
-                    let selected = ix == snap.file_selected;
-                    ListItem::new(format!("file-{path}"))
-                        .selected(selected)
-                        .child(path.clone())
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.send(DesktopCommand::ConfirmFile);
-                        }))
-                }))
-                .into_any_element();
-        }
-        div().into_any_element()
-    }
-
-    fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.palette_open {
-            return div().into_any_element();
-        }
-        let skills = self.snapshot.skills.clone();
+    fn palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let commands = [
+            "New session",
+            "Refresh connection",
+            "Undo last turn",
+            "Clear conversation…",
+            "Runtime details",
+            "Show / hide thinking",
+            "Expand / collapse operations",
+        ];
         div()
             .absolute()
             .inset_0()
             .key_context(super::actions::palette_context())
+            .bg(cx.theme().background.opacity(0.6))
             .flex()
-            .items_start()
             .justify_center()
+            .items_start()
             .pt_16()
-            .bg(cx.theme().background.opacity(0.4))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close_palette(cx)),
-            )
             .child(
-                div()
-                    .w(px(520.))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
-                    .child(
-                        Command::new(&self.palette)
-                            .placeholder("Search commands…")
-                            .group(
-                                CommandGroup::new().label("Commands").items(
-                                    crate::transport::tui::slash::SlashRegistry::new()
-                                        .register_defaults(&skills)
-                                        .entries()
-                                        .iter()
-                                        .filter(|entry| {
-                                            matches!(
-                                                entry.kind,
-                                                crate::transport::tui::slash::SlashEntryKind::Command(
-                                                    _
-                                                )
-                                            )
-                                        })
-                                        .map(|entry| {
-                                            let name = format!("/{}", entry.name);
-                                            CommandItem::new()
-                                                .label(name.clone())
-                                                .keywords([entry.description.clone()])
-                                        }),
-                                ),
-                            )
-                            .on_confirm({
-                                let this = cx.weak_entity();
-                                move |ix, _, cx| {
-                                    let _ = this.update(cx, |this, cx| this.confirm_palette(ix, cx));
-                                }
-                            })
-                            .on_cancel({
-                                let this = cx.weak_entity();
-                                move |_, cx| {
-                                    let _ = this.update(cx, |this, cx| this.close_palette(cx));
-                                }
+                div().w(px(560.)).child(
+                    Command::new(&self.palette)
+                        .placeholder("Commands, models, skills…")
+                        .group(
+                            CommandGroup::new()
+                                .label("Commands")
+                                .items(commands.into_iter().map(|s| CommandItem::new().label(s))),
+                        )
+                        .group(
+                            CommandGroup::new().label("Models").items(
+                                self.snapshot
+                                    .models
+                                    .iter()
+                                    .filter(|m| m.selectable)
+                                    .map(|m| {
+                                        CommandItem::new()
+                                            .label(format!("{}/{}", m.info.provider, m.info.id))
+                                    }),
+                            ),
+                        )
+                        .group(CommandGroup::new().label("Skills").items(
+                            self.snapshot.skills.iter().map(|s| {
+                                CommandItem::new()
+                                    .label(s.name.clone())
+                                    .keywords([s.description.clone()])
                             }),
-                    ),
+                        ))
+                        .on_confirm({
+                            let this = cx.weak_entity();
+                            move |ix, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    match ix.section {
+                                        0 => match ix.row {
+                                            0 => {
+                                                this.dispatch(DesktopCommand::NewSession, cx);
+                                            }
+                                            1 => {
+                                                this.dispatch(DesktopCommand::Refresh, cx);
+                                            }
+                                            2 => {
+                                                this.dispatch(
+                                                    DesktopCommand::Undo {
+                                                        session: this.snapshot.session_id.clone(),
+                                                        generation: this.snapshot.generation,
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            3 => this.clear(cx),
+                                            4 => this.panel = !this.panel,
+                                            5 => this.thinking = !this.thinking,
+                                            6 => this.operations = !this.operations,
+                                            _ => {}
+                                        },
+                                        1 => {
+                                            if let Some(model) = this
+                                                .snapshot
+                                                .models
+                                                .iter()
+                                                .filter(|m| m.selectable)
+                                                .nth(ix.row)
+                                            {
+                                                this.dispatch(
+                                                    DesktopCommand::Model {
+                                                        provider: model
+                                                            .info
+                                                            .provider
+                                                            .as_route_name()
+                                                            .into(),
+                                                        model: model.info.id.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                        2 => {
+                                            if let Some(skill) = this.snapshot.skills.get(ix.row) {
+                                                this.selected_skill =
+                                                    Some(if skill.invocation_name.is_empty() {
+                                                        skill.name.clone()
+                                                    } else {
+                                                        skill.invocation_name.clone()
+                                                    });
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    this.close_palette(window, cx);
+                                });
+                            }
+                        })
+                        .on_cancel({
+                            let this = cx.weak_entity();
+                            move |window, cx| {
+                                let _ = this.update(cx, |this, cx| this.close_palette(window, cx));
+                            }
+                        }),
+                ),
             )
-            .into_any_element()
-    }
-
-    fn confirm_palette(&mut self, ix: gpui_component::IndexPath, cx: &mut Context<Self>) {
-        let skills = self.snapshot.skills.clone();
-        let names: Vec<String> = crate::transport::tui::slash::SlashRegistry::new()
-            .register_defaults(&skills)
-            .entries()
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.kind,
-                    crate::transport::tui::slash::SlashEntryKind::Command(_)
-                )
-            })
-            .map(|entry| format!("/{}", entry.name))
-            .collect();
-        if let Some(command) = names.get(ix.row).cloned() {
-            self.send(DesktopCommand::RunSlash(command));
-        }
-        self.close_palette(cx);
-    }
-
-    fn toggle_palette(&mut self, cx: &mut Context<Self>) {
-        self.palette_open = !self.palette_open;
-        cx.notify();
-    }
-
-    fn close_palette(&mut self, cx: &mut Context<Self>) {
-        self.palette_open = false;
-        cx.notify();
-    }
-
-    fn on_new_session(&mut self, _: &NewSession, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::NewSession);
-    }
-    fn on_open_sessions(&mut self, _: &OpenSessions, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::OpenSessions);
-    }
-    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_visible = !self.sidebar_visible;
-        cx.notify();
-    }
-    fn on_toggle_details(&mut self, _: &ToggleDetails, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::TogglePanel);
-    }
-    fn on_toggle_thinking(&mut self, _: &ToggleThinking, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::ToggleThinking);
-    }
-    fn on_toggle_operations(
-        &mut self,
-        _: &ToggleOperations,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-        self.send(DesktopCommand::ToggleOperations);
-    }
-    fn on_open_commands(&mut self, _: &OpenCommands, _: &mut Window, cx: &mut Context<Self>) {
-        self.palette_open = true;
-        cx.notify();
-    }
-    fn on_close_commands(&mut self, _: &CloseCommands, _: &mut Window, cx: &mut Context<Self>) {
-        self.close_palette(cx);
-    }
-    fn on_focus_composer(
-        &mut self,
-        _: &FocusComposer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.composer.update(cx, |state, cx| {
-            state.focus(window, cx);
-        });
-    }
-    fn on_abort(&mut self, _: &AbortTurn, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::Abort);
-    }
-    fn on_submit(&mut self, _: &SubmitComposer, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::Submit);
-    }
-    fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open {
-            self.close_palette(cx);
-            return;
-        }
-        self.send(DesktopCommand::Escape);
-    }
-    fn on_interrupt(&mut self, _: &Interrupt, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::Interrupt);
-    }
-    fn on_confirm_armed(&mut self, _: &ConfirmArmed, _: &mut Window, _: &mut Context<Self>) {
-        if self.snapshot.quit_armed || self.snapshot.clear_armed {
-            self.send(DesktopCommand::ConfirmArmed);
-        }
-    }
-    fn on_quit(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
-        self.send(DesktopCommand::Shutdown);
-        cx.quit();
-    }
-    fn on_slash_next(&mut self, _: &SlashNext, _: &mut Window, _: &mut Context<Self>) {
-        if self.snapshot.slash_visible {
-            self.send(DesktopCommand::SlashNext);
-        } else if self.snapshot.file_visible {
-            self.send(DesktopCommand::FileNext);
-        }
-    }
-    fn on_slash_prev(&mut self, _: &SlashPrev, _: &mut Window, _: &mut Context<Self>) {
-        if self.snapshot.slash_visible {
-            self.send(DesktopCommand::SlashPrev);
-        } else if self.snapshot.file_visible {
-            self.send(DesktopCommand::FilePrev);
-        }
-    }
-    fn on_confirm_slash(&mut self, _: &ConfirmSlash, _: &mut Window, _: &mut Context<Self>) {
-        if self.snapshot.slash_visible {
-            self.send(DesktopCommand::ConfirmSlash);
-        } else if self.snapshot.file_visible {
-            self.send(DesktopCommand::ConfirmFile);
-        }
-    }
-    fn on_history_prev(&mut self, _: &HistoryPrev, _: &mut Window, _: &mut Context<Self>) {
-        if !self.snapshot.slash_visible && !self.snapshot.file_visible {
-            self.send(DesktopCommand::HistoryPrev);
-        }
-    }
-    fn on_history_next(&mut self, _: &HistoryNext, _: &mut Window, _: &mut Context<Self>) {
-        if !self.snapshot.slash_visible && !self.snapshot.file_visible {
-            self.send(DesktopCommand::HistoryNext);
-        }
-    }
-    fn on_transcript_up(&mut self, _: &TranscriptUp, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::SelectBlock(
-            neighbor_block(&self.snapshot, -1).unwrap_or_default(),
-        ));
-    }
-    fn on_transcript_down(&mut self, _: &TranscriptDown, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::SelectBlock(
-            neighbor_block(&self.snapshot, 1).unwrap_or_default(),
-        ));
-    }
-    fn on_toggle_selection(&mut self, _: &ToggleSelection, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(key) = self.snapshot.selected_block.clone() {
-            self.send(DesktopCommand::ToggleBlock(key));
-        }
-    }
-    fn on_inspect(&mut self, _: &InspectSelection, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(key) = self.snapshot.selected_block.clone() {
-            self.send(DesktopCommand::InspectBlock(key));
-        }
-    }
-    fn on_file_next(&mut self, _: &FileNext, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::FileNext);
-    }
-    fn on_file_prev(&mut self, _: &FilePrev, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::FilePrev);
-    }
-    fn on_confirm_file(&mut self, _: &ConfirmFile, _: &mut Window, _: &mut Context<Self>) {
-        self.send(DesktopCommand::ConfirmFile);
     }
 }
-
-fn neighbor_block(snap: &ChatSnapshot, direction: i8) -> Option<String> {
-    if snap.blocks.is_empty() {
-        return None;
-    }
-    let current = snap
-        .selected_block
-        .as_ref()
-        .and_then(|selected| snap.blocks.iter().position(|block| block.key == *selected))
-        .unwrap_or(snap.blocks.len() - 1);
-    let next = if direction < 0 {
-        current.saturating_sub(1)
-    } else {
-        (current + 1).min(snap.blocks.len() - 1)
-    };
-    Some(snap.blocks[next].key.clone())
-}
-
-fn short_id(id: &str) -> String {
-    let compact: String = id.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect();
-    if compact.len() <= 8 {
-        compact
-    } else {
-        compact.chars().take(8).collect()
-    }
-}
-
-fn session_title(snap: &ChatSnapshot) -> String {
-    snap.session_entries
-        .iter()
-        .find(|entry| entry.id == snap.session_id)
-        .map(|entry| entry.title.clone())
-        .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| "New session".into())
-}
-
-fn icon_tool(
-    id: &'static str,
-    icon: IconName,
-    tooltip: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    Button::new(id)
-        .ghost()
-        .icon(icon)
-        .tooltip(tooltip)
-        .on_click(on_click)
-}
-
-fn empty_transcript(snap: &ChatSnapshot) -> impl IntoElement {
-    v_flex()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .px_8()
-        .pb(px(48.))
-        .gap_2()
-        .when_some(snap.boot_error.clone(), |el, error| {
-            el.child(
-                div()
-                    .text_sm()
-                    .font_medium()
-                    .text_color(theme::text())
-                    .child("Couldn't start"),
-            )
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .text_center()
-                    .text_sm()
-                    .text_color(theme::text_muted())
-                    .child(error),
-            )
-        })
-        .when(snap.boot_error.is_none(), |el| {
-            el.child(
-                div()
-                    .text_sm()
-                    .text_color(theme::text_muted())
-                    .child("Ask miumiu anything"),
-            )
-        })
-}
-
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
-
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.snapshot.clone();
-        let scroller = self.scroller.clone();
-        let engine = self.engine.clone();
-        let expansion = snap.expansion_overrides.clone();
-        let thinking = snap.thinking_visible;
-        let all_ops = snap.all_operational_expanded;
-        let selected = snap.selected_block.clone();
-        let blocks = snap.blocks.clone();
-
-        div()
-            .id("app-root")
-            .key_context(super::actions::root_context())
-            .track_focus(&self.focus)
-            .on_action(cx.listener(Self::on_new_session))
-            .on_action(cx.listener(Self::on_open_sessions))
-            .on_action(cx.listener(Self::on_toggle_sidebar))
-            .on_action(cx.listener(Self::on_toggle_details))
-            .on_action(cx.listener(Self::on_toggle_thinking))
-            .on_action(cx.listener(Self::on_toggle_operations))
-            .on_action(cx.listener(Self::on_open_commands))
-            .on_action(cx.listener(Self::on_close_commands))
-            .on_action(cx.listener(Self::on_focus_composer))
-            .on_action(cx.listener(Self::on_abort))
-            .on_action(cx.listener(Self::on_submit))
-            .on_action(cx.listener(Self::on_escape))
-            .on_action(cx.listener(Self::on_interrupt))
-            .on_action(cx.listener(Self::on_confirm_armed))
-            .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_slash_next))
-            .on_action(cx.listener(Self::on_slash_prev))
-            .on_action(cx.listener(Self::on_confirm_slash))
-            .on_action(cx.listener(Self::on_history_prev))
-            .on_action(cx.listener(Self::on_history_next))
-            .on_action(cx.listener(Self::on_transcript_up))
-            .on_action(cx.listener(Self::on_transcript_down))
-            .on_action(cx.listener(Self::on_toggle_selection))
-            .on_action(cx.listener(Self::on_inspect))
-            .on_action(cx.listener(Self::on_file_next))
-            .on_action(cx.listener(Self::on_file_prev))
-            .on_action(cx.listener(Self::on_confirm_file))
-            .size_full()
-            .bg(theme::canvas())
-            .text_color(theme::text())
-            .flex()
-            .flex_col()
-            .child(self.render_titlebar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(self.sidebar_visible, |el| {
-                        el.child(
-                            div()
-                                .w(px(240.))
-                                .h_full()
-                                .flex_none()
-                                .child(self.render_sidebar(cx)),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .h_full()
-                            .bg(theme::surface())
-                            .when(self.sidebar_visible, |el| {
-                                el.border_l_1().border_color(theme::sidebar_border())
-                            })
-                            .child(
-                                div()
-                                    .id("transcript")
-                                    .key_context(super::actions::transcript_context())
-                                    .flex_1()
-                                    .min_h_0()
-                                    .when(blocks.is_empty(), |el| el.child(empty_transcript(&snap)))
-                                    .when(!blocks.is_empty(), |el| {
-                                        el.child(MessageScroller::new(
-                                            "transcript-list",
-                                            scroller,
-                                            {
-                                                let blocks = blocks.clone();
-                                                let expansion = expansion.clone();
-                                                let selected = selected.clone();
-                                                let engine = engine.clone();
-                                                move |ix, _window, cx| {
-                                                    transcript::render_block(
-                                                        blocks.get(ix),
-                                                        selected.as_deref(),
-                                                        expansion.as_ref(),
-                                                        all_ops,
-                                                        thinking,
-                                                        engine.clone(),
-                                                        cx,
-                                                    )
-                                                }
-                                            },
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .key_context(super::actions::composer_context())
-                                    .child(self.render_composer(cx)),
-                            ),
-                    )
-                    .when(snap.panel_visible, |el| {
-                        el.child(
-                            div()
-                                .w(px(280.))
-                                .h_full()
-                                .border_l_1()
-                                .border_color(theme::sidebar_border())
-                                .bg(theme::sidebar())
-                                .child(details::render(&snap, cx)),
-                        )
-                    }),
-            )
-            .when_some(snap.detail.as_ref(), |el, detail| {
-                el.child(details::render_overlay(detail, cx))
-            })
-            .child(self.render_palette(cx))
-            .children(Root::render_dialog_layer(window, cx))
-            .children(Root::render_sheet_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let blocks = self.snapshot.blocks.clone();
+        let expansion = self.expansion.clone();
+        let selected = self.selected.clone();
+        let thinking = self.thinking;
+        let operations = self.operations;
+        let weak = cx.weak_entity();
+        let callback: transcript::RowCallback = Rc::new(move |action, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.row_action(action, cx));
+        });
+        let title = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.session_id == self.snapshot.session_id)
+            .map(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "New session".into());
+        div().id("miumiu-workspace").key_context(super::actions::root_context()).track_focus(&self.focus).size_full().bg(cx.theme().background).text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this,_:&NewSession,w,cx|{this.navigate(Section::Chat,w,cx);this.dispatch(DesktopCommand::NewSession,cx);}))
+            .on_action(cx.listener(|this,_:&OpenSessions,_,cx|{this.sidebar=true;cx.notify();}))
+            .on_action(cx.listener(|this,_:&OpenCommands,w,cx|this.open_palette(w,cx)))
+            .on_action(cx.listener(|this,_:&CloseCommands,w,cx|this.close_palette(w,cx)))
+            .on_action(cx.listener(|this,_:&ToggleSidebar,_,cx|{this.sidebar=!this.sidebar;cx.notify();}))
+            .on_action(cx.listener(|this,_:&ToggleDetails,_,cx|{this.panel=!this.panel;cx.notify();}))
+            .on_action(cx.listener(|this,_:&ToggleThinking,_,cx|{this.thinking=!this.thinking;cx.notify();}))
+            .on_action(cx.listener(|this,_:&ToggleOperations,_,cx|{this.operations=!this.operations;cx.notify();}))
+            .on_action(cx.listener(|this,_:&FocusComposer,w,cx|this.focus_editor(w,cx)))
+            .on_action(cx.listener(|this,_:&SubmitComposer,w,cx|this.submit(w,cx)))
+            .on_action(cx.listener(|this,_:&AbortTurn,_,cx|this.abort(cx)))
+            .on_action(cx.listener(|this,_:&Escape,w,cx|{this.detail=None;this.clear_armed=false;this.close_palette(w,cx);}))
+            .on_action(cx.listener(|this,_:&InspectSelection,_,cx|this.inspect(cx)))
+            .child(v_flex().size_full()
+                .child(TitleBar::new().child(h_flex().w_full().items_center().gap_3().px_2().child(div().font_medium().child("miumiu")).child(div().flex_1().min_w_0().truncate().child(title)).child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(if self.snapshot.connected{"Connected"}else{"Connecting…"})).child(Button::new("commands").ghost().label("Commands…").on_click(cx.listener(|this,_,w,cx|this.open_palette(w,cx))))))
+                .child(self.navigation(cx))
+                .when(self.section != Section::Chat, |el| el.child(div().flex_1().min_h_0().child(self.work.clone())))
+                .when(self.section == Section::Chat, |el| el.child(h_flex().flex_1().min_h_0().when(self.sidebar,|el|el.child(self.sidebar(cx)))
+                    .child(v_flex().flex_1().min_w_0().h_full()
+                        .child(div().id("conversation").key_context(super::actions::transcript_context()).flex_1().min_h_0().w_full()
+                            .when(blocks.is_empty(),|el|el.child(div().p_8().text_color(cx.theme().muted_foreground).child("Ask a question or describe the work you want to assign.")))
+                            .when(!blocks.is_empty(),|el|el.child(MessageScroller::new("chat-timeline",self.scroller.clone(),move|ix,_,cx|transcript::render_block(blocks.get(ix),selected.as_deref(),&expansion,operations,thinking,callback.clone(),cx)).size_full())))
+                        .child(self.composer(cx)))
+                    .when(self.panel,|el|el.child(div().w(px(288.)).h_full().border_l_1().border_color(cx.theme().border).child(details::render(&self.snapshot,cx)))))))
+            .when(self.palette_open,|el|el.child(self.palette(cx)))
+            .when_some(self.detail.as_ref(),|el,detail|el.child(details::render_overlay(detail,cx.listener(|this,_,_,cx|{this.detail=None;cx.notify();}),cx)))
     }
 }

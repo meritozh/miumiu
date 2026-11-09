@@ -241,6 +241,19 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Desktop => unreachable!("desktop is handled before the tokio runtime starts"),
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
+        Commands::Work {
+            subcommand,
+            data_root,
+        } => {
+            let paths = match data_root {
+                Some(path) => {
+                    anyhow::ensure!(path.is_absolute(), "--data-root must be an absolute path");
+                    RuntimePaths::resolve(path.to_str().context("--data-root is not UTF-8")?)
+                }
+                None => resolve_paths(),
+            };
+            miumiu::transport::work::run(&paths, subcommand).await
+        }
         Commands::Memory { subcommand } => run_memory(subcommand).await,
         Commands::Context { subcommand } => run_context(subcommand).await,
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,

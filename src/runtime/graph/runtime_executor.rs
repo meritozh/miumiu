@@ -21,6 +21,8 @@ use super::executor::{
 use super::model::{EffectClass, NodeKind};
 use super::planner::ToolContract;
 
+mod work;
+pub(crate) use work::WorkNodeExecutor;
 pub(crate) const MAX_NODE_OUTPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_NODE_INPUT_BYTES: usize = 256 * 1024;
 
@@ -99,7 +101,8 @@ impl RuntimeGraphExecutor {
     }
 
     async fn execute_tool(
-        &self,
+        feature_scope: FeatureScopeId,
+        features: &FeatureSnapshot,
         request: &NodeExecutionRequest,
         tools: &ToolSetSnapshot,
         tool_name: &str,
@@ -174,12 +177,18 @@ impl RuntimeGraphExecutor {
             .idempotency_key
             .clone()
             .unwrap_or_else(|| request.execution_id.clone());
-        let context = ToolInvocationContext::new(self.feature_scope, &self.feature_snapshot)
-            .with_run(RunContext::external(
-                &request.thread_id,
-                &request.run_id,
-                &self.feature_snapshot,
-            ))
+        let tools = tools
+            .for_graph_tool(tool_name)
+            .map_err(|e| NodeExecutionFailure::permanent("node_grant", e.to_string()))?;
+        let execution = tools.execution().cloned();
+        let run = execution
+            .as_ref()
+            .map(|e| e.run().clone())
+            .unwrap_or_else(|| RunContext::external(&request.thread_id, &request.run_id, features));
+        let context = ToolInvocationContext::new(feature_scope, features)
+            .with_run(run)
+            .with_execution(execution)
+            .with_invocation_id(request.execution_id.clone())
             .with_graph(GraphToolInvocationContext::new(
                 request.execution_id.clone(),
                 idempotency_key,
@@ -566,7 +575,7 @@ fn tool_set_snapshot_digest(snapshot: &ToolSetSnapshot) -> anyhow::Result<String
     )?))
 }
 
-fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<Vec<ToolContract>> {
+pub(crate) fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<Vec<ToolContract>> {
     snapshot
         .list_tools()
         .into_iter()
@@ -615,8 +624,15 @@ impl RuntimeGraphExecutor {
                 tool_name,
                 tool_schema_hash,
             } => {
-                self.execute_tool(&request, tools, tool_name, tool_schema_hash.as_deref())
-                    .await
+                Self::execute_tool(
+                    self.feature_scope,
+                    &self.feature_snapshot,
+                    &request,
+                    tools,
+                    tool_name,
+                    tool_schema_hash.as_deref(),
+                )
+                .await
             }
             NodeKind::RestrictedAgent {
                 prompt,
@@ -1463,6 +1479,7 @@ mod integration_boundaries {
                 .unwrap()
                 .push(serde_json::to_value(request)?);
             Ok(AssistantMessage {
+                usage: None,
                 content: Some(self.response.lock().unwrap().clone()),
                 tool_calls: Vec::new(),
                 stop_reason: StopReason::Stop,

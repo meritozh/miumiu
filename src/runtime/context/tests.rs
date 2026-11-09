@@ -206,6 +206,35 @@ fn params(
     }
 }
 
+#[tokio::test]
+async fn historical_assistant_item_keeps_the_recorded_fragment_time() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "historical-clock").await;
+    active
+        .emit(AgentEvent::TextDelta {
+            delta: "observed".into(),
+        })
+        .await
+        .unwrap();
+    finish(&active).await;
+    let headers = history(&coordinator, "historical-clock").await;
+    let first = headers
+        .iter()
+        .find(|h| {
+            matches!(
+                h.history.as_ref().unwrap().kind,
+                HistoryKind::AssistantFragment { .. }
+            )
+        })
+        .unwrap();
+    let (live, _) = active.projected_turn().await;
+    let recovered = coordinator.conversation("historical-clock").await.unwrap();
+    let item = &recovered[0].items[1];
+    assert_eq!(item.started_at_ts, first.temporal.observed_at_ms as u64);
+    assert_eq!(item.started_at_ts, live.items[1].started_at_ts);
+    assert_eq!(item.completed_at_ts, live.items[1].completed_at_ts);
+}
+
 async fn finish(turn: &ContextTurn) {
     turn.emit(AgentEvent::Done {
         stop_reason: StopReason::Stop,
@@ -373,7 +402,7 @@ async fn actual_output_cap_reports_truncation_and_restore_counts_tool_results() 
     assert_eq!(result.stop_reason, StopReason::Length);
     finish(&active).await;
     let restored = coordinator
-        .restore_available_window("bounded-output", 8192, None)
+        .restore_available_window("bounded-output", 8192, None, None)
         .await
         .unwrap();
     assert!(serde_json::to_vec(&restored).unwrap().len() <= 8192);

@@ -1,15 +1,21 @@
 use std::collections::HashMap;
 
-use gpui::{
+use gpui_kit::component::{h_flex, text::TextView, v_flex, ActiveTheme as _, StyledExt as _};
+use gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled,
 };
-use gpui_component::{h_flex, text::TextView, v_flex, ActiveTheme as _, StyledExt as _};
 
 use crate::runtime::conversation::{ConversationItemContent, NoticeLevel};
-use crate::transport::tui::timeline::{MessageRole, TimelineBlock, TimelineBlockKind};
+use crate::transport::timeline::{MessageRole, TimelineBlock, TimelineBlockKind};
 
-use super::engine::{DesktopCommand, EngineHandle};
+use std::rc::Rc;
+#[derive(Clone)]
+pub(crate) enum RowAction {
+    Select(String),
+    Toggle(String),
+}
+pub(crate) type RowCallback = Rc<dyn Fn(RowAction, &mut gpui_kit::Window, &mut App)>;
 use super::theme;
 
 pub fn render_block(
@@ -18,7 +24,7 @@ pub fn render_block(
     overrides: &HashMap<String, bool>,
     all_operational_expanded: bool,
     thinking_visible: bool,
-    engine: EngineHandle,
+    callback: RowCallback,
     cx: &mut App,
 ) -> impl IntoElement {
     let Some(block) = block else {
@@ -57,9 +63,9 @@ pub fn render_block(
         .py(px(10.))
         .when(selected, |el| el.bg(theme::overlay()))
         .on_click({
-            let engine = engine.clone();
+            let callback = callback.clone();
             let key = key.clone();
-            move |_, _, _| engine.send(DesktopCommand::SelectBlock(key.clone()))
+            move |_, window, cx| callback(RowAction::Select(key.clone()), window, cx)
         });
 
     if is_user {
@@ -85,7 +91,11 @@ pub fn render_block(
             .w_full()
             .gap_1()
             .when(
-                collapsible || !matches!(block.kind, TimelineBlockKind::Message { .. }),
+                collapsible
+                    || !matches!(
+                        block.kind,
+                        TimelineBlockKind::Message { .. } | TimelineBlockKind::TurnError { .. }
+                    ),
                 |col| {
                     col.child(
                         h_flex()
@@ -118,11 +128,13 @@ pub fn render_block(
                                         .text_color(theme::text_ghost())
                                         .child(if expanded { "hide" } else { "show" })
                                         .on_click({
-                                            let engine = engine.clone();
-                                            move |_, _, _| {
-                                                engine.send(DesktopCommand::ToggleBlock(
-                                                    key_toggle.clone(),
-                                                ))
+                                            let callback = callback.clone();
+                                            move |_, window, cx| {
+                                                callback(
+                                                    RowAction::Toggle(key_toggle.clone()),
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                         }),
                                 )

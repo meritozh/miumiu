@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
             let prompt = std::fs::read_to_string(prompt)?;
             let runtime =
                 Runtime::start::<miumiu::composition::DefaultBundle>(&paths(&root)?).await?;
-            let agent = runtime.create_session(&session).await;
+            let agent = runtime.create_session(&session).await?;
             if compact {
                 anyhow::ensure!(
                     runtime.context().request_compaction(&session).await?,

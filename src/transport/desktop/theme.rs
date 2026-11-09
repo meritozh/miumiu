@@ -1,8 +1,8 @@
 //! Graphite workshop palette, lifted from Waku's token layer.
 //! Color is reserved for meaning. Coral is the wordmark and live pulses, not chrome.
 
-use gpui::{hsla, px, rgb, App, Hsla};
-use gpui_component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{hsla, px, rgb, App, Hsla};
 
 /// Reading column width, matching Waku's transcript/composer measure.
 pub const CONTENT_MAX_WIDTH: f32 = 720.0;
@@ -50,10 +50,6 @@ pub fn canvas() -> Hsla {
 
 pub fn sidebar() -> Hsla {
     rgb(0x181818).into()
-}
-
-pub fn surface() -> Hsla {
-    rgb(0x1A1A1A).into()
 }
 
 pub fn raised() -> Hsla {

@@ -14,6 +14,7 @@ pub const EXTENSION_SKILLS: &str = "extension/skills";
 pub const EXTENSION_MCP: &str = "extension/mcp";
 pub const ORCHESTRATION_DELEGATE: &str = "orchestration/delegate";
 pub const ORCHESTRATION_WORKFLOW: &str = "orchestration/workflow";
+pub const ORCHESTRATION_WORK: &str = "orchestration/work";
 
 fn profile(id: &str, features: &[&str]) -> FeatureProfile {
     FeatureProfile {
@@ -31,6 +32,12 @@ fn profile(id: &str, features: &[&str]) -> FeatureProfile {
 }
 
 pub fn standard_profile() -> FeatureProfile {
+    with_work(standard_profile_v1())
+}
+
+// Frozen grants used when upgrading a configuration that predates explicit
+// profiles. New template capabilities must never flow into this version.
+fn standard_profile_v1() -> FeatureProfile {
     profile(
         "standard",
         &[
@@ -52,6 +59,10 @@ pub fn minimal_profile() -> FeatureProfile {
 }
 
 pub fn research_profile() -> FeatureProfile {
+    with_work(research_profile_v1())
+}
+
+fn research_profile_v1() -> FeatureProfile {
     profile(
         "research",
         &[
@@ -61,6 +72,25 @@ pub fn research_profile() -> FeatureProfile {
             EXTENSION_SKILLS,
         ],
     )
+}
+
+fn with_work(mut profile: FeatureProfile) -> FeatureProfile {
+    profile.revision = 2;
+    profile.features.push(FeatureInstance {
+        id: FeatureInstanceId::new(ORCHESTRATION_WORK).expect("static feature id is valid"),
+        feature: FeatureId::new(ORCHESTRATION_WORK).expect("static feature id is valid"),
+        config: serde_json::Value::Null,
+    });
+    profile
+}
+
+pub(crate) fn legacy_profile(id: &str) -> Option<FeatureProfile> {
+    match id {
+        "standard" => Some(standard_profile_v1()),
+        "research" => Some(research_profile_v1()),
+        "minimal" => Some(minimal_profile()),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "bundle-standard")]

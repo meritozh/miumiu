@@ -1101,6 +1101,7 @@ mod tests {
             self.tasks.lock().unwrap().push(request.task_type);
             self.requests.lock().unwrap().push(request);
             Ok(AssistantMessage {
+                usage: None,
                 content: Some(self.responses.lock().unwrap().remove(0)),
                 tool_calls: Vec::new(),
                 stop_reason: self.stop_reason.clone(),

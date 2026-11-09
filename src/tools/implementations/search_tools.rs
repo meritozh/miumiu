@@ -13,13 +13,43 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_SEARCH_RESULTS: usize = 8;
 
 #[derive(Default)]
-struct SafeHttpClient;
+struct SafeHttpClient {
+    origins: Option<std::collections::BTreeSet<String>>,
+}
 
 impl SafeHttpClient {
-    async fn get_text(&self, mut url: Url, max_bytes: usize) -> anyhow::Result<FetchedText> {
+    fn authorize(&self, url: &Url) -> anyhow::Result<()> {
+        let origin = web_origin(url)?;
+        if let Some(origins) = &self.origins {
+            anyhow::ensure!(
+                origins.contains(&origin),
+                "URL origin is outside the work mandate"
+            );
+        }
+        Ok(())
+    }
+    async fn get_text(&self, url: Url, max_bytes: usize) -> anyhow::Result<FetchedText> {
+        self.get_text_using(url, max_bytes, |url| async move {
+            resolve_public_address(&url).await
+        })
+        .await
+    }
+    async fn get_text_using<F, Fut>(
+        &self,
+        mut url: Url,
+        max_bytes: usize,
+        resolve: F,
+    ) -> anyhow::Result<FetchedText>
+    where
+        F: Fn(Url) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<(String, std::net::SocketAddr)>>,
+    {
         for _ in 0..=MAX_REDIRECTS {
-            let (host, address) = resolve_public_address(&url).await?;
+            self.authorize(&url)?;
+            let (host, address) = resolve(url.clone()).await?;
             let client = reqwest::Client::builder()
+                // A system proxy could resolve the target again, bypassing our pin.
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
@@ -123,6 +153,8 @@ impl ToolHandler for WebSearchHandler {
         Ok(serde_json::json!({
             "query": query,
             "provider": "duckduckgo",
+            "url": page.url,
+            "truncated": page.truncated,
             "results": results,
         }))
     }
@@ -172,8 +204,21 @@ pub fn register_search_tools(
 }
 
 pub fn search_tools() -> Vec<Tool> {
-    let http = Arc::new(SafeHttpClient);
+    tools_with_client(Arc::new(SafeHttpClient::default()))
+}
 
+/// Every redirect is checked against this exact origin set before DNS or I/O.
+pub(crate) fn scoped_search_tools(origins: std::collections::BTreeSet<String>) -> Vec<Tool> {
+    let search = origins.contains("https://html.duckduckgo.com");
+    tools_with_client(Arc::new(SafeHttpClient {
+        origins: Some(origins),
+    }))
+    .into_iter()
+    .filter(|tool| search || tool.name != "web_search")
+    .collect()
+}
+
+fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
     vec![
         Tool {
             name: "web_search".into(),
@@ -231,18 +276,34 @@ pub fn search_tools() -> Vec<Tool> {
     ]
 }
 
-async fn resolve_public_address(url: &Url) -> anyhow::Result<(String, SocketAddr)> {
-    if !matches!(url.scheme(), "http" | "https") {
-        anyhow::bail!("only http and https URLs are supported");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        anyhow::bail!("URLs containing credentials are not supported");
-    }
+/// Shared by work admission and every outbound hop. Keep the URL handed to
+/// reqwest identical to the host used for DNS pinning. Reject trailing dots
+/// rather than granting a second spelling of an authorized origin.
+pub(crate) fn web_origin(url: &Url) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "only http and https URLs are supported"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "URLs containing credentials are not supported"
+    );
     let host = url
         .host_str()
-        .ok_or_else(|| anyhow::anyhow!("URL is missing a host"))?
-        .trim_end_matches('.')
-        .to_lowercase();
+        .ok_or_else(|| anyhow::anyhow!("URL is missing a host"))?;
+    anyhow::ensure!(
+        !host.ends_with('.'),
+        "trailing dot in web hostname is not supported"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+async fn resolve_public_address(url: &Url) -> anyhow::Result<(String, SocketAddr)> {
+    web_origin(url)?;
+    let host = url
+        .host_str()
+        .expect("web_origin requires a host")
+        .to_owned();
     if host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -253,7 +314,11 @@ async fn resolve_public_address(url: &Url) -> anyhow::Result<(String, SocketAddr
     let port = url
         .port_or_known_default()
         .ok_or_else(|| anyhow::anyhow!("URL is missing a port"))?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
         if !is_public_ip(ip) {
             anyhow::bail!("local or reserved network addresses are not allowed");
         }
@@ -426,6 +491,119 @@ fn decode_html_entities(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_origins_reject_redirect_destinations_and_search_is_explicit() {
+        let client = SafeHttpClient {
+            origins: Some(["https://example.com".into()].into_iter().collect()),
+        };
+        let initial = Url::parse("https://example.com/start").unwrap();
+        assert!(client.authorize(&initial).is_ok());
+        for location in [
+            "https://other.example/path",
+            "//other.example/path",
+            "http://example.com/path",
+            "https://example.com:444/path",
+        ] {
+            assert!(client.authorize(&initial.join(location).unwrap()).is_err());
+        }
+        assert!(client.authorize(&initial.join("/next").unwrap()).is_ok());
+        let tools = scoped_search_tools(["https://example.com".into()].into_iter().collect());
+        assert!(tools.iter().all(|t| t.name != "web_search"));
+        assert!(
+            scoped_search_tools(["https://html.duckduckgo.com".into()].into_iter().collect())
+                .iter()
+                .any(|t| t.name == "web_search")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_connects_only_to_the_pinned_peer_on_each_redirect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for dotted in [false, true] {
+            let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = first.local_addr().unwrap();
+            let b = second.local_addr().unwrap();
+            let name = if dotted {
+                "second.invalid."
+            } else {
+                "second.invalid"
+            };
+            let target = format!("http://{name}:{}/end", b.port());
+            let one = tokio::spawn(async move {
+                let (mut socket, _) = first.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                socket.read(&mut buf).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            });
+            let two = tokio::spawn(async move {
+                let (mut socket, _) = second.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                socket.read(&mut buf).await.unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\npinned",
+                    )
+                    .await
+                    .unwrap();
+            });
+            let calls = AtomicUsize::new(0);
+            let url = Url::parse(&format!("http://first.invalid:{}/start", a.port())).unwrap();
+            let result = SafeHttpClient::default()
+                .get_text_using(url, 100, |url| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let host = url.host_str().unwrap().to_owned();
+                    let addr = if host == "first.invalid" { a } else { b };
+                    std::future::ready(Ok((host, addr)))
+                })
+                .await;
+            one.await.unwrap();
+            if dotted {
+                assert!(result.err().unwrap().to_string().contains("trailing dot"));
+                two.abort();
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(result.unwrap().content, "pinned");
+                two.await.unwrap();
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dotted_origin_is_rejected_on_initial_and_redirect_hops_before_dns() {
+        for scheme in ["http", "https"] {
+            let base = Url::parse(&format!("{scheme}://fixture.invalid/start")).unwrap();
+            let dotted = base.join("//fixture.invalid./next").unwrap();
+            let listed = SafeHttpClient {
+                origins: Some(
+                    [
+                        base.origin().ascii_serialization(),
+                        dotted.origin().ascii_serialization(),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            };
+            for http in [SafeHttpClient::default(), listed] {
+                assert!(http.authorize(&base).is_ok());
+                assert!(http
+                    .authorize(&dotted)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("trailing dot"));
+                assert!(http
+                    .get_text(dotted.clone(), 100)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("trailing dot"));
+            }
+        }
+    }
 
     #[test]
     fn blocks_private_and_reserved_addresses() {

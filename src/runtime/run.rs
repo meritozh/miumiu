@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+mod reserved;
+pub(crate) use reserved::{ReservedRunCommit, ReservedStart};
 
 #[cfg(test)]
 use crate::features::FeatureSnapshot;
@@ -52,6 +54,8 @@ pub struct RunRecord {
     pub thread_id: String,
     pub parent_run_id: Option<String>,
     pub kind: RunKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<miumiu_core::WorkBinding>,
     pub profile_id: String,
     pub profile_revision: u64,
     pub feature_digest: String,
@@ -106,30 +110,30 @@ pub struct RunEngine {
 }
 
 impl RunEngine {
+    pub(crate) fn tool_receipts(
+        &self,
+        run: &str,
+        after: Option<&[u8]>,
+    ) -> anyhow::Result<(Vec<crate::runtime::store::ToolReceiptFact>, Option<Vec<u8>>)> {
+        self.store.tool_receipts(run, after)
+    }
+
     pub fn new(store: Arc<RuntimeStore>) -> Self {
         Self { store }
     }
 
     pub async fn begin(&self, context: RunContext) -> anyhow::Result<RunGuard> {
-        let now = now_u64();
-        let mut record = RunRecord {
-            schema_version: RUN_SCHEMA_VERSION,
-            run_id: context.run_id.clone(),
-            thread_id: context.thread_id.clone(),
-            parent_run_id: context.parent_run_id.clone(),
-            kind: context.kind,
-            profile_id: context.profile_id.clone(),
-            profile_revision: context.profile_revision,
-            feature_digest: context.feature_digest.clone(),
-            status: RunStatus::Running,
-            phase: RunPhase::Prepare,
-            attempt: context.attempt,
-            current_step_id: None,
-            started_at_ts: now,
-            updated_at_ts: now,
-            completed_at_ts: None,
-            error: None,
-        };
+        anyhow::ensure!(
+            context.work.is_none() && context.kind != RunKind::Work,
+            "work runs require a durable reservation and execution authority"
+        );
+        self.store.claim_chat_session(&context.thread_id)?;
+        anyhow::ensure!(
+            self.get_run(&context.run_id)?
+                .is_none_or(|r| r.work.is_none()),
+            "ordinary run cannot replace a work run"
+        );
+        let mut record = initial_record(&context);
         self.put_run(&record)?;
 
         if context.kind == RunKind::Chat {
@@ -175,6 +179,42 @@ impl RunEngine {
             .scan_state_prefix::<StepRecord>(NS_RUN_STEPS, prefix.as_bytes())?;
         steps.sort_by_key(|step| step.step_id);
         Ok(steps)
+    }
+
+    /// Keyset pagination for execution inspectors. No complete run history is
+    /// loaded, and the cursor cannot select steps from another run.
+    pub fn steps_page(
+        &self,
+        run_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<StepRecord>, Option<u64>)> {
+        anyhow::ensure!((1..=200).contains(&limit), "invalid step page size");
+        let prefix = format!("{run_id}:");
+        let cursor = format!("{prefix}{after:020}");
+        let page = self.store.shared_state().scan_page_after(
+            NS_RUN_STEPS,
+            &prefix,
+            Some(cursor.as_bytes()),
+            limit,
+            200,
+        )?;
+        let rows = page
+            .entries
+            .into_iter()
+            .map(|row| serde_json::from_value::<StepRecord>(row.value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next = page
+            .next_after
+            .map(|key| -> anyhow::Result<u64> {
+                let key = std::str::from_utf8(&key)?;
+                Ok(key
+                    .strip_prefix(&prefix)
+                    .ok_or_else(|| anyhow::anyhow!("invalid step cursor"))?
+                    .parse()?)
+            })
+            .transpose()?;
+        Ok((rows, next))
     }
 
     pub fn record_agent_progress(
@@ -422,15 +462,38 @@ impl Drop for RunGuard {
 
         let store = self.engine.store.clone();
         let context = self.context.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if context.kind == RunKind::Chat {
+        if context.kind == RunKind::Chat {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
                     let _ = store
                         .finish_chat_turn(&context.run_id, "cancelled", Some(error))
                         .await;
-                }
-            });
+                });
+            }
         }
+    }
+}
+
+fn initial_record(context: &RunContext) -> RunRecord {
+    let now = now_u64();
+    RunRecord {
+        schema_version: RUN_SCHEMA_VERSION,
+        run_id: context.run_id.clone(),
+        thread_id: context.thread_id.clone(),
+        parent_run_id: context.parent_run_id.clone(),
+        kind: context.kind,
+        work: context.work,
+        profile_id: context.profile_id.clone(),
+        profile_revision: context.profile_revision,
+        feature_digest: context.feature_digest.clone(),
+        status: RunStatus::Running,
+        phase: RunPhase::Prepare,
+        attempt: context.attempt,
+        current_step_id: None,
+        started_at_ts: now,
+        updated_at_ts: now,
+        completed_at_ts: None,
+        error: None,
     }
 }
 

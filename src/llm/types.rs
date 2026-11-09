@@ -442,6 +442,8 @@ pub(crate) fn content_parts_text(parts: &[ChatContentPart]) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::agent::types::TokenUsage>,
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub stop_reason: StopReason,

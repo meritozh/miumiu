@@ -42,6 +42,7 @@ bundle-standard = [
     "feature-mcp",
     "feature-delegate",
     "feature-workflow",
+    "feature-work",
 ]
 bundle-minimal = [
     "provider-openrouter",
@@ -54,6 +55,7 @@ bundle-research = [
     "feature-web",
     "feature-memory",
     "feature-skills",
+    "feature-work",
 ]
 provider-codex = []
 provider-anthropic = []
@@ -67,21 +69,17 @@ feature-workspace-write = []
 feature-shell = []
 feature-web = []
 feature-memory = []
+feature-work = []
 feature-skills = []
 feature-mcp = ["feature-memory"]
 feature-delegate = ["feature-memory"]
 feature-workflow = ["feature-memory"]
 
-desktop = [
-    "dep:gpui",
-    "dep:gpui_platform",
-    "dep:gpui-component",
-    "dep:gpui-component-assets",
-]
+desktop = ["dep:gpui-kit"]
 
 [dependencies]
 # Composition and domain contracts
-nucleus-core = { git = "https://github.com/meritozh/nucleus", rev = "72681425841911234a8457e17b94622373a64e3e" }
+nucleus-core = { path = "../nucleus/crates/nucleus-core" }
 miumiu-core = { path = "crates/miumiu-core" }
 
 # Async runtime
@@ -132,6 +130,7 @@ thiserror = "2"
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }
 ulid = { version = "1", features = ["serde"] }
+sha2 = "0.10.9"
 blake3 = "1"
 
 # Logging
@@ -143,25 +142,22 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Streaming
 tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io","rt"] }
 
 # Utilities
 dirs = "6"
 nix = { version = "0.30", features = ["signal", "process"] }
 libc = "0.2"
 base64 = "0.22"
+tempfile = "3"
 
 # Workflow scripting
 rhai = { version = "1", features = ["sync"] }
 
 # Native desktop (optional; enabled by `--features desktop`)
-gpui = { git = "https://github.com/zed-industries/zed", optional = true }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"], optional = true }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", optional = true }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", optional = true }
+gpui-kit = { version = "=0.9.0", optional = true }
 
 [dev-dependencies]
-tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
 mockito = "1"
