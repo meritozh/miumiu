@@ -10,6 +10,10 @@
 
 [测试记录](tests.json)按 Cargo 测试目标列出通过、失败、忽略数量和原始日志摘要。MiuMiu 标准桌面工作区 804 项通过、2 项忽略，minimal 和 research 的装配测试各 4 项通过。MMDB 工作区 344 项通过，Nucleus 工作区 43 项通过、2 项忽略，五个套件均为 0 失败。MMDB 的子进程测试只计入所属套件一次。
 
+源码提交 `4b28c3c` 的 daemon 和桌面可执行文件已离线重建。daemon 与八个协议场景使用的文件、桌面与隔离 app 包内的文件均逐字节匹配。各场景使用本机模型服务，全部通过。[协议回执与二进制 SHA-256](protocol.json)
+
+最终原生窗口已验证键盘发送、取消和退出。已核对持久回合、窗口进程和独立 daemon 的状态。早期构建上的界面观察和最终候选的覆盖范围见[原生窗口记录](native/README.md)。
+
 ## 复现
 
 在同一父目录检出三个仓库。运行 `bash tools/verify-architecture.sh` 会先对照[源码与锁文件清单](composition.json)，再执行独立库测试、带桌面的工作区测试，以及 minimal 和 research 各自的启动回归。协议与窗口复验的二进制需要同时构建，可运行 `cargo build --locked --offline --features desktop --bins`。八个协议场景的临时数据根、夹具模型和启动方法见[桌面验收说明](../../../../scripts/desktop-validation/README.md)。
