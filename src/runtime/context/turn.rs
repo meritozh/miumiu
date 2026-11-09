@@ -249,6 +249,29 @@ impl ContextTurn {
             }
             _ => {}
         }
+        let milestone = match &event {
+            AgentEvent::Done { .. } => Some(plugin_working_context::Milestone::Finished),
+            AgentEvent::Error { .. } => Some(plugin_working_context::Milestone::Failed),
+            AgentEvent::Progress { .. } => Some(plugin_working_context::Milestone::Progress),
+            AgentEvent::ToolEnd { outcome, .. } => {
+                use crate::tools::types::ToolOutcome as O;
+                use plugin_working_context::Milestone as M;
+                Some(match outcome {
+                    O::Succeeded => M::ToolSucceeded,
+                    O::EffectUnknown => M::EffectUnknown,
+                    O::RejectedBeforeDispatch => M::ToolRejected,
+                    O::FailedNoEffect => M::ToolFailed,
+                })
+            }
+            _ => None,
+        }
+        .map(|kind| {
+            plugin_working_context::Boundary::Event(plugin_working_context::EventRef {
+                kind,
+                pin: source.clone(),
+                sequence: state.last_sequence,
+            })
+        });
         let message_id = state.active_message.clone();
         let updates =
             state
@@ -267,6 +290,10 @@ impl ContextTurn {
             } else if let Some(tx) = &self.events {
                 let _ = tx.send(event);
             }
+        }
+        drop(state);
+        if let Some(boundary) = milestone {
+            self.coordinator.working_boundary(&self.run, boundary).await;
         }
         Ok(())
     }
@@ -326,10 +353,24 @@ impl ContextTurn {
     }
 
     pub(crate) async fn add_context_sources(&self, sources: Vec<RecordPin>) -> anyhow::Result<()> {
-        crate::tools::types::merge_context_sources(
-            &mut self.state.lock().await.context_sources,
-            sources,
-        )
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let selected = {
+            let mut state = self.state.lock().await;
+            crate::tools::types::merge_context_sources(&mut state.context_sources, sources)?;
+            state.context_sources.clone()
+        };
+        self.coordinator
+            .working_boundary(
+                &self.run,
+                plugin_working_context::Boundary::Selection {
+                    original: self.user.pin.clone(),
+                    sources: selected,
+                },
+            )
+            .await;
+        Ok(())
     }
 
     pub(crate) async fn context_sources(&self) -> Vec<RecordPin> {

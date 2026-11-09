@@ -1145,6 +1145,21 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     response
 }
 
+async fn working_context_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path((session, run)): Path<(String, String)>,
+) -> Response {
+    if validate_identifier("session", &session).is_err()
+        || validate_identifier("run", &run).is_err()
+    {
+        return bad_graph_request("invalid session or run");
+    }
+    match runtime.context.chat_working_context(&session, &run).await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => internal_error("readWorkingContext", &error),
+    }
+}
+
 async fn session_snapshot_handler(
     State(runtime): State<Arc<Runtime>>,
     Path(session_id): Path<String>,
@@ -4270,6 +4285,10 @@ impl ChatServer {
             .route("/v1/events", get(event_stream_handler))
             .route("/v1/sessions/{session_id}", get(session_snapshot_handler))
             .route(
+                "/v1/sessions/{session_id}/runs/{run_id}/working-context",
+                get(working_context_handler),
+            )
+            .route(
                 "/v1/sessions/{session_id}/commands",
                 post(session_command_handler),
             )
@@ -4482,8 +4501,10 @@ mod tests {
         fn host_plugins() -> Vec<nucleus_core::MountSpec> {
             [
                 "miumiu.config",
+                "miumiu.state-database",
                 "miumiu.runtime-store",
                 "miumiu.context",
+                "miumiu.working-context",
                 "miumiu.llm-registry",
                 "miumiu.provider.openrouter",
                 "miumiu.llm-router",
@@ -4572,6 +4593,38 @@ mod tests {
             _ => panic!("duplicate must be JSON receipt"),
         };
         assert_eq!(first.request.request_id, request_id);
+        let working = server
+            .client
+            .read_working_context(&session, &first.request.run.run_id)
+            .await
+            .unwrap()
+            .expect("ordinary run has a working-context original");
+        assert_eq!(working.run_id, first.request.run.run_id);
+        assert!(working.revision >= 1);
+        assert!(working.source_count > 0);
+        let encoded = serde_json::to_string(&working).unwrap();
+        assert!(!encoded.contains(&submission.canonical_message));
+        assert!(!encoded.contains(&submission.model_message));
+        assert!(server
+            .client
+            .read_working_context("other-session", &first.request.run.run_id)
+            .await
+            .unwrap()
+            .is_none());
+        runtime
+            .store
+            .claim_internal_session(
+                "reserved-work-intake",
+                crate::runtime::store::InternalSessionPurpose::WorkIntake,
+            )
+            .unwrap();
+        assert!(server
+            .client
+            .read_working_context("reserved-work-intake", &first.request.run.run_id)
+            .await
+            .unwrap()
+            .is_none());
+
         let mut conflict = submission.clone();
         conflict.canonical_message.push('!');
         assert!(server
@@ -5617,24 +5670,16 @@ mod tests {
             .unwrap();
         let original_call = original_call.expect("direct call must have an MMDB original");
         let original_result = original_result.expect("direct result must have an MMDB original");
-        let call_page = runtime
-            .context
-            .read_payload(original_call.pin, 0, 8192)
-            .await
-            .unwrap();
+        let call: AgentEvent =
+            serde_json::from_value(runtime.context.read_json(&original_call).await.unwrap())
+                .unwrap();
         assert!(
-            matches!(serde_json::from_slice::<AgentEvent>(&call_page.bytes).unwrap(),
-            AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "direct-read-1")
+            matches!(call, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "direct-read-1")
         );
-        let result_page = runtime
-            .context
-            .read_payload(original_result.pin, 0, 8192)
-            .await
-            .unwrap();
-        assert!(matches!(
-            serde_json::from_slice::<AgentEvent>(&result_page.bytes).unwrap(),
-            AgentEvent::ToolEnd { success: true, .. }
-        ));
+        let result: AgentEvent =
+            serde_json::from_value(runtime.context.read_json(&original_result).await.unwrap())
+                .unwrap();
+        assert!(matches!(result, AgentEvent::ToolEnd { success: true, .. }));
 
         if runtime
             .feature_snapshot()

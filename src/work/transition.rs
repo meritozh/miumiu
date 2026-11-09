@@ -949,12 +949,10 @@ fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
             ));
         }
     }
-    if !spec
-        .mandate
-        .orchestration
-        .iter()
-        .all(|way| way.compiled() && spec.mandate.features.contains_feature_id(way.feature()))
-    {
+    if !spec.mandate.orchestration.iter().all(|way| {
+        crate::work::contracts::orchestration_compiled(*way)
+            && spec.mandate.features.contains_feature_id(way.feature())
+    }) {
         return Err(WorkError::Unauthorized);
     }
     if spec.mandate.features.profile_revision == 0 || spec.mandate.features.digest.len() != 64 {

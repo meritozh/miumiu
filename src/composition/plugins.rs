@@ -6,32 +6,11 @@ use crate::agent::factory::AgentFactory;
 #[cfg(feature = "feature-web")]
 use crate::agent::prompt::WEB_PROMPT_GUIDANCE;
 use crate::agent::prompt::{format_standing_orders, system_prompt, PromptRuntime, PromptTarget};
-use crate::agent::subagent::SubAgentRegistry;
 #[cfg(feature = "feature-web")]
 use crate::features::NETWORK_WEB;
 #[cfg(feature = "feature-delegate")]
 use crate::features::ORCHESTRATION_DELEGATE;
-#[cfg(feature = "feature-shell")]
-use crate::features::PROCESS_SHELL;
-#[cfg(feature = "feature-workspace-read")]
-use crate::features::WORKSPACE_READ;
-#[cfg(feature = "feature-workspace-write")]
-use crate::features::WORKSPACE_WRITE;
 use crate::features::{FeatureId, FeatureScopeId};
-#[cfg(feature = "provider-anthropic")]
-use crate::llm::providers::AnthropicAdapter;
-#[cfg(feature = "provider-codex")]
-use crate::llm::providers::CodexAdapter;
-#[cfg(feature = "provider-deepseek")]
-use crate::llm::providers::DeepSeekAdapter;
-#[cfg(feature = "provider-openai")]
-use crate::llm::providers::OpenAiAdapter;
-#[cfg(feature = "provider-openrouter")]
-use crate::llm::providers::OpenRouterAdapter;
-#[cfg(feature = "provider-zai")]
-use crate::llm::providers::ZAiAdapter;
-#[cfg(feature = "provider-zai-anthropic")]
-use crate::llm::providers::ZAiAnthropicAdapter;
 use crate::llm::providers::{LlmAdapter, LlmAdapterRegistry};
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
@@ -41,11 +20,9 @@ use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 #[cfg(feature = "feature-memory")]
 use crate::memory::inference::LlmMemoryInference;
-use crate::memory::paths::RuntimePaths;
 #[cfg(feature = "feature-memory")]
 use crate::memory::system::AssistantMemory;
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
-use crate::runtime::config::LoadConfigResult;
 use crate::runtime::graph::ToolContract;
 #[cfg(any(
     feature = "feature-delegate",
@@ -53,12 +30,9 @@ use crate::runtime::graph::ToolContract;
     feature = "feature-workflow"
 ))]
 use crate::runtime::graph::{GraphEngine, GraphStore, LlmGraphPlanner, RuntimeGraphExecutor};
-use crate::runtime::metrics::Metrics;
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
-use crate::runtime::task_broker::TaskBroker;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::sandbox::{Sandbox, SandboxLimits};
 #[cfg(feature = "feature-workflow")]
 use crate::workflow::{WorkflowRunner, WorkflowRuntimeDependencies};
 
@@ -66,11 +40,6 @@ use super::services;
 
 fn apply_error(plugin: &str, error: impl std::fmt::Display) -> Error {
     Error::ApplyFailed(plugin.to_string(), error.to_string())
-}
-
-fn config_dependency() -> &'static [String] {
-    static DEPENDENCIES: OnceLock<Vec<String>> = OnceLock::new();
-    DEPENDENCIES.get_or_init(|| vec![services::CONFIG.name().to_string()])
 }
 
 fn config_and_paths_dependencies() -> &'static [String] {
@@ -83,46 +52,7 @@ fn config_and_paths_dependencies() -> &'static [String] {
     })
 }
 
-pub struct ConfigPlugin {
-    paths: RuntimePaths,
-    default_profile: crate::features::FeatureProfile,
-}
-
-impl ConfigPlugin {
-    pub fn new(paths: RuntimePaths, default_profile: crate::features::FeatureProfile) -> Self {
-        Self {
-            paths,
-            default_profile,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Plugin for ConfigPlugin {
-    fn name(&self) -> &str {
-        "miumiu.config"
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let config = match crate::runtime::config::load_config_for_profile(
-            &self.paths,
-            &self.default_profile,
-        )
-        .map_err(|error| apply_error(self.name(), error))?
-        {
-            LoadConfigResult::Ok(config) => Arc::new(*config),
-            LoadConfigResult::StubWritten { path } => {
-                return Err(apply_error(
-                    self.name(),
-                    format!("config stub written at {path}; configure a provider and restart"),
-                ))
-            }
-        };
-        ctx.provide_key(services::PATHS, Arc::new(self.paths.clone()))
-            .await?;
-        ctx.provide_key(services::CONFIG, config).await
-    }
-}
+pub use plugin_config::ConfigPlugin;
 
 pub struct StorePlugin;
 
@@ -134,15 +64,11 @@ impl Plugin for StorePlugin {
 
     fn inject(&self) -> &[String] {
         static DEPENDENCIES: OnceLock<Vec<String>> = OnceLock::new();
-        DEPENDENCIES.get_or_init(|| vec![services::PATHS.name().to_string()])
+        DEPENDENCIES.get_or_init(|| vec![plugin_store::STATE.name().to_string()])
     }
 
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let paths = ctx.service_key(services::PATHS)?;
-        let store = RuntimeStore::open(&paths.runtime_store_dir)
-            .map_err(|error| apply_error(self.name(), error))?;
-        crate::work::validate_existing_storage(store.state())
-            .map_err(|error| apply_error(self.name(), error))?;
+        let store = RuntimeStore::new(ctx.service_key(plugin_store::STATE)?);
         ctx.provide_key(services::STORE, Arc::new(store)).await
     }
 }
@@ -172,14 +98,8 @@ impl Plugin for ContextPlugin {
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
         let paths = ctx.service_key(services::PATHS)?;
         let store = ctx.service_key(services::STORE)?;
-        let database = match std::fs::symlink_metadata(&paths.memory_store_dir) {
-            Ok(_) => mmdb::native_memory::MemoryDatabase::open_context(&paths.memory_store_dir),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                mmdb::native_memory::MemoryDatabase::create_context(&paths.memory_store_dir)
-            }
-            Err(error) => return Err(apply_error(self.name(), error)),
-        }
-        .map_err(|error| apply_error(self.name(), error))?;
+        let database = plugin_context::open_native(&paths.memory_store_dir)
+            .map_err(|error| apply_error(self.name(), error))?;
         let coordinator =
             crate::runtime::context::ContextCoordinator::new(Arc::new(database), store)
                 .map_err(|error| apply_error(self.name(), error))?;
@@ -222,45 +142,7 @@ pub struct LlmProviderPlugin {
 }
 
 impl LlmProviderPlugin {
-    #[cfg(feature = "provider-codex")]
-    pub fn codex() -> Self {
-        Self::new("miumiu.provider.codex", Arc::new(CodexAdapter))
-    }
-
-    #[cfg(feature = "provider-anthropic")]
-    pub fn anthropic() -> Self {
-        Self::new("miumiu.provider.anthropic", Arc::new(AnthropicAdapter))
-    }
-
-    #[cfg(feature = "provider-openai")]
-    pub fn openai() -> Self {
-        Self::new("miumiu.provider.openai", Arc::new(OpenAiAdapter))
-    }
-
-    #[cfg(feature = "provider-openrouter")]
-    pub fn openrouter() -> Self {
-        Self::new("miumiu.provider.openrouter", Arc::new(OpenRouterAdapter))
-    }
-
-    #[cfg(feature = "provider-deepseek")]
-    pub fn deepseek() -> Self {
-        Self::new("miumiu.provider.deepseek", Arc::new(DeepSeekAdapter))
-    }
-
-    #[cfg(feature = "provider-zai")]
-    pub fn zai() -> Self {
-        Self::new("miumiu.provider.zai", Arc::new(ZAiAdapter))
-    }
-
-    #[cfg(feature = "provider-zai-anthropic")]
-    pub fn zai_anthropic() -> Self {
-        Self::new(
-            "miumiu.provider.zai-anthropic",
-            Arc::new(ZAiAnthropicAdapter),
-        )
-    }
-
-    fn new(name: &'static str, adapter: Arc<dyn LlmAdapter>) -> Self {
+    pub(super) fn new(name: &'static str, adapter: Arc<dyn LlmAdapter>) -> Self {
         Self { name, adapter }
     }
 }
@@ -317,29 +199,7 @@ impl Plugin for LlmRouterPlugin {
     }
 }
 
-pub struct SandboxPlugin;
-
-#[async_trait::async_trait]
-impl Plugin for SandboxPlugin {
-    fn name(&self) -> &str {
-        "miumiu.sandbox"
-    }
-
-    fn inject(&self) -> &[String] {
-        config_dependency()
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let config = ctx.service_key(services::CONFIG)?;
-        let root = match config.workspace_root.as_deref() {
-            Some(path) => std::path::PathBuf::from(path),
-            None => std::env::current_dir().map_err(|error| apply_error(self.name(), error))?,
-        };
-        let sandbox = Sandbox::new(root, SandboxLimits::default())
-            .map_err(|error| apply_error(self.name(), error))?;
-        ctx.provide_key(services::SANDBOX, sandbox).await
-    }
-}
+pub use plugin_sandbox::SandboxPlugin;
 
 pub struct ToolRuntimePlugin;
 
@@ -350,24 +210,17 @@ impl Plugin for ToolRuntimePlugin {
     }
 
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(services::TOOLS, Arc::new(ToolRegistry::new()))
-            .await
+        let registry = Arc::new(ToolRegistry::new());
+        ctx.provide_key(
+            plugin_tools::NATIVE_TOOLS,
+            registry.clone() as Arc<dyn plugin_tools::NativeRegistry>,
+        )
+        .await?;
+        ctx.provide_key(services::TOOLS, registry).await
     }
 }
 
-pub struct MetricsPlugin;
-
-#[async_trait::async_trait]
-impl Plugin for MetricsPlugin {
-    fn name(&self) -> &str {
-        "miumiu.metrics"
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(services::METRICS, Arc::new(Metrics::new()))
-            .await
-    }
-}
+pub use plugin_metrics::MetricsPlugin;
 
 pub struct RunPlugin;
 
@@ -429,19 +282,7 @@ impl Plugin for RunPlugin {
     }
 }
 
-pub struct SubagentRuntimePlugin;
-
-#[async_trait::async_trait]
-impl Plugin for SubagentRuntimePlugin {
-    fn name(&self) -> &str {
-        "miumiu.subagents"
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(services::SUBAGENTS, Arc::new(SubAgentRegistry::new()))
-            .await
-    }
-}
+pub use plugin_agents::SubagentRuntimePlugin;
 
 #[cfg(feature = "feature-memory")]
 pub struct MemoryPlugin;
@@ -647,166 +488,16 @@ pub(crate) fn tool_contracts(
         .collect()
 }
 
-#[cfg(any(
-    feature = "feature-workspace-read",
-    feature = "feature-workspace-write",
-    feature = "feature-shell"
-))]
-fn tool_feature_dependencies() -> &'static [String] {
-    static DEPENDENCIES: OnceLock<Vec<String>> = OnceLock::new();
-    DEPENDENCIES.get_or_init(|| {
-        vec![
-            services::TOOLS.name().to_string(),
-            services::SANDBOX.name().to_string(),
-        ]
-    })
-}
-
-#[cfg(any(
-    feature = "feature-workspace-read",
-    feature = "feature-workspace-write",
-    feature = "feature-shell",
-    feature = "feature-web"
-))]
-async fn register_feature_tools(
-    ctx: &Context,
-    feature: &str,
-    definitions: Vec<crate::tools::types::Tool>,
-) -> nucleus_core::Result<()> {
-    let registry = ctx.service_key(services::TOOLS)?;
-    let feature = FeatureId::new(feature).map_err(|error| apply_error("feature", error))?;
-    let mut registrations = Vec::new();
-    for tool in definitions
-        .into_iter()
-        .filter(|tool| tool.feature == feature)
-    {
-        registrations.push(
-            registry
-                .register_scoped(registry.scope_for_component(ctx.scope()), tool)
-                .map_err(|error| apply_error("tool feature", error))?,
-        );
-    }
-    ctx.effect_fn(move || async move {
-        drop(registrations);
-    });
-    Ok(())
-}
-
-#[cfg(feature = "feature-workspace-read")]
-pub struct WorkspaceReadFeaturePlugin;
-
-#[cfg(feature = "feature-workspace-read")]
-#[async_trait::async_trait]
-impl Plugin for WorkspaceReadFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.workspace-read"
-    }
-
-    fn inject(&self) -> &[String] {
-        tool_feature_dependencies()
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let sandbox = ctx.service_key(services::SANDBOX)?;
-        register_feature_tools(
-            &ctx,
-            WORKSPACE_READ,
-            crate::tools::implementations::file_tools::file_tools(sandbox),
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "feature-workspace-write")]
-pub struct WorkspaceWriteFeaturePlugin;
-
-#[cfg(feature = "feature-workspace-write")]
-#[async_trait::async_trait]
-impl Plugin for WorkspaceWriteFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.workspace-write"
-    }
-
-    fn inject(&self) -> &[String] {
-        tool_feature_dependencies()
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let sandbox = ctx.service_key(services::SANDBOX)?;
-        register_feature_tools(
-            &ctx,
-            WORKSPACE_WRITE,
-            crate::tools::implementations::file_tools::file_tools(sandbox),
-        )
-        .await
-    }
-}
-
 #[cfg(feature = "feature-shell")]
-pub struct ShellFeaturePlugin;
-
-#[cfg(feature = "feature-shell")]
-#[async_trait::async_trait]
-impl Plugin for ShellFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.shell"
-    }
-
-    fn inject(&self) -> &[String] {
-        tool_feature_dependencies()
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let sandbox = ctx.service_key(services::SANDBOX)?;
-        register_feature_tools(
-            &ctx,
-            PROCESS_SHELL,
-            vec![crate::tools::implementations::shell_tools::shell_tool(
-                sandbox,
-            )],
-        )
-        .await
-    }
-}
-
+pub use plugin_shell::ShellFeaturePlugin;
 #[cfg(feature = "feature-web")]
-pub struct WebFeaturePlugin;
+pub use plugin_web::WebFeaturePlugin;
+#[cfg(feature = "feature-workspace-read")]
+pub use plugin_workspace::WorkspaceReadFeaturePlugin;
+#[cfg(feature = "feature-workspace-write")]
+pub use plugin_workspace::WorkspaceWriteFeaturePlugin;
 
-#[cfg(feature = "feature-web")]
-#[async_trait::async_trait]
-impl Plugin for WebFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.web"
-    }
-
-    fn inject(&self) -> &[String] {
-        static DEPENDENCIES: OnceLock<Vec<String>> = OnceLock::new();
-        DEPENDENCIES.get_or_init(|| vec![services::TOOLS.name().to_string()])
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        register_feature_tools(
-            &ctx,
-            NETWORK_WEB,
-            crate::tools::implementations::search_tools::search_tools(),
-        )
-        .await
-    }
-}
-
-pub struct TaskRuntimePlugin;
-
-#[async_trait::async_trait]
-impl Plugin for TaskRuntimePlugin {
-    fn name(&self) -> &str {
-        "miumiu.tasks"
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(services::TASKS, Arc::new(TaskBroker::new()))
-            .await
-    }
-}
+pub use plugin_tasks::TaskRuntimePlugin;
 
 pub struct AgentRuntimePlugin;
 

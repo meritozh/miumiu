@@ -1,0 +1,21 @@
+[package]
+name = "plugin-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Scoped MCP clients, bounded transports and process recovery"
+
+[dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+http = "1"
+reqwest13 = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls", "stream"] }
+sse-stream = "0.2"
+futures = "0.3"
+rmcp = { version = "1.5", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

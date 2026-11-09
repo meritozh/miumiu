@@ -2,7 +2,7 @@
 //! saturation. All readers and requests are owned and drained on application exit.
 use super::{
     session::{self, SessionDelivery},
-    snapshot::{ChatSnapshot, SubmissionState},
+    snapshot::{ChatSnapshot, PanelData, PanelQuery, SubmissionState},
 };
 use crate::{
     daemon::{
@@ -36,6 +36,7 @@ pub(crate) enum DesktopCommand {
     SelectSession(String),
     NewSession,
     Refresh,
+    LoadPanel(PanelQuery, String),
     Abort {
         session: String,
         message_id: String,
@@ -153,6 +154,11 @@ struct Outgoing {
     prepared: bool,
 }
 enum ResultEvent {
+    Panel {
+        request: u64,
+        query: PanelQuery,
+        result: Result<Vec<String>, String>,
+    },
     Prepared {
         session: String,
         id: String,
@@ -202,7 +208,11 @@ impl Actor {
         self.snapshot.generation += 1;
         self.snapshot.session_id = id.clone();
         self.snapshot.connected = false;
+        self.snapshot.working_context = PanelData::Unloaded;
+        self.snapshot.context_history = PanelData::Unloaded;
+        self.snapshot.memory = PanelData::Unloaded;
         if changed {
+            self.snapshot.usage = None;
             self.snapshot.conversation = Arc::new(Vec::new());
         }
         self.snapshot.rebuild();
@@ -445,6 +455,48 @@ impl Actor {
                         .await;
                 });
             }
+            DesktopCommand::LoadPanel(query, memory_query) => {
+                let changed =
+                    query == PanelQuery::Memory && memory_query != self.snapshot.memory_query;
+                if query == PanelQuery::Memory {
+                    if memory_query.trim().is_empty() {
+                        return;
+                    }
+                    self.snapshot.memory_query = memory_query.clone();
+                }
+                let run = self
+                    .snapshot
+                    .conversation
+                    .last()
+                    .map(|turn| turn.run_id.clone());
+                let request = self.snapshot.revision;
+                let field = self.snapshot.panel_data_mut(query);
+                if !changed && matches!(field, PanelData::Loading(_)) {
+                    return;
+                }
+                *field = PanelData::Loading(request);
+                let client = self.client.clone();
+                let tx = self.results.clone();
+                let session = self.snapshot.session_id.clone();
+                self.requests.spawn(async move {
+                    let result = super::inspector::read(
+                        &client,
+                        &session,
+                        run.as_deref(),
+                        query,
+                        &memory_query,
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+                    let _ = tx
+                        .send(ResultEvent::Panel {
+                            request,
+                            query,
+                            result,
+                        })
+                        .await;
+                });
+            }
             DesktopCommand::Model { provider, model } => {
                 let client = self.client.clone();
                 let tx = self.results.clone();
@@ -468,6 +520,15 @@ impl Actor {
     }
     async fn result(&mut self, event: ResultEvent) {
         match event {
+            ResultEvent::Panel {
+                request,
+                query,
+                result,
+            } => {
+                self.snapshot
+                    .panel_data_mut(query)
+                    .complete(request, result);
+            }
             ResultEvent::Prepared {
                 session,
                 id,
@@ -577,8 +638,31 @@ async fn run(
     work_channels: super::work::WorkChannels,
     stop: CancellationToken,
 ) {
-    let client = tokio::select! { _=stop.cancelled()=>return, result=DaemonClient::connect_or_start(&paths)=>match result {Ok(client)=>client,Err(error)=>{super::work::startup_failed(&work_channels,&error.to_string());snapshots.send_replace(Arc::new(ChatSnapshot{error:Some(error.to_string()),..Default::default()}));return;}} };
-    let bootstrap = tokio::select! {_=stop.cancelled()=>return,result=client.bootstrap()=>match result{Ok(b)=>b,Err(error)=>{super::work::startup_failed(&work_channels,&error.to_string());snapshots.send_replace(Arc::new(ChatSnapshot{error:Some(error.to_string()),..Default::default()}));return;}}};
+    let mut startup_snapshot = ChatSnapshot::default();
+    let (client, bootstrap) = loop {
+        let connect = async {
+            let client = DaemonClient::connect_or_start(&paths).await?;
+            let bootstrap = client.bootstrap().await?;
+            anyhow::Ok((client, bootstrap))
+        };
+        let error = tokio::select! {
+            _ = stop.cancelled() => return,
+            result = connect => match result { Ok(connected) => break connected,Err(error)=>error },
+        };
+        super::work::startup_failed(&work_channels, &error.to_string());
+        startup_snapshot.error = Some(error.to_string());
+        startup_snapshot.revision += 1;
+        snapshots.send_replace(Arc::new(startup_snapshot.clone()));
+        loop {
+            tokio::select! {
+                _ = stop.cancelled()=>return,
+                cmd = commands.recv()=>match cmd {None=>return,Some(DesktopCommand::Refresh)=>break,Some(_)=>{}}
+            }
+        }
+        startup_snapshot.revision += 1;
+        startup_snapshot.error = None;
+        snapshots.send_replace(Arc::new(startup_snapshot.clone()));
+    };
     let (updates, mut incoming) = mpsc::channel(256);
     let (results, mut completed) = mpsc::channel(64);
     let outbox = match Outbox::open(&paths.root) {
@@ -631,7 +715,7 @@ async fn run(
     let mut actor = Actor {
         outbox,
         client,
-        snapshot: ChatSnapshot::default(),
+        snapshot: startup_snapshot,
         outgoing,
         connection: None,
         requests: tokio::task::JoinSet::new(),

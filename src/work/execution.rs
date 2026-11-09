@@ -283,7 +283,7 @@ impl WorkEngine {
             };
             if let Some(mode) = orchestration {
                 anyhow::ensure!(
-                    mode.compiled()
+                    crate::work::contracts::orchestration_compiled(mode)
                         && spec.definition.mandate.orchestration.contains(&mode)
                         && grant.tool.feature.as_str() == mode.feature(),
                     "child execution outside work mandate"

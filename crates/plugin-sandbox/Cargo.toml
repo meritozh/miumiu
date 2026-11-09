@@ -1,0 +1,16 @@
+[package]
+name = "plugin-sandbox"
+version = "0.1.0"
+edition = "2021"
+description = "Rooted file access and workspace policy"
+
+[dependencies]
+plugin-config = { path = "../plugin-config" }
+nucleus-core = { workspace = true }
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

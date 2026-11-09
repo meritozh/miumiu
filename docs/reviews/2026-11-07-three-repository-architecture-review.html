@@ -3254,7 +3254,7 @@ done</pre></details><h4>源码索引 · 固定于本次审阅时的文件内容<
   657          if input.work.is_some() {</pre><a href="../../src/runtime/chat_runtime.rs">打开本地文件</a></div></details><details class="source" id="src-322"><summary>miumiu/src/llm/providers/openai.rs:42</summary><div class="sample"><pre>   40      let client = build_client(routed, api_key)?;
    41      let model = client.completion_model(&amp;routed.route.model);
    42      run_agent_with_model(model, params).await
-   43  }</pre><a href="../../src/llm/providers/openai.rs">打开本地文件</a></div></details><details class="source" id="src-323"><summary>miumiu/src/runtime/graph/runtime_executor.rs:264</summary><div class="sample"><pre>  262                  })?;
+   43  }</pre><a href="../../crates/plugin-provider-openai/src/lib.rs">打开本地文件</a></div></details><details class="source" id="src-323"><summary>miumiu/src/runtime/graph/runtime_executor.rs:264</summary><div class="sample"><pre>  262                  })?;
   263          }
   264          let result = self
   265              .router

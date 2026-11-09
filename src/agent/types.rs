@@ -1,72 +1,9 @@
-use std::num::{NonZeroU64, NonZeroUsize};
+#[cfg(test)]
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AgentEvent {
-    TextDelta {
-        delta: String,
-    },
-    /// Streamed reasoning/thinking text (providers that emit it). Surfaced so
-    /// the TUI can render a thinking indicator; consumers that don't care can
-    /// ignore it.
-    Reasoning {
-        delta: String,
-    },
-    /// Fired at the start of each model turn (before a completion request).
-    TurnStart {
-        turn: usize,
-    },
-    Progress {
-        epoch: u64,
-        model_iterations: u64,
-        compacted_messages: u64,
-        usage: TokenUsage,
-    },
-    ToolStart {
-        tool_name: String,
-        tool_call_id: String,
-        arguments: serde_json::Value,
-        effect_contract: crate::tools::types::ToolEffectContract,
-        memory_exposure: crate::tools::types::MemoryExposureContract,
-    },
-    ToolEnd {
-        tool_name: String,
-        tool_call_id: String,
-        result: String,
-        success: bool,
-        outcome: crate::tools::types::ToolOutcome,
-        error: Option<String>,
-    },
-    Done {
-        stop_reason: crate::llm::types::StopReason,
-        usage: TokenUsage,
-    },
-    Error {
-        message: String,
-    },
-}
-
-/// Token usage for one agent turn. Mirrors rig's `Usage` shape closely enough
-/// for our display and accounting needs without taking a dependency on its
-/// exact type.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_tokens: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentTool {
-    pub name: String,
-    pub description: String,
-    pub parameters_schema: serde_json::Value,
-}
+pub use miumiu_contracts::agent_event::AgentEvent;
+pub use miumiu_contracts::llm::{AgentTool, TokenUsage};
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -83,14 +20,7 @@ pub struct AgentConfig {
     pub feature_snapshot: Arc<crate::features::FeatureSnapshot>,
 }
 
-/// Optional run-level resource ceilings. `None` means that resource does not
-/// terminate the run; completion, cancellation, and stall detection still do.
-#[derive(Debug, Clone, Default)]
-pub struct AgentRunBudget {
-    pub max_model_iterations: Option<NonZeroUsize>,
-    pub max_total_tokens: Option<NonZeroU64>,
-    pub max_duration: Option<Duration>,
-}
+pub use miumiu_contracts::llm::AgentRunBudget;
 
 impl Default for AgentConfig {
     fn default() -> Self {

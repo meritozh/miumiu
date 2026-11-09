@@ -1,0 +1,12 @@
+[package]
+name = "plugin-tools"
+version = "0.1.0"
+edition = "2021"
+description = "Contracts for mounting native tools in scoped execution registries"
+
+[dependencies]
+nucleus-core = { workspace = true }
+async-trait = "0.1"
+anyhow = "1"
+miumiu-core = { path = "../miumiu-core" }
+serde_json = "1"

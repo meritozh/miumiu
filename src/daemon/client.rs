@@ -383,6 +383,24 @@ impl DaemonClient {
         anyhow::bail!("session kept changing during pagination; retry opening it")
     }
 
+    pub async fn read_working_context(
+        &self,
+        session: &str,
+        run: &str,
+    ) -> anyhow::Result<Option<crate::daemon::protocol::WorkingContextView>> {
+        anyhow::ensure!(
+            ![session, run].iter().any(|s| matches!(*s, "" | "." | "..")),
+            "invalid working-context identity"
+        );
+        let mut url = reqwest::Url::parse(&self.base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid daemon URL"))?
+            .pop_if_empty()
+            .extend(["v1", "sessions", session, "runs", run, "working-context"]);
+        let response = self.request(self.client.get(url)).send().await?;
+        self.decode_json(response).await
+    }
+
     pub async fn clear_session(&self, session_id: &str) -> anyhow::Result<()> {
         let response = self
             .request(

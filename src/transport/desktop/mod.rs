@@ -4,6 +4,7 @@ mod actions;
 mod app;
 mod details;
 mod engine;
+mod inspector;
 mod outbox;
 mod session;
 mod setup;
@@ -37,6 +38,11 @@ pub fn run() {
     let root = std::env::var("MIUMIU_DESKTOP_DATA_ROOT")
         .ok()
         .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("MIUMIU_DAEMON_DATA_ROOT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_else(RuntimePaths::default_root);
     let paths = RuntimePaths::resolve(&root);
     if let Err(error) = paths.bootstrap_directories() {

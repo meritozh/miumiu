@@ -743,6 +743,12 @@ checksum = "cd637ac531c60eb7fbc4684dc061c2d7d90d73d758181aa02eeff0464b9eee4b"
 
 [[package]]
 name = "base64"
+version = "0.21.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
+
+[[package]]
+name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
@@ -3077,7 +3083,7 @@ version = "0.12.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05be23908e707966824f8c51a609904b7f30739e8d915e120a53c1b995ba964c"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "encoding_rs",
  "futures-core",
@@ -3586,7 +3592,7 @@ version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -4127,9 +4133,9 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.107"
+version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+checksum = "0e0c1080212aad755ea003d18543e8768dd432c48819efd73a7bf1e39b7a5a3a"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -4143,7 +4149,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d46662859bc5f60a145b75f4632fbadc84e829e45df6c5de74cfc8e05acb96b5"
 dependencies = [
  "ahash",
- "base64",
+ "base64 0.22.1",
  "bytecount",
  "email_address",
  "fancy-regex",
@@ -4656,7 +4662,7 @@ dependencies = [
  "assert_cmd",
  "async-trait",
  "axum",
- "base64",
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "clap",
@@ -4668,11 +4674,44 @@ dependencies = [
  "http",
  "jsonschema",
  "libc",
+ "miumiu-bundle",
+ "miumiu-contracts",
  "miumiu-core",
  "mmdb",
  "mockito",
  "nix 0.30.1",
  "nucleus-core",
+ "plugin-agents",
+ "plugin-config",
+ "plugin-context",
+ "plugin-extensions",
+ "plugin-graph",
+ "plugin-llm",
+ "plugin-mcp",
+ "plugin-memory",
+ "plugin-metrics",
+ "plugin-prompts",
+ "plugin-provider-anthropic",
+ "plugin-provider-codex",
+ "plugin-provider-custom",
+ "plugin-provider-deepseek",
+ "plugin-provider-openai",
+ "plugin-provider-openrouter",
+ "plugin-provider-zai",
+ "plugin-provider-zai-anthropic",
+ "plugin-runs",
+ "plugin-sandbox",
+ "plugin-sessions",
+ "plugin-shell",
+ "plugin-skills",
+ "plugin-store",
+ "plugin-tasks",
+ "plugin-tools",
+ "plugin-trace",
+ "plugin-web",
+ "plugin-workflow",
+ "plugin-working-context",
+ "plugin-workspace",
  "predicates",
  "pulldown-cmark",
  "ratatui",
@@ -4701,9 +4740,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "miumiu-bundle"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "nucleus-core",
+ "tokio",
+]
+
+[[package]]
+name = "miumiu-contracts"
+version = "0.1.0"
+dependencies = [
+ "miumiu-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "miumiu-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "blake3",
  "serde",
  "serde_json",
@@ -4732,6 +4791,7 @@ dependencies = [
 name = "mmdb"
 version = "0.1.0"
 dependencies = [
+ "base64 0.21.7",
  "blake3",
  "fjall",
  "mmdb-blob",
@@ -5964,6 +6024,405 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
+name = "plugin-agents"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "nucleus-core",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "plugin-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "dirs 6.0.0",
+ "miumiu-contracts",
+ "miumiu-core",
+ "nucleus-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tracing",
+]
+
+[[package]]
+name = "plugin-context"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mmdb",
+ "rig-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-extensions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "plugin-mcp",
+ "plugin-skills",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "plugin-graph"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "miumiu-core",
+ "mmdb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.19",
+]
+
+[[package]]
+name = "plugin-llm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "miumiu-contracts",
+ "plugin-config",
+ "rig-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "plugin-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "http",
+ "miumiu-contracts",
+ "reqwest 0.13.4",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sse-stream",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "plugin-memory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "miumiu-core",
+ "mmdb",
+ "plugin-runs",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "plugin-metrics"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nucleus-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-prompts"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-core",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-provider-anthropic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-contracts",
+ "plugin-llm",
+ "rig-core",
+]
+
+[[package]]
+name = "plugin-provider-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-contracts",
+ "plugin-llm",
+ "rig-core",
+]
+
+[[package]]
+name = "plugin-provider-custom"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "miumiu-contracts",
+ "mockito",
+ "plugin-llm",
+ "reqwest 0.12.28",
+ "rig-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "plugin-provider-deepseek"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-contracts",
+ "plugin-llm",
+ "rig-core",
+]
+
+[[package]]
+name = "plugin-provider-openai"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-contracts",
+ "plugin-llm",
+ "rig-core",
+]
+
+[[package]]
+name = "plugin-provider-openrouter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-contracts",
+ "plugin-llm",
+ "rig-core",
+]
+
+[[package]]
+name = "plugin-provider-zai"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-contracts",
+ "plugin-llm",
+ "rig-core",
+]
+
+[[package]]
+name = "plugin-provider-zai-anthropic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "miumiu-contracts",
+ "plugin-llm",
+ "rig-core",
+]
+
+[[package]]
+name = "plugin-runs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "chrono",
+ "miumiu-contracts",
+ "miumiu-core",
+ "mmdb",
+ "nucleus-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "plugin-sandbox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "nucleus-core",
+ "plugin-config",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "plugin-sessions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "miumiu-contracts",
+ "miumiu-core",
+ "mmdb",
+ "plugin-runs",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "plugin-shell"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "miumiu-core",
+ "nix 0.30.1",
+ "nucleus-core",
+ "plugin-sandbox",
+ "plugin-tools",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "plugin-skills"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "miumiu-core",
+ "plugin-tools",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "plugin-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "mmdb",
+ "nucleus-core",
+ "plugin-config",
+]
+
+[[package]]
+name = "plugin-tasks"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "nucleus-core",
+ "serde",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "plugin-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "miumiu-core",
+ "nucleus-core",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-trace"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "plugin-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "miumiu-core",
+ "nucleus-core",
+ "plugin-tools",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "plugin-workflow"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "plugin-graph",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plugin-working-context"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "mmdb",
+ "plugin-context",
+ "plugin-trace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "plugin-workspace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "glob",
+ "miumiu-core",
+ "nucleus-core",
+ "plugin-sandbox",
+ "plugin-tools",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "png"
 version = "0.17.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6661,7 +7120,7 @@ version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "encoding_rs",
  "futures-channel",
@@ -6705,7 +7164,7 @@ version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "encoding_rs",
  "futures-core",
@@ -6823,7 +7282,7 @@ checksum = "a6bd308c89a90f89ce7cd6641a078c7d2a2c55fb5a4147fd48b5a0989c3430bd"
 dependencies = [
  "as-any",
  "async-stream",
- "base64",
+ "base64 0.22.1",
  "bytes",
  "eventsource-stream",
  "fastrand",
@@ -6869,7 +7328,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d1f571c72940a19d9532fe52dbea8bc9912bf1d766c2970bb824056b86f3f59"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.22.1",
  "chrono",
  "futures",
  "http",
@@ -7331,7 +7790,7 @@ checksum = "7bd22781911de0ca6debda95f073c8f18bec65d1a94f1fa9573f3102e514cea4"
 dependencies = [
  "ahash",
  "annotate-snippets",
- "base64",
+ "base64 0.22.1",
  "encoding_rs_io",
  "getrandom 0.3.4",
  "granit-parser",
@@ -8751,7 +9210,7 @@ version = "0.45.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80be9b06fbae3b8b303400ab20778c80bbaf338f563afe567cf3c9eea17b47ef"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "data-url",
  "flate2",
  "fontdb",
@@ -8778,7 +9237,7 @@ version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e419dff010bb12512b0ae9e3d2f318dfbdf0167fde7eb05465134d4e8756076f"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "data-url",
  "flate2",
  "fontdb",
@@ -8970,11 +9429,12 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+checksum = "1b70935747edd64d89de3efa29d73789b806c15798f8e7dca4d8ac356b50ce70"
 dependencies = [
  "cfg-if",
+ "once_cell",
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
@@ -8982,20 +9442,19 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.80"
+version = "0.4.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
+checksum = "6b7777d5cc23d0e91404e53ce2d5e8ec7acae3026b16233dba62cd3246457950"
 dependencies = [
  "js-sys",
- "tokio",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+checksum = "77775f8f3f7217702089053b94958f8f54061a3f663417df76e19cbdcca29bc1"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -9003,22 +9462,22 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+checksum = "e11d33f857dc2fb11b8bc75aee111aa9cbeb12cd9f25efd3d4c2a3dd4e235284"
 dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.3",
+ "syn 2.0.119",
  "wasm-bindgen-shared",
 ]
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+checksum = "7ef64dbcc55df09c7e5a46182d181c2cfa3e925f3da937ea764728b4bbb9dcbf"
 dependencies = [
  "unicode-ident",
 ]
@@ -9162,9 +9621,9 @@ dependencies = [
 
 [[package]]
 name = "web-sys"
-version = "0.3.107"
+version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
+checksum = "c435338968042f4f59a557f690a253676d47ce13ceb55d70100e7facf6620a30"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

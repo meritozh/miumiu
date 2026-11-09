@@ -13,15 +13,15 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     command::{Command, CommandGroup, CommandItem, CommandState},
     h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     message_scroller::{MessageScroller, MessageScrollerState},
     scroll::ScrollableElement as _,
     v_flex, ActiveTheme as _, Disableable as _, Selectable as _, StyledExt as _, TitleBar,
 };
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled,
-    Subscription, Task, Window,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window,
 };
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
@@ -57,6 +57,11 @@ pub struct Workspace {
     palette_open: bool,
     sidebar: bool,
     panel: bool,
+    panel_open: std::collections::HashSet<details::Panel>,
+    sidebar_search: Entity<InputState>,
+    memory_search: Entity<InputState>,
+    _memory_events: Subscription,
+    _search_events: Subscription,
     thinking: bool,
     operations: bool,
     expansion: HashMap<String, bool>,
@@ -79,6 +84,15 @@ impl Workspace {
             this.section = Section::Work;
             cx.notify();
         });
+        let sidebar_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话"));
+        let search_events = cx.subscribe(&sidebar_search, |_, _, _: &InputEvent, cx| cx.notify());
+        let memory_search = cx.new(|cx| InputState::new(window, cx).placeholder("输入记忆关键词"));
+        let memory_events = cx.subscribe(&memory_search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.refresh_panel(details::Panel::Memory, cx);
+            }
+            cx.notify();
+        });
         let mut this = Self {
             engine: engine.clone(),
             work,
@@ -93,6 +107,11 @@ impl Workspace {
             palette_open: false,
             sidebar: true,
             panel: false,
+            panel_open: [details::Panel::Tasks].into_iter().collect(),
+            sidebar_search,
+            memory_search,
+            _memory_events: memory_events,
+            _search_events: search_events,
             thinking: false,
             operations: false,
             expansion: HashMap::new(),
@@ -132,6 +151,7 @@ impl Workspace {
         });
         if section == Section::Chat {
             self.focus_editor(window, cx);
+            self.refresh_open_panels(cx);
         }
         cx.notify();
     }
@@ -185,7 +205,7 @@ impl Workspace {
             .cloned();
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Message miumiu")
+                .placeholder("给 MiuMiu 发消息")
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
         });
@@ -270,7 +290,18 @@ impl Workspace {
             }
         }
         let old_count = self.snapshot.blocks.len();
+        let refresh = snapshot.connected
+            && (!self.snapshot.connected || snapshot.generation != self.snapshot.generation);
+        let changed_turn = snapshot.conversation.last().map(|t| (&t.run_id, &t.status))
+            != self
+                .snapshot
+                .conversation
+                .last()
+                .map(|t| (&t.run_id, &t.status));
         self.snapshot = snapshot;
+        if refresh || changed_turn {
+            self.refresh_open_panels(cx);
+        }
         self.ensure_draft(window, cx);
         self.scroller.update(cx, |state, cx| {
             if switched || old_count != count {
@@ -405,7 +436,122 @@ impl Workspace {
         }
         cx.notify();
     }
+    fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        self.panel = !self.panel;
+        self.refresh_open_panels(cx);
+        cx.notify();
+    }
+    fn refresh_open_panels(&mut self, cx: &mut Context<Self>) {
+        if self.panel && self.section == Section::Chat && self.snapshot.connected {
+            for panel in [details::Panel::Context, details::Panel::Memory] {
+                if self.panel_open.contains(&panel) {
+                    self.refresh_panel(panel, cx);
+                }
+            }
+        }
+    }
+    fn refresh_panel(&mut self, panel: details::Panel, cx: &mut Context<Self>) {
+        if panel == details::Panel::Context {
+            self.dispatch(
+                DesktopCommand::LoadPanel(super::snapshot::PanelQuery::Working, String::new()),
+                cx,
+            );
+        }
+        if let Some(query) = panel.query() {
+            let text = if panel == details::Panel::Memory {
+                self.memory_search.read(cx).value().trim().to_owned()
+            } else {
+                String::new()
+            };
+            self.dispatch(DesktopCommand::LoadPanel(query, text), cx);
+        } else if panel == details::Panel::Models {
+            self.dispatch(DesktopCommand::Refresh, cx);
+        }
+    }
+    fn inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        let select: details::RouteSelection = Rc::new(move |provider, model, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.dispatch(DesktopCommand::Model { provider, model }, cx)
+            });
+        });
+        v_flex()
+            .id("runtime-inspector")
+            .size_full()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p_3()
+            .gap_2()
+            .children(details::Panel::ALL.into_iter().map(|panel| {
+                let open = self.panel_open.contains(&panel);
+                v_flex()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(format!("panel-{}", panel.title()))
+                                    .ghost()
+                                    .compact()
+                                    .label(format!(
+                                        "{} {}",
+                                        if open { "▾" } else { "▸" },
+                                        panel.title()
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.panel_open.remove(&panel) {
+                                            this.panel_open.insert(panel);
+                                            this.refresh_panel(panel, cx);
+                                        }
+                                        cx.notify()
+                                    })),
+                            )
+                            .when(
+                                open && (panel.query().is_some()
+                                    || panel == details::Panel::Models),
+                                |el| {
+                                    el.child(
+                                        Button::new(format!("refresh-{}", panel.title()))
+                                            .ghost()
+                                            .compact()
+                                            .label("刷新")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.refresh_panel(panel, cx);
+                                            })),
+                                    )
+                                },
+                            ),
+                    )
+                    .when(open && panel == details::Panel::Memory, |el| {
+                        el.child(Input::new(&self.memory_search))
+                    })
+                    .when(open, |el| {
+                        el.child(details::render_body(
+                            panel,
+                            &self.snapshot,
+                            select.clone(),
+                            cx,
+                        ))
+                    })
+            }))
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.sidebar_search.read(cx).value().to_lowercase();
+        let sessions = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| {
+                query.is_empty()
+                    || s.title.to_lowercase().contains(&query)
+                    || s.preview.to_lowercase().contains(&query)
+                    || s.session_id.to_lowercase().contains(&query)
+            })
+            .collect::<Vec<_>>();
         v_flex()
             .w(px(224.))
             .h_full()
@@ -417,16 +563,20 @@ impl Workspace {
                 h_flex()
                     .p_3()
                     .justify_between()
-                    .child(div().font_medium().child("Sessions"))
+                    .child(div().font_medium().child("会话"))
                     .child(
                         Button::new("new-session")
                             .ghost()
-                            .label("New")
+                            .label("新建")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(DesktopCommand::NewSession, cx);
                             })),
                     ),
             )
+            .child(div().mx_2().mb_2().child(Input::new(&self.sidebar_search)))
+            .when(sessions.is_empty() && !query.is_empty(), |el| {
+                el.child(div().p_2().text_xs().child("未找到匹配会话"))
+            })
             .child(
                 v_flex()
                     .id("sessions")
@@ -435,20 +585,41 @@ impl Workspace {
                     .overflow_y_scrollbar()
                     .px_2()
                     .gap_1()
-                    .children(self.snapshot.sessions.iter().map(|session| {
+                    .children(sessions.into_iter().map(|session| {
                         let id = session.session_id.clone();
                         let selected = id == self.snapshot.session_id;
-                        Button::new(format!("session-{id}"))
-                            .ghost()
+                        let title = if session.title.is_empty() {
+                            "新会话".to_owned()
+                        } else {
+                            session.title.lines().next().unwrap_or_default().to_owned()
+                        };
+                        v_flex()
+                            .id(format!("session-{id}"))
                             .w_full()
-                            .label(if session.title.is_empty() {
-                                "New session".into()
-                            } else {
-                                session.title.clone()
-                            })
-                            .when(selected, |b| b.bg(cx.theme().secondary))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch(DesktopCommand::SelectSession(id.clone()), cx);
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .when(selected, |el| el.bg(cx.theme().secondary))
+                            .hover(|el| el.bg(theme::overlay()))
+                            .child(div().w_full().truncate().text_sm().child(title))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} 轮 · {}",
+                                        session.turn_count,
+                                        session.preview.lines().next().unwrap_or_default()
+                                    )),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.dispatch(DesktopCommand::SelectSession(id.clone()), cx) {
+                                    this.sidebar_search
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                }
                             }))
                     })),
             )
@@ -484,7 +655,7 @@ impl Workspace {
                 |el| {
                     el.child(
                         Button::new("retry-message")
-                            .label("Retry / check receipt")
+                            .label("重试 / 查回回执")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(
                                     DesktopCommand::Retry {
@@ -504,25 +675,22 @@ impl Workspace {
                         .child(
                             div()
                                 .text_sm()
-                                .child("Clear this conversation? Existing work remains available."),
+                                .child("清空当前会话？已受理的工作仍可在工作面板查看。"),
                         )
                         .child(
                             Button::new("confirm-clear")
-                                .label("Clear")
+                                .label("清空")
                                 .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
                         )
-                        .child(
-                            Button::new("cancel-clear")
-                                .ghost()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_armed = false;
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(Button::new("cancel-clear").ghost().label("取消").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_armed = false;
+                                cx.notify();
+                            }),
+                        )),
                 )
             })
-            .child(Textarea::new(&draft.editor).aria_label("Message miumiu"))
+            .child(Textarea::new(&draft.editor).aria_label("给 MiuMiu 发消息"))
             .child(
                 h_flex()
                     .items_center()
@@ -534,7 +702,7 @@ impl Workspace {
                                 self.snapshot
                                     .active_model
                                     .clone()
-                                    .unwrap_or_else(|| "Commands…".into()),
+                                    .unwrap_or_else(|| "命令…".into()),
                             )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_palette(window, cx)),
@@ -556,12 +724,12 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Shift+Enter for a new line"),
+                            .child("Shift+Enter 换行"),
                     )
                     .child(
                         Button::new("send-message")
                             .primary()
-                            .label(if pending { "Stop" } else { "Send" })
+                            .label(if pending { "停止" } else { "发送" })
                             .disabled(
                                 !pending
                                     && (!self.snapshot.connected
@@ -580,13 +748,13 @@ impl Workspace {
     }
     fn palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let commands = [
-            "New session",
-            "Refresh connection",
-            "Undo last turn",
-            "Clear conversation…",
-            "Runtime details",
-            "Show / hide thinking",
-            "Expand / collapse operations",
+            "新会话",
+            "刷新连接",
+            "撤销上一轮",
+            "清空会话…",
+            "运行详情",
+            "显示或隐藏思考",
+            "展开或折叠操作",
         ];
         div()
             .absolute()
@@ -600,14 +768,14 @@ impl Workspace {
             .child(
                 div().w(px(560.)).child(
                     Command::new(&self.palette)
-                        .placeholder("Commands, models, skills…")
+                        .placeholder("搜索命令、模型和技能…")
                         .group(
                             CommandGroup::new()
-                                .label("Commands")
+                                .label("命令")
                                 .items(commands.into_iter().map(|s| CommandItem::new().label(s))),
                         )
                         .group(
-                            CommandGroup::new().label("Models").items(
+                            CommandGroup::new().label("模型").items(
                                 self.snapshot
                                     .models
                                     .iter()
@@ -618,7 +786,7 @@ impl Workspace {
                                     }),
                             ),
                         )
-                        .group(CommandGroup::new().label("Skills").items(
+                        .group(CommandGroup::new().label("技能").items(
                             self.snapshot.skills.iter().map(|s| {
                                 CommandItem::new()
                                     .label(s.name.clone())
@@ -647,7 +815,7 @@ impl Workspace {
                                                 );
                                             }
                                             3 => this.clear(cx),
-                                            4 => this.panel = !this.panel,
+                                            4 => this.toggle_details(cx),
                                             5 => this.thinking = !this.thinking,
                                             6 => this.operations = !this.operations,
                                             _ => {}
@@ -720,16 +888,20 @@ impl Render for Workspace {
             .sessions
             .iter()
             .find(|s| s.session_id == self.snapshot.session_id)
-            .map(|s| s.title.clone())
+            .map(|s| s.title.lines().next().unwrap_or_default().to_owned())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "New session".into());
+            .unwrap_or_else(|| "新会话".into());
         div().id("miumiu-workspace").key_context(super::actions::root_context()).track_focus(&self.focus).size_full().bg(cx.theme().background).text_color(cx.theme().foreground)
             .on_action(cx.listener(|this,_:&NewSession,w,cx|{this.navigate(Section::Chat,w,cx);this.dispatch(DesktopCommand::NewSession,cx);}))
             .on_action(cx.listener(|this,_:&OpenSessions,_,cx|{this.sidebar=true;cx.notify();}))
             .on_action(cx.listener(|this,_:&OpenCommands,w,cx|this.open_palette(w,cx)))
             .on_action(cx.listener(|this,_:&CloseCommands,w,cx|this.close_palette(w,cx)))
+            .on_action(cx.listener(|this,_:&FocusSidebarSearch,w,cx|{
+                this.navigate(Section::Chat,w,cx); this.sidebar=true;
+                this.sidebar_search.read(cx).focus_handle(cx).focus(w,cx);cx.notify();
+            }))
             .on_action(cx.listener(|this,_:&ToggleSidebar,_,cx|{this.sidebar=!this.sidebar;cx.notify();}))
-            .on_action(cx.listener(|this,_:&ToggleDetails,_,cx|{this.panel=!this.panel;cx.notify();}))
+            .on_action(cx.listener(|this,_:&ToggleDetails,_,cx|{this.toggle_details(cx);}))
             .on_action(cx.listener(|this,_:&ToggleThinking,_,cx|{this.thinking=!this.thinking;cx.notify();}))
             .on_action(cx.listener(|this,_:&ToggleOperations,_,cx|{this.operations=!this.operations;cx.notify();}))
             .on_action(cx.listener(|this,_:&FocusComposer,w,cx|this.focus_editor(w,cx)))
@@ -738,16 +910,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|this,_:&Escape,w,cx|{this.detail=None;this.clear_armed=false;this.close_palette(w,cx);}))
             .on_action(cx.listener(|this,_:&InspectSelection,_,cx|this.inspect(cx)))
             .child(v_flex().size_full()
-                .child(TitleBar::new().child(h_flex().w_full().items_center().gap_3().px_2().child(div().font_medium().child("miumiu")).child(div().flex_1().min_w_0().truncate().child(title)).child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(if self.snapshot.connected{"Connected"}else{"Connecting…"})).child(Button::new("commands").ghost().label("Commands…").on_click(cx.listener(|this,_,w,cx|this.open_palette(w,cx))))))
+                .child(TitleBar::new().child(h_flex().w_full().items_center().gap_3().px_2().child(div().font_medium().child("miumiu")).child(div().flex_1().min_w_0().truncate().child(title)).child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(if self.snapshot.connected{"已连接"}else if self.snapshot.error.is_some(){"连接异常"}else{"正在连接…"})).child(Button::new("show-runtime-details").ghost().label("详情").on_click(cx.listener(|this,_,_,cx|{this.toggle_details(cx);})))
+                    .child(Button::new("commands").ghost().label("命令…").on_click(cx.listener(|this,_,w,cx|this.open_palette(w,cx))))))
                 .child(self.navigation(cx))
+                .when(!self.snapshot.connected && self.snapshot.error.is_some(),|el|el.child(h_flex().px_3().gap_2().child(div().text_sm().child(self.snapshot.error.clone().unwrap_or_default())).child(Button::new("retry-connection").ghost().compact().label("重新连接").on_click(cx.listener(|this,_,_,cx|{this.dispatch(DesktopCommand::Refresh,cx);})))) )
                 .when(self.section != Section::Chat, |el| el.child(div().flex_1().min_h_0().child(self.work.clone())))
                 .when(self.section == Section::Chat, |el| el.child(h_flex().flex_1().min_h_0().when(self.sidebar,|el|el.child(self.sidebar(cx)))
                     .child(v_flex().flex_1().min_w_0().h_full()
                         .child(div().id("conversation").key_context(super::actions::transcript_context()).flex_1().min_h_0().w_full()
-                            .when(blocks.is_empty(),|el|el.child(div().p_8().text_color(cx.theme().muted_foreground).child("Ask a question or describe the work you want to assign.")))
+                            .when(blocks.is_empty(),|el|el.child(div().p_8().text_color(cx.theme().muted_foreground).child("可以开始聊天，也可以交办一项工作。")))
                             .when(!blocks.is_empty(),|el|el.child(MessageScroller::new("chat-timeline",self.scroller.clone(),move|ix,_,cx|transcript::render_block(blocks.get(ix),selected.as_deref(),&expansion,operations,thinking,callback.clone(),cx)).size_full())))
                         .child(self.composer(cx)))
-                    .when(self.panel,|el|el.child(div().w(px(288.)).h_full().border_l_1().border_color(cx.theme().border).child(details::render(&self.snapshot,cx)))))))
+                    .when(self.panel,|el|el.child(div().w(px(288.)).h_full().border_l_1().border_color(cx.theme().border).child(self.inspector(cx)))))))
             .when(self.palette_open,|el|el.child(self.palette(cx)))
             .when_some(self.detail.as_ref(),|el,detail|el.child(details::render_overlay(detail,cx.listener(|this,_,_,cx|{this.detail=None;cx.notify();}),cx)))
     }

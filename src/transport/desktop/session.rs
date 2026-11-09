@@ -111,11 +111,14 @@ impl ChatSnapshot {
                     return false;
                 }
                 self.conversation = Arc::new(session.conversations);
+                self.working_context = Default::default();
+                self.context_history = Default::default();
                 self.sessions = Arc::new(bootstrap.sessions);
                 self.tasks = Arc::new(bootstrap.tasks);
                 self.sub_agents = Arc::new(bootstrap.sub_agents);
                 self.providers = Arc::new(bootstrap.providers);
                 self.models = Arc::new(bootstrap.models);
+                self.tools = Arc::new(session.tools.into_iter().map(|t| t.name).collect());
                 self.skills = Arc::new(bootstrap.skills);
                 self.active_model = bootstrap
                     .chat_route
@@ -138,8 +141,16 @@ impl ChatSnapshot {
                         return false;
                     }
                     *turn = projection.turn().clone();
+                    if let ConversationEvent::TurnCompleted { usage, .. } = &event {
+                        self.usage = usage.clone();
+                        self.working_context = Default::default();
+                        self.context_history = Default::default();
+                    }
                 } else if let ConversationEvent::TurnStarted { turn, .. } = event {
                     turns.push(turn);
+                    self.usage = None;
+                    self.working_context = Default::default();
+                    self.context_history = Default::default();
                 } else {
                     return false;
                 }

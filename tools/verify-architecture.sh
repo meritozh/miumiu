@@ -4,7 +4,11 @@
 set -euo pipefail
 export RUSTUP_AUTO_INSTALL=0
 root="$(cd "$(dirname "$0")/.." && pwd)"
-manifest="$root/docs/reviews/evidence/2026-11-08/composition.json"
+manifest="$root/docs/acceptance/2026-11-10/plugin-desktop/composition.json"
+if [[ "${1:-}" == --manifest ]]; then
+  manifest="${2:?--manifest requires a composition.json path}"
+  shift 2
+fi
 python3 "$root/tools/composition-manifest.py" --verify "$manifest"
 rustup_bin="${RUSTUP_BIN:-$(command -v rustup)}"
 if [[ -z "${RUSTUP_BIN:-}" && -x "$HOME/.cargo/bin/rustup" ]]; then rustup_bin="$HOME/.cargo/bin/rustup"; fi

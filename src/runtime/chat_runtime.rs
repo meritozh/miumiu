@@ -32,7 +32,7 @@ use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
 use crate::workflow::WorkflowRunner;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -74,6 +74,18 @@ pub struct SessionAgent {
     last_active: std::sync::atomic::AtomicU64,
 }
 
+impl plugin_sessions::Resident for SessionAgent {
+    fn active(&self) -> bool {
+        self.has_active_turn()
+    }
+    fn last_active_seconds(&self) -> u64 {
+        self.last_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn cancel(&self) {
+        self.cancel_active_turn();
+    }
+}
+
 pub struct SessionRuntime {
     builder: Arc<AgentFactory>,
     store: Arc<RuntimeStore>,
@@ -84,8 +96,7 @@ pub struct SessionRuntime {
     metrics: Arc<crate::runtime::metrics::Metrics>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     default_session: Arc<SessionAgent>,
-    sessions: Mutex<HashMap<String, Arc<SessionAgent>>>,
-    max_sessions: usize,
+    sessions: plugin_sessions::SessionPool<SessionAgent>,
 }
 
 pub(crate) struct SessionRuntimeDependencies {
@@ -145,8 +156,7 @@ impl SessionRuntime {
             metrics,
             memory_wakeup_tx,
             default_session,
-            sessions: Mutex::new(HashMap::new()),
-            max_sessions,
+            sessions: plugin_sessions::SessionPool::new(max_sessions),
         }
     }
 
@@ -170,52 +180,32 @@ impl SessionRuntime {
         if id == self.default_session.session_id() {
             return Ok(self.default_session.clone());
         }
-        let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(id) {
-            return Ok(session.clone());
-        }
-        let now = chrono::Utc::now().timestamp() as u64;
-        if sessions.len() >= self.max_sessions {
-            if let Some(evict_id) = sessions
-                .values()
-                .filter(|session| !session.has_active_turn() && Arc::strong_count(session) == 1)
-                .min_by_key(|session| {
-                    session
-                        .last_active
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                })
-                .map(|session| session.session_id.clone())
-            {
-                sessions.remove(&evict_id);
-            } else {
-                anyhow::bail!(
-                    "session capacity {} is fully occupied by active turns",
-                    self.max_sessions
-                );
-            }
-        }
-        let session = Arc::new(SessionAgent {
-            execution: None,
-            session_id: id.to_string(),
-            agent: Arc::new(self.builder.build(id)),
-            store: self.store.clone(),
-            memory: self.memory.clone(),
-            context: self.context.clone(),
-            run_engine: self.run_engine.clone(),
-            prompts: self.prompts.clone(),
-            metrics: self.metrics.clone(),
-            conversation_tx: broadcast::channel(1_024).0,
-            memory_wakeup_tx: self.memory_wakeup_tx.clone(),
-            feature_snapshot: self.builder.default_features().clone(),
-            prompt_lock: Mutex::new(()),
-            active_turn: std::sync::Mutex::new(None),
-            last_active: std::sync::atomic::AtomicU64::new(now),
-        });
-        let messages = self.store.load_chat_messages(id).await?;
-        session.restore_messages(&messages).await?;
-        self.store.ensure_chat_session(id, "chat").await?;
-        sessions.insert(id.to_string(), session.clone());
-        Ok(session)
+        self.sessions
+            .open(id, || async {
+                let now = chrono::Utc::now().timestamp() as u64;
+                let session = Arc::new(SessionAgent {
+                    execution: None,
+                    session_id: id.to_string(),
+                    agent: Arc::new(self.builder.build(id)),
+                    store: self.store.clone(),
+                    memory: self.memory.clone(),
+                    context: self.context.clone(),
+                    run_engine: self.run_engine.clone(),
+                    prompts: self.prompts.clone(),
+                    metrics: self.metrics.clone(),
+                    conversation_tx: broadcast::channel(1_024).0,
+                    memory_wakeup_tx: self.memory_wakeup_tx.clone(),
+                    feature_snapshot: self.builder.default_features().clone(),
+                    prompt_lock: Mutex::new(()),
+                    active_turn: std::sync::Mutex::new(None),
+                    last_active: std::sync::atomic::AtomicU64::new(now),
+                });
+                let messages = self.store.load_chat_messages(id).await?;
+                session.restore_messages(&messages).await?;
+                self.store.ensure_chat_session(id, "chat").await?;
+                Ok(session)
+            })
+            .await
     }
 
     pub(crate) async fn drain_execution_storage(&self) {
@@ -294,53 +284,25 @@ impl SessionRuntime {
         if id == self.default_session.session_id() {
             return Some(self.default_session.clone());
         }
-        self.sessions.lock().await.get(id).cloned()
+        self.sessions.get(id).await
     }
 
     pub async fn drop_session(&self, id: &str) -> bool {
-        let removed = self.sessions.lock().await.remove(id);
-        if let Some(session) = removed {
-            session.cancel_active_turn();
-            true
-        } else {
-            false
-        }
+        self.sessions.remove(id).await
     }
 
     pub async fn session_count(&self) -> usize {
-        self.sessions.lock().await.len()
+        self.sessions.len().await
     }
 
     pub async fn cleanup_idle_sessions(&self, idle_timeout: std::time::Duration) -> usize {
         let now = chrono::Utc::now().timestamp() as u64;
-        let timeout_secs = idle_timeout.as_secs();
-        let mut sessions = self.sessions.lock().await;
-        let ids = sessions
-            .iter()
-            .filter(|(_, session)| {
-                !session.has_active_turn()
-                    && Arc::strong_count(session) == 1
-                    && now.saturating_sub(
-                        session
-                            .last_active
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                    ) > timeout_secs
-            })
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for id in &ids {
-            if let Some(session) = sessions.remove(id) {
-                session.cancel_active_turn();
-            }
-        }
-        ids.len()
+        self.sessions.cleanup_idle(now, idle_timeout).await
     }
 
     pub async fn abort_all(&self) {
         self.default_session.cancel_active_turn();
-        for session in self.sessions.lock().await.values() {
-            session.cancel_active_turn();
-        }
+        self.sessions.cancel_all().await;
     }
 }
 
@@ -1609,11 +1571,30 @@ impl Runtime {
     pub async fn start<B: crate::composition::Bundle>(
         paths: &RuntimePaths,
     ) -> anyhow::Result<Self> {
-        let core = crate::composition::CoreComposition::start::<B>(paths).await?;
-        let composition_app = core.app.clone();
-        let llm_registry = core.llm_registry;
-        let store = core.store;
-        let memory_services = core.memory.clone();
+        let mounted = crate::composition::CoreComposition::start::<B>(paths).await?;
+        let app = mounted.app;
+        match Self::attach_services::<B>(paths, app.clone()).await {
+            Ok(runtime) => Ok(runtime),
+            Err(error) => match app.shutdown().await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(anyhow::anyhow!(
+                    "{error}; runtime startup cleanup failed: {cleanup}"
+                )),
+            },
+        }
+    }
+
+    async fn attach_services<B: crate::composition::Bundle>(
+        paths: &RuntimePaths,
+        composition_app: nucleus_core::App,
+    ) -> anyhow::Result<Self> {
+        use crate::composition::services;
+        let mounted = composition_app.context();
+        let llm_registry = mounted.service_key(services::LLM_REGISTRY)?;
+        let store = mounted.service_key(services::STORE)?;
+        let memory_services = mounted.try_service_key(services::MEMORY);
+        let mcp = mounted.try_service_key(services::MCP);
+        let graph = mounted.try_service_key(services::GRAPH_RUNTIME);
         #[cfg(test)]
         let memory = memory_services
             .as_ref()
@@ -1628,44 +1609,44 @@ impl Runtime {
             .as_ref()
             .map(|services| services.wakeup_tx.clone());
         #[cfg(test)]
-        let run_engine = core.runs.clone();
+        let run_engine = mounted.service_key(services::RUNS)?;
 
-        let sandbox = core.sandbox;
+        let sandbox = mounted.service_key(services::SANDBOX)?;
         let workspace_root = sandbox.root().to_path_buf();
 
-        let registry = core.tools;
+        let registry = mounted.service_key(services::TOOLS)?;
         #[cfg(test)]
-        let extensions = core.extensions;
+        let extensions = mounted.service_key(services::EXTENSIONS)?;
         #[cfg(test)]
         let plugins = Arc::new(extensions.packages.clone());
-        let skills = core.skills.clone().unwrap_or_else(|| Arc::new(Vec::new()));
-        let mcp_manager = core.mcp.as_ref().map(|mcp| mcp.manager.clone());
-        let plugin_mcp_servers = core
-            .mcp
+        let skills = mounted
+            .try_service_key(services::SKILLS)
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let mcp_manager = mcp.as_ref().map(|mcp| mcp.manager.clone());
+        let plugin_mcp_servers = mcp
             .as_ref()
             .map(|mcp| mcp.plugin_servers.clone())
             .unwrap_or_else(|| Arc::new(BTreeMap::new()));
-        let mcp_tool_bridge = core.mcp.as_ref().map(|mcp| mcp.bridge.clone());
-        let sub_agents = core.subagents;
-        let graph_engine = core.graph.as_ref().map(|graph| graph.engine.clone());
-        let workflow_runner = core.workflows.clone();
+        let mcp_tool_bridge = mcp.as_ref().map(|mcp| mcp.bridge.clone());
+        let sub_agents = mounted.service_key(services::SUBAGENTS)?;
+        let graph_engine = graph.as_ref().map(|graph| graph.engine.clone());
+        let workflow_runner = mounted.try_service_key(services::WORKFLOWS);
 
-        let session_runtime = core
-            .sessions
-            .clone()
+        let session_runtime = mounted
+            .try_service_key(services::SESSIONS)
             .ok_or_else(|| anyhow::anyhow!("{} bundle did not provide sessions", B::name()))?;
-        let metrics = core.metrics;
+        let metrics = mounted.service_key(services::METRICS)?;
 
-        let task_broker = core.tasks;
+        let task_broker = mounted.service_key(services::TASKS)?;
 
         let runtime = Self {
-            work_services: core.work.clone(),
+            work_services: mounted.try_service_key(services::WORK),
             composition_app,
             bundle_name: B::name(),
             compiled_features: B::compiled_features(),
             store,
-            context: core.context.clone(),
-            router: core.router.clone(),
+            context: mounted.service_key(services::CONTEXT)?,
+            router: mounted.service_key(services::LLM_ROUTER)?,
             #[cfg(test)]
             memory,
             runtime_memory,
@@ -1711,7 +1692,7 @@ impl Runtime {
         }
 
         #[cfg(feature = "feature-workflow")]
-        if let (Some(runner), Some(graph)) = (&runtime.workflow_runner, &core.graph) {
+        if let (Some(runner), Some(graph)) = (&runtime.workflow_runner, &graph) {
             let recovery = runner.reconcile_startup_runs().await?;
             for diagnostic in &recovery.diagnostics {
                 tracing::warn!("workflow startup reconciliation: {diagnostic}");

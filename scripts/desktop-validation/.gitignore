@@ -1,0 +1,10 @@
+# Runtime state and generated acceptance artifacts
+.gui-root-path
+.persistent.log
+.runs/*
+!.runs/.gitignore
+*.log
+MiumiuE2E.app/
+native_launcher.c
+
+__pycache__/

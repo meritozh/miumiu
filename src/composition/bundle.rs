@@ -1,25 +1,13 @@
 use std::sync::Arc;
 
-use nucleus_core::{App, FiberHandle, MountSpec, StaticSource};
+use nucleus_core::{App, MountSpec, StaticSource};
 
-use crate::agent::factory::AgentFactory;
-use crate::agent::prompt::PromptRuntime;
-use crate::agent::subagent::SubAgentRegistry;
 use crate::llm::providers::LlmAdapterRegistry;
-use crate::llm::registry::Registry as LlmRegistry;
-use crate::llm::router::LlmRouter;
 use crate::llm::types::{ProviderId, RouteConfig};
 use crate::memory::paths::RuntimePaths;
-use crate::runtime::chat_runtime::SessionRuntime;
 use crate::runtime::config::AppConfig;
-use crate::runtime::metrics::Metrics;
-use crate::runtime::run::RunEngine;
+#[cfg(test)]
 use crate::runtime::store::RuntimeStore;
-use crate::runtime::task_broker::TaskBroker;
-use crate::skills::SkillPackage;
-use crate::tools::registry::ToolRegistry;
-use crate::tools::sandbox::Sandbox;
-use crate::workflow::WorkflowRunner;
 
 #[cfg(feature = "feature-delegate")]
 use super::plugins::DelegateFeaturePlugin;
@@ -73,187 +61,107 @@ pub struct StandardBundle;
 pub struct MinimalBundle;
 pub struct ResearchBundle;
 
-fn core_source(
-    _graph_recovery: bool,
-    paths: RuntimePaths,
-    default_profile: crate::features::FeatureProfile,
-) -> StaticSource {
-    let mut source = StaticSource::new()
-        .register("miumiu.config", {
-            let paths = paths.clone();
-            move |_| {
-                Ok(Arc::new(ConfigPlugin::new(
-                    paths.clone(),
-                    default_profile.clone(),
-                )))
-            }
-        })
-        .register("miumiu.runtime-store", |_| Ok(Arc::new(StorePlugin)))
-        .register("miumiu.context", |_| Ok(Arc::new(ContextPlugin)))
-        .register("miumiu.llm-registry", |_| Ok(Arc::new(LlmRegistryPlugin)))
-        .register("miumiu.llm-router", |_| Ok(Arc::new(LlmRouterPlugin)))
-        .register("miumiu.sandbox", |_| Ok(Arc::new(SandboxPlugin)))
-        .register("miumiu.tool-runtime", |_| Ok(Arc::new(ToolRuntimePlugin)))
-        .register("miumiu.metrics", |_| Ok(Arc::new(MetricsPlugin)))
-        .register("miumiu.runs", |_| Ok(Arc::new(RunPlugin)))
-        .register("miumiu.subagents", |_| Ok(Arc::new(SubagentRuntimePlugin)))
-        .register("miumiu.tasks", |_| Ok(Arc::new(TaskRuntimePlugin)))
-        .register("miumiu.prompts", |_| Ok(Arc::new(PromptRuntimePlugin)))
-        .register("miumiu.agents", |_| Ok(Arc::new(AgentRuntimePlugin)))
-        .register("miumiu.sessions", |_| Ok(Arc::new(SessionRuntimePlugin)))
-        .register("miumiu.extensions", |_| {
-            Ok(Arc::new(ExtensionCatalogPlugin))
-        });
-
+fn catalog<B: Bundle>() -> miumiu_bundle::Catalog<RuntimePaths> {
+    let mut plugins = miumiu_bundle::Catalog::new();
+    let compiled = B::compiled_features();
+    plugins.add("miumiu.config", |paths: &RuntimePaths| {
+        Arc::new(ConfigPlugin::new(paths.clone(), B::default_profile()))
+    });
+    plugins.add("miumiu.state-database", |_| {
+        Arc::new(plugin_store::DatabasePlugin::new(|state| {
+            Ok(crate::work::validate_existing_storage(state)?)
+        }))
+    });
+    plugins.add("miumiu.runtime-store", |_| Arc::new(StorePlugin));
+    plugins.add("miumiu.context", |_| Arc::new(ContextPlugin));
+    plugins.add("miumiu.working-context", |_| {
+        Arc::new(crate::runtime::context::WorkingContextPlugin)
+    });
+    plugins.add("miumiu.llm-registry", |_| Arc::new(LlmRegistryPlugin));
+    for spec in crate::llm::providers::PROVIDERS {
+        if B::compiled_providers().contains(&spec.id) {
+            plugins.add(spec.name, move |_| {
+                Arc::new(LlmProviderPlugin::new(spec.name, (spec.adapter)()))
+            });
+        }
+    }
+    plugins.add("miumiu.llm-router", |_| Arc::new(LlmRouterPlugin));
+    plugins.add("miumiu.sandbox", |_| Arc::new(SandboxPlugin));
+    plugins.add("miumiu.tool-runtime", |_| Arc::new(ToolRuntimePlugin));
+    plugins.add("miumiu.metrics", |_| Arc::new(MetricsPlugin));
+    plugins.add("miumiu.runs", |_| Arc::new(RunPlugin));
+    plugins.add("miumiu.subagents", |_| Arc::new(SubagentRuntimePlugin));
+    plugins.add("miumiu.tasks", |_| Arc::new(TaskRuntimePlugin));
+    plugins.add("miumiu.prompts", |_| Arc::new(PromptRuntimePlugin));
+    plugins.add("miumiu.agents", |_| Arc::new(AgentRuntimePlugin));
+    plugins.add("miumiu.extensions", |_| Arc::new(ExtensionCatalogPlugin));
     #[cfg(feature = "feature-work")]
-    {
-        source = source.register("miumiu.work", move |_| {
-            Ok(Arc::new(super::work::WorkPlugin {
-                graph_recovery: _graph_recovery,
-            }))
-        });
-    }
-    #[cfg(feature = "provider-codex")]
-    {
-        source = source.register("miumiu.provider.codex", |_| {
-            Ok(Arc::new(LlmProviderPlugin::codex()))
-        });
-    }
-    #[cfg(feature = "provider-anthropic")]
-    {
-        source = source.register("miumiu.provider.anthropic", |_| {
-            Ok(Arc::new(LlmProviderPlugin::anthropic()))
-        });
-    }
-    #[cfg(feature = "provider-openai")]
-    {
-        source = source.register("miumiu.provider.openai", |_| {
-            Ok(Arc::new(LlmProviderPlugin::openai()))
-        });
-    }
-    #[cfg(feature = "provider-openrouter")]
-    {
-        source = source.register("miumiu.provider.openrouter", |_| {
-            Ok(Arc::new(LlmProviderPlugin::openrouter()))
-        });
-    }
-    #[cfg(feature = "provider-deepseek")]
-    {
-        source = source.register("miumiu.provider.deepseek", |_| {
-            Ok(Arc::new(LlmProviderPlugin::deepseek()))
-        });
-    }
-    #[cfg(feature = "provider-zai")]
-    {
-        source = source.register("miumiu.provider.zai", |_| {
-            Ok(Arc::new(LlmProviderPlugin::zai()))
-        });
-    }
-    #[cfg(feature = "provider-zai-anthropic")]
-    {
-        source = source.register("miumiu.provider.zai-anthropic", |_| {
-            Ok(Arc::new(LlmProviderPlugin::zai_anthropic()))
-        });
-    }
-    #[cfg(feature = "feature-memory")]
-    {
-        source = source.register("miumiu.memory", |_| Ok(Arc::new(MemoryPlugin)));
-    }
-    #[cfg(any(
-        feature = "feature-delegate",
-        feature = "feature-mcp",
-        feature = "feature-workflow"
-    ))]
-    {
-        source = source.register("miumiu.graph", |_| Ok(Arc::new(GraphPlugin)));
-    }
-    #[cfg(feature = "feature-skills")]
-    {
-        source = source.register("miumiu.feature.skills", |_| {
-            Ok(Arc::new(SkillsFeaturePlugin))
-        });
-    }
-    #[cfg(feature = "feature-delegate")]
-    {
-        source = source.register("miumiu.feature.delegate", |_| {
-            Ok(Arc::new(DelegateFeaturePlugin))
-        });
-    }
-    #[cfg(feature = "feature-mcp")]
-    {
-        source = source.register("miumiu.feature.mcp", |_| Ok(Arc::new(McpFeaturePlugin)));
-    }
-    #[cfg(feature = "feature-workflow")]
-    {
-        source = source.register("miumiu.feature.workflow", |_| {
-            Ok(Arc::new(WorkflowFeaturePlugin))
+    if compiled.contains(&crate::features::ORCHESTRATION_WORK) {
+        let graph_recovery = compiled.contains(&crate::features::ORCHESTRATION_WORKFLOW);
+        plugins.add("miumiu.work", move |_| {
+            Arc::new(super::work::WorkPlugin { graph_recovery })
         });
     }
     #[cfg(feature = "feature-workspace-read")]
-    {
-        source = source.register("miumiu.feature.workspace-read", |_| {
-            Ok(Arc::new(WorkspaceReadFeaturePlugin))
+    if compiled.contains(&crate::features::WORKSPACE_READ) {
+        plugins.add("miumiu.feature.workspace-read", |_| {
+            Arc::new(WorkspaceReadFeaturePlugin)
         });
     }
     #[cfg(feature = "feature-workspace-write")]
-    {
-        source = source.register("miumiu.feature.workspace-write", |_| {
-            Ok(Arc::new(WorkspaceWriteFeaturePlugin))
+    if compiled.contains(&crate::features::WORKSPACE_WRITE) {
+        plugins.add("miumiu.feature.workspace-write", |_| {
+            Arc::new(WorkspaceWriteFeaturePlugin)
         });
     }
     #[cfg(feature = "feature-shell")]
-    {
-        source = source.register("miumiu.feature.shell", |_| Ok(Arc::new(ShellFeaturePlugin)));
+    if compiled.contains(&crate::features::PROCESS_SHELL) {
+        plugins.add("miumiu.feature.shell", |_| Arc::new(ShellFeaturePlugin));
     }
     #[cfg(feature = "feature-web")]
-    {
-        source = source.register("miumiu.feature.web", |_| Ok(Arc::new(WebFeaturePlugin)));
+    if compiled.contains(&crate::features::NETWORK_WEB) {
+        plugins.add("miumiu.feature.web", |_| Arc::new(WebFeaturePlugin));
     }
-    source
-}
-
-fn core_mounts() -> Vec<MountSpec> {
-    let mut plugins = [
-        "miumiu.config",
-        "miumiu.runtime-store",
-        "miumiu.context",
-        "miumiu.llm-registry",
+    #[cfg(feature = "feature-memory")]
+    if compiled.contains(&crate::features::KNOWLEDGE_MEMORY) {
+        plugins.add("miumiu.memory", |_| Arc::new(MemoryPlugin));
+    }
+    #[cfg(any(
+        feature = "feature-workflow",
+        feature = "feature-delegate",
+        feature = "feature-mcp"
+    ))]
+    if [
+        crate::features::ORCHESTRATION_WORKFLOW,
+        crate::features::ORCHESTRATION_DELEGATE,
+        crate::features::EXTENSION_MCP,
     ]
-    .into_iter()
-    .map(MountSpec::new)
-    .collect::<Vec<_>>();
-    #[cfg(feature = "provider-codex")]
-    plugins.push(MountSpec::new("miumiu.provider.codex"));
-    #[cfg(feature = "provider-anthropic")]
-    plugins.push(MountSpec::new("miumiu.provider.anthropic"));
-    #[cfg(feature = "provider-openai")]
-    plugins.push(MountSpec::new("miumiu.provider.openai"));
-    #[cfg(feature = "provider-openrouter")]
-    plugins.push(MountSpec::new("miumiu.provider.openrouter"));
-    #[cfg(feature = "provider-deepseek")]
-    plugins.push(MountSpec::new("miumiu.provider.deepseek"));
-    #[cfg(feature = "provider-zai")]
-    plugins.push(MountSpec::new("miumiu.provider.zai"));
-    #[cfg(feature = "provider-zai-anthropic")]
-    plugins.push(MountSpec::new("miumiu.provider.zai-anthropic"));
-    plugins.extend(
-        [
-            "miumiu.llm-router",
-            "miumiu.sandbox",
-            "miumiu.tool-runtime",
-            "miumiu.metrics",
-            "miumiu.runs",
-            "miumiu.subagents",
-            "miumiu.tasks",
-            "miumiu.prompts",
-            "miumiu.agents",
-            "miumiu.extensions",
-        ]
-        .into_iter()
-        .map(MountSpec::new),
-    );
-    #[cfg(feature = "feature-work")]
-    plugins.push(MountSpec::new("miumiu.work"));
+    .iter()
+    .any(|f| compiled.contains(f))
+    {
+        plugins.add("miumiu.graph", |_| Arc::new(GraphPlugin));
+    }
+    #[cfg(feature = "feature-skills")]
+    if compiled.contains(&crate::features::EXTENSION_SKILLS) {
+        plugins.add("miumiu.feature.skills", |_| Arc::new(SkillsFeaturePlugin));
+    }
+    #[cfg(feature = "feature-delegate")]
+    if compiled.contains(&crate::features::ORCHESTRATION_DELEGATE) {
+        plugins.add("miumiu.feature.delegate", |_| {
+            Arc::new(DelegateFeaturePlugin)
+        });
+    }
+    #[cfg(feature = "feature-mcp")]
+    if compiled.contains(&crate::features::EXTENSION_MCP) {
+        plugins.add("miumiu.feature.mcp", |_| Arc::new(McpFeaturePlugin));
+    }
+    #[cfg(feature = "feature-workflow")]
+    if compiled.contains(&crate::features::ORCHESTRATION_WORKFLOW) {
+        plugins.add("miumiu.feature.workflow", |_| {
+            Arc::new(WorkflowFeaturePlugin)
+        });
+    }
+    plugins.add("miumiu.sessions", |_| Arc::new(SessionRuntimePlugin));
     plugins
 }
 
@@ -268,25 +176,11 @@ impl Bundle for StandardBundle {
     }
 
     fn source(paths: RuntimePaths) -> StaticSource {
-        core_source(true, paths, Self::default_profile())
+        catalog::<Self>().source(paths)
     }
 
     fn host_plugins() -> Vec<MountSpec> {
-        let mut plugins = core_mounts();
-        plugins.extend([
-            MountSpec::new("miumiu.feature.workspace-read"),
-            MountSpec::new("miumiu.feature.workspace-write"),
-            MountSpec::new("miumiu.feature.shell"),
-            MountSpec::new("miumiu.feature.web"),
-            MountSpec::new("miumiu.memory"),
-            MountSpec::new("miumiu.graph"),
-            MountSpec::new("miumiu.feature.skills"),
-            MountSpec::new("miumiu.feature.delegate"),
-            MountSpec::new("miumiu.feature.mcp"),
-            MountSpec::new("miumiu.feature.workflow"),
-            MountSpec::new("miumiu.sessions"),
-        ]);
-        plugins
+        catalog::<Self>().mounts()
     }
 
     fn compiled_features() -> &'static [&'static str] {
@@ -306,15 +200,7 @@ impl Bundle for StandardBundle {
     }
 
     fn compiled_providers() -> &'static [ProviderId] {
-        &[
-            ProviderId::Codex,
-            ProviderId::Anthropic,
-            ProviderId::OpenAi,
-            ProviderId::OpenRouter,
-            ProviderId::DeepSeek,
-            ProviderId::ZAi,
-            ProviderId::ZAiAnthropic,
-        ]
+        crate::llm::providers::COMPILED_PROVIDERS
     }
 }
 
@@ -329,17 +215,11 @@ impl Bundle for MinimalBundle {
     }
 
     fn source(paths: RuntimePaths) -> StaticSource {
-        core_source(false, paths, Self::default_profile())
+        catalog::<Self>().source(paths)
     }
 
     fn host_plugins() -> Vec<MountSpec> {
-        let mut plugins = core_mounts();
-        plugins.extend([
-            MountSpec::new("miumiu.feature.workspace-read"),
-            MountSpec::new("miumiu.feature.workspace-write"),
-            MountSpec::new("miumiu.sessions"),
-        ]);
-        plugins
+        catalog::<Self>().mounts()
     }
 
     fn compiled_features() -> &'static [&'static str] {
@@ -365,19 +245,11 @@ impl Bundle for ResearchBundle {
     }
 
     fn source(paths: RuntimePaths) -> StaticSource {
-        core_source(false, paths, Self::default_profile())
+        catalog::<Self>().source(paths)
     }
 
     fn host_plugins() -> Vec<MountSpec> {
-        let mut plugins = core_mounts();
-        plugins.extend([
-            MountSpec::new("miumiu.feature.workspace-read"),
-            MountSpec::new("miumiu.feature.web"),
-            MountSpec::new("miumiu.memory"),
-            MountSpec::new("miumiu.feature.skills"),
-            MountSpec::new("miumiu.sessions"),
-        ]);
-        plugins
+        catalog::<Self>().mounts()
     }
 
     fn compiled_features() -> &'static [&'static str] {
@@ -407,95 +279,31 @@ pub type DefaultBundle = ResearchBundle;
 #[cfg(feature = "bundle-standard")]
 pub type DefaultBundle = StandardBundle;
 
+/// A running Nucleus application. Capability instances are owned by their
+/// registrations and resolved by consumers using typed service keys.
 pub struct CoreComposition {
     pub app: App,
-    pub config: Arc<AppConfig>,
-    pub paths: Arc<RuntimePaths>,
-    pub store: Arc<RuntimeStore>,
-    pub context: Arc<crate::runtime::context::ContextCoordinator>,
-    pub llm_registry: Arc<LlmRegistry>,
-    pub llm_adapters: Arc<LlmAdapterRegistry>,
-    pub router: Arc<LlmRouter>,
-    pub sandbox: Arc<Sandbox>,
-    pub tools: Arc<ToolRegistry>,
-    pub metrics: Arc<Metrics>,
-    pub runs: Arc<RunEngine>,
-    pub subagents: Arc<SubAgentRegistry>,
-    pub tasks: Arc<TaskBroker>,
-    pub prompts: Arc<PromptRuntime>,
-    pub agents: Arc<AgentFactory>,
-    pub sessions: Option<Arc<SessionRuntime>>,
-    pub skills: Option<Arc<Vec<SkillPackage>>>,
-    pub workflows: Option<Arc<WorkflowRunner>>,
-    pub(crate) memory: Option<Arc<super::services::MemoryRuntimeServices>>,
-    pub(crate) graph: Option<Arc<super::services::GraphRuntimeServices>>,
-    pub(crate) work: Option<Arc<super::services::WorkRuntimeServices>>,
-    #[cfg(test)]
-    pub(crate) extensions: Arc<super::services::ExtensionCatalog>,
-    pub(crate) mcp: Option<Arc<super::services::McpRuntimeServices>>,
-    _fibers: Vec<FiberHandle>,
 }
-
 impl CoreComposition {
     pub(crate) async fn start<B: Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
-        let app = App::new().with_static(B::source(paths.clone()));
-        let mut specs = B::host_plugins().into_iter();
-        let config_spec = specs
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("{} bundle has no config plugin", B::name()))?;
-        anyhow::ensure!(
-            config_spec.name == "miumiu.config",
-            "{} bundle must mount miumiu.config first",
-            B::name()
-        );
-        let mut fibers = app
-            .mount_batch([config_spec])
-            .await
-            .map_err(|error| anyhow::anyhow!("{} bundle config failed: {error}", B::name()))?;
-        let context = app.context();
-        let config = context.service_key(services::CONFIG)?;
-        if let Err(error) = validate_bundle_config::<B>(&config) {
-            return Err(shutdown_after_start_failure(&app, error).await);
-        }
-        match app.mount_batch(specs).await {
-            Ok(mut mounted) => fibers.append(&mut mounted),
-            Err(error) => {
-                let error = anyhow::anyhow!("{} bundle failed: {error}", B::name());
-                return Err(shutdown_after_start_failure(&app, error).await);
-            }
-        }
-        let adapters = context.service_key(services::LLM_ADAPTERS)?;
-        for route in config.llm.routing.values() {
-            validate_route_adapters(route, &adapters)?;
-        }
-        Ok(Self {
-            config,
-            paths: context.service_key(services::PATHS)?,
-            store: context.service_key(services::STORE)?,
-            context: context.service_key(services::CONTEXT)?,
-            llm_registry: context.service_key(services::LLM_REGISTRY)?,
-            llm_adapters: adapters,
-            router: context.service_key(services::LLM_ROUTER)?,
-            sandbox: context.service_key(services::SANDBOX)?,
-            tools: context.service_key(services::TOOLS)?,
-            metrics: context.service_key(services::METRICS)?,
-            runs: context.service_key(services::RUNS)?,
-            subagents: context.service_key(services::SUBAGENTS)?,
-            tasks: context.service_key(services::TASKS)?,
-            prompts: context.service_key(services::PROMPTS)?,
-            agents: context.service_key(services::AGENTS)?,
-            sessions: context.try_service_key(services::SESSIONS),
-            work: context.try_service_key(services::WORK),
-            skills: context.try_service_key(services::SKILLS),
-            workflows: context.try_service_key(services::WORKFLOWS),
-            memory: context.try_service_key(services::MEMORY),
-            graph: context.try_service_key(services::GRAPH_RUNTIME),
-            #[cfg(test)]
-            extensions: context.service_key(services::EXTENSIONS)?,
-            mcp: context.try_service_key(services::MCP),
-            app,
-            _fibers: fibers,
-        })
+        miumiu_bundle::boot(
+            B::source(paths.clone()),
+            B::host_plugins(),
+            |ctx| {
+                let config = ctx.service_key(services::CONFIG)?;
+                validate_bundle_config::<B>(&config)
+            },
+            |app| {
+                let ctx = app.context();
+                let config = ctx.service_key(services::CONFIG)?;
+                let adapters = ctx.service_key(services::LLM_ADAPTERS)?;
+                for route in config.llm.routing.values() {
+                    validate_route_adapters(route, &adapters)?;
+                }
+                Ok(Self { app })
+            },
+        )
+        .await
     }
 }
 
@@ -540,13 +348,6 @@ fn validate_route_compiled<B: Bundle>(route: &RouteConfig) -> anyhow::Result<()>
         validate_route_compiled::<B>(fallback)?;
     }
     Ok(())
-}
-
-async fn shutdown_after_start_failure(app: &App, error: anyhow::Error) -> anyhow::Error {
-    match app.shutdown().await {
-        Ok(()) => error,
-        Err(shutdown) => anyhow::anyhow!("{error}; startup rollback failed: {shutdown}"),
-    }
 }
 
 fn validate_route_adapters(
@@ -723,16 +524,28 @@ mod tests {
         let composition = CoreComposition::start::<DefaultBundle>(&paths)
             .await
             .unwrap();
-        assert!(composition.sessions.is_some());
+        assert!(composition
+            .app
+            .context()
+            .try_service_key(services::SESSIONS)
+            .is_some());
         assert_eq!(
-            composition.work.is_some(),
+            composition
+                .app
+                .context()
+                .try_service_key(services::WORK)
+                .is_some(),
             DefaultBundle::default_profile()
                 .snapshot()
                 .unwrap()
                 .contains_feature_id(crate::features::ORCHESTRATION_WORK)
         );
         assert_eq!(
-            composition.memory.is_some(),
+            composition
+                .app
+                .context()
+                .try_service_key(services::MEMORY)
+                .is_some(),
             DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY)
         );
         composition.app.shutdown().await.unwrap();

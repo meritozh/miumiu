@@ -1,0 +1,13 @@
+[package]
+name = "plugin-tasks"
+version = "0.1.0"
+edition = "2021"
+description = "Nucleus service for tasks"
+
+[dependencies]
+nucleus-core = { workspace = true }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"

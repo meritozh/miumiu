@@ -18,6 +18,31 @@ pub(crate) struct SubmissionState {
     pub running: bool,
     pub error: Option<String>,
 }
+#[derive(Clone, Default, Debug)]
+pub(crate) enum PanelData {
+    #[default]
+    Unloaded,
+    Loading(u64),
+    Ready(Arc<Vec<String>>),
+    Failed(String),
+}
+impl PanelData {
+    pub fn complete(&mut self, request: u64, result: Result<Vec<String>, String>) {
+        if matches!(self, Self::Loading(active) if *active == request) {
+            *self = match result {
+                Ok(rows) => Self::Ready(Arc::new(rows)),
+                Err(error) => Self::Failed(error),
+            };
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelQuery {
+    Working,
+    History,
+    Memory,
+}
 #[derive(Clone, Default)]
 pub(crate) struct ChatSnapshot {
     pub revision: u64,
@@ -32,6 +57,12 @@ pub(crate) struct ChatSnapshot {
     pub providers: Arc<Vec<ProviderSummary>>,
     pub models: Arc<Vec<ModelSummary>>,
     pub skills: Arc<Vec<SkillPackage>>,
+    pub tools: Arc<Vec<String>>,
+    pub working_context: PanelData,
+    pub context_history: PanelData,
+    pub memory: PanelData,
+    pub memory_query: String,
+    pub usage: Option<crate::agent::types::TokenUsage>,
     pub active_model: Option<String>,
     pub activity: Arc<Vec<String>>,
     pub submission: Option<SubmissionState>,
@@ -39,6 +70,13 @@ pub(crate) struct ChatSnapshot {
     pub rejected_message: Option<String>,
 }
 impl ChatSnapshot {
+    pub fn panel_data_mut(&mut self, query: PanelQuery) -> &mut PanelData {
+        match query {
+            PanelQuery::Working => &mut self.working_context,
+            PanelQuery::History => &mut self.context_history,
+            PanelQuery::Memory => &mut self.memory,
+        }
+    }
     pub fn pending(&self) -> bool {
         self.submission.as_ref().is_some_and(|s| s.running)
             || self
@@ -48,5 +86,21 @@ impl ChatSnapshot {
     }
     pub fn rebuild(&mut self) {
         self.blocks = Arc::new(build_timeline(&self.conversation));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superseded_response_cannot_replace_a_repeated_query_or_its_error() {
+        let mut data = PanelData::Loading(3);
+        data.complete(1, Ok(vec!["stale A".into()]));
+        data.complete(2, Err("failed B".into()));
+        assert!(matches!(data, PanelData::Loading(3)));
+        data.complete(3, Err("failed current A".into()));
+        data.complete(1, Ok(vec!["late A".into()]));
+        assert!(matches!(data, PanelData::Failed(ref error) if error == "failed current A"));
     }
 }

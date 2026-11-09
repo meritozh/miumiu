@@ -988,7 +988,7 @@ impl WorkRuntime {
                     .into_iter()
                     .filter(|way| {
                         self.graph_services.get().is_some()
-                            && way.compiled()
+                            && crate::work::contracts::orchestration_compiled(*way)
                             && user.features.contains_feature_id(way.feature())
                     })
                     .collect(),

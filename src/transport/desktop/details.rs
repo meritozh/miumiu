@@ -5,8 +5,7 @@ use gpui_kit::component::{
     v_flex, ActiveTheme as _, IconName, StyledExt as _,
 };
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, App, InteractiveElement as _, IntoElement,
-    ParentElement as _, Styled,
+    div, prelude::FluentBuilder as _, px, App, IntoElement, ParentElement as _, Styled,
 };
 
 use crate::agent::subagent::SubAgentStatus;
@@ -20,37 +19,165 @@ pub(crate) struct DetailOverlay {
 use super::snapshot::ChatSnapshot;
 use super::theme;
 
-pub fn render(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
-    v_flex()
-        .id("runtime-details")
-        .size_full()
-        .min_h_0()
-        .px_3()
-        .py_3()
-        .gap_3()
-        .overflow_y_scrollbar()
-        .child(section("Sub-agents", render_sub_agents(snap, cx)))
-        .child(section("Tasks", render_tasks(snap, cx)))
-        .child(section("Providers", render_providers(snap, cx)))
-        .child(section("Activity", render_activity(snap, cx)))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Panel {
+    Tasks,
+    Tools,
+    Context,
+    Memory,
+    Models,
+    Activity,
 }
-
-fn section(title: &'static str, body: impl IntoElement) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .font_medium()
-                .text_color(theme::text_ghost())
-                .child(title),
-        )
-        .child(body)
+impl Panel {
+    pub const ALL: [Self; 6] = [
+        Self::Tasks,
+        Self::Tools,
+        Self::Context,
+        Self::Memory,
+        Self::Models,
+        Self::Activity,
+    ];
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Tasks => "任务与子代理",
+            Self::Tools => "工具与技能",
+            Self::Context => "上下文",
+            Self::Memory => "记忆",
+            Self::Models => "模型与配置",
+            Self::Activity => "活动",
+        }
+    }
+    pub fn query(self) -> Option<super::snapshot::PanelQuery> {
+        match self {
+            Self::Context => Some(super::snapshot::PanelQuery::History),
+            Self::Memory => Some(super::snapshot::PanelQuery::Memory),
+            _ => None,
+        }
+    }
+}
+pub(super) type RouteSelection = std::rc::Rc<dyn Fn(String, String, &mut App)>;
+pub(super) fn render_body(
+    panel: Panel,
+    snap: &ChatSnapshot,
+    select_route: RouteSelection,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    match panel {
+        Panel::Tasks => v_flex()
+            .gap_2()
+            .child(render_sub_agents(snap, cx))
+            .child(render_tasks(snap, cx))
+            .into_any_element(),
+        Panel::Tools => v_flex()
+            .gap_1()
+            .children(snap.tools.iter().map(|t| div().text_sm().child(t.clone())))
+            .when(snap.tools.is_empty(), |el| {
+                el.child(empty("当前会话没有可用工具", cx))
+            })
+            .children(
+                snap.skills
+                    .iter()
+                    .map(|s| div().text_xs().child(format!("技能 · {}", s.name))),
+            )
+            .into_any_element(),
+        Panel::Context => v_flex()
+            .gap_2()
+            .child(div().text_xs().child("L1 模型窗口 · 服务未公开快照"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child("L2 最近回合的工作上下文"),
+            )
+            .child(panel_rows(
+                &snap.working_context,
+                "此回合暂未提供工作上下文",
+                cx,
+            ))
+            .child(div().font_medium().text_sm().child("L3 会话历史"))
+            .child(panel_rows(&snap.context_history, "本会话暂无原始历史", cx))
+            .into_any_element(),
+        Panel::Memory => {
+            if snap.memory_query.is_empty() {
+                empty("输入关键词，按回车查询", cx).into_any_element()
+            } else {
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(format!("查询 · {}", snap.memory_query)),
+                    )
+                    .child(panel_rows(&snap.memory, "没有匹配的记忆", cx))
+                    .into_any_element()
+            }
+        }
+        Panel::Models => {
+            let selected = snap.active_model.as_deref();
+            let summary = match &snap.usage {
+                Some(u) => format!(
+                    "输入 {} tokens · {}",
+                    u.input_tokens,
+                    u.cached_input_tokens.map_or_else(
+                        || "缓存用量未报告".into(),
+                        |n| format!("缓存命中 {n} tokens")
+                    )
+                ),
+                None => "当前会话尚未收到用量报告".into(),
+            };
+            v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .child(selected.unwrap_or("尚未选择模型").to_owned()),
+                )
+                .child(div().text_xs().child(summary))
+                .child(render_providers(snap, cx))
+                .children(snap.models.iter().filter(|m| m.selectable).map(|m| {
+                    let provider = m.info.provider.as_route_name().to_string();
+                    let model = m.info.id.clone();
+                    let label = format!("{provider}/{model}");
+                    let active = selected == Some(label.as_str());
+                    let select = select_route.clone();
+                    Button::new(format!("choose-{label}"))
+                        .ghost()
+                        .compact()
+                        .label(label)
+                        .when(active, |b| b.bg(cx.theme().secondary))
+                        .on_click(move |_, _, cx| select(provider.clone(), model.clone(), cx))
+                }))
+                .into_any_element()
+        }
+        Panel::Activity => render_activity(snap, cx).into_any_element(),
+    }
+}
+fn panel_rows(
+    data: &super::snapshot::PanelData,
+    empty_text: &'static str,
+    cx: &mut App,
+) -> impl IntoElement {
+    use super::snapshot::PanelData;
+    match data {
+        PanelData::Ready(rows) if !rows.is_empty() => v_flex()
+            .gap_2()
+            .children(rows.iter().map(|s| div().text_sm().child(s.clone())))
+            .into_any_element(),
+        PanelData::Ready(_) => empty(empty_text, cx).into_any_element(),
+        PanelData::Unloaded => empty("点击刷新以读取", cx).into_any_element(),
+        PanelData::Loading(_) => empty("正在读取…", cx).into_any_element(),
+        PanelData::Failed(error) => div()
+            .text_xs()
+            .text_color(theme::error())
+            .child(error.clone())
+            .into_any_element(),
+    }
 }
 
 fn render_sub_agents(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
     if snap.sub_agents.is_empty() {
-        return empty("No sub-agents", cx).into_any_element();
+        return empty("没有子代理", cx).into_any_element();
     }
     v_flex()
         .gap_2()
@@ -84,7 +211,7 @@ fn render_sub_agents(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
 
 fn render_tasks(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
     if snap.tasks.is_empty() {
-        return empty("No background tasks", cx).into_any_element();
+        return empty("没有后台任务", cx).into_any_element();
     }
     v_flex()
         .gap_2()
@@ -117,7 +244,7 @@ fn render_tasks(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
 
 fn render_providers(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
     if snap.providers.is_empty() {
-        return empty("No providers", cx).into_any_element();
+        return empty("尚无模型供应商", cx).into_any_element();
     }
     v_flex()
         .gap_2()
@@ -135,12 +262,12 @@ fn render_providers(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "{} · {} models",
+                            "{} · {} 个模型",
                             match provider.key_source {
-                                KeySource::None => "no key",
-                                KeySource::Env(_) => "env",
-                                KeySource::Config => "config",
-                                KeySource::Subscription => "subscription",
+                                KeySource::None => "未配置密钥",
+                                KeySource::Env(_) => "环境变量",
+                                KeySource::Config => "配置文件",
+                                KeySource::Subscription => "订阅",
                             },
                             provider.model_count
                         )),
@@ -151,7 +278,7 @@ fn render_providers(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
 
 fn render_activity(snap: &ChatSnapshot, cx: &mut App) -> impl IntoElement {
     if snap.activity.is_empty() {
-        return empty("No activity yet", cx).into_any_element();
+        return empty("尚无活动", cx).into_any_element();
     }
     v_flex()
         .gap_1()

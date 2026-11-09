@@ -1,0 +1,19 @@
+[package]
+name = "plugin-workspace"
+version = "0.1.0"
+edition = "2021"
+description = "Built-in workspace operations and scoped registration"
+
+[dependencies]
+nucleus-core = { workspace = true }
+async-trait = "0.1"
+anyhow = "1"
+miumiu-core = { path = "../miumiu-core" }
+serde_json = "1"
+plugin-tools = { path = "../plugin-tools" }
+tokio = { version = "1", features = ["full"] }
+glob = "0.3"
+plugin-sandbox = { path = "../plugin-sandbox" }
+
+[dev-dependencies]
+tempfile = "3"

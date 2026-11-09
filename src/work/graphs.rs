@@ -79,7 +79,7 @@ pub(super) fn tools(
     steps.push(json!({"type":"object","properties":{"approval":{"type":"string"}},"required":["approval"],"additionalProperties":false}));
     let mut result = Vec::new();
     for &mode in &mandate.orchestration {
-        if !mode.compiled()
+        if !crate::work::contracts::orchestration_compiled(mode)
             || runtime.graph_services.get().is_none()
             || !runtime
                 .host_features

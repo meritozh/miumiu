@@ -1,0 +1,10 @@
+[package]
+name = "plugin-prompts"
+version = "0.1.0"
+edition = "2021"
+description = "Scoped prompt contributions and deterministic assembly"
+
+[dependencies]
+miumiu-core = { path = "../miumiu-core" }
+serde_json = "1"
+anyhow = "1"

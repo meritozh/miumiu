@@ -336,3 +336,28 @@ pub struct ChatReplayReceipt {
     pub session_read: serde_json::Value,
     pub work_receipts: Vec<serde_json::Value>,
 }
+
+/// Current ordinary-chat projection. No opaque pins, user/tool originals or
+/// work-owned records are serialized across this endpoint.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingContextView {
+    pub run_id: String,
+    pub revision: u64,
+    pub goal: Option<String>,
+    pub constraints: Vec<String>,
+    pub plan: Vec<String>,
+    pub progress: Vec<String>,
+    pub source_count: usize,
+    pub latest_dispatch: Option<WorkingDispatchView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingDispatchView {
+    pub status: String,
+    pub estimated_input_tokens: u64,
+    pub provider_input_tokens: Option<u64>,
+    pub ttft_ms: Option<u64>,
+    pub candidate_delta_tokens: Option<i64>,
+}

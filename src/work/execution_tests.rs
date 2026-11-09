@@ -328,6 +328,7 @@ async fn old_snapshot_requires_authority_and_cannot_dispatch_after_pause() {
             input_tokens: 5,
             output_tokens: 10,
             total_tokens: 15,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -432,6 +433,7 @@ async fn missing_usage_and_open_active_time_are_retained_across_reopen() {
                     input_tokens: 10,
                     output_tokens: 3,
                     total_tokens: 13,
+                    ..Default::default()
                 },
             },
             evidence.clone(),
@@ -482,6 +484,7 @@ async fn uncapped_unknown_usage_is_recorded_without_inventing_a_limit() {
             input_tokens: 10,
             output_tokens: 2,
             total_tokens: 12,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -848,6 +851,7 @@ async fn uncertain_reservation_and_invalid_grants_cannot_start_a_model() {
             input_tokens: 10,
             output_tokens: 1,
             total_tokens: 11,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -909,6 +913,7 @@ async fn effective_defaults_and_cumulative_usage_survive_delivery_reopen_and_new
                 input_tokens: 10,
                 output_tokens: 30,
                 total_tokens: 40,
+                ..Default::default()
             }))
             .await
             .unwrap();

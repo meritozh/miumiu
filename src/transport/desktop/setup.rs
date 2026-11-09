@@ -84,6 +84,14 @@ impl SetupView {
         self.step = match self.step {
             Step::Welcome => Step::Provider,
             Step::Provider => Step::ApiKey,
+            Step::ApiKey
+                if self.provider() == ProviderId::Custom
+                    && self.base_url.read(cx).value().trim().is_empty() =>
+            {
+                self.error = Some("Enter the base URL of your Responses API service.".into());
+                cx.notify();
+                return;
+            }
             Step::ApiKey => Step::Model,
             Step::Model => Step::ComputerUse,
             Step::ComputerUse => Step::Ready,
@@ -281,7 +289,12 @@ impl Render for SetupView {
                                         .w_full()
                                         .label(id.as_route_name())
                                         .selected(selected)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.provider_ix != ix {
+                                                for input in [&this.api_key,&this.base_url,&this.model] {
+                                                    input.update(cx, |s,cx|s.set_value("",window,cx));
+                                                }
+                                            }
                                             this.provider_ix = ix;
                                             cx.notify();
                                         }))
@@ -303,6 +316,7 @@ impl Render for SetupView {
                                 } else {
                                     el.child(v_flex().gap_3()
                                         .child(Input::new(&self.api_key).content_type(InputContentType::Password).mask_toggle())
+                                        .when(provider==ProviderId::Custom, |el|el.child("Responses API base URL"))
                                         .child(Input::new(&self.base_url)))
                                 }
                             })

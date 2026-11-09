@@ -83,7 +83,7 @@ pub(crate) struct AgentRunControl {
     budget: AgentRunBudget,
     started_at: tokio::time::Instant,
     model_iterations: AtomicUsize,
-    usage: Mutex<TokenUsage>,
+    usage: Mutex<Option<TokenUsage>>,
     stop: Mutex<Option<ControlledStop>>,
 }
 
@@ -94,7 +94,7 @@ impl AgentRunControl {
             budget,
             started_at: tokio::time::Instant::now(),
             model_iterations: AtomicUsize::new(0),
-            usage: Mutex::new(TokenUsage::default()),
+            usage: Mutex::new(None),
             stop: Mutex::new(None),
         }
     }
@@ -190,7 +190,10 @@ impl AgentRunControl {
 
     pub(crate) fn record_usage(&self, usage: TokenUsage) {
         let mut total = self.usage.lock().unwrap_or_else(|error| error.into_inner());
-        *total = sum_usage(&total, &usage);
+        *total = Some(match total.as_ref() {
+            Some(previous) => sum_usage(previous, &usage),
+            None => usage,
+        });
     }
 
     pub(crate) fn usage(&self) -> TokenUsage {
@@ -198,6 +201,7 @@ impl AgentRunControl {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+            .unwrap_or_default()
     }
 
     pub(crate) fn model_iterations(&self) -> usize {
@@ -674,6 +678,20 @@ where
                 output_bound,
             )
             .await?;
+        let mut observation = match (&params.context, &budget) {
+            (Some(context), Some(budget)) => {
+                context
+                    .observe_model_dispatch(
+                        turn as u64,
+                        system.as_deref(),
+                        &history,
+                        &tools,
+                        budget.input_tokens,
+                    )
+                    .await
+            }
+            _ => None,
+        };
         let mut request = model
             .completion_request(prompt)
             .messages(history[..history.len() - 1].to_vec())
@@ -685,8 +703,17 @@ where
             request = request.max_tokens(output_bound);
         }
         let mut stream = match await_before_deadline(&params.control, request.stream()).await {
-            Ok(stream) => stream?,
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                if let Some(o) = observation.take() {
+                    o.finish(plugin_working_context::DispatchStatus::Failed, None);
+                }
+                return Err(error.into());
+            }
             Err(stop) => {
+                if let Some(o) = observation.take() {
+                    o.finish(dispatch_status(stop), None);
+                }
                 return finish_controlled(
                     &params,
                     history,
@@ -695,12 +722,15 @@ where
                     compacted_messages,
                     compaction_summary,
                 )
-                .await
+                .await;
             }
         };
         let mut meaningful = false;
         loop {
             if let Some(stop) = params.control.external_stop(hook.aborted()) {
+                if let Some(o) = observation.take() {
+                    o.finish(dispatch_status(stop), None);
+                }
                 return finish_controlled(
                     &params,
                     history,
@@ -712,9 +742,18 @@ where
                 .await;
             }
             let item = match await_before_deadline(&params.control, stream.next()).await {
-                Ok(Some(item)) => item?,
+                Ok(Some(Ok(item))) => item,
+                Ok(Some(Err(error))) => {
+                    if let Some(o) = observation.take() {
+                        o.finish(plugin_working_context::DispatchStatus::Failed, None);
+                    }
+                    return Err(error.into());
+                }
                 Ok(None) => break,
                 Err(stop) => {
+                    if let Some(o) = observation.take() {
+                        o.finish(dispatch_status(stop), None);
+                    }
                     return finish_controlled(
                         &params,
                         history,
@@ -723,9 +762,21 @@ where
                         compacted_messages,
                         compaction_summary,
                     )
-                    .await
+                    .await;
                 }
             };
+            if matches!(&item, StreamedAssistantContent::Text(t) if !t.text.is_empty())
+                || matches!(&item, StreamedAssistantContent::ReasoningDelta { reasoning, .. } if !reasoning.is_empty())
+                || matches!(
+                    &item,
+                    StreamedAssistantContent::ToolCall { .. }
+                        | StreamedAssistantContent::ToolCallDelta { .. }
+                )
+            {
+                if let Some(o) = &mut observation {
+                    o.mark_first_token();
+                }
+            }
             match item {
                 StreamedAssistantContent::Text(text) => {
                     meaningful |= !text.text.is_empty();
@@ -742,23 +793,32 @@ where
                 | StreamedAssistantContent::Final(_) => {}
             }
         }
-        let actual_usage = stream
-            .response
+        let actual_usage = stream.response.as_ref().and_then(|response| {
+            crate::llm::providers::helpers::observed_usage(response, response.token_usage())
+        });
+        let observed_usage = observation
             .as_ref()
-            .and_then(GetTokenUsage::token_usage)
-            .map(|tokens| TokenUsage {
-                input_tokens: tokens.input_tokens,
-                output_tokens: tokens.output_tokens,
-                total_tokens: tokens.total_tokens,
-            });
+            .and(actual_usage.as_ref())
+            .and_then(|usage| serde_json::to_value(usage).ok());
         if let Some(permit) = permit {
-            permit.settle(actual_usage.clone()).await?;
+            if let Err(error) = permit.settle(actual_usage.clone()).await {
+                if let Some(o) = observation {
+                    o.finish(
+                        plugin_working_context::DispatchStatus::Failed,
+                        observed_usage,
+                    );
+                }
+                return Err(error);
+            }
         }
         if let Some(tokens) = actual_usage {
             last_output_tokens = tokens.output_tokens;
             params.control.record_usage(tokens);
         }
         if let Some(stop) = params.control.external_stop(hook.aborted()) {
+            if let Some(o) = observation {
+                o.finish(dispatch_status(stop), observed_usage);
+            }
             return finish_controlled(
                 &params,
                 history,
@@ -777,16 +837,35 @@ where
                 _ => None,
             })
             .collect();
-        anyhow::ensure!(
-            meaningful || !calls.is_empty(),
-            "model returned no text or tool calls"
-        );
+        if !meaningful && calls.is_empty() {
+            if let Some(o) = observation {
+                o.finish(
+                    plugin_working_context::DispatchStatus::Failed,
+                    observed_usage,
+                );
+            }
+            anyhow::bail!("model returned no text or tool calls");
+        }
         let message = RigMessage::Assistant {
             id: stream.message_id.clone(),
             content: stream.choice.clone(),
         };
         if let Some(context) = &params.context {
-            context.finish_model(&message).await?;
+            if let Err(error) = context.finish_model(&message).await {
+                if let Some(o) = observation {
+                    o.finish(
+                        plugin_working_context::DispatchStatus::Failed,
+                        observed_usage,
+                    );
+                }
+                return Err(error);
+            }
+        }
+        if let Some(o) = observation {
+            o.finish(
+                plugin_working_context::DispatchStatus::Succeeded,
+                observed_usage,
+            );
         }
         canonicalize_model_prompt(&params, &mut history);
         history.push(message);
@@ -1030,11 +1109,35 @@ async fn emit_progress(params: &AgentRunParams, epoch: u64, compacted_messages: 
     .await
 }
 
+fn dispatch_status(stop: ControlledStop) -> plugin_working_context::DispatchStatus {
+    use plugin_working_context::DispatchStatus;
+    match stop {
+        ControlledStop::Reported | ControlledStop::Cancelled => DispatchStatus::Cancelled,
+        ControlledStop::Deadline | ControlledStop::TokenBudget | ControlledStop::IterationLimit => {
+            DispatchStatus::BudgetExceeded
+        }
+        ControlledStop::Stalled => DispatchStatus::Failed,
+    }
+}
+
 fn sum_usage(left: &TokenUsage, right: &TokenUsage) -> TokenUsage {
     TokenUsage {
         input_tokens: left.input_tokens.saturating_add(right.input_tokens),
         output_tokens: left.output_tokens.saturating_add(right.output_tokens),
         total_tokens: left.total_tokens.saturating_add(right.total_tokens),
+        cached_input_tokens: left
+            .cached_input_tokens
+            .zip(right.cached_input_tokens)
+            .map(|(l, r)| l.saturating_add(r)),
+        cache_write_tokens: left
+            .cache_write_tokens
+            .zip(right.cache_write_tokens)
+            .map(|(l, r)| l.saturating_add(r)),
+        reasoning_tokens: left
+            .reasoning_tokens
+            .zip(right.reasoning_tokens)
+            .map(|(l, r)| l.saturating_add(r)),
+        provider_raw: None,
     }
 }
 
@@ -1200,6 +1303,64 @@ mod tests {
             model_input_limit: None,
             explicit_context_budget: None,
         }
+    }
+
+    #[cfg(feature = "provider-custom")]
+    #[tokio::test]
+    async fn registered_custom_provider_runs_the_local_agent_driver() {
+        use crate::llm::{
+            providers::{LlmAdapterRegistry, PROVIDERS},
+            registry::Registry,
+            router::{LlmRouter, LlmRouterTrait},
+            types::ProviderId,
+        };
+        let mut server = mockito::Server::new_async().await;
+        let config = serde_json::from_value(json!({
+            "providers": {"custom": {"apiKey":"test-key", "baseUrl":format!("{}/v1",server.url())}},
+            "routing":{"chat":{"provider":"custom", "model":"ark/seed-evolving"}}
+        }))
+        .unwrap();
+        let registry = Registry::build(
+            serde_json::from_str(include_str!("../../../assets/catalog-default.json")).unwrap(),
+            &config,
+        )
+        .unwrap();
+        let adapters = Arc::new(LlmAdapterRegistry::new());
+        let custom = PROVIDERS
+            .iter()
+            .find(|p| p.id == ProviderId::Custom)
+            .unwrap();
+        let token = adapters.register((custom.adapter)()).unwrap();
+        let router = LlmRouter::with_adapters(Arc::new(registry), adapters);
+        let delta = json!({"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"delta":"wire reply"});
+        let done = json!({"type":"response.completed","sequence_number":1,"response":{
+            "id":"resp_local", "object":"response", "created_at":0, "status":"completed",
+            "model":"ark/seed-evolving","output":[],"usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17,
+               "input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}
+        }});
+        let endpoint = server
+            .mock("POST", "/v1/responses")
+            .match_header("authorization", "Bearer test-key")
+            .with_header("content-type", "text/event-stream")
+            .with_body(format!("data: {delta}\n\ndata: {done}\n\n"))
+            .expect(1)
+            .create_async()
+            .await;
+        let (tx, mut rx) = broadcast::channel(32);
+        let out = router
+            .run_agent(params(Vec::new(), RigMessage::user("hello"), false, tx))
+            .await
+            .unwrap();
+        endpoint.assert_async().await;
+        assert_eq!(out.stop_reason, StopReason::Stop);
+        assert_eq!(
+            (out.usage.total_tokens, out.usage.cached_input_tokens),
+            (17, Some(4))
+        );
+        assert!(std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "wire reply")));
+        drop(token);
+        assert!(!router.has_provider(ProviderId::Custom));
     }
 
     #[tokio::test]

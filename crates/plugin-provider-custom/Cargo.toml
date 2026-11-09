@@ -1,0 +1,16 @@
+[package]
+name = "plugin-provider-custom"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-llm = { path = "../plugin-llm" }
+anyhow = "1"
+rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
+reqwest = { version = "0.12", default-features = false }
+
+[dev-dependencies]
+mockito = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde_json = "1"
+futures = "0.3"

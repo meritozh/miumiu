@@ -116,24 +116,11 @@ impl WorkBudget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkOrchestration {
-    Graph,
-    Delegate,
-}
-impl WorkOrchestration {
-    pub(crate) fn feature(self) -> &'static str {
-        match self {
-            Self::Graph => crate::features::ORCHESTRATION_WORKFLOW,
-            Self::Delegate => crate::features::ORCHESTRATION_DELEGATE,
-        }
-    }
-    pub(crate) fn compiled(self) -> bool {
-        match self {
-            Self::Graph => cfg!(feature = "feature-workflow"),
-            Self::Delegate => cfg!(feature = "feature-delegate"),
-        }
+pub use miumiu_core::work::WorkOrchestration;
+pub(crate) fn orchestration_compiled(mode: WorkOrchestration) -> bool {
+    match mode {
+        WorkOrchestration::Graph => cfg!(feature = "feature-workflow"),
+        WorkOrchestration::Delegate => cfg!(feature = "feature-delegate"),
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

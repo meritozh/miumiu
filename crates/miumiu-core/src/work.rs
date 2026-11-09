@@ -53,3 +53,18 @@ pub struct WorkBinding {
     pub assignment_id: AssignmentId,
     pub assignment_generation: u64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkOrchestration {
+    Graph,
+    Delegate,
+}
+impl WorkOrchestration {
+    pub fn feature(self) -> &'static str {
+        match self {
+            Self::Graph => crate::profiles::ORCHESTRATION_WORKFLOW,
+            Self::Delegate => crate::profiles::ORCHESTRATION_DELEGATE,
+        }
+    }
+}

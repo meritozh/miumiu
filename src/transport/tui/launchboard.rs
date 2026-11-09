@@ -81,6 +81,7 @@ struct Launchboard {
 
     // Step 2: Provider
     selected_provider: usize,
+    credential_provider: ProviderId,
     custom_base_url: String,
     base_url_cursor: usize,
     base_url_editing: bool,
@@ -162,6 +163,7 @@ impl Launchboard {
             config,
             step: Step::Welcome,
             selected_provider,
+            credential_provider: chat_provider.unwrap_or(setup_providers()[0]),
             custom_base_url,
             base_url_cursor,
             base_url_editing: false,
@@ -198,6 +200,31 @@ impl Launchboard {
                     .find(|provider| *provider == ProviderId::OpenRouter)
                     .unwrap_or(setup_providers()[0])
             })
+    }
+
+    fn select_credentials(&mut self) {
+        let provider = self.chosen_provider();
+        if self.credential_provider == provider {
+            return;
+        }
+        self.credential_provider = provider;
+        let entry = self
+            .config
+            .pointer(&format!("/llm/providers/{}", provider.as_route_name()));
+        let field = |name: &str| {
+            entry
+                .and_then(|v| v.get(name))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        self.api_key = field("apiKey");
+        self.api_key_cursor = self.api_key.chars().count();
+        self.custom_base_url = field("baseUrl");
+        self.base_url_cursor = self.custom_base_url.chars().count();
+        self.custom_model_id.clear();
+        self.model_cursor = 0;
+        self.show_key = false;
     }
 
     /// Whether the "Custom base URL" pseudo-item is selected in the provider
@@ -361,7 +388,12 @@ impl Launchboard {
                 KeyCode::Esc => {
                     self.base_url_editing = false;
                 }
+                KeyCode::Enter
+                    if self.chosen_provider() == ProviderId::Custom
+                        && self.custom_base_url.trim().is_empty() => {}
                 KeyCode::Enter => {
+                    self.custom_base_url = self.custom_base_url.trim().to_owned();
+                    self.base_url_cursor = self.custom_base_url.chars().count();
                     self.base_url_editing = false;
                     self.next_step();
                 }
@@ -392,13 +424,25 @@ impl Launchboard {
                 self.selected_provider = (self.selected_provider + 1).min(total - 1);
             }
             KeyCode::Enter => {
-                if self.is_custom_base_url_selected() {
+                self.select_credentials();
+                if self.is_custom_base_url_selected()
+                    || self.chosen_provider() == ProviderId::Custom
+                {
                     self.base_url_editing = true;
                 } else {
                     self.next_step();
                 }
             }
-            KeyCode::Esc => self.next_step(),
+            KeyCode::Esc => {
+                self.select_credentials();
+                if self.chosen_provider() == ProviderId::Custom
+                    && self.custom_base_url.trim().is_empty()
+                {
+                    self.base_url_editing = true;
+                } else {
+                    self.next_step();
+                }
+            }
             _ => {}
         }
     }
@@ -694,7 +738,12 @@ impl Launchboard {
             let selected = i == self.selected_provider;
             let marker = if selected { "●" } else { "○" };
             let auth = provider.api_key_env_var().unwrap_or("ChatGPT subscription");
-            let label = format!("{} {}  ({})", marker, provider.as_route_name(), auth);
+            let name = if *provider == ProviderId::Custom {
+                "Custom Responses API"
+            } else {
+                provider.as_route_name()
+            };
+            let label = format!("{} {}  ({})", marker, name, auth);
             let style = if selected {
                 Style::default()
                     .fg(Color::Black)
@@ -1267,6 +1316,7 @@ mod tests {
         for provider in ProviderId::ALL {
             let model = default_model_for_provider(provider);
             let config: crate::llm::types::LlmConfig = serde_json::from_value(serde_json::json!({
+                "providers":{"custom":{"baseUrl":"http://127.0.0.1:1/v1"}},
                 "routing":{"chat":{"provider":provider.as_route_name(),"model":model}}
             }))
             .unwrap();
@@ -1324,6 +1374,35 @@ mod tests {
         assert_eq!(board.custom_model_id, "selected-model");
     }
 
+    #[cfg(feature = "provider-custom")]
+    #[test]
+    fn custom_responses_collects_its_own_endpoint_and_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        let mut board = Launchboard::new(paths);
+        board.step = Step::Provider;
+        board.credential_provider = ProviderId::OpenRouter;
+        board.api_key = "prior-provider-key".into();
+        board.custom_base_url = "https://old.invalid/v1".into();
+        board.selected_provider = setup_providers()
+            .iter()
+            .position(|p| *p == ProviderId::Custom)
+            .unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        board.handle_provider_key(enter);
+        assert!(board.base_url_editing);
+        assert!(board.api_key.is_empty() && board.custom_base_url.is_empty());
+        board.handle_provider_key(enter);
+        assert!(board.base_url_editing);
+        for c in "http://127.0.0.1:4321/v1".chars() {
+            board.handle_provider_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        board.handle_provider_key(enter);
+        assert_eq!(board.step, Step::ApiKey);
+        assert_eq!(board.chosen_provider(), ProviderId::Custom);
+        assert_eq!(board.custom_base_url, "http://127.0.0.1:4321/v1");
+    }
+
     #[test]
     fn provider_navigation_and_rendering_offer_only_compiled_choices() {
         let temp = tempfile::tempdir().unwrap();
@@ -1356,8 +1435,12 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         for provider in ProviderId::ALL {
+            let label = match provider {
+                ProviderId::Custom => "Custom Responses API",
+                other => other.as_route_name(),
+            };
             assert_eq!(
-                rendered.contains(&format!(" {}  (", provider.as_route_name())),
+                rendered.contains(&format!(" {label}  (")),
                 setup_providers().contains(&provider)
             );
         }

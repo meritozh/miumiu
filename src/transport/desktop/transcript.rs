@@ -126,7 +126,7 @@ pub fn render_block(
                                         .id(SharedString::from(format!("toggle-{key_toggle}")))
                                         .text_xs()
                                         .text_color(theme::text_ghost())
-                                        .child(if expanded { "hide" } else { "show" })
+                                        .child(if expanded { "收起" } else { "展开" })
                                         .on_click({
                                             let callback = callback.clone();
                                             move |_, window, cx| {

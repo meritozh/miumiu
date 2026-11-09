@@ -14,6 +14,8 @@ mod user_turn;
 #[cfg(test)]
 pub(crate) use user_turn::HumanTurnLease;
 pub(crate) use user_turn::UserTurnHandle;
+mod working;
+pub use working::WorkingContextPlugin;
 mod window;
 pub use turn::ContextTurn;
 pub use window::{bounded_tool_output, WindowBudget};
@@ -30,18 +32,9 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
-const NS_PENDING: &str = "context.pending_history";
+use plugin_context::history::{rejected_intent, HistoryIntent, NS_PENDING};
 const NS_ANCHORS: &str = "context.turn_anchors";
 const OWNER: &str = "local-user";
-
-#[derive(Clone, Serialize, Deserialize)]
-struct HistoryIntent {
-    era: mmdb::native_memory::EraId,
-    access: ContextAccess,
-    operation: OperationId,
-    input: HistoryInput,
-    payload: String,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CheckpointIntent {
@@ -65,6 +58,7 @@ pub(crate) struct ExecutionHistory {
 }
 
 pub struct ContextCoordinator {
+    working: std::sync::RwLock<Option<Arc<plugin_working_context::WorkingContext>>>,
     presentations: broadcast::Sender<ConversationEvent>,
     pub(crate) database: Arc<MemoryDatabase>,
     pub(crate) runtime: Arc<RuntimeStore>,
@@ -107,6 +101,7 @@ impl ContextCoordinator {
         }
         state.put("context.era", "current", era)?;
         let coordinator = Arc::new(Self {
+            working: Default::default(),
             presentations: broadcast::channel(1024).0,
             database,
             state: runtime.shared_state(),
@@ -221,55 +216,18 @@ impl ContextCoordinator {
         };
         let state = self.state.clone();
         let stored = intent.clone();
-        self.blocking
-            .run(move || {
-                state.put(
-                    NS_PENDING,
-                    stored.operation.to_string(),
-                    serde_json::to_value(stored)?,
-                )
-            })
-            .await??;
+        self.blocking.run(move || stored.stage(&state)).await??;
         let occurred_at_ms = intent.input.occurred_at_ms.max(0) as u64;
         Ok((self.commit_intent(intent).await?, occurred_at_ms))
     }
 
     async fn commit_intent(&self, intent: HistoryIntent) -> anyhow::Result<WriteReceipt> {
-        anyhow::ensure!(
-            intent.era == self.database.era_id(),
-            "history intent belongs to a retired context era"
-        );
-        let operation = intent.operation;
-        let session_change = if intent.input.kind == HistoryKind::Notice {
-            let value: Value = serde_json::from_str(&intent.payload)?;
-            (value.get("session_clear").and_then(Value::as_bool) == Some(true)
-                || value.get("disposition").is_some())
-            .then(|| intent.input.session.clone())
-        } else {
-            None
-        };
-        let result = self
-            .call(intent.access, move |store| {
-                store.append_history(operation, intent.input, intent.payload.as_bytes())
-            })
-            .await;
-        let receipt = match result {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                if rejected_intent(&error) {
-                    // A rejected intent was never committed and cannot be made
-                    // valid by replaying it. Keep all committed originals.
-                    self.state.apply(
-                        NS_PENDING,
-                        vec![StateMutation::Delete {
-                            key: operation.to_string().into_bytes(),
-                            expected_revision: None,
-                        }],
-                    )?;
-                }
-                return Err(error);
-            }
-        };
+        let database = self.database.clone();
+        let state = self.state.clone();
+        let committed = self
+            .blocking
+            .run(move || intent.commit(&database, &state))
+            .await??;
         #[cfg(test)]
         if self
             .fail_ack
@@ -278,34 +236,9 @@ impl ContextCoordinator {
             anyhow::bail!("injected history acknowledgement loss");
         }
         let state = self.state.clone();
-        let sequence = receipt.history_sequence.unwrap_or(0);
         self.blocking
-            .run(move || {
-                let mut mutations = vec![mmdb::NamespacedStateMutation::new(
-                    NS_PENDING,
-                    StateMutation::Delete {
-                        key: operation.to_string().into_bytes(),
-                        expected_revision: None,
-                    },
-                )];
-                if let Some(session) = session_change {
-                    let prior = state.get("context.dialogue_revision", &session)?;
-                    let value = prior.as_ref().and_then(|e| e.value.as_u64()).unwrap_or(0);
-                    if sequence > value {
-                        mutations.push(mmdb::NamespacedStateMutation::new(
-                            "context.dialogue_revision",
-                            StateMutation::Put {
-                                key: session.into_bytes(),
-                                value: serde_json::json!(sequence),
-                                expected_revision: Some(prior.map_or(0, |e| e.revision)),
-                            },
-                        ));
-                    }
-                }
-                state.apply_namespaced(mutations)
-            })
-            .await??;
-        Ok(receipt)
+            .run(move || committed.acknowledge(&state))
+            .await?
     }
 
     async fn recover_pending_locked(&self) -> anyhow::Result<usize> {
@@ -415,6 +348,15 @@ impl ContextCoordinator {
             .ensure_chat_session(&run.thread_id, "chat")
             .await?;
         self.runtime.cache_conversation_turn(&turn)?;
+        self.working_boundary(
+            &run,
+            plugin_working_context::Boundary::Start {
+                original: receipt.pin.clone(),
+                goal: None,
+                constraints: vec![],
+            },
+        )
+        .await;
         Ok(ContextTurn::new(
             self.clone(),
             run,
@@ -450,6 +392,15 @@ impl ContextCoordinator {
             level: NoticeLevel::Info,
             text: prompt.into(),
         };
+        self.working_boundary(
+            run,
+            plugin_working_context::Boundary::Start {
+                original: receipt.pin.clone(),
+                goal: Some(receipt.pin.clone()),
+                constraints: sources.clone(),
+            },
+        )
+        .await;
         let turn = ContextTurn::new(
             self.clone(),
             run.clone(),
@@ -504,6 +455,15 @@ impl ContextCoordinator {
         }
         self.runtime.cache_conversation_turn(&turn)?;
         execution.inputs_delivered(receipt.pin.clone()).await?;
+        self.working_boundary(
+            &input.run,
+            plugin_working_context::Boundary::Start {
+                original: receipt.pin.clone(),
+                goal: Some(input.goal.clone()),
+                constraints: input.constraints.clone(),
+            },
+        )
+        .await;
         let context = ContextTurn::new(
             self.clone(),
             input.run.clone(),
@@ -701,20 +661,4 @@ impl ContextCoordinator {
         }
         self.snapshot_parts(model).await
     }
-}
-
-fn rejected_intent(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ContextError>().is_some_and(|error| {
-        matches!(
-            error,
-            ContextError::InvalidInput(_)
-                | ContextError::AccessDenied
-                | ContextError::Unavailable(_)
-                | ContextError::NotFound(_)
-                | ContextError::RevisionConflict { .. }
-                | ContextError::IdempotencyConflict
-                | ContextError::HistoryConflict { .. }
-                | ContextError::BudgetExceeded
-        )
-    })
 }

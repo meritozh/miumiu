@@ -84,10 +84,12 @@ Domain runtimes
   `-- Memory / Skills / MCP / Workflow
 ```
 
-Nucleus owns construction, dependency activation, reversible registration,
-background resources, and shutdown order. Domain modules do not receive a
-Nucleus `Context`; only adapters under
-[`src/composition/`](../src/composition/) cross that boundary.
+Nucleus owns service activation, effect registrations and shutdown order. The
+daemon passes its selected catalog to `miumiu-bundle::boot`. Each catalog entry
+supplies both a mount name and its factory. Boot validates the configuration
+before opening storage and waits for teardown if mounting or resolving a
+required service fails. After mounting, the daemon resolves typed services from
+the app and reconciles unfinished work.
 
 [`Runtime`](../src/runtime/chat_runtime.rs) is a narrow facade over the mounted
 services. Optional bundle capabilities are accessed through methods that return
@@ -104,27 +106,24 @@ leases.
 
 ## Workspace
 
-The repository is a Cargo workspace:
+The root package contains the daemon, transports and code that needs a live
+Work authorization or coordinates several services. The following workspace
+packages own the shared implementations.
 
-| Package/module | Responsibility |
+| Packages | Responsibility |
 |---|---|
-| [`miumiu-core`](../crates/miumiu-core/) | Stable feature, effect, and run identity contracts |
-| [`composition`](../src/composition/) | Nucleus plugin adapters, typed service keys, and bundles |
-| [`agent`](../src/agent/) | Rig agent wrapper, prompt registry, factory, and subagent tracking |
-| [`llm`](../src/llm/) | Catalog, route registry, adapter registry, and provider implementations |
-| [`tools`](../src/tools/) | Scoped tool registry, immutable snapshots, sandbox, and handlers |
-| [`runtime`](../src/runtime/) | Session facade, durable run state, graph execution, and storage |
-| [`work`](../src/work/) | Work commands, transaction ownership, execution admission, and cumulative usage |
-| [`memory`](../src/memory/) | Evidence-first semantic memory and projection worker |
-| [`skills`](../src/skills/) | Skill package loading and tool registration |
-| [`mcp`](../src/mcp/) | MCP connections and generation-safe tool reconciliation |
-| [`workflow`](../src/workflow/) | Declarative/Rhai workflows and graph templates |
-| [`daemon`](../src/daemon/) | Local HTTP service and lifecycle |
-| [`transport`](../src/transport/) | CLI and TUI adapters |
-
-The current migration has extracted the stable cross-domain contracts into
-`miumiu-core`. Other domain modules remain in the root package until their
-dependency boundaries can be moved without introducing facade crates.
+| [miumiu-core](../crates/miumiu-core/) and [miumiu-contracts](../crates/miumiu-contracts/) | Run and work identities, feature profiles, tool effect roles, model requests and usage |
+| [miumiu-bundle](../crates/miumiu-bundle/) and [composition](../src/composition/) | A single daemon startup path, ordered plugin factories, product grants and typed service registration |
+| [plugin-config](../crates/plugin-config/) and [plugin-store](../crates/plugin-store/) | Validate configuration, resolve paths and check database compatibility before recovery |
+| [plugin-llm](../crates/plugin-llm/), the provider packages and [plugin-trace](../crates/plugin-trace/) | Register models and adapters, convert and send requests, record dispatch outcomes and reported usage |
+| [plugin-tools](../crates/plugin-tools/), [plugin-sandbox](../crates/plugin-sandbox/), [plugin-workspace](../crates/plugin-workspace/), [plugin-shell](../crates/plugin-shell/) and [plugin-web](../crates/plugin-web/) | Describe and register tools, enforce rooted file access, own child process groups and validate every HTTP hop |
+| [plugin-context](../crates/plugin-context/), [plugin-working-context](../crates/plugin-working-context/) and [plugin-memory](../crates/plugin-memory/) | Read and record MMDB originals, bound the model window, persist per-run references and control evidence disclosure |
+| [plugin-runs](../crates/plugin-runs/), [plugin-graph](../crates/plugin-graph/) and [plugin-workflow](../crates/plugin-workflow/) | Own durable run records, graph revisions, validation, frontier changes and workflow compilation |
+| [plugin-sessions](../crates/plugin-sessions/), [plugin-agents](../crates/plugin-agents/) and [plugin-prompts](../crates/plugin-prompts/) | Restore and evict sessions, project conversations, track subagents and assemble scoped prompts |
+| [plugin-skills](../crates/plugin-skills/), [plugin-extensions](../crates/plugin-extensions/) and [plugin-mcp](../crates/plugin-mcp/) | Discover validated extensions, implement skill scripts and manage bounded MCP connections |
+| [plugin-metrics](../crates/plugin-metrics/) and [plugin-tasks](../crates/plugin-tasks/) | Publish runtime counters and background-task progress |
+| [Work](../src/work/) and [runtime](../src/runtime/) | Issue execution leases, validate inputs, commit work-owned child graphs with the work format fence and settle effects |
+| [daemon](../src/daemon/) and [transport](../src/transport/) | Expose authenticated commands and state to desktop, CLI and TUI clients |
 
 ## Bundles
 
@@ -258,6 +257,11 @@ Adding a provider requires:
 1. an `LlmAdapter` implementation;
 2. a provider plugin factory;
 3. inclusion in a Bundle's compiled provider set.
+
+The standard bundle includes a Custom Responses adapter. Configure its
+`baseUrl`, API key and model ID explicitly. The adapter uses the Responses
+stream on that endpoint. Reported cache hits and cache writes are optional
+usage fields; a provider that omits a counter leaves its value unknown.
 
 ## Tool Runtime
 
@@ -445,6 +449,22 @@ and contract fingerprint. Nested action dispatch uses the caller's already
 validated tool snapshot. Registration leases remove only the generation owned
 by that context coordinator.
 
+The working-context service keeps up to eight revisions per run. A snapshot
+records original MMDB pins for the run input, authorized goal and constraints,
+selected sources, checkpoint and recent events. Reads recheck ownership and
+source availability. The ordinary-chat endpoint
+`GET /v1/sessions/{session}/runs/{run}/working-context` returns an authorized
+view for that session. Internal work sessions use the Work interface.
+`shadowPlannerEnabled` enables a comparison of the candidate context with the
+actual request. The model receives the original request. Only bounded dispatch
+metadata and digests are recorded for comparison.
+
+The desktop inspector reads the selected run through the authenticated daemon.
+Its context, memory, tools and model-route panels refresh independently.
+Changing a session invalidates outstanding results belonging to the earlier
+selection. The route displayed for a run describes that run. A newly selected
+model applies to the next request.
+
 ## Durable Runs And Graphs
 
 Runtime records use schema version 2. `RunRecord` and `GraphRun` persist feature
@@ -618,11 +638,15 @@ cargo check -p miumiu --no-default-features --features bundle-research
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-MiuMiu builds against **two sibling checkouts**, `../mmdb` and
-`../nucleus`. Cargo.lock pins registry dependencies; it does not pin the
-contents of a path dependency. The product uses Rust 1.99.1, while MMDB and
-Nucleus are independently tested with 1.97.1. To reproduce the November 8
-review, run `bash tools/verify-architecture.sh` from the MiuMiu root. It
-verifies all three source fingerprints before starting tests. See the
-[review and results](reviews/2026-11-07-three-repository-architecture-review.html#remediation)
-for the exact inputs and limits of that run.
+MiuMiu builds against two sibling checkouts, `../mmdb` and `../nucleus`.
+The Cargo workspace resolves both libraries from a single path declaration.
+The product uses Rust 1.99.1 and the independent library suites use 1.97.1.
+Run `bash tools/verify-architecture.sh` for the recorded build, or run
+`cargo test --locked --offline --workspace --features desktop` to test
+changes to the current checkout. The minimal and research boot tests run
+with their own feature selections. See the [plugin and desktop validation](acceptance/2026-11-10/plugin-desktop/README.md).
+
+The November 8 review can be reproduced by checking out MiuMiu `d4eca65`,
+MMDB `8af0fbb` and Nucleus `3045f6c` and running the verification script
+from that MiuMiu checkout. The [architecture review](reviews/2026-11-07-three-repository-architecture-review.html#remediation)
+preserves the build inputs and failures from that stage.

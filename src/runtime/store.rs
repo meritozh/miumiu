@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use mmdb::{NamespacedStateMutation, StateEntry, StateMutation, StateStore, StoreFormatDescriptor};
+use mmdb::{NamespacedStateMutation, StateEntry, StateMutation, StateStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,12 +26,7 @@ const NS_RUNS: &str = "runtime.runs";
 const NS_MCP_SERVERS: &str = "runtime.mcp_servers";
 const NS_MCP_TOOLS: &str = "runtime.mcp_tools";
 const NS_SKILLS: &str = "runtime.skills";
-const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-v2";
-
-pub fn runtime_store_format() -> StoreFormatDescriptor {
-    StoreFormatDescriptor::new(RUNTIME_STORE_FORMAT_ID)
-        .expect("the MiuMiu runtime store format identifier is static and valid")
-}
+pub use plugin_store::runtime_store_format;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatTurnEntry {
@@ -55,31 +50,9 @@ pub struct ChatSessionSummary {
     pub updated_at_ts: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallEntry {
-    pub tool_call_id: String,
-    pub session_id: String,
-    pub turn_id: String,
-    pub tool_name: String,
-    pub effect_contract: ToolEffectContract,
-    #[serde(default)]
-    pub memory_exposure: MemoryExposureContract,
-    pub arguments_json: Option<String>,
-    pub result_json: Option<String>,
-    pub status: String,
-    pub outcome: Option<ToolOutcome>,
-    pub error: Option<String>,
-    pub started_at_ts: u64,
-    pub completed_at_ts: Option<u64>,
-}
+pub use plugin_runs::ToolCallEntry;
 
-pub(crate) struct ToolReceiptFact {
-    pub role: crate::tools::types::WorkToolRole,
-    pub id: String,
-    pub name: String,
-    pub outcome: Option<ToolOutcome>,
-    pub terminal: bool,
-}
+pub(crate) use plugin_runs::ToolReceiptFact;
 
 /// Opaque authority to replace one durable running conversation with its
 /// terminal projection. Runtime storage details never cross this interface.
@@ -210,11 +183,7 @@ enum SessionOwner {
 
 impl RuntimeStore {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        Ok(Self::new(Arc::new(StateStore::open_path(
-            path,
-            0,
-            &runtime_store_format(),
-        )?)))
+        Ok(Self::new(Arc::new(plugin_store::open(path)?)))
     }
 
     pub fn new(state: Arc<StateStore>) -> Self {
