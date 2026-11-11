@@ -11,7 +11,7 @@ the real DaemonClient HTTP surface, then tears everything down. The data root
 (including daemon logs and a per-run result.json) is preserved under
 scripts/desktop-validation/.runs/<run_id>/ for later inspection.
 
-This deliberately does NOT launch the GPUI window. GUI-level acceptance
+This deliberately does NOT launch the NSH window. GUI-level acceptance
 (real window, screenshots, keyboard) runs later with `miumiu-desktop` and
 the macOS GUI automation skill — see README.md.
 """

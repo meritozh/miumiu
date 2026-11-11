@@ -36,9 +36,6 @@ impl WorkHandle {
     pub(super) fn snapshots(&self) -> watch::Receiver<Arc<WorkClientState>> {
         self.snapshots.clone()
     }
-    pub(super) fn current(&self) -> Arc<WorkClientState> {
-        self.snapshots.borrow().clone()
-    }
 }
 #[derive(Clone)]
 pub(super) enum WorkCommand {
@@ -69,7 +66,7 @@ pub(super) enum WorkCommand {
         work: WorkId,
         version: u64,
     },
-    LoadSpec(Arc<WorkDetail>),
+    LoadSpec(SpecRequest, Arc<WorkDetail>),
     Attention {
         work: WorkId,
         id: u64,
@@ -185,7 +182,7 @@ enum Answer {
         append: bool,
         value: WorkSummaries,
     },
-    Form(WorkId, u64, ResearchSpec),
+    Form(SpecRequest, ResearchSpec),
     Detail(WorkDetail),
     Inbox(WorkNotifications),
     Changes(Page<WorkEvent, u64>),
@@ -729,7 +726,11 @@ impl WorkClient {
                     })
                 });
             }
-            WorkCommand::LoadSpec(detail) => {
+            WorkCommand::LoadSpec(request, detail) => {
+                // A newer form must run even when a previous load is in flight.
+                // Sequence matching drops the old response, including its errors.
+                self.pending.remove("form");
+                self.state.form_source = None;
                 let client = self.client.clone();
                 self.spawn("form".into(), async move {
                     let work = detail.view.work_id;
@@ -745,8 +746,7 @@ impl WorkClient {
                     }
                     let resources = &detail.view.spec.definition.mandate.resources;
                     Ok(Answer::Form(
-                        work,
-                        detail.view.revision,
+                        request,
                         ResearchSpec {
                             coding: CodingProject::from_resources(resources).cloned(),
                             goal,
@@ -945,8 +945,15 @@ impl WorkClient {
                     self.state.pages.pop_front();
                 }
             }
-            Answer::Form(work, revision, spec) => {
-                self.state.form_source = Some((work, revision, spec))
+            Answer::Form(request, spec) => {
+                if self
+                    .state
+                    .sync
+                    .as_ref()
+                    .is_some_and(|sync| sync.store_identity == request.store)
+                {
+                    self.state.form_source = Some((request, spec));
+                }
             }
             Answer::Detail(detail) => {
                 self.sync(&detail.sync, false);

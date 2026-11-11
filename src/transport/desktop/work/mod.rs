@@ -12,4 +12,4 @@ mod labels;
 mod list;
 mod panels;
 mod view;
-pub(super) use view::{WorkViewEvent, WorkWorkspace};
+pub(super) use view::workspace;

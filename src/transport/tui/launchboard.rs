@@ -1259,7 +1259,7 @@ use crate::transport::setup::default_model_for as default_model_for_provider;
 pub(crate) use crate::daemon::protocol::SetupRequest as SetupChoices;
 
 /// The daemon merges wizard choices against its current config. A dedicated
-/// thread permits both the terminal and GPUI callers to use this sync boundary.
+/// thread permits both the terminal and desktop callers to use this sync boundary.
 pub(crate) fn persist_setup_choices(paths: &RuntimePaths, choices: &SetupChoices) -> Result<()> {
     let paths = paths.clone();
     let choices = choices.clone();

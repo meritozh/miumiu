@@ -2,7 +2,7 @@
 """Acceptance scenarios for the native-desktop refactor.
 
 Each scenario drives the *real* daemon over the production DaemonClient HTTP
-surface. Nothing here touches GPUI; the GPUI-window assertions (visual layout,
+surface. Native NSH assertions (visual layout,
 keyboard focus, pixel scroll) are documented in README.md and run later with
 the built `miumiu-desktop` binary + the macOS GUI automation skill.
 
@@ -254,7 +254,7 @@ def s06_details_panel_data(h):
     """The details panel renders Sub-agents / Tasks / Providers / Activity.
     We assert the bootstrap carries all four data sources so the panel has
     something to render. The actual keybindings (cmd-b toggle, `d` inspect,
-    esc close) are GPUI-window actions covered by the GUI runbook."""
+    esc close) are native-window actions covered by the GUI runbook."""
     boot = h.client.bootstrap()
     assert_true("providers" in boot, "bootstrap missing providers for details panel")
     assert_true("tasks" in boot, "bootstrap missing tasks for details panel")

@@ -24,7 +24,7 @@ pub enum Commands {
     },
     /// Run the first-run setup wizard (configure provider, API key, model).
     Setup,
-    /// Open the native GPUI desktop app.
+    /// Open the native NSH desktop app.
     Desktop,
     Config,
     Service {

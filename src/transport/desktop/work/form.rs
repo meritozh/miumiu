@@ -1,23 +1,18 @@
-//! Retained editor state. The opening version is immutable; refreshes never
-//! replace a human draft or rebase an amendment onto a newer agreement.
+//! Work drafts retain the opening agreement and its pins across navigation.
+//! Native inputs edit the draft directly. Remote receipts update only its footer.
 use super::outbox::Submission;
 use crate::work::*;
-use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
-    h_flex,
-    input::{Textarea, TextareaState},
-    scroll::ScrollableElement as _,
-    v_flex, ActiveTheme as _, Disableable as _, StyledExt as _,
-};
-use gpui_kit::{
-    div, prelude::FluentBuilder as _, App, AppContext as _, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled, Window,
-};
 use miumiu_core::WorkId;
+use miumiu_ui as ui;
 use mmdb::{context::RecordPin, native_memory::OperationId};
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use nsh_core::prelude::*;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub(super) enum FormMode {
@@ -61,28 +56,27 @@ pub(super) enum FormEvent {
     Close,
 }
 struct TextRow {
-    id: String,
     reference: Option<RecordPin>,
     original: String,
-    editor: Entity<TextareaState>,
+    value: String,
     removed: bool,
 }
-pub(super) struct WorkForm {
+struct Draft {
     mode: FormMode,
     store_identity: String,
     draft_key: String,
-    goal: Entity<TextareaState>,
+    goal: String,
     requirements: Vec<TextRow>,
     constraints: Vec<TextRow>,
     coding: bool,
-    project_root: Entity<TextareaState>,
-    base: Entity<TextareaState>,
+    project_root: String,
+    base: String,
     shell: bool,
-    directories: Entity<TextareaState>,
-    origins: Entity<TextareaState>,
-    calls: Entity<TextareaState>,
-    tokens: Entity<TextareaState>,
-    seconds: Entity<TextareaState>,
+    directories: String,
+    origins: String,
+    calls: String,
+    tokens: String,
+    seconds: String,
     automatic: bool,
     flight: Option<(String, OperationId)>,
     error: Option<String>,
@@ -90,31 +84,30 @@ pub(super) struct WorkForm {
     busy: bool,
     invalidated: bool,
 }
-impl EventEmitter<FormEvent> for WorkForm {}
-fn editor(
-    value: &str,
-    placeholder: &str,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<TextareaState> {
-    cx.new(|cx| {
-        let mut state = TextareaState::new(window, cx)
-            .placeholder(placeholder.to_owned())
-            .auto_grow(1, 8)
-            .submit_on_enter(false);
-        state.set_value(value.to_owned(), window, cx);
-        state
-    })
-}
-fn row(text: &str, reference: Option<RecordPin>, window: &mut Window, cx: &mut App) -> TextRow {
-    TextRow {
-        id: uuid::Uuid::new_v4().to_string(),
-        reference,
-        original: text.into(),
-        editor: editor(text, "写下这一项要求", window, cx),
-        removed: false,
+impl TextRow {
+    fn new(text: &str, reference: Option<RecordPin>) -> Self {
+        Self {
+            reference,
+            original: text.into(),
+            value: text.into(),
+            removed: false,
+        }
     }
 }
+
+#[derive(Clone, Default, PartialEq)]
+struct Feedback {
+    receipt: Option<String>,
+    error: Option<String>,
+    disabled: bool,
+}
+
+pub(super) struct WorkForm {
+    draft: RefCell<Draft>,
+    // The visible mount, if any. Drafts outlive their mounted NSH elements.
+    mounted: Cell<Option<Signal<Feedback>>>,
+}
+
 fn number(value: Option<u64>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
@@ -199,7 +192,7 @@ fn text_change(
         _ => None,
     }
 }
-impl WorkForm {
+impl Draft {
     pub(super) fn matches_target(&self, mode: Option<bool>, work: Option<WorkId>) -> bool {
         match (&self.mode, mode) {
             (FormMode::Create { related: None, .. }, None) => true,
@@ -222,12 +215,7 @@ impl WorkForm {
         }
     }
 
-    pub fn new(
-        mode: FormMode,
-        store_identity: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(mode: FormMode, store_identity: String) -> Self {
         let empty = ResearchSpec {
             coding: None,
             goal: String::new(),
@@ -243,40 +231,29 @@ impl WorkForm {
             FormMode::Amend { detail, .. } | FormMode::Reopen { detail, .. } => Some(detail),
             _ => None,
         };
-        let this = Self {
+        Self {
             coding: spec.coding.is_some(),
-            project_root: editor(
-                &spec
-                    .coding
-                    .as_ref()
-                    .map(|p| p.repository.display().to_string())
-                    .unwrap_or_default(),
-                "本地 Git 仓库的完整路径",
-                window,
-                cx,
-            ),
-            base: editor(
-                spec.coding
-                    .as_ref()
-                    .map(|p| p.base.as_str())
-                    .unwrap_or("HEAD"),
-                "提交、分支或标签",
-                window,
-                cx,
-            ),
+            project_root: spec
+                .coding
+                .as_ref()
+                .map(|p| p.repository.display().to_string())
+                .unwrap_or_default(),
+            base: spec
+                .coding
+                .as_ref()
+                .map(|p| p.base.clone())
+                .unwrap_or_else(|| "HEAD".into()),
             shell: spec.coding.as_ref().is_some_and(|p| p.shell),
-            goal: editor(&spec.goal, "这项工作要达成什么", window, cx),
+            goal: spec.goal.clone(),
             requirements: spec
                 .requirements
                 .iter()
                 .enumerate()
                 .map(|(i, text)| {
-                    row(
+                    TextRow::new(
                         text,
                         pins.and_then(|d| d.requirements.get(i))
                             .map(|t| t.pin.clone()),
-                        window,
-                        cx,
                     )
                 })
                 .collect(),
@@ -285,35 +262,23 @@ impl WorkForm {
                 .iter()
                 .enumerate()
                 .map(|(i, text)| {
-                    row(
+                    TextRow::new(
                         text,
                         pins.and_then(|d| d.constraints.get(i))
                             .map(|t| t.pin.clone()),
-                        window,
-                        cx,
                     )
                 })
                 .collect(),
-            directories: editor(
-                &spec
-                    .directories
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                "每行一个允许读取的完整目录",
-                window,
-                cx,
-            ),
-            origins: editor(
-                &spec.web_origins.join("\n"),
-                "每行一个来源，例如 https://docs.rs",
-                window,
-                cx,
-            ),
-            calls: editor(&number(spec.budget.max_model_calls), "默认预算", window, cx),
-            tokens: editor(&number(spec.budget.max_tokens), "默认预算", window, cx),
-            seconds: editor(&duration(spec.budget.max_active_ms), "默认预算", window, cx),
+            directories: spec
+                .directories
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            origins: spec.web_origins.join("\n"),
+            calls: number(spec.budget.max_model_calls),
+            tokens: number(spec.budget.max_tokens),
+            seconds: duration(spec.budget.max_active_ms),
             automatic: spec.completion == CompletionPolicy::OnDelivery,
             mode,
             store_identity,
@@ -323,24 +288,15 @@ impl WorkForm {
             receipt: None,
             busy: false,
             invalidated: false,
-        };
-        this
+        }
     }
-    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.goal.update(cx, |e, cx| e.focus(window, cx));
-    }
-    pub fn invalidate_binding(&mut self, cx: &mut Context<Self>) {
+    fn invalidate_binding(&mut self) {
         self.invalidated = true;
         self.error = Some(
             "工作历史发生变化，草稿已保留。请先复制所需内容，再从当前工作重新打开表单。".into(),
         );
-        cx.notify();
     }
-    pub fn update_receipts(
-        &mut self,
-        operations: &[super::outbox::PendingOperation],
-        cx: &mut Context<Self>,
-    ) {
+    pub fn update_receipts(&mut self, operations: &[super::outbox::PendingOperation]) {
         if let Some((_, id)) = self.flight {
             if let Some(operation) = operations.iter().find(|o| o.request.operation() == id) {
                 self.busy = operation.busy;
@@ -355,13 +311,11 @@ impl WorkForm {
                         "正在查回受理结果；可在操作记录中继续查回或重试原请求。".into()
                     }),
                 });
-                cx.notify();
             }
         }
     }
-    fn values(&self, cx: &App) -> Result<ResearchSpec, String> {
-        let value = |e: &Entity<TextareaState>| e.read(cx).value().to_string();
-        let goal = value(&self.goal);
+    fn values(&self) -> Result<ResearchSpec, String> {
+        let goal = self.goal.clone();
         if goal.trim().is_empty() {
             return Err("请填写工作目标".into());
         }
@@ -369,13 +323,13 @@ impl WorkForm {
             .requirements
             .iter()
             .filter(|r| !r.removed)
-            .map(|r| value(&r.editor))
+            .map(|r| r.value.clone())
             .collect();
         let constraints: Vec<_> = self
             .constraints
             .iter()
             .filter(|r| !r.removed)
-            .map(|r| value(&r.editor))
+            .map(|r| r.value.clone())
             .collect();
         if requirements.is_empty()
             || requirements
@@ -385,17 +339,17 @@ impl WorkForm {
         {
             return Err("请填写各项要求，或移除不需要的空白项；至少保留一项交付要求".into());
         }
-        let directories = lines(&value(&self.directories))
+        let directories = lines(&self.directories)
             .into_iter()
             .map(PathBuf::from)
             .collect::<Vec<_>>();
-        let web_origins = lines(&value(&self.origins));
+        let web_origins = lines(&self.origins);
         if !self.coding && directories.is_empty() && web_origins.is_empty() {
             return Err("请明确允许读取的目录或网站来源".into());
         }
         let coding = if self.coding {
-            let repository = PathBuf::from(value(&self.project_root).trim());
-            let base = value(&self.base).trim().to_owned();
+            let repository = PathBuf::from(self.project_root.trim());
+            let base = self.base.trim().to_owned();
             if !repository.is_absolute() || base.is_empty() {
                 return Err("请填写仓库的完整路径和基线提交".into());
             }
@@ -420,19 +374,14 @@ impl WorkForm {
                 CompletionPolicy::HumanReview
             },
             budget: WorkBudget {
-                max_model_calls: parse_number(&value(&self.calls), "调用预算")?,
-                max_tokens: parse_number(&value(&self.tokens), "Token 预算")?,
-                max_active_ms: parse_duration(&value(&self.seconds))?,
+                max_model_calls: parse_number(&self.calls, "调用预算")?,
+                max_tokens: parse_number(&self.tokens, "Token 预算")?,
+                max_active_ms: parse_duration(&self.seconds)?,
             },
         })
     }
-    fn request(
-        &self,
-        operation_id: OperationId,
-        resume: bool,
-        cx: &App,
-    ) -> Result<Submission, String> {
-        let spec = self.values(cx)?;
+    fn request(&self, operation_id: OperationId, resume: bool) -> Result<Submission, String> {
+        let spec = self.values()?;
         match &self.mode {
             FormMode::Create { related, pins } => Ok(Submission::Create(WorkCreateRequest {
                 operation_id,
@@ -453,14 +402,7 @@ impl WorkForm {
             FormMode::Amend { detail, original } => {
                 let changes = |rows: &[TextRow]| {
                     rows.iter()
-                        .filter_map(|r| {
-                            text_change(
-                                &r.reference,
-                                &r.original,
-                                &r.editor.read(cx).value(),
-                                r.removed,
-                            )
-                        })
+                        .filter_map(|r| text_change(&r.reference, &r.original, &r.value, r.removed))
                         .collect()
                 };
                 let amendment = SpecAmendment {
@@ -525,128 +467,355 @@ impl WorkForm {
             }
         }
     }
-    fn submit(&mut self, resume: bool, cx: &mut Context<Self>) {
-        if self.invalidated {
-            return;
+    fn submit(&mut self, resume: bool) -> Option<FormEvent> {
+        if self.invalidated || self.busy {
+            return None;
         }
-        let id = self
-            .flight
-            .as_ref()
-            .map_or_else(OperationId::new, |(_, id)| *id);
-        match self.request(id, resume, cx) {
-            Ok(mut request) => {
-                // Compare the semantic body independently of the generated ID.
-                let digest = request.semantic_key();
-                let id = self
-                    .flight
-                    .as_ref()
-                    .filter(|(old, _)| old == &digest)
-                    .map_or_else(OperationId::new, |(_, id)| *id);
-                request.set_operation(id);
-                self.flight = Some((digest, id));
-                self.error = None;
-                cx.emit(FormEvent::Submit {
-                    draft_key: self.draft_key.clone(),
-                    store_identity: self.store_identity.clone(),
-                    request,
-                });
+        let mut request = match self.request(OperationId::new(), resume) {
+            Ok(request) => request,
+            Err(error) => {
+                self.error = Some(error);
+                return None;
             }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
-    }
-    fn rows(&self, constraints: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = if constraints {
-            &self.constraints
-        } else {
-            &self.requirements
         };
-        v_flex()
-            .gap_2()
-            .children(rows.iter().filter(|r| !r.removed).map(|r| {
-                let id = r.id.clone();
-                h_flex()
-                    .items_start()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&r.editor)))
-                    .child(
-                        Button::new(format!("remove-{}", r.id))
-                            .ghost()
-                            .label("移除")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let rows = if constraints {
-                                    &mut this.constraints
-                                } else {
-                                    &mut this.requirements
-                                };
-                                if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
-                                    row.removed = true;
-                                }
-                                cx.notify();
-                            })),
-                    )
+        let digest = request.semantic_key();
+        if let Some((prior, id)) = &self.flight {
+            if prior == &digest {
+                request.set_operation(*id);
+            }
+        }
+        self.flight = Some((digest, request.operation()));
+        self.error = None;
+        self.receipt = None;
+        Some(FormEvent::Submit {
+            draft_key: self.draft_key.clone(),
+            store_identity: self.store_identity.clone(),
+            request,
+        })
+    }
+
+    fn feedback(&self) -> Feedback {
+        Feedback {
+            receipt: self.receipt.clone(),
+            error: self.error.clone(),
+            disabled: self.busy || self.invalidated,
+        }
+    }
+}
+
+impl WorkForm {
+    pub(super) fn draft_key(&self) -> String {
+        self.draft.borrow().draft_key.clone()
+    }
+
+    pub fn new(mode: FormMode, store_identity: String) -> Self {
+        Self {
+            draft: RefCell::new(Draft::new(mode, store_identity)),
+            mounted: Cell::default(),
+        }
+    }
+
+    pub fn matches_target(&self, mode: Option<bool>, work: Option<WorkId>) -> bool {
+        self.draft.borrow().matches_target(mode, work)
+    }
+
+    fn refresh_footer(&self) {
+        if let Some(visible) = self.mounted.get() {
+            visible.set(self.draft.borrow().feedback());
+        }
+    }
+
+    pub fn invalidate_binding(&self) {
+        self.draft.borrow_mut().invalidate_binding();
+        self.refresh_footer();
+    }
+
+    pub fn update_receipts(&self, operations: &[super::outbox::PendingOperation]) {
+        self.draft.borrow_mut().update_receipts(operations);
+        self.refresh_footer();
+    }
+
+    fn input(
+        self: &Rc<Self>,
+        hint: &'static str,
+        multiline: bool,
+        field: impl Fn(&mut Draft) -> &mut String + 'static,
+    ) -> Input {
+        let value = field(&mut self.draft.borrow_mut()).clone();
+        let form = self.clone();
+        let editor = if multiline {
+            ui::form::multiline(hint)
+        } else {
+            ui::input(hint)
+        };
+        editor.default_value(value).on_change(move |value: &str| {
+            value.clone_into(field(&mut form.draft.borrow_mut()));
+        })
+    }
+
+    fn field(
+        self: &Rc<Self>,
+        label: &'static str,
+        hint: &'static str,
+        multiline: bool,
+        field: impl Fn(&mut Draft) -> &mut String + 'static,
+    ) -> View {
+        ui::form::field(label, self.input(hint, multiline, field))
+    }
+
+    fn checkbox(
+        self: &Rc<Self>,
+        label: &'static str,
+        field: fn(&mut Draft) -> &mut bool,
+    ) -> AnyElement {
+        let checked = signal(*field(&mut self.draft.borrow_mut()));
+        let form = self.clone();
+        ui::form::checkbox(label, checked, move |value| {
+            *field(&mut form.draft.borrow_mut()) = value;
+        })
+        .into_element()
+    }
+
+    fn rows(
+        self: &Rc<Self>,
+        label: &'static str,
+        add: &'static str,
+        field: fn(&mut Draft) -> &mut Vec<TextRow>,
+    ) -> View {
+        // Indices are permanent for this draft. A removed row keeps its source
+        // pin for the eventual amendment, and every surviving editor stays mounted.
+        let indices = signal(
+            field(&mut self.draft.borrow_mut())
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, row)| (!row.removed).then_some(ix))
+                .collect::<Vec<_>>(),
+        );
+        let form = self.clone();
+        let rows = each(
+            indices,
+            |ix| *ix,
+            move |ix, _| {
+                let ix = ix.get_untracked();
+                let remove = form.clone();
+                ui::form::row_editor(
+                    form.input("写下这一项要求", true, move |draft| {
+                        &mut field(draft)[ix].value
+                    }),
+                    move || {
+                        field(&mut remove.draft.borrow_mut())[ix].removed = true;
+                        indices.update(|rows| rows.retain(|&row| row != ix));
+                    },
+                )
+            },
+        );
+        let form = self.clone();
+        ui::column()
+            .child(ui::label(label))
+            .child(rows)
+            .child(ui::button(add, move || {
+                let ix = {
+                    let mut draft = form.draft.borrow_mut();
+                    let rows = field(&mut draft);
+                    rows.push(TextRow::new("", None));
+                    rows.len() - 1
+                };
+                indices.update(|rows| rows.push(ix));
             }))
-            .child(
-                Button::new(if constraints {
-                    "add-constraint"
-                } else {
-                    "add-requirement"
-                })
-                .ghost()
-                .label(if constraints {
-                    "添加约束"
-                } else {
-                    "添加交付要求"
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let row = row("", None, window, cx);
-                    row.editor.update(cx, |e, cx| e.focus(window, cx));
-                    let rows = if constraints {
-                        &mut this.constraints
-                    } else {
-                        &mut this.requirements
-                    };
-                    rows.push(row);
-                    cx.notify();
-                })),
+    }
+
+    pub fn render(self: &Rc<Self>, on_event: impl Fn(FormEvent) + 'static) -> AnyElement {
+        let form = self.clone();
+        let feedback = signal(self.draft.borrow().feedback());
+        self.mounted.set(Some(feedback));
+        cleanup(move || {
+            if form.mounted.get() == Some(feedback) {
+                form.mounted.set(None);
+            }
+        });
+        let (title, context, create, amend, related, coding) = {
+            let draft = self.draft.borrow();
+            (
+                draft.mode.title(),
+                draft.context_label(),
+                matches!(draft.mode, FormMode::Create { .. }),
+                matches!(draft.mode, FormMode::Amend { .. }),
+                matches!(
+                    draft.mode,
+                    FormMode::Create {
+                        related: Some(_),
+                        ..
+                    }
+                ),
+                signal(draft.coding),
             )
+        };
+        let notify = Rc::new(on_event);
+        let close = notify.clone();
+        let submit = |label, resume| {
+            let form = self.clone();
+            let notify = notify.clone();
+            ui::button(label, move || {
+                let event = form.draft.borrow_mut().submit(resume);
+                form.refresh_footer();
+                if let Some(event) = event {
+                    notify(event);
+                }
+            })
+            .disabled(Prop::bind(move || feedback.get().disabled))
+        };
+        let mode = self.clone();
+        let project = self.clone();
+        let options = when(coding, move || {
+            ui::column()
+                .child(create.then(|| {
+                    project.field(
+                        "受信任的仓库",
+                        "本地 Git 仓库的完整路径",
+                        false,
+                        |d| &mut d.project_root,
+                    )
+                }))
+                .child(create.then(|| {
+                    project.field(
+                        "工作副本的基线（仅含已提交内容）",
+                        "提交、分支或标签",
+                        false,
+                        |d| &mut d.base,
+                    )
+                }))
+                .child(ui::muted("允许修改此工作的独立副本。"))
+                .child(project.checkbox(
+                    "允许执行宿主命令（可访问工作目录外的文件与网络）",
+                    |d| &mut d.shell,
+                ))
+        });
+        ui::page()
+            .child(ui::toolbar().child(ui::title(title)).child(ui::button("返回", move || close(FormEvent::Close))))
+            .child(ui::scroller().child(ui::inset()
+                .child(ui::label(context))
+                .child(related.then(|| ui::muted("已引用所选的确切交付产物。请填写新工作的目标、交付要求与资料授权。")))
+                .child((!create).then(|| ui::muted("草稿以打开时的工作版本为准。提交时会核对版本。")))
+                .child(create.then(|| ui::form::checkbox("创建编码工作", coding, move |value| mode.draft.borrow_mut().coding = value)))
+                .child(options)
+                .child(ui::form::field("目标", self.input("这项工作要达成什么", true, |d| &mut d.goal).auto_focus(true)))
+                .child(self.rows("交付要求", "添加交付要求", |d| &mut d.requirements))
+                .child(self.rows("约束", "添加约束", |d| &mut d.constraints))
+                .child(self.field("允许读取的目录", "每行一个目录的完整路径", true, |d| &mut d.directories))
+                .child(self.field("允许访问的网站来源", "每行一个来源，例如 https://docs.rs", true, |d| &mut d.origins))
+                .child(self.checkbox("正式交付后自动完成", |d| &mut d.automatic))
+                .child(ui::muted("未勾选时，交付后等待你审阅并明确验收。"))
+                .child(ui::label("累计预算（留空使用默认值）"))
+                .child(self.field("模型调用次数", "默认预算", false, |d| &mut d.calls))
+                .child(self.field("Token 数", "默认预算", false, |d| &mut d.tokens))
+                .child(self.field("运行时间（秒）", "默认预算", false, |d| &mut d.seconds))))
+            .child(dynamic(move || {
+                let status = feedback.get();
+                ui::column().child(status.error.map(ui::error)).child(status.receipt.map(ui::muted))
+            }))
+            .child(ui::toolbar().child(amend.then(|| submit("修改并继续", true))).child(submit(title, false)))
+            .into_element()
     }
 }
-impl Focusable for WorkForm {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.goal.focus_handle(cx)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise a remount of the same draft, as happens when navigating between
+    // the work list and the form. The daemon still owns admission.
+    #[component]
+    fn RetainedForm() -> impl IntoElement {
+        let form = Rc::new(WorkForm::new(
+            FormMode::Create {
+                related: None,
+                pins: vec![],
+            },
+            "test-store".into(),
+        ));
+        let visible = signal(true);
+        let submitted = signal(String::new());
+        ui::page()
+            .child(
+                when(visible, move || {
+                    form.render(move |event| match event {
+                        FormEvent::Close => visible.set(false),
+                        FormEvent::Submit {
+                            request: Submission::Create(body),
+                            ..
+                        } => {
+                            submitted.set(format!(
+                                "{} · {}",
+                                body.spec.goal,
+                                body.spec.requirements.join("、")
+                            ));
+                        }
+                        _ => unreachable!(),
+                    })
+                })
+                .otherwise(move || ui::button("打开草稿", move || visible.set(true))),
+            )
+            .child(text(move || submitted.get()))
     }
-}
-fn field(label: &'static str, state: &Entity<TextareaState>) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(div().font_medium().child(label))
-        .child(Textarea::new(state))
-}
-impl Render for WorkForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().size_full().min_w_0().text_sm()
-            .child(h_flex().p_4().justify_between().border_b_1().border_color(cx.theme().border).child(div().text_lg().font_medium().child(self.mode.title())).child(Button::new("close-work-form").ghost().label("返回").on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Close)))))
-            .child(div().id("work-form-scroll").flex_1().min_h_0().overflow_y_scrollbar().child(v_flex().p_4().gap_5()
-                .when(matches!(self.mode, FormMode::Create { related: Some(_), .. }), |el| el.child(div().text_color(cx.theme().muted_foreground).child("已引用所选的确切交付产物。请为新工作填写独立目标、交付要求与资料授权。")))
-                .when(!matches!(self.mode, FormMode::Create { .. }), |el| el.child(div().text_color(cx.theme().muted_foreground).child("草稿依据打开时的版本。工作更新不会覆盖此处编辑；提交时版本冲突会明确返回。")))
-                .child(div().font_medium().child(self.context_label()))
-                .when(matches!(self.mode,FormMode::Create{..}),|el|el.child(Checkbox::new("coding-mode").label("创建编码工作").checked(self.coding).on_click(cx.listener(|this,checked,_,cx|{this.coding=*checked;cx.notify();}))))
-                .when(self.coding,|el|el
-                    .when(matches!(self.mode,FormMode::Create{..}),|el|el.child(field("受信任的仓库", &self.project_root)).child(field("工作副本的基线（仅含已提交内容）",&self.base)))
-                    .child(div().child("允许修改此工作的独立副本。"))
-                    .child(Checkbox::new("allow-work-shell").label("允许执行宿主命令（可访问工作目录外的文件与网络）").checked(self.shell).on_click(cx.listener(|this,checked,_,cx|{this.shell=*checked;cx.notify();}))))
-                .child(field("目标", &self.goal))
-                .child(v_flex().gap_2().child(div().font_medium().child("交付要求")).child(self.rows(false, cx)))
-                .child(v_flex().gap_2().child(div().font_medium().child("约束",)).child(self.rows(true, cx)))
-                .child(field("允许读取的目录", &self.directories)).child(field("允许访问的网站来源", &self.origins))
-                .child(Checkbox::new("completion-policy").label("正式交付后自动完成").checked(self.automatic).on_click(cx.listener(|this, checked, _, cx| { this.automatic = *checked; cx.notify(); })))
-                .child(div().text_color(cx.theme().muted_foreground).child("未勾选时，交付后等待你审阅并明确验收。"))
-                .child(v_flex().gap_3().child(div().font_medium().child("累计预算（留空使用默认值）")).child(field("模型调用次数", &self.calls)).child(field("Token 数", &self.tokens)).child(field("运行时间（秒）", &self.seconds)))))
-            .child(v_flex().p_4().gap_2().border_t_1().border_color(cx.theme().border)
-                .when_some(self.error.clone(), |el, text| el.child(div().text_color(cx.theme().danger).child(text)))
-                .when_some(self.receipt.clone(), |el, text| el.child(div().child(text)))
-                .when(matches!(self.mode, FormMode::Amend { .. }), |row| row.child(Button::new("amend-and-continue").label("修改并继续").disabled(self.busy || self.invalidated).on_click(cx.listener(|this, _, _, cx| this.submit(true, cx)))))
-                .child(Button::new("submit-work-form").primary().label(self.mode.title()).disabled(self.busy || self.invalidated).on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))))
+
+    #[test]
+    fn headless_work_form_keeps_edited_rows_across_back_and_reopen() {
+        let config = nsh_engine::EngineConfig {
+            viewport: size(px(900.), px(900.)),
+            ..nsh_engine::EngineConfig::new(nsh_core::element::Root::of::<RetainedForm>())
+        };
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.type_text("label:目标", "审阅").unwrap();
+        app.type_text("label:写下这一项要求", "初稿").unwrap();
+        app.press("添加交付要求").unwrap();
+        app.type_text("label:写下这一项要求 >> nth=1", "复核")
+            .unwrap();
+        app.press("label:移除 >> nth=0").unwrap();
+        app.type_text("label:允许读取的目录", "/tmp").unwrap();
+        app.press("返回").unwrap();
+        app.press("打开草稿").unwrap();
+        app.press("label:创建工作").unwrap();
+        app.wait_for("审阅 · 复核").unwrap();
+    }
+
+    #[test]
+    fn a_retained_form_retries_the_same_submission_until_edited_or_invalidated() {
+        let form = WorkForm::new(
+            FormMode::Create {
+                related: None,
+                pins: vec![],
+            },
+            "first-store".into(),
+        );
+        {
+            let mut draft = form.draft.borrow_mut();
+            draft.goal = "审阅本地资料".into();
+            draft.directories = "/tmp".into();
+            draft.requirements[0].value = "一份报告".into();
+            draft.seconds = "0.125".into();
+        }
+        let submit = || {
+            let Some(FormEvent::Submit {
+                store_identity,
+                request: Submission::Create(req),
+                ..
+            }) = form.draft.borrow_mut().submit(false)
+            else {
+                panic!("expected a valid create request")
+            };
+            assert_eq!(store_identity, "first-store");
+            assert_eq!(req.spec.budget.max_active_ms, Some(125));
+            req.operation_id
+        };
+        let first = submit();
+        assert_eq!(first, submit());
+        form.draft.borrow_mut().requirements[0]
+            .value
+            .push_str("和出处");
+        assert_ne!(first, submit());
+        form.invalidate_binding();
+        assert!(form.draft.borrow_mut().submit(false).is_none());
+        assert_eq!(form.draft.borrow().requirements[0].value, "一份报告和出处");
     }
 }

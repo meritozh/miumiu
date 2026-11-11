@@ -4,8 +4,8 @@ use super::*;
 async fn a_window_open_during_startup_observes_the_disabled_profile() {
     let dir = tempfile::tempdir().unwrap();
     let (handle, channels) = channel();
-    let initial = handle.current();
     let mut updates = handle.snapshots();
+    let initial = updates.borrow_and_update().clone();
     let reason = "Profile lacks work capability";
     run(
         DaemonClient::disconnected_for_test(),
@@ -277,4 +277,86 @@ async fn failed_change_feed_waits_before_retry_and_clears_its_own_error_on_recov
     client.result(success);
     assert_eq!(client.cursor, Some(2));
     assert!(client.state.error.is_none());
+}
+
+/// Drive the actual inbox controls. An acknowledgement must use the cursor of
+/// the inbox shown, and the badge must follow the updated remote projection.
+#[test]
+fn nsh_inbox_marks_only_the_displayed_notification_range() {
+    use nsh_core::{element::Root, prelude::*};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    #[component]
+    fn Inbox() -> impl IntoElement {
+        use crate::transport::desktop::Section;
+        let (handle, mut channels) = channel();
+        let work = WorkId::new();
+        let position = sync(23);
+        let notice = WorkNotification {
+            id: 17,
+            work_id: work,
+            cycle_no: 1,
+            spec_revision: 2,
+            work_revision: 3,
+            kind: NotificationKind::Reviewable,
+            target: NotificationTarget::Delivery { version: 2 },
+            state: NotificationState::Pending,
+            created_at_ms: 1,
+            read_at_ms: None,
+        };
+        let mut state = WorkClientState {
+            available: true,
+            connected: true,
+            revision: 1,
+            sync: Some(position.clone()),
+            notifications: Some(WorkNotifications {
+                page: Page {
+                    items: vec![notice],
+                    next: None,
+                },
+                latest: None,
+                unread_count: 1,
+                high_water: 17,
+                sync: position,
+                goals: [(work, "研究报告".to_string())].into_iter().collect(),
+            }),
+            ..Default::default()
+        };
+        channels.snapshots.send_replace(Arc::new(state.clone()));
+        let observed = signal(String::new());
+        spawn(async move {
+            while let Some(command) = channels.commands.recv().await {
+                if let WorkCommand::Read {
+                    request: ReadNotifications::Through { high_water },
+                    binding,
+                } = command
+                {
+                    observed.set(format!(
+                        "{}@{} through {high_water}",
+                        binding.store_identity, binding.minimum_change_cursor
+                    ));
+                    let inbox = state.notifications.as_mut().unwrap();
+                    inbox.unread_count = 0;
+                    inbox.page.items[0].read_at_ms = Some(2);
+                    state.revision += 1;
+                    channels.snapshots.send_replace(Arc::new(state.clone()));
+                }
+            }
+        });
+        let section = signal(Section::Notifications);
+        view()
+            .flex_1()
+            .child(super::super::workspace(handle, section, signal(0)))
+            .child(text(move || observed.get()))
+    }
+    let mut app = Headless::start(EngineConfig {
+        viewport: size(px(900.), px(640.)),
+        ..EngineConfig::new(Root::of::<Inbox>())
+    })
+    .unwrap();
+    app.wait_for("研究报告").unwrap();
+    app.press("全部标记已读").unwrap();
+    app.wait_for("fixture-store@23 through 17").unwrap();
+    app.wait_for("通知 · 0 条未读").unwrap();
 }

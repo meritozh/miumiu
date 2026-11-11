@@ -24,7 +24,7 @@ to the existing Session runtime. A3 adds explicit CLI admission, scoped research
 tools, durable originals and artifact versions, report settlement, and a
 daemon-owned driver. Its [validation record](acceptance/2026-11-04/work-a3/README.md) binds the tested
 source and binary to a real Codex research, CLI acceptance, and cold reopen.
-A4 implements natural-language intake and follow-up in the gpui-kit 0.9.0 desktop.
+A4 originally shipped natural-language intake and follow-up in the gpui-kit 0.9.0 desktop.
 Its independent protocol actor replaces the former ChatTuiApp wrapper; native
 entities own drafts and focus, while the application owns cancellable subscriptions
 and joins the connection thread on exit. The [A4 validation record](acceptance/2026-11-04/work-a4/README.md)
@@ -124,6 +124,29 @@ packages own the shared implementations.
 | [plugin-metrics](../crates/plugin-metrics/) and [plugin-tasks](../crates/plugin-tasks/) | Publish runtime counters and background-task progress |
 | [Work](../src/work/) and [runtime](../src/runtime/) | Issue execution leases, validate inputs, commit work-owned child graphs with the work format fence and settle effects |
 | [daemon](../src/daemon/) and [transport](../src/transport/) | Expose authenticated commands and state to desktop, CLI and TUI clients |
+
+## Native desktop
+
+Build with `cargo run --locked --features desktop --bin miumiu-desktop`, or
+start the same window from `miumiu desktop` in a desktop-enabled build.
+The Rust root mounts in the NSH native backend for the target OS. The
+`desktop` feature selects the backend and UI dependencies.
+
+The [desktop client](../src/transport/desktop/) owns navigation, form state and
+subscriptions to the daemon. Its connection actor submits versioned commands,
+persists unresolved requests and publishes snapshots. The window can switch
+between chat and work while a draft or a reviewed delivery stays bound to its
+original session or version. Quitting joins the local connection actor. The
+daemon owns the lifetime of accepted work.
+
+Styled elements live in [miumiu-ui](../crates/miumiu-ui/). Use the Rust
+`nsh-base` element for its input, keyboard and accessibility behavior and
+apply the product's styles in that crate. Consult Noop's implementation for
+a missing or unsuitable element. The UI crate takes values and callbacks
+from the desktop client. [NSH Rust guide](https://nsh.dev/docs/rust/) ·
+[Noop controls](https://github.com/huacnlee/noop/tree/7b24e7e6d3c35be7455025c0c7d9c0a35619f9b4/app/ui)
+
+The [NSH desktop validation](acceptance/2026-11-11/nsh-desktop/README.md) records the macOS build, native interactions and workspace tests.
 
 ## Bundles
 
@@ -343,7 +366,7 @@ execution do not receive it. `WorkIntake` freezes one bounded proposal per messa
 uses server-derived operation identities, and repairs durable Notice receipts.
 Incremental amendments preserve omitted fields. Accept/Answer use the exact
 versions presented before that human turn; a fresh lookup cannot upgrade consent.
-Desktop `work` entities retain drafts, focus and the exact work/question/delivery
+Desktop work views retain drafts, focus and the exact work/question/delivery
 versions being reviewed. Their application-owned actor shares the desktop engine's
 runtime, survives chat navigation, and keeps bounded list/detail/body caches. A
 frozen local operation journal records request identity, body, versions and store

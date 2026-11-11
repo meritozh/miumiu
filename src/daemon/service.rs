@@ -9,7 +9,7 @@ const DAEMON_READY_IO_TIMEOUT: Duration = Duration::from_millis(250);
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Foreground service entry shared by both executable targets. A desktop
-/// subprocess must enter this path before creating a GPUI application.
+/// subprocess must enter this path before creating a desktop application.
 pub async fn run_foreground(paths: RuntimePaths) -> anyhow::Result<()> {
     paths.bootstrap_directories()?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);

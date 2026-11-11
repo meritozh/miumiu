@@ -12,7 +12,7 @@ pub(crate) enum MessageRole {
     Assistant,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TimelineBlockKind {
     Message {
         role: MessageRole,
@@ -39,7 +39,7 @@ pub(crate) enum TimelineBlockKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TimelineBlock {
     pub(crate) key: String,
     pub(crate) status: ConversationStatus,

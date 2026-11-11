@@ -124,6 +124,15 @@ fn render_code_artifact(raw: &str) -> Option<String> {
     }
     Some(out)
 }
+/// The client-owned load identity distinguishes overlapping opens of the same
+/// work and revision. The store binding survives projections and reconnects.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct SpecRequest {
+    pub id: uuid::Uuid,
+    pub work: WorkId,
+    pub revision: u64,
+    pub store: String,
+}
 #[derive(Clone, Default)]
 pub(crate) struct WorkClientState {
     pub(super) revision: u64,
@@ -141,7 +150,7 @@ pub(crate) struct WorkClientState {
     pub(super) notifications: Option<WorkNotifications>,
     pub(super) unread_only: bool,
     pub(super) notice_next: Option<String>,
-    pub(super) form_source: Option<(WorkId, u64, ResearchSpec)>,
+    pub(super) form_source: Option<(SpecRequest, ResearchSpec)>,
     pub(super) history: Option<(WorkId, RecordKind, HistoryPage)>,
     pub(super) execution: Option<(WorkId, WorkExecutionDetail)>,
     pub(super) delivery: Option<(WorkId, Delivery)>,
@@ -187,6 +196,7 @@ impl WorkClientState {
         self.pages.clear();
         self.details.clear();
         self.notifications = None;
+        self.form_source = None;
         self.history = None;
         self.execution = None;
         self.delivery = None;

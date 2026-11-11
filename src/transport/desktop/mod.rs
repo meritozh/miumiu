@@ -1,5 +1,5 @@
-//! Native gpui-kit desktop with an application-owned daemon connection.
-
+//! Native Shell client for the daemon. The NSH surface owns the connection,
+//! subscriptions and drafts for its lifetime, including macOS Dock reopen.
 mod actions;
 mod app;
 mod details;
@@ -10,30 +10,94 @@ mod session;
 mod setup;
 mod setup_job;
 mod snapshot;
-mod theme;
 mod transcript;
 mod work;
 
+use crate::memory::paths::RuntimePaths;
+use miumiu_ui as ui;
+use nsh_core::{element::Root, prelude::*};
 use std::sync::Arc;
 
-use gpui_kit::component::TitleBar;
-use gpui_kit::{
-    px, size, App, AppContext as _, SharedString, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions,
-};
-
-use crate::memory::paths::RuntimePaths;
+#[cfg(target_os = "linux")]
+use nsh_platform_linux as platform;
+#[cfg(target_os = "macos")]
+use nsh_platform_macos as platform;
+#[cfg(target_os = "windows")]
+use nsh_platform_windows as platform;
 
 pub(crate) use engine::EngineHandle;
 
-struct ReopenState {
-    engine: Option<EngineHandle>,
-    paths: RuntimePaths,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Section {
+    Chat,
+    Work,
+    Notifications,
 }
 
-impl gpui_kit::Global for ReopenState {}
+#[derive(Clone, Debug, PartialEq, Props)]
+struct DesktopProps {
+    data_root: Prop<SharedString>,
+}
 
-/// Own the process main thread and open the desktop window.
+#[component]
+fn Desktop(props: DesktopProps) -> impl IntoElement {
+    let paths = RuntimePaths::resolve(props.data_root.get().as_ref());
+    let configured = signal(!crate::transport::setup::config_needs_setup(&paths));
+    let attempt = signal(0_u64);
+    ui::page().child(dynamic(move || {
+        let ready = configured.get();
+        attempt.get();
+        // Only an explicit setup transition or reconnect may replace the root.
+        untracked(|| {
+            if !ready {
+                return setup::screen(paths.clone(), move || configured.set(true));
+            }
+            match EngineHandle::start(paths.clone()) {
+                Ok(engine) => workspace(engine),
+                Err(error) => ui::inset()
+                    .child(ui::error(error.to_string()))
+                    .child(ui::button("重新连接", move || {
+                        attempt.update(|n| *n += 1)
+                    }))
+                    .child(ui::button("打开配置", move || configured.set(false)))
+                    .into_element(),
+            }
+        })
+    }))
+}
+
+fn workspace(engine: EngineHandle) -> AnyElement {
+    let section = signal(Section::Chat);
+    let unread = signal(0_u64);
+    let work = engine.work();
+    let connection = engine.clone();
+    cleanup(move || connection.shutdown());
+    let mut nav = ui::nav_bar();
+    for (target, caption) in [
+        (Section::Chat, "聊天"),
+        (Section::Work, "工作"),
+        (Section::Notifications, "通知"),
+    ] {
+        nav = nav.child(ui::nav_tab(
+            move || {
+                if target == Section::Notifications && unread.get() > 0 {
+                    format!("通知 · {}", unread.get())
+                } else {
+                    caption.into()
+                }
+            },
+            move || section.get() == target,
+            move || section.set(target),
+        ));
+    }
+    ui::page()
+        .child(nav)
+        .child(app::chat(engine, section))
+        .child(work::workspace(work, section, unread))
+        .into_element()
+}
+
+/// Own the process main thread until the platform window exits.
 pub fn run() {
     let root = std::env::var("MIUMIU_DESKTOP_DATA_ROOT")
         .ok()
@@ -49,9 +113,11 @@ pub fn run() {
         eprintln!("error: failed to create runtime directories: {error}");
         std::process::exit(1);
     }
-
-    let log_path = std::path::Path::new(&paths.root).join("miumiu.log");
-    if let Ok(file) = std::fs::File::create(&log_path) {
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::path::Path::new(&paths.root).join("miumiu.log"))
+    {
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
         let _ = tracing_subscriber::fmt()
@@ -62,103 +128,21 @@ pub fn run() {
             .try_init();
     }
 
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
-    app.on_reopen(|cx| {
-        if cx.windows().is_empty() && cx.has_global::<ReopenState>() {
-            let state = cx.global::<ReopenState>();
-            if let Some(engine) = state.engine.clone() {
-                open_chat_window(engine, cx);
-            } else {
-                open_setup_window(state.paths.clone(), cx);
-            }
-        } else if let Some(window) = cx.windows().first().copied() {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
-        }
-        cx.activate(true);
-    });
-    app.run(move |cx: &mut App| {
-        gpui_kit::init(cx);
-        actions::init(cx);
-        theme::apply(cx);
-
-        cx.set_global(ReopenState {
-            engine: None,
-            paths: paths.clone(),
-        });
-        cx.on_app_quit(|cx| {
-            let engine = cx.global::<ReopenState>().engine.clone();
-            cx.background_executor().spawn(async move {
-                if let Some(engine) = engine {
-                    engine.shutdown();
-                }
-            })
-        })
-        .detach();
-
-        let needs_setup = crate::transport::setup::config_needs_setup(&paths);
-        if needs_setup {
-            open_setup_window(paths.clone(), cx);
-        } else {
-            match engine::EngineHandle::start(paths.clone()) {
-                Ok(handle) => {
-                    cx.global_mut::<ReopenState>().engine = Some(handle.clone());
-                    open_chat_window(handle, cx);
-                }
-                Err(error) => {
-                    tracing::error!("failed to start desktop engine: {error}");
-                    open_setup_window(paths.clone(), cx);
-                }
-            }
-        }
-
-        cx.set_menus(actions::app_menus());
-        cx.activate(true);
-    });
-}
-
-pub(super) fn window_options(cx: &App) -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
-        window_min_size: Some(size(px(800.), px(520.))),
-        window_background: WindowBackgroundAppearance::Opaque,
-        kind: WindowKind::Normal,
-        app_id: Some("miumiu".into()),
-        window_decorations: cfg!(target_os = "linux")
-            .then_some(gpui_kit::WindowDecorations::Client),
-        titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from("MiuMiu")),
-            appears_transparent: true,
-            traffic_light_position: cfg!(target_os = "macos")
-                .then_some(gpui_kit::point(px(9.0), px(9.0))),
-        }),
-        app_owns_titlebar_drag: true,
-        ..TitleBar::window_options()
-    }
-}
-
-fn open_chat_window(engine: EngineHandle, cx: &mut App) {
-    gpui_kit::open_window(window_options(cx), cx, |window, cx| {
-        cx.new(|cx| app::Workspace::new(engine, window, cx))
+    const APP_ID: &str = "com.miumiu.desktop";
+    let options = platform::AppOptions {
+        app_id: APP_ID.into(),
+        title: "MiuMiu".into(),
+        size: (1280, 800),
+        appearance: Appearance::Dark,
+        data_dir: Some(std::path::Path::new(&paths.root).join("desktop")),
+        #[cfg(target_os = "macos")]
+        keep_alive_on_close: true,
+        ..Default::default()
+    };
+    let root = Root::new::<Desktop>(move || DesktopProps {
+        data_root: root.clone().into(),
     })
-    .expect("failed to open MiuMiu window");
-}
-fn open_setup_window(paths: RuntimePaths, cx: &mut App) {
-    gpui_kit::open_window(window_options(cx), cx, |window, cx| {
-        cx.new(|cx| setup::SetupView::new(paths, window, cx))
-    })
-    .expect("failed to open MiuMiu setup window");
-}
-
-pub(super) fn open_chat_after_setup(paths: RuntimePaths, cx: &mut App) {
-    match engine::EngineHandle::start(paths) {
-        Ok(handle) => {
-            if cx.has_global::<ReopenState>() {
-                cx.global_mut::<ReopenState>().engine = Some(handle.clone());
-            }
-            open_chat_window(handle, cx);
-        }
-        Err(error) => {
-            tracing::error!("failed to start desktop engine after setup: {error}");
-        }
-    }
+    .app_id(APP_ID)
+    .appearance(Appearance::Dark);
+    platform::run_app(platform::AppSource::Rust(root), options);
 }

@@ -1,0 +1,10 @@
+[package]
+name = "miumiu-ui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Styled Native Shell elements for MiuMiu"
+
+[dependencies]
+nsh-base.workspace = true
+nsh-core.workspace = true

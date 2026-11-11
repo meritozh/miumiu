@@ -129,10 +129,7 @@ impl EngineHandle {
     pub fn snapshots(&self) -> watch::Receiver<Arc<ChatSnapshot>> {
         self.inner.snapshots.clone()
     }
-    pub fn current_snapshot(&self) -> Arc<ChatSnapshot> {
-        self.inner.snapshots.borrow().clone()
-    }
-    /// Called on a GPUI background thread at quit; never on a render path.
+    /// Stop and join the connection actor when the NSH workspace is disposed.
     pub fn shutdown(&self) {
         self.inner.stop.cancel();
         if let Some(thread) = self
@@ -774,5 +771,112 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), DesktopCommand::NewSession));
         handle.send(DesktopCommand::Refresh).unwrap();
         assert!(matches!(rx.try_recv().unwrap(), DesktopCommand::Refresh));
+    }
+
+    #[test]
+    fn headless_chat_preserves_new_input_while_retrying_a_previous_receipt() {
+        use crate::transport::desktop::{app::chat, Section};
+        use nsh_core::{element::Root, prelude::*};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        #[component]
+        fn ReceiptFixture() -> impl IntoElement {
+            let snapshot = ChatSnapshot {
+                session_id: "session".into(),
+                generation: 3,
+                revision: 1,
+                connected: true,
+                submission: Some(SubmissionState {
+                    message_id: "previous".into(),
+                    draft_revision: 7,
+                    canonical: "原草稿".into(),
+                    accepted: false,
+                    retryable: true,
+                    running: false,
+                    error: Some("等待回执".into()),
+                }),
+                ..Default::default()
+            };
+            let (updates, snapshots) = watch::channel(Arc::new(snapshot));
+            let (commands, mut events) = mpsc::channel(8);
+            let engine = EngineHandle {
+                inner: Arc::new(EngineInner {
+                    commands,
+                    work: super::super::work::channel().0,
+                    snapshots,
+                    stop: CancellationToken::new(),
+                    thread: Mutex::new(None),
+                }),
+            };
+            let observed = signal(String::new());
+            let sending = updates.clone();
+            spawn(async move {
+                while let Some(command) = events.recv().await {
+                    match command {
+                        DesktopCommand::Retry {
+                            session,
+                            generation,
+                        } => {
+                            observed.set(format!("retry {session}@{generation}"));
+                            sending.send_modify(|s| {
+                                let snapshot = Arc::make_mut(s);
+                                snapshot.submission.as_mut().unwrap().running = true;
+                                snapshot.revision += 1;
+                            });
+                        }
+                        DesktopCommand::Submit {
+                            submission,
+                            draft_revision,
+                            ..
+                        } => {
+                            observed.set(format!(
+                                "sent {}@{draft_revision}",
+                                submission.canonical_message
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let section = signal(Section::Chat);
+            miumiu_ui::page()
+                .child(chat(engine, section))
+                .child(miumiu_ui::button("切到工作页", move || {
+                    section.set(Section::Work)
+                }))
+                .child(miumiu_ui::button("回到聊天页", move || {
+                    section.set(Section::Chat)
+                }))
+                .child(miumiu_ui::button("投递上一条回执", move || {
+                    updates.send_modify(|s| {
+                        let snapshot = Arc::make_mut(s);
+                        let receipt = snapshot.submission.as_mut().unwrap();
+                        receipt.accepted = true;
+                        receipt.running = false;
+                        receipt.error = None;
+                        snapshot.revision += 1;
+                    });
+                }))
+                .child(text(move || observed.get()))
+        }
+        let mut app = Headless::start(EngineConfig {
+            viewport: size(px(960.), px(700.)),
+            ..EngineConfig::new(Root::of::<ReceiptFixture>())
+        })
+        .unwrap();
+        app.wait_for("text:原草稿").unwrap();
+        app.press("重试 / 查回回执").unwrap();
+        app.wait_for("retry session@3").unwrap();
+        app.wait_for("停止").unwrap();
+        app.type_text("label:给 MiuMiu 发消息", "改").unwrap();
+        app.press("切到工作页").unwrap();
+        app.wait_for_gone("label:给 MiuMiu 发消息", Duration::from_secs(2))
+            .unwrap();
+        app.press("投递上一条回执").unwrap();
+        app.press("回到聊天页").unwrap();
+        app.wait_for("发送").unwrap();
+        app.submit("label:给 MiuMiu 发消息").unwrap();
+        app.wait_for("sent 原草稿改@8").unwrap();
     }
 }
