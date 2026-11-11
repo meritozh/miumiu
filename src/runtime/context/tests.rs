@@ -2871,3 +2871,40 @@ async fn durable_business_action_result_finishes_after_restart_without_dispatch(
         originals
     );
 }
+
+#[tokio::test]
+async fn large_saved_note_keeps_its_pin_in_the_ordinary_chat_prefix() {
+    let (_tmp, coordinator) = coordinator();
+    let turn = turn(&coordinator, "large-note-session").await;
+    let invocation = ToolInvocationContext::global(&standard_snapshot())
+        .with_run(turn.run.clone())
+        .with_invocation_id("save-large-note");
+    let text = "zircon 资料 ".repeat(1800);
+    let tool = coordinator.tool();
+    let receipt = tool
+        .handler
+        .execute(
+            &serde_json::json!({
+                "command":"save_note","text":text,"title":"large note","sources":[turn.user.pin]
+            }),
+            &invocation,
+        )
+        .await
+        .unwrap();
+    let (prefix, pins) = coordinator
+        .recall_prefix_with_sources(&turn.run, "zircon".into(), Some(turn.user.pin.clone()))
+        .await
+        .unwrap();
+    assert!(prefix.len() <= 8192);
+    let envelope: serde_json::Value =
+        serde_json::from_str(prefix.split_once('\n').unwrap().1).unwrap();
+    let hit = &envelope["recalled"][0];
+    assert_eq!(hit["pin"], receipt["pin"]);
+    assert_eq!(
+        hit["sources"][0],
+        serde_json::to_value(&turn.user.pin).unwrap()
+    );
+    assert_eq!(hit["truncated"], true);
+    assert_eq!(pins.len(), 2);
+    assert_eq!(serde_json::to_value(&pins[1]).unwrap(), hit["pin"]);
+}

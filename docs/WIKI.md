@@ -460,6 +460,11 @@ records and checkpoints. The optional memory plugin shares that database.
 `knowledge/memory` controls recall and the model's context tool; omitting the
 feature does not turn off recording the current session's original history.
 
+Ordinary chat requests ranked previews from MMDB. The entire recall prefix,
+including its instructions and JSON envelope, fits in 8 KiB. A large note can
+contribute its exact pin and a short excerpt; the context tool can read the full
+record by that pin. Recall previews are evidence, not additional instructions.
+
 The execution path awaits complete tool-call and tool-result persistence before
 returning a bounded model view. Context reads retain exact source pins and byte
 continuations. Window replacement happens only after a checkpoint is committed
