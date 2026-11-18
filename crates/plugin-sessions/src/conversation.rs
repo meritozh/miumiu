@@ -371,6 +371,31 @@ impl ConversationProjector {
         self.projection.turn()
     }
 
+    /// A queued human input can join an existing turn at a native step.
+    pub fn apply_step_input(
+        &mut self,
+        id: String,
+        text: String,
+        source: mmdb::context::RecordPin,
+        at: u64,
+    ) -> Option<ConversationEvent> {
+        if self.item(&id).is_some() {
+            return None;
+        }
+        self.source = Some(source);
+        self.event_at_ms = at;
+        let mut item = self.new_item(id, ConversationItemContent::UserMessage { text });
+        item.status = ConversationStatus::Completed;
+        item.completed_at_ts = Some(at);
+        let event = ConversationEvent::ItemCompleted {
+            session_id: self.turn().session_id.clone(),
+            run_id: self.turn().run_id.clone(),
+            item,
+        };
+        self.projection.apply(&event);
+        Some(event)
+    }
+
     pub fn apply_saved_event(
         &mut self,
         event: AgentEvent,
@@ -402,6 +427,7 @@ impl ConversationProjector {
         self.event_at_ms = occurred_at_ms;
         let mut events = Vec::new();
         match event {
+            AgentEvent::HarnessDraft { .. } => {}
             AgentEvent::TextDelta { delta } => {
                 self.finish_reasoning(ConversationStatus::Completed, &mut events);
                 let item_id = self.ensure_assistant(&mut events);
@@ -519,12 +545,7 @@ impl ConversationProjector {
             AgentEvent::Done { usage, .. } => {
                 self.finish_assistant(ConversationStatus::Completed, &mut events);
                 self.finish_reasoning(ConversationStatus::Completed, &mut events);
-                self.finish_turn(
-                    ConversationStatus::Completed,
-                    None,
-                    Some(usage),
-                    &mut events,
-                );
+                self.finish_turn(ConversationStatus::Completed, None, usage, &mut events);
             }
             AgentEvent::Error { message } => {
                 self.finish_assistant(ConversationStatus::Failed, &mut events);
@@ -534,6 +555,39 @@ impl ConversationProjector {
             }
         }
         events
+    }
+
+    /// Pin a visible streamed draft to the completed original. Retries close
+    /// the preceding draft independently of the enclosing turn.
+    pub fn settle_draft(
+        &mut self,
+        status: ConversationStatus,
+        source: mmdb::context::RecordPin,
+        at: u64,
+    ) -> Vec<ConversationEvent> {
+        self.source = Some(source.clone());
+        self.event_at_ms = at;
+        let mut updates = Vec::new();
+        for active in [self.active_assistant.take(), self.active_reasoning.take()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(mut item) = self.item(&active.item_id).cloned() {
+                item.source = Some(source.clone());
+                item.status = status;
+                item.completed_at_ts = Some(at);
+                item.revision += 1;
+                self.emit(
+                    ConversationEvent::ItemCompleted {
+                        session_id: self.turn().session_id.clone(),
+                        run_id: self.turn().run_id.clone(),
+                        item,
+                    },
+                    &mut updates,
+                );
+            }
+        }
+        updates
     }
 
     pub fn interrupt(&mut self, error: impl Into<String>) -> Vec<ConversationEvent> {
@@ -948,7 +1002,7 @@ mod tests {
         });
         projector.apply_agent_event(AgentEvent::Done {
             stop_reason: StopReason::Stop,
-            usage: TokenUsage::default(),
+            usage: Some(TokenUsage::default()),
         });
 
         assert_eq!(projector.turn().status, ConversationStatus::Completed);
@@ -1033,7 +1087,7 @@ mod tests {
         });
         projector.apply_agent_event(AgentEvent::Done {
             stop_reason: StopReason::Stop,
-            usage: TokenUsage::default(),
+            usage: Some(TokenUsage::default()),
         });
 
         let turn = projector.turn();

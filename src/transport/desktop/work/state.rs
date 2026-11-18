@@ -152,7 +152,7 @@ pub(crate) struct WorkClientState {
     pub(super) notice_next: Option<String>,
     pub(super) form_source: Option<(SpecRequest, ResearchSpec)>,
     pub(super) history: Option<(WorkId, RecordKind, HistoryPage)>,
-    pub(super) execution: Option<(WorkId, WorkExecutionDetail)>,
+    pub(super) execution: Option<(WorkId, crate::daemon::work_wire::WorkExecutionView)>,
     pub(super) delivery: Option<(WorkId, Delivery)>,
     pub(super) attention: Option<(WorkId, Attention)>,
     pub(super) body: Option<BodyPreview>,

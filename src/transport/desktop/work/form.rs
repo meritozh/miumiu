@@ -73,6 +73,15 @@ struct Draft {
     base: String,
     shell: bool,
     directories: String,
+    harness: String,
+    checkout: String,
+    personal: bool,
+    goal_session: String,
+    plan: String,
+    rounds: String,
+    first_at: String,
+    interval: String,
+    catch_up: bool,
     origins: String,
     calls: String,
     tokens: String,
@@ -217,6 +226,8 @@ impl Draft {
 
     pub fn new(mode: FormMode, store_identity: String) -> Self {
         let empty = ResearchSpec {
+            personal_goal: None,
+            harness: Default::default(),
             coding: None,
             goal: String::new(),
             requirements: vec![String::new()],
@@ -232,6 +243,47 @@ impl Draft {
             _ => None,
         };
         Self {
+            personal: spec.personal_goal.is_some(),
+            goal_session: spec
+                .personal_goal
+                .as_ref()
+                .map(|p| p.session.clone())
+                .unwrap_or_default(),
+            plan: spec
+                .personal_goal
+                .as_ref()
+                .map(|p| p.plan.clone())
+                .unwrap_or_default(),
+            rounds: spec
+                .personal_goal
+                .as_ref()
+                .map(|p| p.max_rounds.to_string())
+                .unwrap_or_default(),
+            first_at: spec
+                .personal_goal
+                .as_ref()
+                .and_then(|p| p.schedule.as_ref())
+                .map(|s| s.first_at.to_rfc3339())
+                .unwrap_or_default(),
+            interval: spec
+                .personal_goal
+                .as_ref()
+                .and_then(|p| p.schedule.as_ref())
+                .and_then(|s| s.interval_seconds)
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            catch_up: spec
+                .personal_goal
+                .as_ref()
+                .and_then(|p| p.schedule.as_ref())
+                .is_some_and(|s| s.missed == MissedTrigger::Latest),
+            harness: spec.harness.fixed.clone().unwrap_or_default(),
+            checkout: spec
+                .harness
+                .workspace
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             coding: spec.coding.is_some(),
             project_root: spec
                 .coding
@@ -361,7 +413,67 @@ impl Draft {
         } else {
             None
         };
+        let harness = self
+            .mode
+            .original()
+            .map(|s| s.harness.clone())
+            .unwrap_or_else(|| {
+                let fixed = self.harness.trim();
+                let root = self.checkout.trim();
+                crate::harness::HarnessSelection {
+                    fixed: (!fixed.is_empty()).then(|| fixed.to_owned()),
+                    workspace: (!root.is_empty()).then(|| PathBuf::from(root)),
+                    read_only: !root.is_empty(),
+                    ..Default::default()
+                }
+            });
+        let personal_goal = if self.personal {
+            let plan = self.plan.trim();
+            let session = self.goal_session.trim();
+            let rounds = parse_number(&self.rounds, "轮次额度")?
+                .filter(|n| *n > 0)
+                .ok_or("请填写正数轮次额度")?;
+            if session.is_empty() || plan.is_empty() {
+                return Err("请填写会话标识和目标计划".into());
+            }
+            let schedule = if self.first_at.trim().is_empty() {
+                if !self.interval.trim().is_empty() {
+                    return Err("重复触发需要填写首次时间".into());
+                }
+                None
+            } else {
+                let first_at = chrono::DateTime::parse_from_rfc3339(self.first_at.trim())
+                    .map_err(|_| "请填写含时区的 RFC 3339 时间")?;
+                let interval_seconds = parse_number(&self.interval, "重复间隔")?
+                    .map(|n| {
+                        u32::try_from(n)
+                            .ok()
+                            .filter(|v| *v > 0)
+                            .ok_or("重复间隔必须是正整数秒")
+                    })
+                    .transpose()?;
+                Some(GoalSchedule {
+                    first_at,
+                    interval_seconds,
+                    missed: if self.catch_up {
+                        MissedTrigger::Latest
+                    } else {
+                        MissedTrigger::Skip
+                    },
+                })
+            };
+            Some(GoalPlanInput {
+                session: session.into(),
+                plan: plan.into(),
+                max_rounds: rounds,
+                schedule,
+            })
+        } else {
+            None
+        };
         Ok(ResearchSpec {
+            personal_goal,
+            harness,
             coding,
             goal,
             requirements,
@@ -406,6 +518,9 @@ impl Draft {
                         .collect()
                 };
                 let amendment = SpecAmendment {
+                    personal_goal: (spec.personal_goal != original.personal_goal)
+                        .then_some(spec.personal_goal)
+                        .flatten(),
                     shell: spec
                         .coding
                         .as_ref()
@@ -430,7 +545,8 @@ impl Draft {
                         original.budget.max_active_ms,
                     ),
                 };
-                if amendment.shell.is_none()
+                if amendment.personal_goal.is_none()
+                    && amendment.shell.is_none()
                     && amendment.goal.is_none()
                     && amendment.requirements.is_empty()
                     && amendment.constraints.is_empty()
@@ -664,6 +780,37 @@ impl WorkForm {
             })
             .disabled(Prop::bind(move || feedback.get().disabled))
         };
+        let personal = signal(self.draft.borrow().personal);
+        let set_personal = self.clone();
+        let goal_form = self.clone();
+        let goal_fields = when(personal, move || {
+            ui::column()
+                .child(goal_form.field("所属会话", "会话标识", false, |d| {
+                    &mut d.goal_session
+                }))
+                .child(goal_form.field(
+                    "待审阅计划",
+                    "批准后按此计划推进工作",
+                    true,
+                    |d| &mut d.plan,
+                ))
+                .child(goal_form.field("自主执行轮次额度", "正整数", false, |d| {
+                    &mut d.rounds
+                }))
+                .child(goal_form.field(
+                    "首次触发时间",
+                    "可选，如 2030-05-01T09:00:00+08:00",
+                    false,
+                    |d| &mut d.first_at,
+                ))
+                .child(goal_form.field(
+                    "重复间隔（秒）",
+                    "留空只触发一次",
+                    false,
+                    |d| &mut d.interval,
+                ))
+                .child(goal_form.checkbox("错过时补送最近一次", |d| &mut d.catch_up))
+        });
         let mode = self.clone();
         let project = self.clone();
         let options = when(coding, move || {
@@ -698,6 +845,10 @@ impl WorkForm {
                 .child((!create).then(|| ui::muted("草稿以打开时的工作版本为准。提交时会核对版本。")))
                 .child(create.then(|| ui::form::checkbox("创建编码工作", coding, move |value| mode.draft.borrow_mut().coding = value)))
                 .child(options)
+                .child((create || !self.draft.borrow().personal).then(||ui::form::checkbox("设为会话目标",personal,move |v|set_personal.draft.borrow_mut().personal=v)))
+                .child(goal_fields)
+                .child(create.then(|| self.field("固定执行器", "builtin、codex、claude-code，留空自动选择", false, |d| &mut d.harness)))
+                .child(create.then(|| self.field("只读审查的 checkout", "填写已授权读取的目录，或留空", false, |d| &mut d.checkout)))
                 .child(ui::form::field("目标", self.input("这项工作要达成什么", true, |d| &mut d.goal).auto_focus(true)))
                 .child(self.rows("交付要求", "添加交付要求", |d| &mut d.requirements))
                 .child(self.rows("约束", "添加约束", |d| &mut d.constraints))

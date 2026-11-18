@@ -41,6 +41,8 @@ async fn work_scope_reconnects_without_chat_and_repairs_lost_wake_with_read_only
         related_work: None,
         related_artifacts: vec![],
         spec: ResearchSpec {
+            personal_goal: None,
+            harness: Default::default(),
             coding: None,
             goal: "Read the bounded source".into(),
             requirements: vec!["A saved report".into()],

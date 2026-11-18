@@ -24,6 +24,13 @@ const NS: &str = "runtime.work_intake_v1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResearchSpec {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::harness::HarnessSelection::is_default"
+    )]
+    pub harness: crate::harness::HarnessSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_goal: Option<super::GoalPlanInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<CodingProject>,
     pub goal: String,
@@ -65,6 +72,9 @@ pub struct WorkCommandRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkUserAction {
+    ReviewPlan {
+        approved: bool,
+    },
     ReconcileChild {
         child: ChildDecision,
         observation: ChildEffectObservation,
@@ -599,6 +609,13 @@ impl WorkRuntime {
         features: &FeatureSnapshot,
     ) -> WorkResult<IntakeRequest> {
         let normalize_spec = |mut spec: ResearchSpec| -> WorkResult<ResearchSpec> {
+            if let Some(plan) = &spec.personal_goal {
+                plan.validate()?;
+                self.engine
+                    .runtime
+                    .assert_chat_session(&plan.session)
+                    .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))?;
+            }
             if spec.goal.trim().is_empty()
                 || spec.requirements.is_empty()
                 || spec.requirements.len() > MAX_DELIVERABLES
@@ -621,6 +638,11 @@ impl WorkRuntime {
                     && !features.contains_feature_id(crate::features::NETWORK_WEB)
             {
                 return Err(WorkError::Unauthorized);
+            }
+            if spec.coding.is_some() && spec.harness.read_only {
+                return Err(WorkError::Invalid(
+                    "a coding Work requires a mutation-capable execution profile",
+                ));
             }
             if let Some(project) = &mut spec.coding {
                 if !features.contains_feature_id(crate::features::WORKSPACE_READ)
@@ -649,6 +671,36 @@ impl WorkRuntime {
             }
             spec.directories.sort();
             spec.directories.dedup();
+            if let Some(root) = &mut spec.harness.workspace {
+                let path = self
+                    .sandbox
+                    .jail(
+                        root.to_str()
+                            .ok_or(WorkError::Invalid("checkout is not UTF-8"))?,
+                    )
+                    .map_err(|_| WorkError::Invalid("checkout is outside daemon sandbox"))?;
+                if !spec.directories.contains(&path)
+                    && !spec.coding.as_ref().is_some_and(|p| p.repository == path)
+                {
+                    return Err(WorkError::Invalid(
+                        "checkout requires an exact work directory grant",
+                    ));
+                }
+                *root = path;
+            }
+            if spec.harness.delegate.is_some() {
+                return Err(WorkError::Invalid(
+                    "use the Work mandate for child execution",
+                ));
+            }
+            if spec.harness.disclose_history
+                || spec.harness.disclose_preferences
+                || !spec.harness.preference_sources.is_empty()
+            {
+                return Err(WorkError::Invalid(
+                    "Work cannot disclose personal chat history or preferences",
+                ));
+            }
             for origin in &mut spec.web_origins {
                 *origin = exact_origin(origin)?;
             }
@@ -824,6 +876,9 @@ impl WorkRuntime {
                             observation: observation.clone(),
                         }
                     }
+                    WorkUserAction::ReviewPlan { approved } => UserAction::ReviewPlan {
+                        approved: *approved,
+                    },
                     WorkUserAction::Pause => UserAction::Pause,
                     WorkUserAction::Resume => UserAction::Resume,
                     WorkUserAction::Cancel => UserAction::Cancel,
@@ -978,7 +1033,18 @@ impl WorkRuntime {
                 actions.insert(WorkAction::ExecuteShell);
             }
         }
+        let personal_goal = spec
+            .personal_goal
+            .as_ref()
+            .map(|g| -> WorkResult<super::GoalPlan> {
+                let plan = save("goal-plan", &g.plan)?;
+                linked.push(plan.clone());
+                Ok(g.pinned(plan))
+            })
+            .transpose()?;
         Ok(SpecDraft {
+            personal_goal,
+            harness: spec.harness.clone(),
             goal,
             requirements,
             constraints,

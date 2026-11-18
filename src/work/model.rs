@@ -20,6 +20,7 @@ impl WorkSpec {
             self.authorization_source.clone(),
         ]);
         pins.extend(self.definition.constraints.iter().cloned());
+        pins.extend(self.definition.personal_goal.iter().map(|g| g.plan.clone()));
         pins.extend(
             self.definition
                 .requirements
@@ -137,6 +138,9 @@ impl Delivery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkEventKind {
+    PlanReviewed,
+    ScheduledInput,
+    ScheduledOccurrenceSkipped,
     EnvironmentArchived,
     EnvironmentCleaned,
     Created,
@@ -181,6 +185,8 @@ pub struct WorkEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_goal: Option<super::GoalState>,
     pub usage: super::usage::WorkUsage,
     pub work_id: WorkId,
     pub revision: u64,
@@ -237,6 +243,8 @@ pub(crate) struct Continuation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_goal: Option<super::GoalState>,
     pub schema_version: u64,
     /// Absent on pre-B3 cycles; they retain explicit-resume semantics.
     #[serde(default)]
@@ -303,6 +311,10 @@ impl WorkState {
             WorkPhase::Running
         } else if self.current_delivery.is_some() {
             WorkPhase::Reviewable
+        } else if self.personal_goal.as_ref().is_some_and(|g| {
+            g.review != super::PlanReview::Approved || g.rounds_used >= g.max_rounds
+        }) {
+            WorkPhase::Paused
         } else {
             WorkPhase::Queued
         }
@@ -323,6 +335,7 @@ impl WorkState {
             && self.attention.is_none()
             && self.active_run.is_none()
             && self.current_delivery.is_none()
+            && self.personal_goal.as_ref().is_none_or(|g| g.can_reserve())
     }
 
     pub fn binding(&self) -> Option<WorkBinding> {
@@ -337,6 +350,7 @@ impl WorkState {
     pub fn view(&self, spec: WorkSpec) -> WorkView {
         WorkView {
             usage: super::usage::WorkUsage::default(),
+            personal_goal: self.personal_goal.clone(),
             work_id: self.work_id,
             revision: self.revision,
             cycle_no: self.cycle_no,

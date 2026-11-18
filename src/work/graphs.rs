@@ -290,7 +290,7 @@ impl ChildTool {
             }
             (WorkOrchestration::Graph, None, None, Some(goal)) if !goal.trim().is_empty() => {
                 engine
-                    .create_planned_work(goal, self.input.sources())
+                    .create_planned_work(goal, self.input.guard_sources())
                     .await?
             }
             _ => {
@@ -421,7 +421,7 @@ impl ChildTool {
             GraphStore::new(self.runtime.engine.runtime.clone()),
             Arc::new(WorkNodeExecutor {
                 context: services.context.clone(),
-                sources: self.input.sources(),
+                sources: self.input.guard_sources(),
                 registry: services.registry.clone(),
                 router: services.router.clone(),
                 tools,

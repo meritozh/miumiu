@@ -22,6 +22,7 @@ impl Plugin for WorkPlugin {
                 services::CONTEXT.name().into(),
                 services::RUNS.name().into(),
                 services::SESSIONS.name().into(),
+                services::HARNESS.name().into(),
                 services::TOOLS.name().into(),
                 services::LLM_ROUTER.name().into(),
                 services::PROMPTS.name().into(),
@@ -79,7 +80,7 @@ impl Plugin for WorkPlugin {
         let intake = crate::work::intake::WorkIntake::new(runtime.clone(), context.clone());
         let registry = ctx.service_key(services::TOOLS)?;
         runtime.install_graph_services(
-            context,
+            context.clone(),
             registry.clone(),
             ctx.service_key(services::LLM_ROUTER)?,
         );
@@ -106,6 +107,15 @@ impl Plugin for WorkPlugin {
             drop(registrations);
             drop(prompt);
         });
+        let harness = ctx.service_key(services::HARNESS)?;
+        harness
+            .restore(
+                &context,
+                ctx.service_key(services::RUNS)?.as_ref(),
+                Some(&runtime),
+            )
+            .await
+            .map_err(|e| Error::ApplyFailed(self.name().into(), e.to_string()))?;
         let driver = crate::work::driver::WorkDriver::start_with_limits(
             config.work.max_active_work,
             self.graph_recovery,
@@ -116,6 +126,7 @@ impl Plugin for WorkPlugin {
         )
         .await
         .map_err(|e| Error::ApplyFailed(self.name().into(), e.to_string()))?;
+        harness.work.get_or_init(|| Arc::downgrade(&driver));
         let cleanup = driver.clone();
         ctx.try_effect_fn(move || async move {
             cleanup

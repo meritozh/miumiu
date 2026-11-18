@@ -78,6 +78,7 @@ fn validate_tool_arguments(
 
 /// One rig tool backed by `ToolSetSnapshot::execute`.
 pub struct MiumiuTool {
+    abort: Option<Arc<std::sync::atomic::AtomicBool>>,
     snapshot: ToolSetSnapshot,
     name: String,
     description: String,
@@ -89,12 +90,14 @@ pub struct MiumiuTool {
     events: Option<broadcast::Sender<AgentEvent>>,
     context: Option<Arc<crate::runtime::context::ContextTurn>>,
     call_id: Option<String>,
+    result_gate: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl MiumiuTool {
     pub fn new(snapshot: ToolSetSnapshot, tool: &Tool) -> Self {
         Self {
             snapshot,
+            abort: None,
             name: tool.name.clone(),
             description: tool.description.clone(),
             parameters: tool.input_schema.clone(),
@@ -105,6 +108,7 @@ impl MiumiuTool {
             events: None,
             context: None,
             call_id: None,
+            result_gate: Default::default(),
         }
     }
 
@@ -119,12 +123,25 @@ impl MiumiuTool {
         self
     }
 
+    pub(crate) fn with_abort(mut self, abort: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.abort = Some(abort);
+        self
+    }
+
     pub fn with_call_id(mut self, id: String) -> Self {
         self.call_id = Some(id);
         self
     }
 
-    async fn emit(&self, event: AgentEvent) -> anyhow::Result<()> {
+    pub(crate) fn with_result_gate(
+        mut self,
+        prior: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Self {
+        self.result_gate = tokio::sync::Mutex::new(prior);
+        self
+    }
+
+    async fn emit(&self, event: AgentEvent) -> anyhow::Result<Option<mmdb::context::RecordPin>> {
         self.emit_with_sources(event, Vec::new()).await
     }
 
@@ -132,14 +149,25 @@ impl MiumiuTool {
         &self,
         event: AgentEvent,
         sources: Vec<mmdb::context::RecordPin>,
-    ) -> anyhow::Result<()> {
-        if let Some(context) = &self.context {
-            context.emit_with_sources(event.clone(), sources).await?;
+    ) -> anyhow::Result<Option<mmdb::context::RecordPin>> {
+        if matches!(&event, AgentEvent::ToolEnd { .. }) {
+            if let Some(prior) = self.result_gate.lock().await.take() {
+                let _ = prior.await;
+            }
         }
+        let source = if let Some(context) = &self.context {
+            Some(
+                context
+                    .emit_receipt_with_sources(event.clone(), sources)
+                    .await?,
+            )
+        } else {
+            None
+        };
         if let Some(events) = &self.events {
             let _ = events.send(event);
         }
-        Ok(())
+        Ok(source)
     }
 
     /// Associate this tool instance with a durable run and extension lineage.
@@ -255,6 +283,7 @@ impl ToolDyn for MiumiuTool {
             )
             .with_execution(self.snapshot.execution().cloned())
             .with_invocation_id(id.clone());
+            ctx.attempt_abort = self.abort.clone();
             ctx.user_turn = self.context.as_ref().and_then(|c| c.user_turn()).cloned();
             if let Some(run_context) = run_context {
                 ctx = ctx.with_run(run_context);
@@ -263,8 +292,48 @@ impl ToolDyn for MiumiuTool {
                 ctx = ctx.with_graph(graph_context);
             }
 
+            let native = self.context.as_ref().and_then(|c| c.native_attempt());
+            let effectful = !matches!(
+                self.effect.effect_class,
+                crate::runtime::graph::model::EffectClass::Pure
+                    | crate::runtime::graph::model::EffectClass::ReadOnly
+            );
+            let mut prepared = None;
+            if let (Some(attempt), Some(context)) = (&native, &self.context) {
+                let admission = if effectful {
+                    match self.snapshot.get(&name) {
+                        Some(tool) => attempt.before_effect(context, &id, &tool, &value).await,
+                        None => Err(anyhow::anyhow!("tool absent from frozen schema")),
+                    }
+                } else {
+                    attempt.before_read(context).await.map(|()| None)
+                };
+                match admission {
+                    Ok(handler) => prepared = handler,
+                    Err(error) => {
+                        let diagnostic = format_tool_error(&name, &error.to_string(), 0);
+                        self.emit(AgentEvent::ToolEnd {
+                            tool_name: name,
+                            tool_call_id: id,
+                            result: diagnostic.clone(),
+                            success: false,
+                            outcome: ToolOutcome::RejectedBeforeDispatch,
+                            error: Some(error.to_string()),
+                        })
+                        .await
+                        .map_err(|e| ToolError::ToolCallError(e.into()))?;
+                        return Ok(diagnostic);
+                    }
+                }
+            }
             let mut last_error: Option<String> = None;
-            let max_retries = max_internal_retries(self.effect);
+            // A released effect owns a single dispatch. A new invocation
+            // requires fresh authority and reconciliation of the first action.
+            let max_retries = if effectful && native.is_some() {
+                0
+            } else {
+                max_internal_retries(self.effect)
+            };
             for attempt in 0..=max_retries {
                 if attempt > 0 {
                     let delay = retry_delay(attempt);
@@ -275,9 +344,29 @@ impl ToolDyn for MiumiuTool {
                         delay.as_secs_f64()
                     );
                     tokio::time::sleep(delay).await;
+                    if let (Some(native), Some(context)) = (&native, &self.context) {
+                        if let Err(error) = native.before_read(context).await {
+                            let result = format_tool_error(&name, &error.to_string(), attempt);
+                            self.emit(AgentEvent::ToolEnd {
+                                tool_name: name,
+                                tool_call_id: id,
+                                result: result.clone(),
+                                success: false,
+                                outcome: ToolOutcome::FailedNoEffect,
+                                error: Some(error.to_string()),
+                            })
+                            .await
+                            .map_err(|e| ToolError::ToolCallError(e.into()))?;
+                            return Ok(result);
+                        }
+                    }
                 }
 
-                match self.snapshot.execute(&name, &value, &ctx).await {
+                match self
+                    .snapshot
+                    .execute_prepared(&name, &value, &ctx, prepared.as_ref())
+                    .await
+                {
                     Ok(tool_result) if tool_result.success => {
                         let raw_result = match &tool_result.output {
                             serde_json::Value::String(s) => s.clone(),
@@ -314,23 +403,29 @@ impl ToolDyn for MiumiuTool {
                             run_id = ?run_id,
                             "tool call succeeded"
                         );
-                        self.emit_with_sources(
-                            AgentEvent::ToolEnd {
-                                tool_name: name,
-                                tool_call_id: id,
-                                result: raw_result,
-                                success: true,
-                                outcome: tool_result.outcome,
-                                error: None,
-                            },
-                            tool_result.context_sources,
-                        )
-                        .await
-                        .map_err(|error| ToolError::ToolCallError(error.into()))?;
-                        if let Some(context) = &self.context {
+                        let source = self
+                            .emit_with_sources(
+                                AgentEvent::ToolEnd {
+                                    tool_name: name,
+                                    tool_call_id: id.clone(),
+                                    result: raw_result,
+                                    success: true,
+                                    outcome: tool_result.outcome,
+                                    error: None,
+                                },
+                                tool_result.context_sources,
+                            )
+                            .await
+                            .map_err(|error| ToolError::ToolCallError(error.into()))?;
+                        if let Some(attempt) = native.as_ref().filter(|_| effectful) {
+                            attempt
+                                .receipt(&id, tool_result.outcome, source.clone())
+                                .map_err(|e| ToolError::ToolCallError(e.into()))?;
+                        }
+                        if self.context.is_some() {
                             return Ok(serde_json::json!({
                                 "result": serde_json::from_str::<serde_json::Value>(&result).unwrap_or(serde_json::Value::String(result)),
-                                "source": context.last_source().await,
+                                "source": source,
                             }).to_string());
                         }
                         return Ok(result);
@@ -338,17 +433,23 @@ impl ToolDyn for MiumiuTool {
                     Ok(tool_result) => {
                         let message = tool_result.error.unwrap_or_else(|| "tool failed".into());
                         let result = format_tool_error(&name, &message, 0);
-                        self.emit(AgentEvent::ToolEnd {
-                            tool_name: name,
-                            tool_call_id: id,
-                            result: serde_json::to_string(&tool_result.output)
-                                .unwrap_or_else(|_| result.clone()),
-                            success: false,
-                            outcome: tool_result.outcome,
-                            error: Some(message),
-                        })
-                        .await
-                        .map_err(|error| ToolError::ToolCallError(error.into()))?;
+                        let source = self
+                            .emit(AgentEvent::ToolEnd {
+                                tool_name: name,
+                                tool_call_id: id.clone(),
+                                result: serde_json::to_string(&tool_result.output)
+                                    .unwrap_or_else(|_| result.clone()),
+                                success: false,
+                                outcome: tool_result.outcome,
+                                error: Some(message),
+                            })
+                            .await
+                            .map_err(|error| ToolError::ToolCallError(error.into()))?;
+                        if let Some(attempt) = native.as_ref().filter(|_| effectful) {
+                            attempt
+                                .receipt(&id, tool_result.outcome, source.clone())
+                                .map_err(|e| ToolError::ToolCallError(e.into()))?;
+                        }
                         return Ok(result);
                     }
                     Err(error) => {
@@ -365,16 +466,23 @@ impl ToolDyn for MiumiuTool {
                         );
                         if is_permanent || attempt == max_retries {
                             let result = format_tool_error(&name, &message, attempt);
-                            self.emit(AgentEvent::ToolEnd {
-                                tool_name: name,
-                                tool_call_id: id,
-                                result: result.clone(),
-                                success: false,
-                                outcome: ToolOutcome::dispatched_failure(self.effect),
-                                error: Some(message),
-                            })
-                            .await
-                            .map_err(|error| ToolError::ToolCallError(error.into()))?;
+                            let outcome = ToolOutcome::dispatched_failure(self.effect);
+                            let source = self
+                                .emit(AgentEvent::ToolEnd {
+                                    tool_name: name,
+                                    tool_call_id: id.clone(),
+                                    result: result.clone(),
+                                    success: false,
+                                    outcome,
+                                    error: Some(message),
+                                })
+                                .await
+                                .map_err(|error| ToolError::ToolCallError(error.into()))?;
+                            if let Some(attempt) = native.as_ref().filter(|_| effectful) {
+                                attempt
+                                    .receipt(&id, outcome, source)
+                                    .map_err(|e| ToolError::ToolCallError(e.into()))?;
+                            }
                             return Ok(result);
                         }
                         last_error = Some(message);

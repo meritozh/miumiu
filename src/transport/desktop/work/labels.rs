@@ -55,6 +55,8 @@ pub(super) fn recovery(value: RecoveryReason) -> &'static str {
 }
 pub(super) fn action(value: WorkActionKind) -> &'static str {
     match value {
+        WorkActionKind::ApprovePlan => "批准所见计划",
+        WorkActionKind::RequestPlanChanges => "要求修改计划",
         WorkActionKind::Append => "补充资料",
         WorkActionKind::Amend => "修改要求…",
         WorkActionKind::Pause => "暂停",
@@ -71,6 +73,9 @@ pub(super) fn action(value: WorkActionKind) -> &'static str {
 }
 pub(super) fn event(value: WorkEventKind) -> &'static str {
     match value {
+        WorkEventKind::PlanReviewed => "审阅目标计划",
+        WorkEventKind::ScheduledInput => "提交定时输入",
+        WorkEventKind::ScheduledOccurrenceSkipped => "跳过逾期定时输入",
         WorkEventKind::Created => "受理工作",
         WorkEventKind::InputReceived => "收到补充资料",
         WorkEventKind::SpecRevised => "修订工作要求",

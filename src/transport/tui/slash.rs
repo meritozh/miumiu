@@ -4,6 +4,7 @@ use super::state::SkillEntry;
 pub(crate) enum SlashCommand {
     Help,
     Model,
+    Harness,
     Abort,
     Panel,
     Status,
@@ -94,6 +95,12 @@ impl SlashRegistry {
 
     pub(crate) fn register_defaults(mut self, skills: &[SkillEntry]) -> Self {
         self.register_command("help", "Show slash command help", SlashCommand::Help, false);
+        self.register_command(
+            "harness",
+            "Inspect or select the execution harness",
+            SlashCommand::Harness,
+            true,
+        );
         self.register_command("model", "Choose the chat model", SlashCommand::Model, true);
         self.register_command(
             "abort",

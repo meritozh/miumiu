@@ -28,7 +28,14 @@ impl WorkDriver {
             .context
             .context(self.runtime.engine.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
-        ctx.validate_current(&spec.sources().into_iter().collect::<Vec<_>>(), None)
+        let mut sources = spec.sources();
+        if let Some(g) = &work.personal_goal {
+            if !g.can_reserve() {
+                return Err(WorkError::Unauthorized);
+            }
+            sources.extend(g.review_source.iter().cloned());
+        }
+        ctx.validate_current(&sources.into_iter().collect::<Vec<_>>(), None)
             .map_err(WorkError::SourceUnavailable)?;
         let mut after = None;
         loop {

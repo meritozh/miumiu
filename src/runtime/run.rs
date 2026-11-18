@@ -11,8 +11,29 @@ impl plugin_runs::RunProjections for RuntimeStore {
     fn shared_state(&self) -> Arc<mmdb::StateStore> {
         RuntimeStore::shared_state(self)
     }
+    fn preserve_unresolved_run(&self, id: &str) -> anyhow::Result<bool> {
+        crate::harness::ledger::AttemptLedger::preserve_run(self.state(), id)
+    }
     fn claim_chat_session(&self, id: &str) -> anyhow::Result<()> {
         RuntimeStore::claim_chat_session(self, id)
+    }
+    fn claim_delegated_session(&self, run: &RunContext) -> anyhow::Result<()> {
+        let parent = run
+            .parent_run_id
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("child lacks parent"))?;
+        let ledger = crate::harness::ledger::AttemptLedger::new(self.shared_state());
+        anyhow::ensure!(
+            ledger.owns_child(parent, &run.run_id)?,
+            "child lacks a parent reservation"
+        );
+        self.claim_internal_session(
+            &run.thread_id,
+            crate::runtime::store::InternalSessionPurpose::HarnessChild {
+                parent_run_id: parent.clone(),
+                run_id: run.run_id.clone(),
+            },
+        )
     }
     fn work_session_owner(&self, id: &str) -> anyhow::Result<Option<miumiu_core::WorkId>> {
         RuntimeStore::work_session_owner(self, id)

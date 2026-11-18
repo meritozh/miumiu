@@ -39,6 +39,8 @@ fn export_queued_compatibility_fixture() {
                 related_work: None,
                 related_artifacts: vec![],
                 spec: crate::work::ResearchSpec {
+                    personal_goal: None,
+                    harness: Default::default(),
                     coding: None,
                     goal: "阅读获准目录中的固定公开资料并形成报告；保持排队，供旧版本兼容演练。"
                         .into(),

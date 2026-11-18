@@ -56,6 +56,7 @@ struct ActiveTurn {
 /// serializes `prompt` calls so two concurrent HTTP requests on the same
 /// session id can't interleave history.
 pub struct SessionAgent {
+    harness: Arc<crate::harness::AttemptCoordinator>,
     execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
     session_id: String,
     pub agent: Arc<Agent>,
@@ -69,6 +70,7 @@ pub struct SessionAgent {
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     feature_snapshot: Arc<FeatureSnapshot>,
     prompt_lock: Mutex<()>,
+    inbox_change: tokio::sync::watch::Sender<u64>,
     active_turn: std::sync::Mutex<Option<ActiveTurn>>,
     /// Timestamp of last activity (turn start). Used for LRU eviction.
     last_active: std::sync::atomic::AtomicU64,
@@ -76,7 +78,7 @@ pub struct SessionAgent {
 
 impl plugin_sessions::Resident for SessionAgent {
     fn active(&self) -> bool {
-        self.has_active_turn()
+        self.has_active_turn() || self.inbox_change.receiver_count() > 0
     }
     fn last_active_seconds(&self) -> u64 {
         self.last_active.load(std::sync::atomic::Ordering::Relaxed)
@@ -87,6 +89,7 @@ impl plugin_sessions::Resident for SessionAgent {
 }
 
 pub struct SessionRuntime {
+    harness: Arc<crate::harness::AttemptCoordinator>,
     builder: Arc<AgentFactory>,
     store: Arc<RuntimeStore>,
     memory: Option<Arc<AssistantMemory>>,
@@ -100,6 +103,7 @@ pub struct SessionRuntime {
 }
 
 pub(crate) struct SessionRuntimeDependencies {
+    pub harness: Arc<crate::harness::AttemptCoordinator>,
     pub store: Arc<RuntimeStore>,
     pub memory: Option<Arc<AssistantMemory>>,
     pub context: Option<Arc<ContextCoordinator>>,
@@ -116,6 +120,7 @@ impl SessionRuntime {
         max_sessions: usize,
     ) -> Self {
         let SessionRuntimeDependencies {
+            harness,
             store,
             memory,
             context,
@@ -130,6 +135,7 @@ impl SessionRuntime {
         let memory = memory.filter(|_| memory_enabled);
         let memory_wakeup_tx = memory_wakeup_tx.filter(|_| memory_enabled);
         let default_session = Arc::new(SessionAgent {
+            harness: harness.clone(),
             execution: None,
             session_id: "default".to_string(),
             agent: Arc::new(builder.build("default")),
@@ -143,10 +149,12 @@ impl SessionRuntime {
             memory_wakeup_tx: memory_wakeup_tx.clone(),
             feature_snapshot: builder.default_features().clone(),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
         });
         Self {
+            harness,
             builder,
             store,
             memory,
@@ -184,6 +192,7 @@ impl SessionRuntime {
             .open(id, || async {
                 let now = chrono::Utc::now().timestamp() as u64;
                 let session = Arc::new(SessionAgent {
+                    harness: self.harness.clone(),
                     execution: None,
                     session_id: id.to_string(),
                     agent: Arc::new(self.builder.build(id)),
@@ -197,6 +206,7 @@ impl SessionRuntime {
                     memory_wakeup_tx: self.memory_wakeup_tx.clone(),
                     feature_snapshot: self.builder.default_features().clone(),
                     prompt_lock: Mutex::new(()),
+                    inbox_change: tokio::sync::watch::channel(0).0,
                     active_turn: std::sync::Mutex::new(None),
                     last_active: std::sync::atomic::AtomicU64::new(now),
                 });
@@ -223,6 +233,7 @@ impl SessionRuntime {
             "work execution requires persistent context"
         );
         let crate::work::execution::WorkExecutionStart {
+            review,
             run,
             input,
             scope,
@@ -231,6 +242,7 @@ impl SessionRuntime {
         let session_id = input.run.thread_id.clone();
         let run_id = input.run.run_id.clone();
         let session = SessionAgent {
+            harness: self.harness.clone(),
             execution: Some(scope.clone()),
             session_id: session_id.clone(),
             agent: Arc::new(self.builder.build_for_execution(&session_id, &scope)),
@@ -244,6 +256,7 @@ impl SessionRuntime {
             memory_wakeup_tx: None,
             feature_snapshot: scope.handle().features().clone(),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(now_u64()),
         };
@@ -254,6 +267,11 @@ impl SessionRuntime {
             .execute_and_finalize(
                 run,
                 TurnExecutionInput {
+                    selection: review
+                        .as_ref()
+                        .map(|r| r.selection.clone())
+                        .unwrap_or_default(),
+                    review,
                     human_input: None,
                     model_parts: parts.clone(),
                     canonical_user_parts: parts,
@@ -307,6 +325,7 @@ impl SessionRuntime {
 }
 
 pub struct PreparedChatTurn {
+    selection: crate::harness::HarnessSelection,
     human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
     context: RunContext,
     initial_turn: ConversationTurnRecord,
@@ -327,6 +346,8 @@ struct TurnExecutionState {
 }
 
 struct TurnExecutionInput {
+    selection: crate::harness::HarnessSelection,
+    review: Option<crate::work::harness::WorkReview>,
     human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
     work: Option<crate::runtime::execution::ExecutionInput>,
     model_parts: Vec<ChatContentPart>,
@@ -341,6 +362,10 @@ struct RecordedConversation {
 }
 
 impl PreparedChatTurn {
+    pub fn bind_harness(&mut self, selection: crate::harness::HarnessSelection) {
+        self.selection = selection;
+    }
+
     pub(crate) fn bind_human_input(
         &mut self,
         receipt: crate::runtime::chat_requests::HumanInputReceipt,
@@ -420,6 +445,7 @@ impl SessionAgent {
             &display_text,
         );
         PreparedChatTurn {
+            selection: Default::default(),
             human_input: None,
             context,
             initial_turn,
@@ -464,32 +490,27 @@ impl SessionAgent {
             .is_some_and(|a| a.request_id.as_deref() == Some(request_id))
     }
 
-    pub(crate) fn release_reserved_request(&self, request_id: &str) {
-        let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-        if active
-            .as_ref()
-            .is_some_and(|a| a.request_id.as_deref() == Some(request_id))
-        {
-            *active = None;
-        }
-    }
-
-    pub(crate) fn cancel_active_turn_request(&self, request_id: &str) -> bool {
+    pub(crate) fn cancel_input_request(&self, request_id: &str) -> anyhow::Result<&'static str> {
         let active = self
             .active_turn
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if crate::harness::inbox::withdraw(self.store.state(), &self.session_id, request_id)? {
+            self.wake_input_waiters();
+            return Ok("withdrawn");
+        }
         if let Some(active) = active
             .as_ref()
             .filter(|active| active.request_id.as_deref() == Some(request_id))
         {
             active.turn.abort();
-            true
+            Ok("cancelling")
         } else {
-            false
+            Ok("idle")
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_reserve_turn(&self, prepared: &PreparedChatTurn) -> bool {
         let Ok(_history_guard) = self.prompt_lock.try_lock() else {
             return false;
@@ -530,6 +551,73 @@ impl SessionAgent {
         self.run_prepared_turn(prepared, parts).await
     }
 
+    pub(crate) fn restore_queued(
+        &self,
+        input: &crate::harness::inbox::InputEnvelope,
+    ) -> PreparedChatTurn {
+        let mut prepared = self.prepare_turn_parts(input.canonical.clone());
+        prepared.context = input.admission.run.clone();
+        prepared.initial_turn = ConversationTurnRecord::new(
+            self.session_id(),
+            prepared.run_id(),
+            RunKind::Chat,
+            &prepared.canonical_user_text,
+        );
+        prepared.bind_request_id(input.receipt.request_id.clone());
+        prepared.bind_harness(input.selection.clone());
+        prepared
+    }
+
+    pub(crate) async fn run_queued(
+        &self,
+        mut prepared: PreparedChatTurn,
+        input: crate::harness::inbox::InputEnvelope,
+        stop: tokio_util::sync::CancellationToken,
+        mut change: tokio::sync::watch::Receiver<u64>,
+    ) -> anyhow::Result<()> {
+        use crate::harness::inbox::{self, Claim};
+        loop {
+            let guard = tokio::select! {biased; _=stop.cancelled()=>anyhow::bail!("daemon stopped before input claim"), guard=self.prompt_lock.lock()=>guard};
+            let state = self.store.shared_state();
+            let claim = {
+                let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+                let claim = inbox::claim_turn(state, &input)?;
+                if matches!(claim, Claim::Start(_)) {
+                    *active = Some(ActiveTurn {
+                        request_id: prepared.request_id.clone(),
+                        turn: prepared.agent_turn.clone(),
+                    });
+                }
+                claim
+            };
+            match claim {
+                Claim::Start(human) => {
+                    prepared.bind_human_input(human);
+                    self.inbox_change.send_modify(|n| *n = n.wrapping_add(1));
+                    let result = self.run_prepared_locked(prepared, input.model, guard).await;
+                    if result.is_ok() {
+                        inbox::clear_payload(&self.store.shared_state(), &input.receipt)?;
+                    }
+                    self.wake_input_waiters();
+                    return result;
+                }
+                Claim::Delivered => return Ok(()),
+                Claim::Withdrawn => anyhow::bail!("cancelled before queued input started"),
+                Claim::Wait => {}
+            }
+            drop(guard);
+            tokio::select! {biased; _=stop.cancelled()=>anyhow::bail!("daemon stopped before input claim"), status=change.changed()=>status?}
+        }
+    }
+
+    pub(crate) fn wake_input_waiters(&self) {
+        self.inbox_change.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_queue(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inbox_change.subscribe()
+    }
+
     /// Run a prepared turn. `parts` is provider-facing and may include file
     /// expansion, skill text, or routing instructions; canonical user content
     /// remains sealed in `prepared`.
@@ -542,7 +630,16 @@ impl SessionAgent {
             self.execution.is_none(),
             "ordinary chat cannot start work execution"
         );
-        let _guard = self.prompt_lock.lock().await;
+        let guard = self.prompt_lock.lock().await;
+        self.run_prepared_locked(prepared, parts, guard).await
+    }
+
+    async fn run_prepared_locked(
+        &self,
+        prepared: PreparedChatTurn,
+        parts: Vec<ChatContentPart>,
+        _guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> anyhow::Result<()> {
         let _active_turn = ActiveTurnGuard::install_with_request(
             &self.active_turn,
             &prepared.agent_turn,
@@ -555,6 +652,7 @@ impl SessionAgent {
         );
 
         let PreparedChatTurn {
+            selection,
             human_input,
             context,
             mut initial_turn,
@@ -573,8 +671,8 @@ impl SessionAgent {
             run_id: turn_id.clone(),
             turn: initial_turn.clone(),
         };
-        let _ = self.conversation_tx.send(start_event);
         self.store.upsert_conversation_turn(&initial_turn).await?;
+        let _ = self.conversation_tx.send(start_event);
 
         let run = match self.run_engine.begin(context).await {
             Ok(run) => run,
@@ -594,9 +692,18 @@ impl SessionAgent {
                 return Err(error);
             }
         };
+        if let Some(human) = &human_input {
+            crate::harness::inbox::entered_run(
+                &self.store.shared_state(),
+                &self.session_id,
+                human.message_id(),
+            )?;
+        }
         self.execute_and_finalize(
             run,
             TurnExecutionInput {
+                selection,
+                review: None,
                 human_input,
                 work: None,
                 model_parts: parts,
@@ -623,6 +730,23 @@ impl SessionAgent {
         let execution = self
             .execute_turn(&mut run, input, agent_turn, &mut execution_state)
             .await;
+        let attempt = self.harness.ledger().current(&turn_id)?;
+        if attempt
+            .as_ref()
+            .is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some())
+        {
+            // The persisted attempt still owns this Run and blocks Work settlement.
+            // RunGuard's recovery policy preserves it until evidence arrives.
+            anyhow::bail!("needs_reconciliation: {}", turn_id);
+        }
+        if execution.is_err()
+            && attempt
+                .as_ref()
+                .is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Settled)
+        {
+            // Settlement is already durable. Leave the projection outbox for replay.
+            return execution;
+        }
         let execution_error = execution.err();
         let finalization = match execution_error.as_ref() {
             None => run.complete().await,
@@ -636,6 +760,11 @@ impl SessionAgent {
         let terminal_event = self
             .commit_terminal_turn(&durable_run, &mut execution_state)
             .await?;
+        if let Some(attempt) = attempt {
+            if finalization.is_ok() && attempt.work.is_none() {
+                self.harness.ledger().ack_projection(&attempt.key)?;
+            }
+        }
         let _ = self.conversation_tx.send(terminal_event);
 
         match (execution_error, finalization.err()) {
@@ -705,57 +834,41 @@ impl SessionAgent {
                 )
             })
             .transpose()?;
-        let mut prefixes = Vec::new();
-        if input.work.is_none() && self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY) {
-            let (prefix, sources) = coordinator
-                .recall_prefix_with_sources(
-                    &context.run,
-                    input.canonical_user_text,
-                    Some(context.user.pin.clone()),
-                )
-                .await?;
-            context.add_context_sources(sources).await?;
-            prefixes.push(ChatContentPart::text(prefix));
-        }
-        let prompt = self.prompts.render(
-            self.feature_scope(),
-            &self.feature_snapshot,
-            &PromptRequest {
-                session_id: self.session_id.clone(),
-            },
-        );
-        if input.work.is_none() {
-            for contribution in prompt.ephemeral.into_iter().rev() {
-                prefixes.insert(0, ChatContentPart::text(contribution));
-            }
-        }
         ensure_turn_not_aborted(agent_turn)?;
         run.complete_step()?;
         let model_context = run.begin_step(RunPhase::AgentLoop)?;
         execution.model_started = true;
-        let model_parts = coordinator
-            .frozen_model_parts(
-                &input.canonical_user_parts,
-                &context.user_parts,
-                input.model_parts,
-            )
-            .await?;
+        let model_parts = input.model_parts;
         let result = self
-            .agent
-            .prompt_parts_durable_with_turn(
-                agent_turn,
-                context.user_parts.clone(),
+            .harness
+            .execute(crate::harness::TurnRequest {
+                parent: None,
+                selection: input.selection,
+                run: model_context,
+                turn: agent_turn,
+                agent: &self.agent,
+                prompts: &self.prompts,
+                features: &self.feature_snapshot,
+                context: context.clone(),
+                canonical: &input.canonical_user_parts,
                 model_parts,
-                prefixes,
-                model_context,
-                context.clone(),
-            )
+                review: input.review.as_ref(),
+                work: input.work.as_ref(),
+                lease: self.execution.as_ref().map(|s| s.handle()),
+            })
             .await;
         let (turn, terminal) = context.projected_turn().await;
-        execution.recorded_turn = Some(turn);
+        if let Ok(Some(external)) = &result {
+            execution.recorded_turn = Some(external.clone());
+            self.agent
+                .restore_model_window(coordinator.restore_window(&self.session_id).await?)
+                .await;
+        } else {
+            execution.recorded_turn = Some(turn);
+        }
         execution.terminal_event = terminal;
         match &result {
-            Ok(()) => run.complete_step()?,
+            Ok(_) => run.complete_step()?,
             Err(error) => run.fail_step(&error.to_string())?,
         }
         run.begin_step(RunPhase::Commit)?;
@@ -790,6 +903,8 @@ impl SessionAgent {
             "work execution requires persistent context"
         );
         let TurnExecutionInput {
+            selection: _,
+            review: _,
             human_input: _,
             work: _,
             model_parts,
@@ -923,6 +1038,7 @@ impl SessionAgent {
                             usage,
                         )?;
                     }
+                    AgentEvent::HarnessDraft { .. } => continue,
                     AgentEvent::TextDelta { .. }
                     | AgentEvent::Reasoning { .. }
                     | AgentEvent::TurnStart { .. }
@@ -1438,6 +1554,8 @@ pub struct Runtime {
     /// Tracks spawned turn tasks (daemon SSE, TUI) so we can await their
     /// completion during graceful shutdown after sending abort signals.
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
+    queue_recovered: tokio::sync::OnceCell<()>,
+    pub(crate) queue_stop: tokio_util::sync::CancellationToken,
     /// Coalescing terminal/startup wakeups for the durable Dream/Lawyer worker.
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     /// Limits concurrent SSE connections to prevent resource exhaustion.
@@ -1470,6 +1588,10 @@ impl Runtime {
     pub fn tool_registry(&self) -> &Arc<ToolRegistry> {
         &self.tool_registry
     }
+    pub fn harness(&self) -> &Arc<crate::harness::AttemptCoordinator> {
+        &self.session_runtime.harness
+    }
+
     pub fn store(&self) -> &Arc<RuntimeStore> {
         &self.store
     }
@@ -1670,6 +1792,8 @@ impl Runtime {
             mcp_tool_bridge,
             workspace_root,
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
+            queue_recovered: Default::default(),
+            queue_stop: tokio_util::sync::CancellationToken::new(),
             memory_wakeup_tx,
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
         };
@@ -2028,6 +2152,125 @@ impl Runtime {
         self.default_session().run_turn(user_input).await
     }
 
+    pub(crate) async fn recover_chat_queue(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.queue_recovered
+            .get_or_try_init(|| self.recover_chat_inputs())
+            .await
+            .map(|_| ())
+    }
+    async fn recover_chat_inputs(self: &Arc<Self>) -> anyhow::Result<()> {
+        use crate::harness::inbox::{self, Delivery};
+        let state = self.store.shared_state();
+        let mut after = None;
+        loop {
+            let (rows, next) = inbox::projection_page(&state, after.as_deref())?;
+            for input in rows {
+                self.context.write_step_input(&input).await?;
+            }
+            let Some(next) = next else {
+                break;
+            };
+            after = Some(next);
+        }
+        let runs = RunEngine::new(self.store.clone());
+        let mut after = None;
+        loop {
+            let (rows, next) = inbox::pending_page(&state, after.as_deref())?;
+            for input in rows {
+                if let Delivery::Turn { run_id } = &input.receipt.delivery {
+                    let exists = runs.get_run(run_id)?.is_some()
+                        || self.harness().ledger().snapshot(run_id)?.is_some();
+                    inbox::recover_claim(&state, &input, exists)?;
+                }
+            }
+            let Some(next) = next else {
+                break;
+            };
+            after = Some(next);
+        }
+        let owner = self.clone();
+        self.spawn_tracked(async move {
+            if let Err(error) = owner.resume_pending_inputs().await {
+                tracing::warn!(%error,"pending chat recovery stopped");
+            }
+        })
+        .await;
+        Ok(())
+    }
+
+    async fn resume_pending_inputs(&self) -> anyhow::Result<()> {
+        use crate::harness::inbox::{self, Delivery};
+        use std::collections::BTreeSet;
+        let state = self.store.shared_state();
+        let mut tasks = JoinSet::new();
+        let mut active = BTreeSet::new();
+        loop {
+            let mut after = None;
+            let mut deferred = false;
+            while let Some(joined) = tasks.try_join_next() {
+                active.remove(&joined?);
+            }
+            loop {
+                if self.queue_stop.is_cancelled() {
+                    break;
+                }
+                let (rows, next) = inbox::pending_page(&state, after.as_deref())?;
+                for input in rows {
+                    let r = &input.receipt;
+                    if r.delivery != Delivery::Pending {
+                        continue;
+                    }
+                    let id = (r.session_id.clone(), r.message_id.clone());
+                    if active.contains(&id) {
+                        continue;
+                    }
+                    if tasks.len() >= 256 {
+                        deferred = true;
+                        break;
+                    }
+                    let session = match self.try_create_session(&r.session_id).await {
+                        Ok(s) => s,
+                        Err(e) if e.is::<plugin_sessions::SessionCapacity>() => {
+                            deferred = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let prepared = session.restore_queued(&input);
+                    let stop = self.queue_stop.clone();
+                    let wake = session.subscribe_queue();
+                    active.insert(id.clone());
+                    tasks.spawn(async move {
+                        if let Err(e) = session.run_queued(prepared, input, stop, wake).await {
+                            tracing::warn!(error=%e,"recovered chat input stopped");
+                        }
+                        id
+                    });
+                }
+                if tasks.len() >= 256 {
+                    deferred = true;
+                    break;
+                }
+                let Some(next) = next else {
+                    break;
+                };
+                after = Some(next);
+            }
+            if !deferred || self.queue_stop.is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                _=self.queue_stop.cancelled()=>break,
+                joined=tasks.join_next(),if !tasks.is_empty()=>{if let Some(joined)=joined{active.remove(&joined?);}},
+                _=tokio::time::sleep(std::time::Duration::from_millis(250))=>{}
+            }
+        }
+        while let Some(joined) = tasks.join_next().await {
+            joined?;
+        }
+        Ok(())
+    }
+
     pub async fn run_turn_parts(&self, user_parts: Vec<ChatContentPart>) -> anyhow::Result<()> {
         self.default_session().run_turn_parts(user_parts).await
     }
@@ -2103,6 +2346,8 @@ impl Runtime {
     pub async fn shutdown(&self, timeout: std::time::Duration) -> anyhow::Result<()> {
         anyhow::ensure!(!timeout.is_zero(), "shutdown timed out after {timeout:?}");
         tracing::info!("shutting down miumiu runtime");
+        self.queue_stop.cancel();
+        self.harness().stop_tasks();
 
         let started = std::time::Instant::now();
         // Signal foreground turns before draining shared context jobs.
@@ -2124,6 +2369,7 @@ impl Runtime {
             let drain_timeout =
                 std::time::Duration::min(timeout.mul_f64(0.4), std::time::Duration::from_secs(10));
             drain_tasks(&self.turn_tasks, drain_timeout, "turn").await;
+            self.harness().join_tasks().await;
 
             // 3. Let runtime-owned workflow/graph drivers reach a durable
             // boundary before their tool transports are torn down.
@@ -3153,6 +3399,7 @@ mod tests {
         let sessions = SessionRuntime::new(
             runtime.session_runtime.builder.clone(),
             SessionRuntimeDependencies {
+                harness: runtime.harness().clone(),
                 context: Some(runtime.context.clone()),
                 store: runtime.store.clone(),
                 memory: runtime.memory.clone(),
@@ -3426,6 +3673,7 @@ mod tests {
             AgentConfig::default(),
         ));
         let session = SessionAgent {
+            harness: runtime.harness().clone(),
             execution: None,
             session_id: "durable-session".to_string(),
             agent,
@@ -3439,6 +3687,7 @@ mod tests {
             memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
             feature_snapshot: Arc::new(crate::features::standard_snapshot()),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
@@ -3509,6 +3758,7 @@ mod tests {
             AgentConfig::default(),
         ));
         let session = SessionAgent {
+            harness: runtime.harness().clone(),
             execution: None,
             session_id: "canonical-session".to_string(),
             agent: agent.clone(),
@@ -3522,6 +3772,7 @@ mod tests {
             memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
             feature_snapshot: Arc::new(crate::features::standard_snapshot()),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
@@ -3588,6 +3839,7 @@ mod tests {
 
         let observed = Arc::new(StdMutex::new(None));
         let session = SessionAgent {
+            harness: runtime.harness().clone(),
             execution: None,
             session_id: "raw-user-memory-session".to_string(),
             agent: Arc::new(Agent::new(
@@ -3607,6 +3859,7 @@ mod tests {
             memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
             feature_snapshot: Arc::new(crate::features::standard_snapshot()),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
@@ -3677,6 +3930,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         let session = SessionAgent {
+            harness: runtime.harness().clone(),
             execution: None,
             session_id: "fast-session".to_string(),
             agent: Arc::new(Agent::new(
@@ -3694,6 +3948,7 @@ mod tests {
             memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
             feature_snapshot: Arc::new(crate::features::standard_snapshot()),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
@@ -3716,6 +3971,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         let session = SessionAgent {
+            harness: runtime.harness().clone(),
             execution: None,
             session_id: "tool-outcome-session".to_string(),
             agent: Arc::new(Agent::new(
@@ -3733,6 +3989,7 @@ mod tests {
             memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
             feature_snapshot: Arc::new(crate::features::standard_snapshot()),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
@@ -3799,6 +4056,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         let session = SessionAgent {
+            harness: runtime.harness().clone(),
             execution: None,
             session_id: "terminal-order-session".to_string(),
             agent: Arc::new(Agent::new(
@@ -3816,6 +4074,7 @@ mod tests {
             memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
             feature_snapshot: Arc::new(crate::features::standard_snapshot()),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
@@ -3886,6 +4145,7 @@ mod tests {
         let runtime = build_runtime(&tmp).await;
         let entered = Arc::new(tokio::sync::Notify::new());
         let session = Arc::new(SessionAgent {
+            harness: runtime.harness().clone(),
             execution: None,
             session_id: "cancelled-session".to_string(),
             agent: Arc::new(Agent::new(
@@ -3905,6 +4165,7 @@ mod tests {
             memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
             feature_snapshot: Arc::new(crate::features::standard_snapshot()),
             prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
             last_active: std::sync::atomic::AtomicU64::new(0),
         });
@@ -4011,6 +4272,7 @@ mod tests {
         ] {
             let session_id = format!("budget-{reason}");
             let session = SessionAgent {
+                harness: runtime.harness().clone(),
                 execution: None,
                 session_id: session_id.clone(),
                 agent: Arc::new(Agent::new(
@@ -4028,6 +4290,7 @@ mod tests {
                 memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
                 feature_snapshot: Arc::new(crate::features::standard_snapshot()),
                 prompt_lock: Mutex::new(()),
+                inbox_change: tokio::sync::watch::channel(0).0,
                 active_turn: std::sync::Mutex::new(None),
                 last_active: std::sync::atomic::AtomicU64::new(0),
             };

@@ -788,7 +788,16 @@ fn validate_template_inputs(
 
 #[derive(Deserialize)]
 struct ChatRequest {
-    #[serde(default, rename = "messageId")]
+    #[serde(default, rename = "inputKind", alias = "input_kind")]
+    input_kind: crate::harness::inbox::InputKind,
+    #[serde(default)]
+    harness: crate::harness::HarnessSelection,
+    #[serde(
+        default,
+        rename = "messageId",
+        alias = "request_id",
+        alias = "requestId"
+    )]
     message_id: Option<String>,
     #[serde(default)]
     message: String,
@@ -1008,6 +1017,8 @@ pub struct ChatServer {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EventStreamQuery {
+    #[serde(default)]
+    harness: bool,
     session_id: Option<String>,
     scope: Option<String>,
 }
@@ -2168,6 +2179,7 @@ async fn event_stream_handler(
     let mut sub_agents = runtime.sub_agents.subscribe();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let session_guard = session;
+    let owner = runtime.clone();
     runtime
         .spawn_tracked(async move {
             let _session_guard = session_guard;
@@ -2185,8 +2197,20 @@ async fn event_stream_handler(
             {
                 return;
             }
+            let mut refresh = tokio::time::interval(Duration::from_secs(1));
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut previous = None;
             loop {
                 let payload = tokio::select! {
+                    _ = refresh.tick(), if query.harness => {
+                        let view = match super::harness::current_session(&owner, _session_guard.session_id()) {
+                            Ok(view) => view, Err(error) => {tracing::warn!(%error,"reading session harness projection"); break;}
+                        };
+                        let token = (view.draft.as_ref().map(|d|d.live_sequence),view.preference.clone(),view.latest.as_ref().map(|v|(v.run_id.clone(),v.cursor)),view.queued_request.as_ref().map(|r|r.sequence));
+                        if previous.as_ref() == Some(&token) {continue;}
+                        previous = Some(token);
+                        DaemonEventPayload::HarnessChanged(view)
+                    }
                     _ = tx.closed() => break,
                     event = conversation.recv() => match event {
                         Ok(event) => DaemonEventPayload::Conversation(event),
@@ -3778,6 +3802,7 @@ async fn graph_template_run_handler(
 
 async fn chat_handler(
     State(runtime): State<Arc<Runtime>>,
+    headers: HeaderMap,
     Json(body): Json<ChatRequest>,
 ) -> axum::response::Response {
     let session_id = match body.session_id.as_deref() {
@@ -3822,6 +3847,9 @@ async fn chat_handler(
         .model_message
         .clone()
         .unwrap_or_else(|| canonical_message.clone());
+    use crate::harness::inbox::{self, InputKind};
+    let kind = body.input_kind;
+    let harness = body.harness.clone();
     let user_parts = match request_parts(body) {
         Ok(parts) => parts,
         Err(error) => {
@@ -3842,19 +3870,40 @@ async fn chat_handler(
     } else {
         vec![ChatContentPart::text(model_message)]
     };
-    let digest = match crate::runtime::chat_requests::content_digest(&canonical_parts, &model_parts)
-    {
+    let digest = match inbox::digest(kind, &canonical_parts, &model_parts, &harness) {
         Ok(value) => value,
         Err(error) => return internal_error("chatDigest", &error),
     };
     let state = runtime.store.shared_state();
+    if kind != InputKind::Followup {
+        match inbox::replay(&state, &session_id, &message_id, &digest) {
+            Ok(Some(r)) => {
+                let mut response = (StatusCode::OK, Json(json!({"input":r}))).into_response();
+                if let Ok(v) = HeaderValue::from_str(&r.request_id) {
+                    response
+                        .headers_mut()
+                        .insert(HeaderName::from_static(DAEMON_REQUEST_ID_HEADER), v);
+                }
+                return response;
+            }
+            Ok(None) => {}
+            Err(error) if error.to_string() == "idempotency_conflict" => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"code":"idempotency_conflict"})),
+                )
+                    .into_response()
+            }
+            Err(error) => return internal_error("chatReceipt", &error),
+        }
+    }
     match crate::runtime::chat_requests::lookup(&state, &session_id, &message_id, &digest) {
         Ok(Some(receipt)) => return replay_chat_receipt(&runtime, &session, receipt).await,
         Ok(None) => {}
         Err(error) => {
             return (
                 StatusCode::CONFLICT,
-                Json(json!({"error":error.to_string()})),
+                Json(json!({"code":"idempotency_conflict","error":error.to_string()})),
             )
                 .into_response()
         }
@@ -3879,21 +3928,9 @@ async fn chat_handler(
                 .into_response();
         }
     };
-    let mut prepared = session.prepare_turn_parts(canonical_parts);
+    let mut prepared = session.prepare_turn_parts(canonical_parts.clone());
     prepared.bind_request_id(request_id.clone());
-    if !session.try_reserve_turn(&prepared) {
-        // A concurrent copy may have reserved and committed the same request.
-        if let Ok(Some(receipt)) =
-            crate::runtime::chat_requests::lookup(&state, &session_id, &message_id, &digest)
-        {
-            return replay_chat_receipt(&runtime, &session, receipt).await;
-        }
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "session already has a pending or active turn" })),
-        )
-            .into_response();
-    }
+    prepared.bind_harness(harness.clone());
     let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
         schema_version: 1,
         session_id: session_id.clone(),
@@ -3902,16 +3939,69 @@ async fn chat_handler(
         run: prepared.run_context().clone(),
         content_digest: digest,
     };
-    match crate::runtime::chat_requests::accept(super::HumanMessageOrigin(()), state, receipt) {
-        Ok(admission) => prepared.bind_human_input(admission),
+    let receipt_only = headers
+        .get("prefer")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("respond-async"))
+        });
+    let admitted = match inbox::enqueue(
+        super::HumanMessageOrigin(()),
+        &state,
+        kind,
+        receipt.clone(),
+        canonical_parts,
+        model_parts,
+        harness,
+    ) {
+        Ok(v) => v,
         Err(error) => {
-            session.release_reserved_request(&request_id);
-            return internal_error("acceptChat", &error);
+            let message = error.to_string();
+            let status = match message.as_str() {
+                "idempotency_conflict" => StatusCode::CONFLICT,
+                "session input queue full" => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return (status, Json(json!({"code":message}))).into_response();
         }
+    };
+    if !admitted.fresh && kind == InputKind::Followup {
+        return replay_chat_receipt(&runtime, &session, admitted.record.admission).await;
     }
+    let input = admitted.record;
+    let accepted =
+        receipt_only.then(|| json!({"request":receipt,"input":input.receipt,"phase":"accepted"}));
+    let stop = runtime.queue_stop.clone();
+    let wake = session.subscribe_queue();
+    if kind != InputKind::Followup {
+        let mut response =
+            (StatusCode::ACCEPTED, Json(json!({"input":input.receipt}))).into_response();
+        if let Ok(value) = HeaderValue::from_str(&input.receipt.request_id) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(DAEMON_REQUEST_ID_HEADER), value);
+        }
+        if kind == InputKind::Steer && admitted.fresh {
+            runtime
+                .spawn_tracked(async move {
+                    let _permit = _permit;
+                    if let Err(e) = session.run_queued(prepared, input, stop, wake).await {
+                        tracing::warn!(error=%e,"queued steering turn stopped");
+                    }
+                })
+                .await;
+        }
+        return response;
+    }
+    let run_id = prepared.run_context().run_id.clone();
     let subscriber = prepared.subscribe();
     let abort_handle = prepared.abort_handle();
     let transport_context = runtime.context.clone();
+    let preview_owner = headers
+        .get("x-miumiu-harness-drafts")
+        .is_some_and(|v| v == "1")
+        .then(|| runtime.harness().clone());
 
     runtime
         .spawn_tracked(async move {
@@ -3925,13 +4015,14 @@ async fn chat_handler(
                 "starting turn execution"
             );
             drive_chat_sse(
-                session.run_prepared_turn(prepared, model_parts),
+                session.run_queued(prepared, input, stop, wake),
                 subscriber,
                 tx,
                 abort_handle,
                 &req_id,
                 &sess_id,
                 Some(transport_context),
+                preview_owner,
             )
             .await;
         })
@@ -3939,12 +4030,20 @@ async fn chat_handler(
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let boxed: ChatEventStream = Box::pin(stream);
-    let mut response = Sse::new(boxed).into_response();
+    let mut response = match accepted {
+        Some(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
+        None => Sse::new(boxed).into_response(),
+    };
     if let Ok(value) = axum::http::header::HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(
             axum::http::header::HeaderName::from_static(DAEMON_REQUEST_ID_HEADER),
             value,
         );
+    }
+    if let Ok(value) = HeaderValue::from_str(&run_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-miumiu-run-id"), value);
     }
     if let Ok(value) = HeaderValue::from_str(&message_id) {
         response
@@ -3965,8 +4064,20 @@ async fn replay_chat_receipt(
         Ok(run) => run,
         Err(error) => return internal_error("chatReceipt", &error),
     };
+    let input = match crate::harness::inbox::receipt(
+        &runtime.store.shared_state(),
+        session.session_id(),
+        &receipt.message_id,
+    ) {
+        Ok(v) => v,
+        Err(e) => return internal_error("chatInputReceipt", &e),
+    };
     let status = run.map(|r| r.status).unwrap_or_else(|| {
-        if session.has_request(&receipt.request_id) {
+        if session.has_request(&receipt.request_id)
+            || input
+                .as_ref()
+                .is_some_and(|r| r.delivery == crate::harness::inbox::Delivery::Pending)
+        {
             crate::runtime::run::RunStatus::Running
         } else {
             crate::runtime::run::RunStatus::Interrupted
@@ -3985,7 +4096,7 @@ async fn replay_chat_receipt(
     };
     let request_id = receipt.request_id.clone();
     let message_id = receipt.message_id.clone();
-    let mut response = Json(json!({"request":receipt, "status":status,
+    let mut response = Json(json!({"request":receipt, "status":status,"input":input,
         "sessionRead":{"sessionId":session.session_id()}, "workReceipts":work_receipts}))
     .into_response();
     if let Ok(value) = HeaderValue::from_str(&request_id) {
@@ -4005,149 +4116,164 @@ async fn drive_chat_sse<F>(
     turn: F,
     mut subscriber: tokio::sync::broadcast::Receiver<AgentEvent>,
     tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
-    abort_handle: Arc<std::sync::atomic::AtomicBool>,
+    _abort_handle: Arc<std::sync::atomic::AtomicBool>,
     request_id: &str,
     session_id: &str,
     context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
+    preview_owner: Option<Arc<crate::harness::AttemptCoordinator>>,
 ) where
     F: std::future::Future<Output = anyhow::Result<()>>,
 {
-    tokio::pin!(turn);
-    let mut turn_completed = false;
-    let mut terminal_event_seen = false;
-    let mut client_connected = true;
-    let mut agent_events_open = true;
+    let (finished, mut result) = tokio::sync::oneshot::channel();
+    let execute = async move {
+        let _ = finished.send(turn.await);
+    };
+    let stream = async move {
+        let mut turn_completed = false;
+        let mut terminal_event_seen = false;
+        let mut client_connected = true;
+        let mut agent_events_open = true;
 
-    loop {
-        tokio::select! {
-            result = &mut turn, if !turn_completed => {
-                turn_completed = true;
-                if let Err(error) = result {
-                    tracing::error!(
-                        request_id,
-                        session_id,
-                        "chat turn failed: {error}"
-                    );
-                    if client_connected {
-                        forward_sse(
-                            &tx,
-                            &mut client_connected,
-                            error_event(sanitize_error(&error)),
-                        )
-                        .await;
-                    }
-                    break;
-                }
-                if terminal_event_seen {
-                    break;
-                }
-            }
-            // Periodic heartbeat to keep the connection alive during long
-            // model turns or slow tool executions.
-            _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)), if client_connected => {
-                // Send an empty-data event as a keepalive. SSE clients
-                // treat events without an event type as no-ops.
-                forward_sse(&tx, &mut client_connected, Event::default().data("")).await;
-            }
-            // Agent event from the broadcast channel.
-            event = subscriber.recv(), if agent_events_open => {
-                match event {
-                    Ok(AgentEvent::Done { stop_reason, .. }) => {
-                        terminal_event_seen = true;
-                        if client_connected {
-                            forward_sse(
-                                &tx,
-                                &mut client_connected,
-                                done_event(stop_reason.to_string()),
-                            )
-                            .await;
-                        }
-                        tracing::info!(
+        loop {
+            tokio::select! {
+                outcome = &mut result, if !turn_completed => {
+                    let result = outcome.expect("tracked turn completed");
+                    turn_completed = true;
+                    if let Err(error) = result {
+                        tracing::error!(
                             request_id,
                             session_id,
-                            "turn completed successfully"
+                            "chat turn failed: {error}"
                         );
-                        if turn_completed {
-                            break;
-                        }
-                    }
-                    Ok(AgentEvent::Error { message }) => {
-                        terminal_event_seen = true;
                         if client_connected {
                             forward_sse(
                                 &tx,
                                 &mut client_connected,
-                                error_event(sanitize_error_str(&message)),
+                                error_event(sanitize_error(&error)),
                             )
                             .await;
                         }
-                        if turn_completed {
-                            break;
-                        }
+                        break;
                     }
-                    Ok(agent_event) => {
-                        if let AgentEvent::TextDelta { delta } | AgentEvent::Reasoning { delta } = &agent_event {
-                            let name = if matches!(agent_event, AgentEvent::TextDelta { .. }) { "text_delta" } else { "reasoning" };
-                            for part in presentation::text_chunks(delta) {
-                                if client_connected {
-                                    forward_sse(&tx, &mut client_connected, Event::default().event(name).data(part)).await;
+                    if terminal_event_seen || !agent_events_open {
+                        break;
+                    }
+                }
+                // Periodic heartbeat to keep the connection alive during long
+                // model turns or slow tool executions.
+                _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)), if client_connected => {
+                    // Send an empty-data event as a keepalive. SSE clients
+                    // treat events without an event type as no-ops.
+                    forward_sse(&tx, &mut client_connected, Event::default().data("")).await;
+                }
+                // Agent event from the broadcast channel.
+                event = subscriber.recv(), if agent_events_open => {
+                    match event {
+                        Ok(AgentEvent::Done { stop_reason, .. }) => {
+                            terminal_event_seen = true;
+                            if client_connected {
+                                forward_sse(
+                                    &tx,
+                                    &mut client_connected,
+                                    done_event(stop_reason.to_string()),
+                                )
+                                .await;
+                            }
+                            tracing::info!(
+                                request_id,
+                                session_id,
+                                "turn completed successfully"
+                            );
+                            if turn_completed {
+                                break;
+                            }
+                        }
+                        Ok(AgentEvent::Error { message }) => {
+                            terminal_event_seen = true;
+                            if client_connected {
+                                forward_sse(
+                                    &tx,
+                                    &mut client_connected,
+                                    error_event(sanitize_error_str(&message)),
+                                )
+                                .await;
+                            }
+                            if turn_completed {
+                                break;
+                            }
+                        }
+                        Ok(agent_event) => {
+                            if let AgentEvent::TextDelta { delta } | AgentEvent::Reasoning { delta } = &agent_event {
+                                let name = if matches!(agent_event, AgentEvent::TextDelta { .. }) { "text_delta" } else { "reasoning" };
+                                for part in presentation::text_chunks(delta) {
+                                    if client_connected {
+                                        forward_sse(&tx, &mut client_connected, Event::default().event(name).data(part)).await;
+                                    }
                                 }
+                                continue;
                             }
-                            continue;
-                        }
-                        if let Some(event) = presentation::tool_event(&agent_event, context.as_deref(), session_id).await {
-                            if client_connected { forward_sse(&tx, &mut client_connected, event).await; }
-                            continue;
-                        }
-                        let sse_event = match &agent_event {
-                            AgentEvent::TurnStart { turn } => {
-                                json_event("turn_start", json!({ "turn": turn }))
+                            if let Some(event) = presentation::tool_event(&agent_event, context.as_deref(), session_id).await {
+                                if client_connected { forward_sse(&tx, &mut client_connected, event).await; }
+                                continue;
                             }
-                            AgentEvent::Progress {
-                                epoch,
-                                model_iterations,
-                                compacted_messages,
-                                usage,
-                            } => json_event(
-                                "progress",
-                                json!({
-                                    "epoch": epoch,
-                                    "modelIterations": model_iterations,
-                                    "compactedMessages": compacted_messages,
-                                    "usage": usage,
-                                }),
-                            ),
-                            // Done/Error handled above; this arm is for
-                            // any future variants we haven't matched.
-                            _ => continue,
-                        };
-                        if client_connected {
-                            forward_sse(&tx, &mut client_connected, sse_event).await;
+                            let sse_event = match &agent_event {
+                                AgentEvent::HarnessDraft { draft } => {
+                                    let Some(owner)=preview_owner.as_ref() else {continue;};
+                                    let current=owner.ledger().snapshot(&draft.key.run_id).ok().flatten()
+                                        .and_then(|s|owner.current_draft(&s));
+                                    if !current.is_some_and(|d|d.key==draft.key && d.live_sequence==draft.live_sequence) {continue;}
+                                    json_event("harness_draft",json!(draft))
+                                }
+                                AgentEvent::TurnStart { turn } => {
+                                    json_event("turn_start", json!({ "turn": turn }))
+                                }
+                                AgentEvent::Progress {
+                                    epoch,
+                                    model_iterations,
+                                    compacted_messages,
+                                    usage,
+                                } => json_event(
+                                    "progress",
+                                    json!({
+                                        "epoch": epoch,
+                                        "modelIterations": model_iterations,
+                                        "compactedMessages": compacted_messages,
+                                        "usage": usage,
+                                    }),
+                                ),
+                                // Done/Error handled above; this arm is for
+                                // any future variants we haven't matched.
+                                _ => continue,
+                            };
+                            if client_connected {
+                                forward_sse(&tx, &mut client_connected, sse_event).await;
+                            }
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        abort_handle.store(true, std::sync::atomic::Ordering::SeqCst);
-                        terminal_event_seen = true;
-                        agent_events_open = false;
-                        if client_connected {
-                            forward_sse(
-                                &tx,
-                                &mut client_connected,
-                                error_event(format!("dropped {n} events (slow client)")),
-                            )
-                            .await;
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            // Lag invalidates only this subscription. The daemon still owns the turn.
+                            terminal_event_seen = true;
+                            agent_events_open = false;
+                            if client_connected {
+                                forward_sse(
+                                    &tx,
+                                    &mut client_connected,
+                                    error_event(format!("dropped {n} events (slow client)")),
+                                )
+                                .await;
+                            }
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        agent_events_open = false;
-                        if turn_completed {
-                            break;
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            agent_events_open = false;
+                            if turn_completed {
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-    }
+    };
+    tokio::join!(execute, stream);
 }
 
 async fn forward_sse(
@@ -4155,7 +4281,10 @@ async fn forward_sse(
     client_connected: &mut bool,
     event: Event,
 ) {
-    if tx.send(Ok(event)).await.is_err() {
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(3), tx.send(Ok(event))).await,
+        Ok(Ok(()))
+    ) {
         *client_connected = false;
     }
 }
@@ -4165,13 +4294,6 @@ async fn chat_cancel_handler(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(session) = runtime.get_session(&session_id).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("unknown session {session_id}") })),
-        )
-            .into_response();
-    };
     let request_id = headers
         .get(DAEMON_REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -4179,13 +4301,34 @@ async fn chat_cancel_handler(
     if request_id.is_empty() {
         return bad_graph_request("missing x-miumiu-request-id");
     }
-    let cancelling = session.cancel_active_turn_request(request_id);
+    let status = if let Some(session) = runtime.get_session(&session_id).await {
+        session.cancel_input_request(request_id)
+    } else {
+        match crate::harness::inbox::withdraw(runtime.store.state(), &session_id, request_id) {
+            Ok(true) => Ok("withdrawn"),
+            Ok(false) => match runtime.get_session(&session_id).await {
+                Some(session) => session.cancel_input_request(request_id),
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error":format!("unknown session {session_id}")})),
+                    )
+                        .into_response()
+                }
+            },
+            Err(error) => Err(error),
+        }
+    };
+    let status = match status {
+        Ok(v) => v,
+        Err(e) => return internal_error("withdrawInput", &e),
+    };
     (
         StatusCode::ACCEPTED,
         Json(json!({
             "ok": true,
             "sessionId": session_id,
-            "status": if cancelling { "cancelling" } else { "idle" }
+            "status": status
         })),
     )
         .into_response()
@@ -4272,10 +4415,12 @@ impl ChatServer {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')),
             "memory operator capability has an invalid format"
         );
+        runtime.recover_chat_queue().await?;
         let rate_limiter = RateLimiter::new(60); // 60-second sliding window
 
         let app = Router::new()
             .merge(super::work::routes())
+            .merge(super::harness::routes())
             .route("/health", get(health_handler))
             .route("/metrics", get(metrics_handler))
             .route("/reload", post(reload_handler))
@@ -4925,6 +5070,7 @@ mod tests {
                         "bounded-test",
                         "default",
                         Some(context),
+                        None,
                     ));
                     let mut response =
                         Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response();
@@ -5402,6 +5548,7 @@ mod tests {
             "request",
             "session",
             None,
+            None,
         ));
         started_rx.await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5453,6 +5600,7 @@ mod tests {
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 "request",
                 "session",
+                None,
                 None,
             ),
         )

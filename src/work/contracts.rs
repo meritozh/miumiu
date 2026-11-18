@@ -135,6 +135,13 @@ pub struct Mandate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecDraft {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::harness::HarnessSelection::is_default"
+    )]
+    pub harness: crate::harness::HarnessSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_goal: Option<super::GoalPlan>,
     pub goal: RecordPin,
     pub constraints: Vec<RecordPin>,
     pub requirements: Vec<DeliveryRequirement>,
@@ -168,6 +175,14 @@ pub struct WorkCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UserAction {
+    ReviewPlan {
+        approved: bool,
+    },
+    DeliverScheduled {
+        due_ms: u64,
+        observed_at_ms: u64,
+        running_since_ms: u64,
+    },
     ReconcileChild {
         child: ChildDecision,
         observation: ChildEffectObservation,

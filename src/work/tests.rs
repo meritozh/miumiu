@@ -100,6 +100,8 @@ impl Fixture {
 
     fn spec(&self, user: &UserAuthority, policy: CompletionPolicy) -> SpecDraft {
         SpecDraft {
+            personal_goal: None,
+            harness: Default::default(),
             goal: user.source.clone(),
             constraints: vec![],
             requirements: vec![DeliveryRequirement {

@@ -44,6 +44,7 @@ pub(crate) fn validate_existing_storage(state: &StateStore) -> WorkResult<()> {
 const CODING_STORE_VERSION: u64 = 2;
 const GRAPH_STORE_VERSION: u64 = 3;
 const RESTART_STORE_VERSION: u64 = 4;
+const PERSONAL_AGENT_STORE_VERSION: u64 = 5;
 
 /// The graph creation batch owns this fence. A B1 daemon must fail startup
 /// before either the recoverer or the work driver can interpret the child.
@@ -68,7 +69,11 @@ pub(crate) fn graph_format_fence(
 fn check_work_header(value: &serde_json::Value) -> WorkResult<()> {
     match value.get("version").and_then(|v| v.as_u64()) {
         Some(
-            SCHEMA_VERSION | CODING_STORE_VERSION | GRAPH_STORE_VERSION | RESTART_STORE_VERSION,
+            SCHEMA_VERSION
+            | CODING_STORE_VERSION
+            | GRAPH_STORE_VERSION
+            | RESTART_STORE_VERSION
+            | PERSONAL_AGENT_STORE_VERSION,
         ) => Ok(()),
         _ => check_schema_version(value, SCHEMA_VERSION, "work header"),
     }
@@ -158,7 +163,11 @@ impl WorkStore {
         )?;
         if !matches!(
             stored.version,
-            SCHEMA_VERSION | CODING_STORE_VERSION | GRAPH_STORE_VERSION | RESTART_STORE_VERSION
+            SCHEMA_VERSION
+                | CODING_STORE_VERSION
+                | GRAPH_STORE_VERSION
+                | RESTART_STORE_VERSION
+                | PERSONAL_AGENT_STORE_VERSION
         ) {
             return Err(WorkError::UnsupportedSchema(stored.version));
         }
@@ -435,6 +444,14 @@ impl WorkStore {
                 &next_cursor,
                 cursor.map_or(0, |c| c.revision),
             )?,
+            // A harness dispatch fences this marker in the same batch as its
+            // intent. Work revisions are domain revisions; an unchanged CAS
+            // on the work record itself would incorrectly increment them.
+            StateMutation::Put {
+                key: harness_guard_key(work.work_id).into_bytes(),
+                value: serde_json::Value::Null,
+                expected_revision: None,
+            },
             put(numbered(work.work_id, "event", work.revision), &event, 0)?,
             put(format!("change/{next_cursor:020}"), &event, 0)?,
         ];
@@ -482,7 +499,7 @@ impl WorkStore {
             .into_iter()
             .map(|m| mmdb::NamespacedStateMutation::new(NAMESPACE, m))
             .collect();
-        let min_version = if work.conditional_restart || work.queue_cursor != 0 {
+        let min_version = if work.personal_goal.is_some() || change.records.iter().any(|r|matches!(r, RecordChange::Spec(s) if !s.definition.harness.is_default())) { PERSONAL_AGENT_STORE_VERSION } else if work.conditional_restart || work.queue_cursor != 0 {
             RESTART_STORE_VERSION
         } else if change.records.iter().any(|record| {
             matches!(record, RecordChange::Spec(spec) if super::CodingProject::from_resources(&spec.definition.mandate.resources).is_some())
@@ -698,6 +715,15 @@ fn index_keys(work: &WorkState) -> Vec<String> {
         work.work_id
     );
     let mut keys = vec![format!("list/all/{suffix}")];
+    if let Some(g) = &work.personal_goal {
+        keys.push(format!(
+            "{}{suffix}",
+            super::goal::session_prefix(&g.session)
+        ));
+    }
+    if let Some(due) = work.scheduled_at() {
+        keys.push(format!("goals/due/{due:020}/{suffix}"));
+    }
     if work.active_run.is_some() {
         keys.push(format!("active/{suffix}"));
     }
@@ -776,4 +802,110 @@ fn page_size(limit: usize) -> WorkResult<usize> {
         1..=MAX_PAGE_SIZE => Ok(limit),
         _ => Err(WorkError::LimitExceeded),
     }
+}
+
+pub(super) fn harness_guard_key(id: WorkId) -> String {
+    format!("dispatch_guard/{id}")
+}
+
+/// Read the fence before examining authority. Any Work change between these
+/// reads and the caller's commit invalidates its compare-and-swap.
+pub(crate) fn harness_dispatch_guard(
+    state: &StateStore,
+    binding: miumiu_core::WorkBinding,
+    run_id: &str,
+) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+    let id = binding.work_id;
+    let key = harness_guard_key(id);
+    let revision = state.get(NAMESPACE, &key)?.map_or(0, |row| row.revision);
+    let work: WorkState = serde_json::from_value(
+        state
+            .get(NAMESPACE, work_key(id))?
+            .ok_or(WorkError::NotFound)?
+            .value,
+    )?;
+    let round: ExecutionRound = serde_json::from_value(
+        state
+            .get(NAMESPACE, round_key(id, run_id))?
+            .ok_or(WorkError::NotFound)?
+            .value,
+    )?;
+    // The active segment is created together with the unique claim. A
+    // reservation alone (which already has a RunID) must never be dispatched.
+    let active = state
+        .get(NAMESPACE, super::usage::segment_key(id, run_id))?
+        .ok_or(WorkError::StaleExecution)?;
+    let active: super::usage::ActiveSegment = serde_json::from_value(active.value)?;
+    anyhow::ensure!(
+        work.binding() == Some(binding)
+            && work.active_run.as_deref() == Some(run_id)
+            && round.binding == binding
+            && round.run_id == run_id
+            && work.spec_revision == round.spec_revision
+            && work.control_revision == round.control_revision
+            && work.pause.is_none()
+            && work.outcome.is_none()
+            && work.recovery.is_empty()
+            && !work.execution_sealed
+            && !work.stop_requested
+            && active.run_id == run_id
+            && active.elapsed_ms.is_none()
+            && matches!(round.status, RoundStatus::Reserved | RoundStatus::Delivered),
+        WorkError::StaleExecution
+    );
+    Ok(mmdb::NamespacedStateMutation::new(
+        NAMESPACE,
+        StateMutation::Put {
+            key: key.into_bytes(),
+            value: serde_json::Value::Null,
+            expected_revision: Some(revision),
+        },
+    ))
+}
+
+/// A result remains evidence even after Work changes. Capture whether it is
+/// eligible to propose delivery and fence that observation in the same commit
+/// as the attempt outcome. The Work domain validates again before publishing.
+pub(crate) fn harness_result_guard(
+    state: &StateStore,
+    binding: miumiu_core::WorkBinding,
+    run_id: &str,
+) -> anyhow::Result<(mmdb::NamespacedStateMutation, bool)> {
+    let id = binding.work_id;
+    let key = harness_guard_key(id);
+    let revision = state.get(NAMESPACE, &key)?.map_or(0, |r| r.revision);
+    let work: WorkState = serde_json::from_value(
+        state
+            .get(NAMESPACE, work_key(id))?
+            .ok_or(WorkError::NotFound)?
+            .value,
+    )?;
+    let round: ExecutionRound = serde_json::from_value(
+        state
+            .get(NAMESPACE, round_key(id, run_id))?
+            .ok_or(WorkError::NotFound)?
+            .value,
+    )?;
+    let applicable = work.binding() == Some(binding)
+        && work.active_run.as_deref() == Some(run_id)
+        && round.binding == binding
+        && round.run_id == run_id
+        && work.spec_revision == round.spec_revision
+        && work.control_revision == round.control_revision
+        && work.pause.is_none()
+        && work.outcome.is_none()
+        && work.recovery.is_empty()
+        && !work.stop_requested
+        && matches!(round.status, RoundStatus::Delivered);
+    Ok((
+        mmdb::NamespacedStateMutation::new(
+            NAMESPACE,
+            StateMutation::Put {
+                key: key.into_bytes(),
+                value: serde_json::Value::Null,
+                expected_revision: Some(revision),
+            },
+        ),
+        applicable,
+    ))
 }

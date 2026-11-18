@@ -71,6 +71,10 @@ impl ChatTuiApp {
         let mut app = Self {
             daemon,
             bundle_name: bootstrap.bundle_name,
+            harness: Default::default(),
+            next_harness: Default::default(),
+            inspected_attempt: None,
+            retry_submission: None,
             feature_snapshot: bootstrap.feature_snapshot,
             workspace_root: std::path::PathBuf::from(bootstrap.workspace_root),
             tools: bootstrap.tools,
@@ -197,6 +201,9 @@ impl ChatTuiApp {
                             }
                             DaemonEventPayload::Task(event) => AppEvent::Task(event),
                             DaemonEventPayload::SubAgent(event) => AppEvent::SubAgent(event),
+                            DaemonEventPayload::HarnessChanged(view) => {
+                                AppEvent::Harness(session_id.clone(), view)
+                            }
                             DaemonEventPayload::WorkChanged(_) => continue,
                             DaemonEventPayload::ResyncRequired => {
                                 let (session, bootstrap) =
@@ -305,6 +312,11 @@ impl ChatTuiApp {
 
     pub(crate) async fn handle_app_event(&mut self, event: AppEvent) -> Result<()> {
         match event {
+            AppEvent::Harness(session, view) => {
+                if session == self.active_session {
+                    self.harness = view;
+                }
+            }
             AppEvent::Conversation(event) => self.handle_conversation_event(event),
             AppEvent::Task(task_event) => self.apply_task_event(task_event),
             AppEvent::SubAgent(subagent_event) => self.apply_subagent_event(subagent_event),
@@ -314,6 +326,7 @@ impl ChatTuiApp {
                 sub_agents,
             } => {
                 if session.session_id == self.active_session {
+                    self.harness.draft = None;
                     self.conversation = session.conversations;
                     self.tools = session.tools;
                     self.tasks = tasks;
@@ -321,6 +334,7 @@ impl ChatTuiApp {
                 }
             }
             AppEvent::DaemonUnavailable(error) => {
+                self.harness.draft = None;
                 self.push_system_message(&format!("Daemon event stream unavailable: {error}"));
             }
             AppEvent::DaemonResult {
@@ -1143,8 +1157,10 @@ impl ChatTuiApp {
     }
 
     pub(crate) async fn submit_input(&mut self) -> Result<()> {
-        if self.pending {
-            self.push_system_message("A turn is already running. Wait for the stream to finish.");
+        if self.pending && !self.input.trim_start().starts_with("/harness ") {
+            self.push_system_message(
+                "Use /harness followup, steer or inject to queue input during this turn.",
+            );
             return Ok(());
         }
 
@@ -1227,12 +1243,17 @@ impl ChatTuiApp {
             model_input =
                 format!("Route this request to the configured agent `{agent}`.\n\n{model_input}");
         }
+        let mut submission =
+            crate::daemon::client::ChatSubmission::new(original_input, model_input);
+        submission.harness = std::mem::take(&mut self.next_harness);
+        self.retry_submission = Some(submission.clone());
         let events_tx = self.events_tx.clone();
         tokio::spawn(async move {
             let result = async {
-                let mut events = daemon
-                    .chat_events_with_model_input(&session_id, &original_input, &model_input)
-                    .await?;
+                let mut events = match daemon.submit_chat(&session_id, &submission).await? {
+                    crate::daemon::client::ChatResponse::Stream { events, .. } => events,
+                    crate::daemon::client::ChatResponse::Existing(_) => return anyhow::Ok(()),
+                };
                 while let Some(event) = events.recv().await {
                     match event.map_err(anyhow::Error::msg)? {
                         crate::agent::types::AgentEvent::Done { .. } => break,

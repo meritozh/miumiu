@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub(super) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
         .route("/v1/work-items", get(list).post(create))
+        .route("/v1/sessions/{session}/goals", get(goals))
         .route("/v1/work-items/changes", get(changes))
         .route("/v1/work-items/summaries", get(summaries))
         .route("/v1/work-operations/{operation}", get(operation_status))
@@ -235,6 +236,25 @@ async fn attention_version(
 ) -> Response {
     execute(runtime, move |work| work.attention_version(id, attention)).await
 }
+async fn goals(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if q.phase.is_some() {
+        return failure(WorkError::Invalid("goals does not accept phase"));
+    }
+    let features = runtime.feature_snapshot().clone();
+    execute(runtime, move |w| {
+        w.session_goals(
+            &session,
+            q.after.as_deref(),
+            if q.limit == 0 { 16 } else { q.limit },
+            &features,
+        )
+    })
+    .await
+}
 async fn list(State(runtime): State<Arc<Runtime>>, Query(query): Query<ListQuery>) -> Response {
     execute(runtime, move |work| {
         work.query(WorkQuery::List {
@@ -290,8 +310,15 @@ async fn execution_detail(
     Path((id, run)): Path<(WorkId, String)>,
     Query(query): Query<SequenceQuery>,
 ) -> Response {
+    let coordinator = runtime.harness().clone();
     execute(runtime, move |work| {
-        work.execution_detail(id, &run, query.after, query.limit)
+        let detail = work.execution_detail(id, &run, query.after, query.limit)?;
+        let harness = coordinator
+            .ledger()
+            .snapshot(&run)
+            .and_then(|s| s.map(super::harness::HarnessRunView::project).transpose())
+            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
+        Ok(WorkExecutionView { detail, harness })
     })
     .await
 }
@@ -394,6 +421,8 @@ mod tests {
             operation_id: OperationId::new(),
             related_work: None,
             spec: ResearchSpec {
+                personal_goal: None,
+                harness: Default::default(),
                 coding: None,
                 constraints: vec![],
                 goal: "Read the isolated fixture".into(),

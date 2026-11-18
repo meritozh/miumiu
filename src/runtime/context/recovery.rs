@@ -366,6 +366,15 @@ impl ContextCoordinator {
                     Err(error) => return Err(error),
                 };
                 match &history.kind {
+                    HistoryKind::Notice
+                        if value.as_ref().and_then(|v| v.get("step_input")).is_some() =>
+                    {
+                        let step: crate::harness::inbox::Projection =
+                            serde_json::from_value(value.unwrap()["step_input"].clone())?;
+                        let message = Message::user(step.text);
+                        restored_bytes += serde_json::to_vec(&message)?.len() + 1;
+                        messages.push(message);
+                    }
                     HistoryKind::UserMessage | HistoryKind::Notice
                         if matches!(history.kind, HistoryKind::UserMessage)
                             || value
@@ -394,6 +403,12 @@ impl ContextCoordinator {
                         message_id,
                         status: MessageStatus::Completed,
                     } => {
+                        let ids = value
+                            .as_ref()
+                            .and_then(|v| v.get("tool_receipt_ids"))
+                            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+                            .transpose()?
+                            .unwrap_or_default();
                         let Some(value) = value.and_then(|value| value.get("message").cloned())
                         else {
                             continue;
@@ -415,14 +430,21 @@ impl ContextCoordinator {
                         } else {
                             let run = header.provenance.run.clone().unwrap_or_default();
                             let turn = model_turns.remove(message_id).unwrap_or(0);
-                            let mut results = BTreeMap::new();
-                            for call in calls {
-                                let id = format!("{run}:{turn}:{}", call.id);
+                            anyhow::ensure!(
+                                ids.is_empty() || ids.len() == calls.len(),
+                                "invalid tool receipt manifest"
+                            );
+                            let mut results = Vec::with_capacity(calls.len());
+                            for (index, call) in calls.into_iter().enumerate() {
+                                let id = ids
+                                    .get(index)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("{run}:{turn}:{}", call.id));
                                 // Results can occur after a nested or overlapping
                                 // run's user input. Resolve the durable call index
                                 // instead of treating that input as an orphan boundary.
                                 let result = self.restored_tool_result(session, &id).await?;
-                                results.insert(id, (call, result));
+                                results.push((call, result));
                             }
                             restored_bytes += flush_pending(
                                 &mut Some(PendingProtocol { message, results }),
@@ -754,7 +776,7 @@ impl ContextCoordinator {
 
 struct PendingProtocol {
     message: Message,
-    results: BTreeMap<String, (rig_core::message::ToolCall, Option<String>)>,
+    results: Vec<(rig_core::message::ToolCall, Option<String>)>,
 }
 
 fn flush_pending(
@@ -763,7 +785,7 @@ fn flush_pending(
 ) -> anyhow::Result<usize> {
     let mut bytes = 0;
     if let Some(pending) = pending.take() {
-        let results = pending.results.into_values().map(|(call, result)| UserContent::ToolResult(ToolResult {
+        let results = pending.results.into_iter().map(|(call, result)| UserContent::ToolResult(ToolResult {
             id: call.id, call_id: call.call_id,
             content: ToolResultContent::from_tool_output(result.unwrap_or_else(||
                 "EffectUnknown: dispatch intent exists without a recoverable result. Reconcile the existing action before retrying; history recovery does not execute it.".into())),

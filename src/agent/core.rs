@@ -35,6 +35,7 @@ const MAX_CONTEXT_MESSAGES: usize = 20;
 
 #[derive(Clone)]
 pub struct AgentTurn {
+    terminal: Option<Arc<std::sync::Mutex<Option<AgentEvent>>>>,
     event_sender: broadcast::Sender<AgentEvent>,
     aborted: Arc<AtomicBool>,
 }
@@ -42,6 +43,7 @@ pub struct AgentTurn {
 impl AgentTurn {
     fn new() -> Self {
         Self {
+            terminal: None,
             event_sender: broadcast::channel(1_024).0,
             aborted: Arc::new(AtomicBool::new(false)),
         }
@@ -53,6 +55,42 @@ impl AgentTurn {
 
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn publish(&self, event: AgentEvent) {
+        let _ = self.event_sender.send(event);
+    }
+
+    pub(crate) fn attempt_turn(&self) -> Self {
+        Self {
+            terminal: Some(Arc::default()),
+            event_sender: self.event_sender.clone(),
+            aborted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn take_terminal(&self) -> Option<AgentEvent> {
+        self.terminal
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    async fn finish(
+        &self,
+        context: Option<&Arc<crate::runtime::context::ContextTurn>>,
+        event: AgentEvent,
+    ) -> anyhow::Result<()> {
+        if let Some(terminal) = &self.terminal {
+            *terminal.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
+        } else {
+            if let Some(context) = context {
+                context.emit(event.clone()).await?;
+            }
+            self.publish(event);
+        }
+        Ok(())
     }
 
     pub fn is_aborted(&self) -> bool {
@@ -120,6 +158,55 @@ impl Agent {
 
     pub fn feature_scope(&self) -> crate::features::FeatureScopeId {
         self.config.feature_scope
+    }
+    pub(crate) fn run_budget(&self) -> &crate::agent::types::AgentRunBudget {
+        &self.config.run_budget
+    }
+
+    pub(crate) async fn pinned_review_tools(
+        &self,
+        path: &std::path::Path,
+        revision: &str,
+    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
+        crate::harness::git_tools::snapshot(
+            path,
+            revision,
+            self.config.feature_scope,
+            &self.config.feature_snapshot,
+        )
+        .await
+    }
+
+    pub(crate) fn bounded_tools(
+        &self,
+        workspace: Option<&std::path::Path>,
+        read_only: bool,
+    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
+        if let Some(execution) = &self.config.execution {
+            return Ok(self
+                .registry
+                .execution_snapshot(execution)
+                .for_controlled_work(read_only));
+        }
+        let root = workspace
+            .ok_or_else(|| anyhow::anyhow!("read-only review has no authorized workspace"))?;
+        let sandbox = plugin_sandbox::Sandbox::new(root.into(), Default::default())?;
+        let registry = ToolRegistry::new();
+        let mut registrations = Vec::new();
+        for tool in plugin_workspace::file_tools(sandbox) {
+            if !read_only || tool.feature.as_str() == crate::features::WORKSPACE_READ {
+                registrations.push(registry.register_scoped(
+                    self.config.feature_scope,
+                    crate::tools::native::bind(tool),
+                )?);
+            }
+        }
+        let snapshot = registry.snapshot(self.config.feature_scope, &self.config.feature_snapshot);
+        anyhow::ensure!(
+            !snapshot.list_tools().is_empty(),
+            "workspace reading is not enabled for this profile"
+        );
+        Ok(snapshot)
     }
 
     pub fn new_turn(&self) -> AgentTurn {
@@ -280,6 +367,7 @@ impl Agent {
     ) -> anyhow::Result<()> {
         self.aborted.store(false, Ordering::SeqCst);
         let turn = AgentTurn {
+            terminal: None,
             event_sender: self.event_sender.clone(),
             aborted: self.aborted.clone(),
         };
@@ -358,14 +446,20 @@ impl Agent {
         let child = run_context.as_ref().is_some_and(|run| {
             run.work.is_some() && run.kind == crate::runtime::run::RunKind::Subagent
         });
+        let budget = match context.as_ref().and_then(|ctx| ctx.native_attempt()) {
+            Some(attempt) => attempt.grant.remaining_budget()?,
+            None => self.config.run_budget.clone(),
+        };
         let params = AgentRunParams {
+            binding: None,
+            continuation: None,
             system_prompt,
             history,
             prompt,
             canonical_prompt: canonical_prompt.clone(),
             registry: self.registry.clone(),
             control: Arc::new(AgentRunControl::with_execution(
-                self.config.run_budget.clone(),
+                budget,
                 self.config.execution.clone(),
             )),
             max_context_messages: MAX_CONTEXT_MESSAGES,
@@ -545,20 +639,14 @@ impl Agent {
                     let event = AgentEvent::Error {
                         message: error.to_string(),
                     };
-                    if let Some(context) = &context {
-                        context.emit(event.clone()).await?;
-                    }
-                    let _ = turn.event_sender.send(event);
+                    turn.finish(context.as_ref(), event).await?;
                     return Err(error);
                 }
                 let event = AgentEvent::Done {
                     stop_reason: output.stop_reason,
-                    usage: output.usage,
+                    usage: Some(output.usage),
                 };
-                if let Some(context) = &context {
-                    context.emit(event.clone()).await?;
-                }
-                let _ = turn.event_sender.send(event);
+                turn.finish(context.as_ref(), event).await?;
                 Ok(())
             }
             Err(error) => {
@@ -573,15 +661,14 @@ impl Agent {
                 let event = AgentEvent::Error {
                     message: format!("{error:#}"),
                 };
+                turn.finish(context.as_ref(), event).await?;
                 if let Some(context) = &context {
-                    context.emit(event.clone()).await?;
                     let (window, _) = context
                         .coordinator
                         .restore_turn_window_at_epoch(&context.run)
                         .await?;
                     self.restore_model_window(window).await;
                 }
-                let _ = turn.event_sender.send(event);
                 Err(error)
             }
         }

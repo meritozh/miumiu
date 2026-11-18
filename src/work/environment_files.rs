@@ -4,7 +4,7 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
-const FILE_LIMIT: usize = 512 * 1024;
+pub(super) const FILE_LIMIT: usize = 512 * 1024;
 
 pub(super) fn validate(path: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -30,7 +30,9 @@ pub(super) fn validate(path: &Path) -> anyhow::Result<()> {
 }
 pub(super) fn read(root: &File, path: &Path) -> anyhow::Result<Vec<u8>> {
     validate(path)?;
-    let f = crate::rooted_file::open_regular(root, path)?;
+    read_file(crate::rooted_file::open_regular(root, path)?)
+}
+pub(super) fn read_file(f: File) -> anyhow::Result<Vec<u8>> {
     let meta = f.metadata()?;
     anyhow::ensure!(
         meta.is_file() && meta.len() <= FILE_LIMIT as u64,

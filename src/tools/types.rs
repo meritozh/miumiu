@@ -17,6 +17,8 @@ pub use miumiu_core::tool::*;
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvocationContext {
     #[serde(skip)]
+    pub(crate) attempt_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[serde(skip)]
     pub(crate) user_turn: Option<crate::runtime::context::UserTurnHandle>,
     #[serde(skip)]
     pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
@@ -42,6 +44,7 @@ impl ToolInvocationContext {
     pub fn new(feature_scope: FeatureScopeId, features: &FeatureSnapshot) -> Self {
         Self {
             feature_scope,
+            attempt_abort: None,
             execution: None,
             user_turn: None,
             feature_digest: Some(features.digest.clone()),
@@ -59,6 +62,7 @@ impl ToolInvocationContext {
     pub(crate) fn from_snapshot(scope: FeatureScopeId, feature_digest: &str) -> Self {
         Self {
             feature_scope: scope,
+            attempt_abort: None,
             execution: None,
             user_turn: None,
             feature_digest: Some(feature_digest.to_string()),
@@ -105,6 +109,16 @@ impl ToolInvocationContext {
     pub fn with_graph(mut self, graph: GraphToolInvocationContext) -> Self {
         self.graph = Some(graph);
         self
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.attempt_abort
+            .as_ref()
+            .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst))
+            || self
+                .execution
+                .as_ref()
+                .is_some_and(|lease| lease.stopped().is_some())
     }
 
     pub fn run_id(&self) -> Option<&str> {
@@ -171,6 +185,12 @@ impl NoToolEffect {
 /// Async handler trait — the actual logic a tool executes.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
+    fn prepare_approval(
+        &self,
+        _input: &serde_json::Value,
+    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+        Ok(None)
+    }
     /// Frontend tools are visible only to a live admitted human root turn.
     fn requires_user_turn(&self) -> bool {
         false

@@ -55,9 +55,45 @@ impl ToolHandler for ReadHandler {
 
 struct WriteHandler {
     sandbox: Arc<Sandbox>,
+    approved: Option<Arc<plugin_sandbox::rooted_file::PinnedTarget>>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for WriteHandler {
+    fn prepare_approval(
+        &self,
+        input: &serde_json::Value,
+    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+        let target = Arc::new(
+            self.sandbox.pin_target(
+                input["path"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing path"))?,
+            )?,
+        );
+        let content = input["content"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing content"))?;
+        anyhow::ensure!(
+            content.len() as u64 <= self.sandbox.limits().max_write_bytes,
+            "write exceeds byte limit"
+        );
+        let description = format!(
+            "Write {} ({} → {} bytes)",
+            target.path().display(),
+            target.prior_bytes().unwrap_or(0),
+            content.len()
+        );
+        let effective_input = serde_json::json!({"workspace":self.sandbox.root(),"path":target.path(),"target":target.witness(),"content":content});
+        Ok(Some(plugin_tools::PreparedEffect {
+            effective_input,
+            description,
+            handler: Arc::new(Self {
+                sandbox: self.sandbox.clone(),
+                approved: Some(target),
+            }),
+        }))
+    }
+
     async fn execute(
         &self,
         input: &serde_json::Value,
@@ -79,17 +115,60 @@ impl ToolHandler for WriteHandler {
             );
         }
 
-        let resolved = self.sandbox.jail(path)?;
-        self.sandbox.replace(&resolved, content.as_bytes())?;
+        if let Some(target) = &self.approved {
+            target.replace(content.as_bytes())?;
+        } else {
+            self.sandbox
+                .replace(&self.sandbox.jail(path)?, content.as_bytes())?;
+        }
         Ok(serde_json::json!({ "ok": true }))
     }
 }
 
 struct EditHandler {
     sandbox: Arc<Sandbox>,
+    approved: Option<Arc<plugin_sandbox::rooted_file::PinnedTarget>>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for EditHandler {
+    fn prepare_approval(
+        &self,
+        input: &serde_json::Value,
+    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+        let target = Arc::new(
+            self.sandbox.pin_target(
+                input["path"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing path"))?,
+            )?,
+        );
+        let prior = target
+            .prior_bytes()
+            .ok_or_else(|| anyhow::anyhow!("edit target missing"))?;
+        let old = input["oldText"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing oldText"))?;
+        let new = input["newText"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing newText"))?;
+        let description = format!(
+            "Edit {} ({} bytes): replace each {}-byte match with {} bytes",
+            target.path().display(),
+            prior,
+            old.len(),
+            new.len()
+        );
+        let effective_input = serde_json::json!({"workspace":self.sandbox.root(),"path":target.path(),"target":target.witness(),"oldText":old,"newText":new});
+        Ok(Some(plugin_tools::PreparedEffect {
+            effective_input,
+            description,
+            handler: Arc::new(Self {
+                sandbox: self.sandbox.clone(),
+                approved: Some(target),
+            }),
+        }))
+    }
+
     async fn execute(
         &self,
         input: &serde_json::Value,
@@ -104,15 +183,17 @@ impl ToolHandler for EditHandler {
         let new_text = input["newText"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing newText"))?;
-        let resolved = self.sandbox.jail(path)?;
-        let file = self.sandbox.open_regular(&resolved)?;
+        let file = match &self.approved {
+            Some(target) => target.open_regular()?,
+            None => self.sandbox.open_regular(&self.sandbox.jail(path)?)?,
+        };
         let mut content = String::new();
         let limit = self.sandbox.limits().max_read_bytes;
         file.take(limit.saturating_add(1))
             .read_to_string(&mut content)?;
         anyhow::ensure!(content.len() as u64 <= limit, "edit exceeds max_read_bytes");
         if !content.contains(old_text) {
-            anyhow::bail!("oldText not found in {}", resolved.display());
+            anyhow::bail!("oldText not found in {}", path);
         }
         let new_content = content.replace(old_text, new_text);
         let max = self.sandbox.limits().max_write_bytes as usize;
@@ -123,7 +204,12 @@ impl ToolHandler for EditHandler {
                 max
             );
         }
-        self.sandbox.replace(&resolved, new_content.as_bytes())?;
+        if let Some(target) = &self.approved {
+            target.replace(new_content.as_bytes())?;
+        } else {
+            self.sandbox
+                .replace(&self.sandbox.jail(path)?, new_content.as_bytes())?;
+        }
         Ok(serde_json::json!({ "ok": true }))
     }
 }
@@ -387,7 +473,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
                 "required": ["content", "truncated", "file_size_bytes"]
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
-            effect: ToolEffectContract::read_only(),
+            effect: ToolEffectContract::read_only().with_concurrent_reads(),
             memory_exposure: plugin_tools::MemoryExposureContract::none(),
             handler: Arc::new(ReadHandler {
                 sandbox: sandbox.clone(),
@@ -413,7 +499,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             effect: ToolEffectContract::non_idempotent_write(),
             memory_exposure: plugin_tools::MemoryExposureContract::none(),
             handler: Arc::new(WriteHandler {
-                sandbox: sandbox.clone(),
+                approved:None, sandbox: sandbox.clone(),
             }),
         },
         Tool {
@@ -437,7 +523,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             effect: ToolEffectContract::non_idempotent_write(),
             memory_exposure: plugin_tools::MemoryExposureContract::none(),
             handler: Arc::new(EditHandler {
-                sandbox: sandbox.clone(),
+                approved:None, sandbox: sandbox.clone(),
             }),
         },
         Tool {
@@ -462,7 +548,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
                 "required": ["files"]
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
-            effect: ToolEffectContract::read_only(),
+            effect: ToolEffectContract::read_only().with_concurrent_reads(),
             memory_exposure: plugin_tools::MemoryExposureContract::none(),
             handler: Arc::new(GlobHandler {
                 sandbox: sandbox.clone(),
@@ -498,7 +584,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
                 "required": ["matches"]
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
-            effect: ToolEffectContract::read_only(),
+            effect: ToolEffectContract::read_only().with_concurrent_reads(),
             memory_exposure: plugin_tools::MemoryExposureContract::none(),
             handler: Arc::new(GrepHandler { sandbox }),
         },
@@ -632,7 +718,10 @@ mod tests {
             ..SandboxLimits::default()
         };
         let sandbox = Sandbox::new(tmp.path().to_path_buf(), limits).unwrap();
-        let h = WriteHandler { sandbox };
+        let h = WriteHandler {
+            sandbox,
+            approved: None,
+        };
         let big = "x".repeat(32);
         let err = h
             .execute(
@@ -655,25 +744,31 @@ mod tests {
         for i in 0..12 {
             let sandbox = sb.clone();
             tasks.spawn(async move {
-                WriteHandler { sandbox }
-                    .execute(
-                        &serde_json::json!({"path":"out","content":format!("record-{i}")}),
-                        &context(),
-                    )
-                    .await
-                    .unwrap();
+                WriteHandler {
+                    sandbox,
+                    approved: None,
+                }
+                .execute(
+                    &serde_json::json!({"path":"out","content":format!("record-{i}")}),
+                    &context(),
+                )
+                .await
+                .unwrap();
             });
         }
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
-        EditHandler { sandbox: sb }
-            .execute(
-                &serde_json::json!({"path":"out","oldText":"record-","newText":"value-"}),
-                &context(),
-            )
-            .await
-            .unwrap();
+        EditHandler {
+            sandbox: sb,
+            approved: None,
+        }
+        .execute(
+            &serde_json::json!({"path":"out","oldText":"record-","newText":"value-"}),
+            &context(),
+        )
+        .await
+        .unwrap();
         let path = dir.path().join("out");
         assert!(path.symlink_metadata().unwrap().is_file());
         let value = std::fs::read_to_string(path).unwrap();
@@ -685,6 +780,7 @@ mod tests {
     async fn write_is_atomic() {
         let tmp = tempfile::tempdir().unwrap();
         let h = WriteHandler {
+            approved: None,
             sandbox: fresh_sandbox(&tmp),
         };
         h.execute(

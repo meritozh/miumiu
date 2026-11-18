@@ -46,9 +46,13 @@ pub fn open_regular(root: &File, path: &Path) -> anyhow::Result<File> {
     Ok(f)
 }
 pub fn replace(root: &File, path: &Path, content: &[u8]) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let (dir, leaf) = parent(root, path)?;
-    let mode = match open(&dir, &leaf, libc::O_RDONLY, 0) {
+    replace_at(&dir, &leaf, content)
+}
+
+fn replace_at(dir: &File, leaf: &CString, content: &[u8]) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match open(dir, leaf, libc::O_RDONLY, 0) {
         Ok(old) => {
             let meta = old.metadata()?;
             anyhow::ensure!(meta.is_file(), "expected regular file");
@@ -87,4 +91,93 @@ pub fn replace(root: &File, path: &Path, content: &[u8]) -> anyhow::Result<()> {
         unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
     }
     Ok(result?)
+}
+
+/// An approved write targets this open directory and leaf, even when another
+/// process changes a symlink or renames a directory after the approval.
+#[derive(Debug)]
+pub struct PinnedTarget {
+    root: File,
+    dir: File,
+    leaf: CString,
+    relative: std::path::PathBuf,
+    root_id: (u64, u64),
+    parent_id: (u64, u64),
+    prior: Option<FileStamp>,
+}
+
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp(dir: &File, leaf: &CString) -> anyhow::Result<Option<FileStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    match open(dir, leaf, libc::O_RDONLY, 0) {
+        Ok(f) => {
+            let m = f.metadata()?;
+            anyhow::ensure!(m.is_file(), "expected regular file");
+            Ok(Some((
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl PinnedTarget {
+    pub fn capture(root: &File, path: &Path) -> anyhow::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, leaf) = parent(root, path)?;
+        let r = root.metadata()?;
+        let p = dir.metadata()?;
+        let prior = stamp(&dir, &leaf)?;
+        Ok(Self {
+            root: root.try_clone()?,
+            dir,
+            leaf,
+            relative: path.to_owned(),
+            root_id: (r.dev(), r.ino()),
+            parent_id: (p.dev(), p.ino()),
+            prior,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.relative
+    }
+    pub fn prior_bytes(&self) -> Option<u64> {
+        self.prior.map(|s| s.2)
+    }
+    pub fn witness(&self) -> String {
+        format!("{:?}/{:?}/{:?}", self.root_id, self.parent_id, self.prior)
+    }
+    fn check(&self) -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let (current, _) = parent(&self.root, &self.relative)?;
+        let directory = current.metadata()?;
+        anyhow::ensure!(
+            (directory.dev(), directory.ino()) == self.parent_id,
+            "approved parent directory moved"
+        );
+        anyhow::ensure!(
+            stamp(&self.dir, &self.leaf)? == self.prior,
+            "approved file changed"
+        );
+        Ok(())
+    }
+    pub fn open_regular(&self) -> anyhow::Result<File> {
+        self.check()?;
+        let f = open(&self.dir, &self.leaf, libc::O_RDONLY, 0)?;
+        anyhow::ensure!(f.metadata()?.is_file(), "expected regular file");
+        Ok(f)
+    }
+    pub fn replace(&self, content: &[u8]) -> anyhow::Result<()> {
+        self.check()?;
+        replace_at(&self.dir, &self.leaf, content)
+    }
 }

@@ -36,10 +36,17 @@ const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// A desktop submission retains this identity until its outcome is known.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSubmission {
+    #[serde(default)]
+    pub input_kind: crate::harness::inbox::InputKind,
     pub message_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::harness::HarnessSelection::is_default"
+    )]
+    pub harness: crate::harness::HarnessSelection,
     pub canonical_message: String,
     pub model_message: String,
 }
@@ -47,6 +54,8 @@ impl ChatSubmission {
     pub fn new(canonical_message: String, model_message: String) -> Self {
         Self {
             message_id: uuid::Uuid::new_v4().to_string(),
+            input_kind: Default::default(),
+            harness: Default::default(),
             canonical_message,
             model_message,
         }
@@ -560,21 +569,74 @@ impl DaemonClient {
         Ok(ChatResponse::Stream { request_id, events })
     }
 
+    /// Return after durable admission. Dropping this response does not stop the run.
+    pub async fn admit_chat(
+        &self,
+        session: &str,
+        submission: &ChatSubmission,
+    ) -> anyhow::Result<serde_json::Value> {
+        let response = self
+            .request(self.chat_submission_request(session, submission))
+            .header("prefer", "respond-async")
+            .send()
+            .await?;
+        self.decode_json(response).await
+    }
+
+    fn chat_submission_request(
+        &self,
+        session: &str,
+        submission: &ChatSubmission,
+    ) -> reqwest::RequestBuilder {
+        self.client.post(format!("{}/chat", self.base_url)).header("x-miumiu-harness-drafts","1").json(&serde_json::json!({
+            "sessionId":session, "messageId":submission.message_id, "inputKind":submission.input_kind,
+            "message":submission.canonical_message, "canonicalMessage":submission.canonical_message,
+            "modelMessage":submission.model_message, "harness":submission.harness,
+        }))
+    }
+
+    pub async fn session_harness(
+        &self,
+        session: &str,
+    ) -> anyhow::Result<crate::daemon::harness::SessionHarnessView> {
+        self.get_json(
+            &format!("/v1/sessions/{}/harness", Self::path_segment(session)?),
+            &[],
+        )
+        .await
+    }
+    pub async fn prefer_harness(
+        &self,
+        session: &str,
+        profile: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.post_json(
+            &format!("/v1/sessions/{}/harness", Self::path_segment(session)?),
+            &serde_json::json!({"profile":profile}),
+        )
+        .await
+    }
+    pub(crate) fn path_segment(value: &str) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            !value.is_empty()
+                && !matches!(value, "." | "..")
+                && !value.chars().any(char::is_control),
+            "invalid path component"
+        );
+        let mut url = reqwest::Url::parse("http://localhost/")?;
+        url.path_segments_mut()
+            .expect("hierarchical URL")
+            .push(value);
+        Ok(url.path().trim_start_matches('/').to_string())
+    }
+
     async fn send_chat_submission(
         &self,
         session_id: &str,
         submission: &ChatSubmission,
     ) -> anyhow::Result<reqwest::Response> {
-        let response =
-            self.request(self.client.post(format!("{}/chat", self.base_url)).json(
-                &serde_json::json!({
-                    "sessionId": session_id,
-                    "messageId": submission.message_id,
-                    "message": submission.canonical_message,
-                    "canonicalMessage": submission.canonical_message,
-                    "modelMessage": submission.model_message,
-                }),
-            ))
+        let response = self
+            .request(self.chat_submission_request(session_id, submission))
             .send()
             .await?;
         if response.status().is_success() {
@@ -711,7 +773,7 @@ impl DaemonClient {
                         ))
                         .await;
                 }
-                let _ = client.cancel_chat_request(&session_id, &request_id).await;
+                // Closing a subscriber leaves execution with its daemon owner.
             }
             client.clear_chat_request(&session_id, &request_id);
         });
@@ -819,7 +881,7 @@ impl DaemonClient {
             .request(
                 self.client
                     .get(format!("{}/v1/events", self.base_url))
-                    .query(&[("sessionId", session_id)]),
+                    .query(&[("sessionId", session_id), ("harness", "true")]),
             )
             .send()
             .await?;
@@ -1167,6 +1229,9 @@ pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEv
     let event = match event_type {
         "text_delta" => AgentEvent::TextDelta {
             delta: data.to_string(),
+        },
+        "harness_draft" => AgentEvent::HarnessDraft {
+            draft: serde_json::from_str(data).context("invalid harness draft event")?,
         },
         "reasoning" => AgentEvent::Reasoning {
             delta: data.to_string(),

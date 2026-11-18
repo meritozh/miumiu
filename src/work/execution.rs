@@ -31,6 +31,7 @@ pub(super) struct WorkControl {
 /// A dispatch reservation can be queried/replayed freely. It grants no right to
 /// execute. Only claim_execution can return a non-copyable start.
 pub(crate) struct WorkExecutionStart {
+    pub review: Option<super::harness::WorkReview>,
     pub run: RunGuard,
     pub input: ExecutionInput,
     pub scope: Arc<ExecutionScope>,
@@ -158,6 +159,11 @@ impl WorkEngine {
             _ => Vec::new(),
         };
         let input = ExecutionInput {
+            plan_grant: snapshot
+                .state
+                .personal_goal
+                .as_ref()
+                .and_then(|g| g.review_source.clone()),
             predecessor_run: snapshot
                 .state
                 .current_continuation()
@@ -174,7 +180,21 @@ impl WorkEngine {
             spec_revision: snapshot.state.spec_revision,
             control_revision: snapshot.state.control_revision,
             goal: snapshot.spec.definition.goal.clone(),
-            constraints: snapshot.spec.definition.constraints.clone(),
+            constraints: snapshot
+                .spec
+                .definition
+                .constraints
+                .iter()
+                .cloned()
+                .chain(
+                    snapshot
+                        .spec
+                        .definition
+                        .personal_goal
+                        .iter()
+                        .map(|p| p.plan.clone()),
+                )
+                .collect(),
             requirements: snapshot
                 .spec
                 .definition
@@ -254,7 +274,7 @@ impl WorkEngine {
         let sources = spec
             .sources()
             .into_iter()
-            .chain(input.sources())
+            .chain(input.guard_sources())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -420,6 +440,7 @@ impl WorkEngine {
         };
         control.state = Some(state);
         Ok(Some(WorkExecutionStart {
+            review: None,
             run,
             input,
             scope,
@@ -603,7 +624,7 @@ impl WorkAuthority {
         let sources = spec
             .sources()
             .into_iter()
-            .chain(self.input.sources())
+            .chain(self.input.guard_sources())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -648,7 +669,7 @@ impl WorkAuthority {
                 &spec
                     .sources()
                     .into_iter()
-                    .chain(self.input.sources())
+                    .chain(self.input.guard_sources())
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>(),

@@ -2,6 +2,7 @@ pub mod agent;
 pub mod composition;
 pub mod daemon;
 pub mod features;
+pub mod harness;
 pub mod llm;
 pub mod mcp;
 pub mod memory;

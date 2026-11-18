@@ -4,6 +4,7 @@ mod actions;
 mod app;
 mod details;
 mod engine;
+mod harness;
 mod inspector;
 mod outbox;
 mod session;

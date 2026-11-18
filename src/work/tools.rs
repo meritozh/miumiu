@@ -101,7 +101,22 @@ pub(crate) fn assemble(
     let features = &spec.mandate.features;
     let mut sandboxes = Vec::new();
     let mut origins = BTreeSet::new();
+    let fixed_checkout = spec
+        .harness
+        .workspace
+        .as_ref()
+        .filter(|_| spec.harness.read_only);
     for resource in &spec.mandate.resources {
+        if let Some(root) = fixed_checkout {
+            match resource {
+                WorkResource::Directory { path, .. } if path != root => continue,
+                WorkResource::WebOrigin { .. } => continue,
+                WorkResource::CodingProject(_) => {
+                    anyhow::bail!("a coding Work requires a mutation-capable profile")
+                }
+                _ => {}
+            }
+        }
         match resource {
             WorkResource::Directory {
                 path,
@@ -242,6 +257,116 @@ pub(super) fn tool(
         effect,
         memory_exposure: MemoryExposureContract::none(),
         handler,
+    }
+}
+
+pub(super) fn pinned_read(
+    runtime: Arc<WorkRuntime>,
+    input: ExecutionInput,
+    checkout: crate::harness::drivers::checkout::Checkout,
+) -> Tool {
+    tool("read_file","Read a tracked UTF-8 file from the fixed Git revision. Use a relative or checkout-absolute path. Use path '.' to list files, optionally with a prefix and an after cursor. Use offset to continue a file. Cite the Work source.pin returned with each page.",WORKSPACE_READ,
+        json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"prefix":{"type":"string"},"after":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+        ToolEffectContract::read_only(),Arc::new(PinnedRead{owner:Arc::new(WorkTools{runtime,input}),checkout}))
+}
+
+struct PinnedRead {
+    owner: Arc<WorkTools>,
+    checkout: crate::harness::drivers::checkout::Checkout,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitPage {
+    path: std::path::PathBuf,
+    #[serde(default)]
+    offset: u64,
+    after: Option<String>,
+    prefix: Option<String>,
+}
+#[async_trait::async_trait]
+impl ToolHandler for PinnedRead {
+    async fn execute(
+        &self,
+        input: &Value,
+        invocation: &ToolInvocationContext,
+    ) -> anyhow::Result<Value> {
+        let identity = self.owner.identity(invocation)?;
+        let page: GitPage = serde_json::from_value(input.clone())?;
+        let path = if page.path.is_absolute() {
+            page.path
+                .strip_prefix(&self.checkout.root)
+                .map_err(|_| anyhow::anyhow!("path outside the pinned checkout"))?
+        } else {
+            page.path.as_path()
+        };
+        let path = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
+        let (mut value, location, body, truncated) = if path == "." || path.is_empty() {
+            anyhow::ensure!(page.offset == 0, "use an after cursor for a listing");
+            let result = self
+                .checkout
+                .tool(
+                    "list_files",
+                    &json!({"after":page.after,"prefix":page.prefix}),
+                )
+                .await?;
+            let body = serde_json::to_string(&result)?;
+            let truncated = result["more"].as_bool() == Some(true);
+            (
+                result,
+                format!("git:{}:tree", self.checkout.commit),
+                body,
+                truncated,
+            )
+        } else {
+            anyhow::ensure!(
+                page.after.is_none() && page.prefix.is_none(),
+                "listing filters apply only to a directory listing"
+            );
+            let result = self
+                .checkout
+                .tool("read_file", &json!({"path":path,"offset":page.offset}))
+                .await?;
+            let text = result["text"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Git broker returned no text"))?
+                .to_owned();
+            let blob = result["blob"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Git broker returned no blob id"))?;
+            let end = page.offset.saturating_add(text.len() as u64);
+            let location = format!(
+                "git:{}:{path}#{blob}@{}..{end}",
+                self.checkout.commit, page.offset
+            );
+            let truncated = page.offset != 0 || !result["next_offset"].is_null();
+            (result, location, text, truncated)
+        };
+        let owner = self.owner.clone();
+        let runtime = owner.runtime.clone();
+        let record = runtime
+            .blocking(move || {
+                Ok(owner.save(
+                    identity,
+                    ContentKind::Source {
+                        location,
+                        truncated,
+                    },
+                    body,
+                    vec![],
+                )?)
+            })
+            .await?;
+        value["source"] = serde_json::to_value(record)?;
+        Ok(value)
+    }
+    async fn execute_with_sources(
+        &self,
+        input: &Value,
+        invocation: &ToolInvocationContext,
+    ) -> anyhow::Result<DerivedToolOutput> {
+        source_derived(self.execute(input, invocation).await?)
     }
 }
 

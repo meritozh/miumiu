@@ -178,6 +178,15 @@ pub struct ToolEffectContract {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_role: Option<WorkToolRole>,
     pub effect_class: EffectClass,
+    /// Opt-in for independent reads which may overlap other declared reads.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub concurrent_read: bool,
+    /// The handler actively observes an in-flight stop and drains the operation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cooperative_cancel: bool,
+    /// Maximum physical execution timeout enforced by the handler.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
     pub supports_idempotency_key: bool,
     pub supports_reconciliation: bool,
     pub supports_compensation: bool,
@@ -187,6 +196,9 @@ impl ToolEffectContract {
     pub const fn new(effect_class: EffectClass) -> Self {
         Self {
             effect_class,
+            concurrent_read: false,
+            cooperative_cancel: false,
+            max_duration_ms: None,
             work_role: None,
             supports_idempotency_key: false,
             supports_reconciliation: false,
@@ -208,6 +220,23 @@ impl ToolEffectContract {
 
     pub const fn non_idempotent_write() -> Self {
         Self::new(EffectClass::NonIdempotentWrite)
+    }
+
+    pub const fn with_cooperative_timeout(mut self, max_duration_ms: u64) -> Self {
+        self.cooperative_cancel = true;
+        self.max_duration_ms = Some(max_duration_ms);
+        self
+    }
+
+    pub const fn with_concurrent_reads(mut self) -> Self {
+        self.concurrent_read =
+            matches!(self.effect_class, EffectClass::Pure | EffectClass::ReadOnly);
+        self
+    }
+
+    pub const fn can_overlap_read(self) -> bool {
+        self.concurrent_read
+            && matches!(self.effect_class, EffectClass::Pure | EffectClass::ReadOnly)
     }
 
     pub const fn with_idempotency_key_support(mut self) -> Self {

@@ -53,8 +53,22 @@ impl<H> Tool<H> {
 }
 pub type NativeTool = Tool<Arc<dyn NativeHandler>>;
 pub type Stopped<'a> = dyn Fn() -> bool + Sync + Send + 'a;
+/// An immutable invocation prepared by its real handler for human approval.
+/// Effective identity is hashed by the host. Only the preview is displayed.
+pub struct PreparedEffect<H> {
+    pub effective_input: serde_json::Value,
+    pub description: String,
+    pub handler: H,
+}
+
 #[async_trait::async_trait]
 pub trait NativeHandler: Send + Sync {
+    fn prepare_approval(
+        &self,
+        _input: &serde_json::Value,
+    ) -> anyhow::Result<Option<PreparedEffect<Arc<dyn NativeHandler>>>> {
+        Ok(None)
+    }
     fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         Ok(input.clone())
     }

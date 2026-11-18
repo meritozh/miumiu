@@ -241,6 +241,19 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Desktop => unreachable!("desktop is handled before the tokio runtime starts"),
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
+        Commands::Harness {
+            data_root,
+            subcommand,
+        } => {
+            let paths = match data_root {
+                Some(root) => {
+                    anyhow::ensure!(root.is_absolute(), "--data-root must be an absolute path");
+                    RuntimePaths::resolve(root.to_str().context("--data-root is not UTF-8")?)
+                }
+                None => resolve_paths(),
+            };
+            miumiu::transport::harness::run(&paths, subcommand).await
+        }
         Commands::Work {
             subcommand,
             data_root,
@@ -1824,6 +1837,7 @@ async fn print_daemon_agent_output(
             AgentEvent::Error { message } => anyhow::bail!(message),
             AgentEvent::ToolStart { .. }
             | AgentEvent::ToolEnd { .. }
+            | AgentEvent::HarnessDraft { .. }
             | AgentEvent::Reasoning { .. }
             | AgentEvent::TurnStart { .. }
             | AgentEvent::Progress { .. } => {}

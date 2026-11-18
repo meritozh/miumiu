@@ -39,20 +39,21 @@ impl Kind {
     ) {
         use ExecutionOperation as O;
         let path = json!({"type":"string"});
-        let ro = ToolEffectContract::read_only();
+        let ro = ToolEffectContract::read_only().with_concurrent_reads();
         let wr = ToolEffectContract::idempotent_write();
         match self {
             Self::List=>("project_list","List checkout paths matching an optional Git path pattern.",WORKSPACE_READ,O::ProjectRead,json!({"type":"object","properties":{"pattern":path}}),ro),
             Self::Read=>("project_read","Read one relative text file in this checkout.",WORKSPACE_READ,O::ProjectRead,json!({"type":"object","properties":{"path":path},"required":["path"]}),ro),
             Self::Write=>("project_write","Atomically write a file in an existing directory of this checkout.",WORKSPACE_WRITE,O::ProjectWrite,json!({"type":"object","properties":{"path":path,"content":path},"required":["path","content"]}),wr),
             Self::Edit=>("project_edit","Replace a unique literal occurrence in a checkout file.",WORKSPACE_WRITE,O::ProjectWrite,json!({"type":"object","properties":{"path":path,"old_text":path,"new_text":path},"required":["path","old_text","new_text"]}),wr),
-            Self::Shell=>("shell","Run an authorized host shell command in this worktree. Use verify=true for validation against an exact tree version.",PROCESS_SHELL,O::ProjectShell,json!({"type":"object","properties":{"command":path,"verify":{"type":"boolean"},"validationInputs":{"type":"array","maxItems":128,"items":{"type":"string"},"description":"Additional relative input files, including Git-ignored inputs; only fingerprints are saved."},"timeoutSecs":{"type":"integer","minimum":1,"maximum":120}},"required":["command"]}),ToolEffectContract::non_idempotent_write()),
+            Self::Shell=>("shell","Run an authorized host shell command in this worktree. Use verify=true for validation against an exact tree version.",PROCESS_SHELL,O::ProjectShell,json!({"type":"object","properties":{"command":path,"verify":{"type":"boolean"},"validationInputs":{"type":"array","maxItems":128,"items":{"type":"string"},"description":"Additional relative input files, including Git-ignored inputs; only fingerprints are saved."},"timeoutSecs":{"type":"integer","minimum":1,"maximum":120}},"required":["command"]}),ToolEffectContract::non_idempotent_write().with_cooperative_timeout(120_000)),
             Self::Evidence=>("code_evidence","Freeze the current change and verification receipt as an artifact. Use its pin in work_report artifacts.",ORCHESTRATION_WORK,O::CodeEvidence,json!({"type":"object","properties":{}}),wr)
         }
     }
 }
 #[derive(Clone)]
 struct Bound {
+    approved_file: Option<Arc<crate::rooted_file::PinnedTarget>>,
     runtime: Arc<WorkRuntime>,
     input: ExecutionInput,
     env: EnvironmentRecord,
@@ -100,6 +101,7 @@ pub(super) fn assemble(
                     effect,
                     memory_exposure: MemoryExposureContract::none(),
                     handler: Arc::new(Bound {
+                        approved_file: None,
                         runtime: runtime.clone(),
                         input: input.clone(),
                         env: env.clone(),
@@ -142,6 +144,57 @@ impl Bound {
 }
 #[async_trait::async_trait]
 impl ToolHandler for Bound {
+    fn prepare_approval(
+        &self,
+        input: &Value,
+    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+        if !matches!(self.kind, Kind::Write | Kind::Edit) {
+            return Ok(None);
+        }
+        let path = Path::new(field(input, "path")?);
+        environment_files::validate(path)?;
+        let target = crate::rooted_file::PinnedTarget::capture(&self.env.root_handle()?, path)?;
+        let (args, description) = if matches!(self.kind, Kind::Write) {
+            let content = field(input, "content")?;
+            anyhow::ensure!(
+                content.len() <= environment_files::FILE_LIMIT,
+                "write exceeds limit"
+            );
+            (
+                json!({"content":content}),
+                format!(
+                    "Write {} ({} → {} bytes)",
+                    path.display(),
+                    target.prior_bytes().unwrap_or(0),
+                    content.len()
+                ),
+            )
+        } else {
+            let old = field(input, "old_text")?;
+            let new = field(input, "new_text")?;
+            anyhow::ensure!(
+                !old.is_empty() && target.prior_bytes().is_some(),
+                "invalid edit target"
+            );
+            (
+                json!({"old_text":old,"new_text":new}),
+                format!(
+                    "Edit {}: replace one {}-byte match with {} bytes",
+                    path.display(),
+                    old.len(),
+                    new.len()
+                ),
+            )
+        };
+        let effective_input = json!({"environment":self.env.id,"path":target.path(),"target":target.witness(),"args":args});
+        let mut bound = self.clone();
+        bound.approved_file = Some(Arc::new(target));
+        Ok(Some(plugin_tools::PreparedEffect {
+            effective_input,
+            description,
+            handler: Arc::new(bound),
+        }))
+    }
     fn effect_input(&self, input: &Value) -> anyhow::Result<Value> {
         Ok(json!({"environment":self.env.id,"input":input}))
     }
@@ -159,6 +212,7 @@ impl ToolHandler for Bound {
         let cancel = tokio_util::sync::CancellationToken::new();
         let _stop_on_drop = cancel.clone().drop_guard();
         let owner = self.clone();
+        let abort = ctx.attempt_abort.clone();
         let input = input.clone();
         let executor = tokio::runtime::Handle::current();
         // The tracked job outlives a cancelled model future, until process
@@ -166,7 +220,11 @@ impl ToolHandler for Bound {
         self.runtime
             .blocking(move || {
                 owner.dispatch(input, invocation, &executor, || {
-                    handle.stopped().is_some() || cancel.is_cancelled()
+                    handle.stopped().is_some()
+                        || cancel.is_cancelled()
+                        || abort
+                            .as_ref()
+                            .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst))
                 })
             })
             .await
@@ -292,8 +350,13 @@ impl Bound {
                 Kind::Edit | Kind::Write => {
                     let path = Path::new(field(args, "path")?);
                     let content = if matches!(self.kind, Kind::Edit) {
-                        let bytes =
-                            environment_files::read(&root, path).map_err(NoToolEffect::new)?;
+                        let bytes = match &self.approved_file {
+                            Some(target) => {
+                                target.open_regular().and_then(environment_files::read_file)
+                            }
+                            None => environment_files::read(&root, path),
+                        }
+                        .map_err(NoToolEffect::new)?;
                         let text = String::from_utf8(bytes).map_err(NoToolEffect::new)?;
                         let old = field(args, "old_text")?;
                         if old.is_empty() || text.matches(old).count() != 1 {
@@ -306,7 +369,15 @@ impl Bound {
                     } else {
                         field(args, "content")?.to_owned()
                     };
-                    environment_files::write(&root, path, content.as_bytes())?;
+                    if let Some(target) = &self.approved_file {
+                        anyhow::ensure!(
+                            content.len() <= environment_files::FILE_LIMIT,
+                            "write exceeds limit"
+                        );
+                        target.replace(content.as_bytes())?;
+                    } else {
+                        environment_files::write(&root, path, content.as_bytes())?;
+                    }
                     Ok(
                         json!({"environment":self.env.id,"path":path,"blake3":blake3::hash(content.as_bytes()).to_hex().to_string()}),
                     )

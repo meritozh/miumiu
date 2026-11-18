@@ -677,6 +677,12 @@ impl WorkEngine {
     pub(super) fn view(&self, state: WorkState) -> WorkResult<WorkView> {
         let spec = self.store.spec(state.work_id, state.spec_revision)?;
         let mut sources: BTreeSet<RecordPin> = spec.sources();
+        sources.extend(
+            state
+                .personal_goal
+                .iter()
+                .filter_map(|g| g.review_source.clone()),
+        );
         if let Some(version) = state.current_delivery {
             let delivery: Delivery = self
                 .store

@@ -34,6 +34,8 @@ fn request() -> Submission {
         related_work: None,
         related_artifacts: vec![],
         spec: ResearchSpec {
+            personal_goal: None,
+            harness: Default::default(),
             coding: None,
             goal: "Read a fixture".into(),
             requirements: vec!["A report".into()],

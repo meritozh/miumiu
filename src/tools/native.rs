@@ -7,6 +7,19 @@ use std::sync::Arc;
 struct Handler(Arc<dyn NativeHandler>);
 #[async_trait::async_trait]
 impl ToolHandler for Handler {
+    fn prepare_approval(
+        &self,
+        input: &serde_json::Value,
+    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+        Ok(self
+            .0
+            .prepare_approval(input)?
+            .map(|p| plugin_tools::PreparedEffect {
+                effective_input: p.effective_input,
+                description: p.description,
+                handler: Arc::new(Handler(p.handler)) as Arc<dyn ToolHandler>,
+            }))
+    }
     fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         self.0.effect_input(input)
     }
@@ -15,13 +28,7 @@ impl ToolHandler for Handler {
         input: &serde_json::Value,
         ctx: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        self.0
-            .execute(input, &|| {
-                ctx.execution
-                    .as_ref()
-                    .is_some_and(|lease| lease.stopped().is_some())
-            })
-            .await
+        self.0.execute(input, &|| ctx.stopped()).await
     }
 }
 pub(crate) fn bind(tool: NativeTool) -> Tool {

@@ -251,7 +251,16 @@ impl Plugin for RunPlugin {
             "local-user",
         )
         .map_err(|error| apply_error(self.name(), error))?;
-        let runs = Arc::new(RunEngine::new(store));
+        let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
+        let runs = Arc::new(RunEngine::new(store.clone()));
+        ledger
+            .recover()
+            .map_err(|error| apply_error(self.name(), error))?;
+        let context = ctx.service_key(services::CONTEXT)?;
+        ledger
+            .replay_projections(&store, &runs, &context)
+            .await
+            .map_err(|error| apply_error(self.name(), error))?;
         let recovery = runs
             .recover_incomplete()
             .await
@@ -1042,6 +1051,73 @@ impl Plugin for WorkflowFeaturePlugin {
     }
 }
 
+pub struct HarnessPlugin;
+
+#[async_trait::async_trait]
+impl Plugin for HarnessPlugin {
+    fn name(&self) -> &str {
+        "miumiu.harness"
+    }
+
+    fn inject(&self) -> &[String] {
+        static DEPS: OnceLock<Vec<String>> = OnceLock::new();
+        DEPS.get_or_init(|| {
+            vec![
+                services::STORE.name().into(),
+                services::PATHS.name().into(),
+                services::CONFIG.name().into(),
+                services::SANDBOX.name().into(),
+                services::TOOLS.name().into(),
+                services::LLM_ROUTER.name().into(),
+                services::AGENTS.name().into(),
+            ]
+        })
+    }
+    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
+        let config = ctx.service_key(services::CONFIG)?;
+        let budget = &config.agents.run_budget;
+        let harness = crate::harness::AttemptCoordinator::new(
+            ctx.service_key(services::STORE)?,
+            std::path::PathBuf::from(&ctx.service_key(services::PATHS)?.state_dir),
+            ctx.service_key(services::SANDBOX)?.root().into(),
+            ctx.service_key(services::AGENTS)?.default_features(),
+            budget.max_total_tokens.is_some()
+                || budget.max_model_iterations.is_some()
+                || budget.max_duration_secs.is_some(),
+            format_standing_orders(&config.standing_orders),
+            &config.disabled_harnesses,
+        );
+        harness.configure(
+            ctx.service_key(services::LLM_ROUTER)?,
+            ctx.service_key(services::TOOLS)?,
+            (**ctx.service_key(services::AGENTS)?.default_features()).clone(),
+            config.harness_advisor,
+        );
+        let proposal = ctx
+            .service_key(services::TOOLS)?
+            .register_scoped(
+                crate::features::FeatureScopeId::GLOBAL,
+                harness.proposal_tool(),
+            )
+            .map_err(|e| apply_error(self.name(), e))?;
+        let evidence = ctx
+            .service_key(services::TOOLS)?
+            .register_scoped(
+                crate::features::FeatureScopeId::GLOBAL,
+                harness.evidence_tool(),
+            )
+            .map_err(|e| apply_error(self.name(), e))?;
+        let owned = harness.clone();
+        ctx.effect_fn(move || async move {
+            owned.stop_tasks();
+            drop(proposal);
+            drop(evidence);
+            owned.join_tasks().await;
+        });
+        ctx.provide_key(services::HARNESS, harness).await
+    }
+}
+
 pub struct SessionRuntimePlugin;
 
 #[async_trait::async_trait]
@@ -1061,6 +1137,7 @@ impl Plugin for SessionRuntimePlugin {
                 services::PROMPTS.name().to_string(),
                 services::METRICS.name().to_string(),
                 services::AGENTS.name().to_string(),
+                services::HARNESS.name().to_string(),
             ]
         })
     }
@@ -1073,9 +1150,15 @@ impl Plugin for SessionRuntimePlugin {
         let prompts = ctx.service_key(services::PROMPTS)?;
         let metrics = ctx.service_key(services::METRICS)?;
         let agents = ctx.service_key(services::AGENTS)?;
+        let harness = ctx.service_key(services::HARNESS)?;
+        harness
+            .restore(&ctx.service_key(services::CONTEXT)?, &runs, None)
+            .await
+            .map_err(|e| apply_error(self.name(), e))?;
         let sessions = Arc::new(SessionRuntime::new(
             agents,
             SessionRuntimeDependencies {
+                harness,
                 store,
                 context: Some(ctx.service_key(services::CONTEXT)?),
                 memory: memory.as_ref().map(|services| services.memory.clone()),

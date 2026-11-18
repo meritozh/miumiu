@@ -40,6 +40,8 @@ pub const PROMPTS: ServiceKey<PromptRuntime> = ServiceKey::new("miumiu/prompts")
 pub use plugin_tasks::TASKS;
 pub const SKILLS: ServiceKey<Vec<SkillPackage>> = ServiceKey::new("miumiu/skills");
 pub const WORKFLOWS: ServiceKey<WorkflowRunner> = ServiceKey::new("miumiu/workflows");
+pub const HARNESS: ServiceKey<crate::harness::AttemptCoordinator> =
+    ServiceKey::new("miumiu/harness");
 pub const SESSIONS: ServiceKey<SessionRuntime> = ServiceKey::new("miumiu/sessions");
 
 pub(crate) struct MemoryRuntimeServices {

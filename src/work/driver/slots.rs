@@ -98,6 +98,8 @@ impl WorkDriver {
 
     async fn schedule(self: &Arc<Self>, slots: &mut Slots) -> anyhow::Result<()> {
         let mut ordinary_turn = false;
+        let mut goal_cursor = None;
+        let running_since_ms = crate::work::engine::now_ms();
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -115,7 +117,14 @@ impl WorkDriver {
             tokio::select! {
                 Some(result)=slots.tasks.join_next_with_id(), if !slots.owners.is_empty()=> {slots.finish(self,result).await?;},
                 _=self.runtime.wake.notified()=>{},
-                _=interval.tick()=>{},
+                _=interval.tick(), if !stopping=>{
+                    let driver=self.clone();
+                    let after=goal_cursor.take();
+                    goal_cursor=self.runtime.blocking(move || {
+                        if driver.stopping.load(Ordering::Acquire) {return Ok(None);}
+                        Ok(driver.runtime.deliver_due_goals(driver.sessions.default_session().feature_snapshot(), after.as_deref(),running_since_ms)?)
+                    }).await?;
+                },
             }
         }
     }

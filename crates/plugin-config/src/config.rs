@@ -22,6 +22,10 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default)]
+    pub harness_advisor: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_harnesses: Vec<String>,
     #[serde(default, rename = "shadowPlannerEnabled")]
     pub shadow_planner_enabled: bool,
     pub llm: miumiu_contracts::llm::LlmConfig,
@@ -685,7 +689,23 @@ fn load_config_impl(
         .transpose()?
         .unwrap_or(false);
 
+    let disabled_harnesses: Vec<String> = parsed
+        .get("disabledHarnesses")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::Validation(format!("disabledHarnesses: {e}")))?
+        .unwrap_or_default();
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
+        harness_advisor: parsed
+            .get("harnessAdvisor")
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| ConfigError::Validation("harnessAdvisor must be boolean".into()))
+            })
+            .transpose()?
+            .unwrap_or(false),
+        disabled_harnesses,
         shadow_planner_enabled,
         llm,
         agents,

@@ -238,6 +238,7 @@ pub enum DaemonEventPayload {
     Task(TaskEvent),
     SubAgent(SubAgentEvent),
     WorkChanged(crate::work::WorkSync),
+    HarnessChanged(crate::daemon::harness::SessionHarnessView),
     ResyncRequired,
 }
 

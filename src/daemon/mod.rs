@@ -8,6 +8,7 @@ pub(crate) mod setup;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub mod harness;
 mod work;
 pub mod work_wire;
 

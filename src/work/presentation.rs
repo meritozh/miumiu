@@ -35,6 +35,8 @@ pub struct WorkSummaries {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkActionKind {
+    ApprovePlan,
+    RequestPlanChanges,
     ArchiveEnvironment,
     CleanEnvironment,
     Append,
@@ -58,6 +60,8 @@ pub struct WorkActionHint {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<WorkText>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<WorkChildSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +207,13 @@ impl WorkRuntime {
                 Ok(preview)
             };
             let goal = text(&snapshot.spec.definition.goal)?;
+            let plan = snapshot
+                .spec
+                .definition
+                .personal_goal
+                .as_ref()
+                .map(|g| text(&g.plan))
+                .transpose()?;
             let requirements = snapshot
                 .spec
                 .definition
@@ -292,6 +303,7 @@ impl WorkRuntime {
                 })
                 .collect::<WorkResult<_>>()?;
             return Ok(WorkDetail {
+                plan,
                 children,
                 environment,
                 view,
@@ -405,6 +417,14 @@ fn action_hints(
             UserAction::Revise {
                 spec: Box::new(snapshot.spec.definition.clone()),
             },
+        ),
+        (
+            WorkActionKind::ApprovePlan,
+            UserAction::ReviewPlan { approved: true },
+        ),
+        (
+            WorkActionKind::RequestPlanChanges,
+            UserAction::ReviewPlan { approved: false },
         ),
         (WorkActionKind::Pause, UserAction::Pause),
         (WorkActionKind::Resume, UserAction::Resume),

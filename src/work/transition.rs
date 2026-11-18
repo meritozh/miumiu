@@ -13,6 +13,11 @@ pub(crate) fn create(request: &CreateWork, user: &UserAuthority, now: u64) -> Wo
         authorization_source: user.source.clone(),
     };
     let state = WorkState {
+        personal_goal: spec
+            .definition
+            .personal_goal
+            .as_ref()
+            .map(|g| super::GoalState::pending(g, None)),
         schema_version: SCHEMA_VERSION,
         conditional_restart: true,
         continuation: None,
@@ -146,6 +151,83 @@ pub(crate) fn user(
         require_open(&change.state)?;
     }
     match action {
+        UserAction::ReviewPlan { approved } => {
+            snapshot
+                .spec
+                .definition
+                .mandate
+                .features
+                .ensure_attenuates(&user.features)
+                .map_err(|_| WorkError::Unauthorized)?;
+            let goal = change
+                .state
+                .personal_goal
+                .as_mut()
+                .ok_or(WorkError::Invalid("work has no personal plan"))?;
+            goal.review = if *approved {
+                super::PlanReview::Approved
+            } else {
+                super::PlanReview::ChangesRequested
+            };
+            goal.review_source = Some(user.source.clone());
+            goal.eligible_since_ms = now;
+            change.required_sources.extend(snapshot.spec.sources());
+            change.event = WorkEventKind::PlanReviewed;
+            if !approved {
+                request_stop(&mut change)?;
+            }
+        }
+        UserAction::DeliverScheduled {
+            due_ms,
+            observed_at_ms,
+            running_since_ms,
+        } => {
+            if change.state.scheduled_at() != Some(*due_ms) || *observed_at_ms > now {
+                return Err(WorkError::Blocked(
+                    "scheduled occurrence is no longer authorized",
+                ));
+            }
+            let plan = snapshot
+                .spec
+                .definition
+                .personal_goal
+                .as_ref()
+                .ok_or(WorkError::Invalid("missing plan"))?;
+            let schedule = plan
+                .schedule
+                .as_ref()
+                .ok_or(WorkError::Invalid("missing schedule"))?;
+            let goal = change
+                .state
+                .personal_goal
+                .as_mut()
+                .ok_or(WorkError::Invalid("missing goal"))?;
+            if goal.review_source.as_ref() != Some(&user.source) {
+                return Err(WorkError::Unauthorized);
+            }
+            snapshot
+                .spec
+                .definition
+                .mandate
+                .features
+                .ensure_attenuates(&user.features)
+                .map_err(|_| WorkError::Unauthorized)?;
+            let (occurrence, next, deliver) = schedule.occurrence(
+                *due_ms,
+                *observed_at_ms,
+                goal.eligible_since_ms.max(*running_since_ms),
+            )?;
+            goal.last_trigger_ms = Some(occurrence);
+            goal.next_trigger_ms = next;
+            change.required_sources.extend(snapshot.spec.sources());
+            if deliver {
+                goal.waiting_for_trigger = false;
+                append_input(&mut change, plan.plan.clone(), InputPurpose::Material)?;
+                change.event = WorkEventKind::ScheduledInput;
+            } else {
+                change.event = WorkEventKind::ScheduledOccurrenceSkipped;
+            }
+        }
         UserAction::ReconcileChild { child, .. } => {
             if snapshot.state.active_run.is_some() {
                 return Err(WorkError::Blocked("wait for the root round to settle"));
@@ -184,7 +266,7 @@ pub(crate) fn user(
         UserAction::Revise { spec } => {
             validate_spec(spec, user)?;
             change.event = WorkEventKind::SpecRevised;
-            replace_spec(&mut change, spec, user)?;
+            replace_spec(&mut change, spec, &snapshot.spec, user)?;
             supersede_attention(snapshot, &mut change)?;
             append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
             request_stop(&mut change)?;
@@ -309,9 +391,15 @@ pub(crate) fn user(
             change.state.execution_sealed = false;
             change.state.stop_requested = false;
             change.state.last_progress = None;
+            if let Some(plan) = &snapshot.spec.definition.personal_goal {
+                change.state.personal_goal = Some(super::GoalState::pending(
+                    plan,
+                    change.state.personal_goal.as_ref(),
+                ));
+            }
             if let Some(spec) = spec {
                 validate_spec(spec, user)?;
-                replace_spec(&mut change, spec, user)?;
+                replace_spec(&mut change, spec, &snapshot.spec, user)?;
             } else {
                 // Completion and control are renewed; the agreed mandate and
                 // budget are retained when no replacement was requested.
@@ -362,6 +450,11 @@ fn retry_settled_work(change: &mut Change, snapshot: &Snapshot) -> WorkResult<()
 }
 
 fn resume_work(change: &mut Change, snapshot: &Snapshot) -> WorkResult<()> {
+    if change.state.pause.is_some() || !change.state.recovery.is_empty() {
+        if let Some(goal) = &mut change.state.personal_goal {
+            goal.eligible_since_ms = change.state.updated_at_ms;
+        }
+    }
     change.state.pause = None;
     change
         .state
@@ -594,6 +687,15 @@ pub(crate) fn internal(
             if !change.state.can_run() {
                 return Err(WorkError::Blocked("work is not ready to execute"));
             }
+            if let Some(goal) = &mut change.state.personal_goal {
+                goal.rounds_used = next(goal.rounds_used)?;
+                if let Some(grant) = &goal.review_source {
+                    change.required_sources.insert(grant.clone());
+                }
+                if goal.next_trigger_ms.is_some() {
+                    goal.waiting_for_trigger = true;
+                }
+            }
             valid_identity(run_id)?;
             if snapshot.round.is_some() {
                 return Err(WorkError::Invalid("run identity already exists"));
@@ -778,13 +880,22 @@ fn append_input(change: &mut Change, source: RecordPin, purpose: InputPurpose) -
 fn replace_spec(
     change: &mut Change,
     definition: &SpecDraft,
+    previous: &WorkSpec,
     user: &UserAuthority,
 ) -> WorkResult<()> {
     change.state.spec_revision = next(change.state.spec_revision)?;
     change.state.current_delivery = None;
+    let mut definition = definition.clone();
+    if definition.personal_goal.is_none() {
+        definition.personal_goal = previous.definition.personal_goal.clone();
+    }
+    change.state.personal_goal = definition
+        .personal_goal
+        .as_ref()
+        .map(|p| super::GoalState::pending(p, change.state.personal_goal.as_ref()));
     let spec = WorkSpec {
         revision: change.state.spec_revision,
-        definition: definition.clone(),
+        definition,
         authorization_source: user.source.clone(),
     };
     change.required_sources.extend(spec.sources());
@@ -919,6 +1030,18 @@ pub(super) fn report_requirement_keys(
 }
 
 fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
+    if let Some(g) = &spec.personal_goal {
+        if g.session.trim().is_empty()
+            || g.session.len() > 128
+            || g.session.chars().any(char::is_control)
+            || g.max_rounds == 0
+            || g.schedule
+                .as_ref()
+                .is_some_and(|s| s.interval_seconds == Some(0) || s.first_at.timestamp_millis() < 0)
+        {
+            return Err(WorkError::Invalid("invalid personal goal"));
+        }
+    }
     if spec.requirements.is_empty()
         || spec.requirements.len() > MAX_DELIVERABLES
         || spec.constraints.len() > 32

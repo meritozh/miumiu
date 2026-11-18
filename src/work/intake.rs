@@ -181,6 +181,14 @@ impl WorkIntake {
                             "artifact relation needs related_work"
                         );
                     }
+                    anyhow::ensure!(
+                        spec.personal_goal.is_none(),
+                        "a personal goal and schedule require a user-supplied plan"
+                    );
+                    anyhow::ensure!(
+                        spec.harness.is_default(),
+                        "select a Work harness through the authorized Work form or CLI"
+                    );
                     if let Some(project) = &spec.coding {
                         project.authorize_chat(handle.text())?;
                     }
@@ -249,9 +257,9 @@ impl WorkIntake {
                 };
                 // Full shape, references and resource bounds are checked before
                 // any item is frozen or submitted. CAS is still checked at commit.
-                if matches!(&request, IntakeRequest::Command(_,WorkCommandRequest{action:WorkUserAction::FollowUp{amendment:Some(a),..},..}) if a.shell.is_some())
+                if matches!(&request, IntakeRequest::Command(_,WorkCommandRequest{action:WorkUserAction::FollowUp{amendment:Some(a),..},..}) if a.shell.is_some() || a.personal_goal.is_some())
                 {
-                    anyhow::bail!("change shell authorization with the coding form");
+                    anyhow::bail!("change shell authorization or personal plans through the authorized Work form or CLI");
                 }
                 let request = self.runtime.normalize(request, handle.features())?;
                 source_references.push(self.source_authority(

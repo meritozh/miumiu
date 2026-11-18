@@ -810,11 +810,15 @@ async fn run_agent_turn(
         match event {
             AgentEvent::TextDelta { delta } => text.push_str(&delta),
             AgentEvent::Done { usage: u, .. } => {
-                usage = json!({
-                    "input_tokens": u.input_tokens,
-                    "output_tokens": u.output_tokens,
-                    "total_tokens": u.total_tokens,
-                });
+                usage = u
+                    .map(|u| {
+                        json!({
+                            "input_tokens": u.input_tokens,
+                            "output_tokens": u.output_tokens,
+                            "total_tokens": u.total_tokens,
+                        })
+                    })
+                    .unwrap_or(serde_json::Value::Null);
                 break;
             }
             AgentEvent::Error { message } => {

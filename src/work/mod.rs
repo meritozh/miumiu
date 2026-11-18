@@ -4,9 +4,15 @@ mod amendment;
 mod coding_tools;
 mod context;
 mod contracts;
+mod goal;
+pub use goal::{
+    GoalPlan, GoalPlanInput, GoalSchedule, GoalState, GoalTodo, MissedTrigger, PlanReview,
+    SessionGoal,
+};
 mod environment;
 mod environment_files;
 pub(crate) mod graphs;
+pub(crate) mod harness;
 pub use environment::{CodingProject, EnvironmentRecord, EnvironmentStatus};
 mod dialogue;
 pub(crate) mod front_tools;
@@ -38,10 +44,13 @@ pub use presentation::{
 };
 mod settlement;
 mod store;
-pub(crate) use store::{graph_format_fence, validate_existing_storage};
+pub(crate) use store::{
+    graph_format_fence, harness_dispatch_guard, harness_result_guard, validate_existing_storage,
+};
 mod transition;
 mod usage;
 pub use usage::WorkUsage;
+pub(crate) use usage::{reserve_harness_usage, settle_harness_usage};
 
 pub use contracts::*;
 pub use engine::WorkEngine;

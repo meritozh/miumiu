@@ -30,6 +30,15 @@ pub enum PurposeArg {
 
 #[derive(Args)]
 pub struct SpecArgs {
+    /// Personal plan JSON: session, plan, max_rounds and optional schedule {first_at,interval_seconds,missed}.
+    #[arg(long)]
+    pub goal_plan_file: Option<PathBuf>,
+    /// Pin this Work to one installed harness.
+    #[arg(long)]
+    pub harness: Option<String>,
+    /// Limit execution to a read-only review of this explicitly granted directory.
+    #[arg(long)]
+    pub checkout: Option<PathBuf>,
     #[arg(long)]
     pub goal: String,
     #[arg(long = "requirement", required = true)]
@@ -55,6 +64,17 @@ impl SpecArgs {
             .map(std::fs::canonicalize)
             .collect::<Result<_, _>>()?;
         Ok(ResearchSpec {
+            personal_goal: self
+                .goal_plan_file
+                .as_deref()
+                .map(bounded_json)
+                .transpose()?,
+            harness: crate::harness::HarnessSelection {
+                fixed: self.harness,
+                read_only: self.checkout.is_some(),
+                workspace: self.checkout.map(std::fs::canonicalize).transpose()?,
+                ..Default::default()
+            },
             coding: None,
             constraints: vec![],
             goal: self.goal,
@@ -100,8 +120,28 @@ pub struct ArtifactArgs {
     #[arg(long)]
     pub version: u64,
 }
+#[derive(Clone, Copy, ValueEnum)]
+pub enum PlanDecision {
+    Approve,
+    RequestChanges,
+}
 #[derive(Subcommand)]
 pub enum WorkCommands {
+    /// List session goals, reviewed plans, remaining rounds and delivery progress.
+    Goals {
+        session: String,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 16)]
+        limit: usize,
+    },
+    /// Review the plan attached to the observed Work revision.
+    ReviewPlan {
+        #[command(flatten)]
+        request: MutationArgs,
+        #[arg(value_enum)]
+        decision: PlanDecision,
+    },
     Create {
         #[command(flatten)]
         spec: SpecArgs,
@@ -277,6 +317,37 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
                 related_work,
             };
             print(&client.work_create(&request).await?)
+        }
+        WorkCommands::Goals {
+            session,
+            after,
+            limit,
+        } => {
+            let mut query = vec![("limit", limit.to_string())];
+            if let Some(after) = after {
+                query.push(("after", after));
+            }
+            print(
+                &client
+                    .get_json::<Page<SessionGoal>>(
+                        &format!(
+                            "/v1/sessions/{}/goals",
+                            DaemonClient::path_segment(&session)?
+                        ),
+                        &query,
+                    )
+                    .await?,
+            )
+        }
+        WorkCommands::ReviewPlan { request, decision } => {
+            mutate(
+                &client,
+                request,
+                WorkUserAction::ReviewPlan {
+                    approved: matches!(decision, PlanDecision::Approve),
+                },
+            )
+            .await
         }
         WorkCommands::List {
             phase,

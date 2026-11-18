@@ -123,7 +123,15 @@ pub struct ToolReceiptFact {
 #[async_trait::async_trait]
 pub trait RunProjections: Send + Sync {
     fn shared_state(&self) -> Arc<StateStore>;
+    /// A host-owned dispatch may outlive its local observer. Restart cleanup
+    /// cannot settle it from the absence of a process-local RunGuard.
+    fn preserve_unresolved_run(&self, _run: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     fn claim_chat_session(&self, id: &str) -> anyhow::Result<()>;
+    fn claim_delegated_session(&self, _context: &RunContext) -> anyhow::Result<()> {
+        anyhow::bail!("delegation unavailable")
+    }
     fn work_session_owner(&self, id: &str) -> anyhow::Result<Option<miumiu_core::WorkId>>;
     fn tool_receipts(
         &self,
@@ -197,6 +205,21 @@ impl RunEngine {
             "work runs require a durable reservation and execution authority"
         );
         self.projections.claim_chat_session(&context.thread_id)?;
+        self.begin_owned(context).await
+    }
+
+    pub async fn begin_delegated(&self, context: RunContext) -> anyhow::Result<RunGuard> {
+        anyhow::ensure!(
+            context.kind == RunKind::Subagent
+                && context.work.is_none()
+                && context.parent_run_id.is_some(),
+            "invalid child Run"
+        );
+        self.projections.claim_delegated_session(&context)?;
+        self.begin_owned(context).await
+    }
+
+    async fn begin_owned(&self, context: RunContext) -> anyhow::Result<RunGuard> {
         anyhow::ensure!(
             self.get_run(&context.run_id)?
                 .is_none_or(|r| r.work.is_none()),
@@ -313,11 +336,63 @@ impl RunEngine {
         self.get_state(NS_AGENT_PROGRESS, run_id.as_bytes())
     }
 
+    /// Install a fenced host settlement during recovery. No execution guard is
+    /// issued. A previously projected result is a no-op.
+    pub async fn project_harness_outcome(
+        &self,
+        id: &str,
+        status: RunStatus,
+        at: u64,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(
+                status,
+                RunStatus::Completed | RunStatus::Cancelled | RunStatus::Failed
+            ),
+            "invalid harness outcome"
+        );
+        let mut run = self
+            .get_run(id)?
+            .ok_or_else(|| anyhow::anyhow!("run record missing"))?;
+        for mut step in self.list_steps(id)? {
+            if step.status == StepStatus::Running {
+                step.status = match status {
+                    RunStatus::Completed => StepStatus::Completed,
+                    RunStatus::Cancelled => StepStatus::Cancelled,
+                    _ => StepStatus::Failed,
+                };
+                step.completed_at_ts = Some(at);
+                step.error = error.map(str::to_owned);
+                self.put_step(&step)?;
+            }
+        }
+        if run.status != status {
+            run.status = status;
+            run.completed_at_ts = Some(at);
+            run.updated_at_ts = at;
+            run.current_step_id = None;
+            run.error = error.map(str::to_owned);
+            if status == RunStatus::Completed {
+                run.phase = RunPhase::Complete;
+            }
+            self.put_run(&run)?;
+        }
+        if run.kind == RunKind::Chat {
+            self.projections
+                .finish_chat_turn(id, status.legacy_status(), error)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn recover_incomplete(&self) -> anyhow::Result<RecoveryReport> {
         let error = "run interrupted by process restart";
         let mut recovered_steps = 0;
         for mut step in self.scan_state::<StepRecord>(NS_RUN_STEPS)? {
-            if step.status != StepStatus::Running {
+            if step.status != StepStatus::Running
+                || self.projections.preserve_unresolved_run(&step.run_id)?
+            {
                 continue;
             }
             step.status = StepStatus::Interrupted;
@@ -329,7 +404,9 @@ impl RunEngine {
 
         let mut recovered_runs = 0;
         for mut run in self.scan_state::<RunRecord>(NS_RUNS)? {
-            if run.status != RunStatus::Running {
+            if run.status != RunStatus::Running
+                || self.projections.preserve_unresolved_run(&run.run_id)?
+            {
                 continue;
             }
             run.status = RunStatus::Interrupted;
@@ -511,6 +588,14 @@ impl Drop for RunGuard {
             return;
         }
 
+        if self
+            .engine
+            .projections
+            .preserve_unresolved_run(&self.context.run_id)
+            .unwrap_or(true)
+        {
+            return;
+        }
         let error = "run future dropped before finalization";
         let _ = self.finish_active_step(StepStatus::Cancelled, error);
         let now = now_u64();

@@ -181,6 +181,8 @@ fn params(
     budget: u32,
 ) -> AgentRunParams {
     AgentRunParams {
+        binding: None,
+        continuation: None,
         system_prompt: Some("Complete the research task. Do not repeat unknown effects.".into()),
         history: Vec::new(),
         prompt: Message::user("complete the research"),
@@ -238,7 +240,7 @@ async fn historical_assistant_item_keeps_the_recorded_fragment_time() {
 async fn finish(turn: &ContextTurn) {
     turn.emit(AgentEvent::Done {
         stop_reason: StopReason::Stop,
-        usage: TokenUsage::default(),
+        usage: Some(TokenUsage::default()),
     })
     .await
     .unwrap();
@@ -1794,6 +1796,7 @@ async fn purged_call_cannot_return_through_aggregate_cache_or_loaded_window() {
             &AtomicBool::new(false),
             &AtomicBool::new(false),
             &AgentRunControl::new(Default::default()),
+            None,
         )
         .await
         .unwrap();

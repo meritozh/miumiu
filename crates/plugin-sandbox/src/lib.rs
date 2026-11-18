@@ -61,6 +61,11 @@ impl Sandbox {
         crate::rooted_file::replace(&self.directory, resolved.strip_prefix(&self.root)?, bytes)
     }
 
+    pub fn pin_target(&self, candidate: &str) -> anyhow::Result<rooted_file::PinnedTarget> {
+        let resolved = self.jail(candidate)?;
+        rooted_file::PinnedTarget::capture(&self.directory, resolved.strip_prefix(&self.root)?)
+    }
+
     pub fn limits(&self) -> SandboxLimits {
         self.limits
     }

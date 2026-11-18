@@ -115,9 +115,84 @@ pub struct ToolSetSnapshot {
 }
 
 impl ToolSetSnapshot {
+    /// A host grant may narrow the existing delegate operation for this
+    /// request. Its feature instance and effect classification stay intact.
+    pub(crate) fn bind_delegate(
+        &mut self,
+        granted: &Self,
+        handler: Arc<dyn crate::tools::types::ToolHandler>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.scope == granted.scope && self.feature_digest == granted.feature_digest,
+            "delegate scope changed"
+        );
+        let mut entry = granted
+            .tools
+            .get("delegate")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("delegate feature not granted"))?;
+        entry.tool.handler = handler;
+        entry.tool.description="Execute the child review authorized for this turn and return its report. The host supplies the exact task, profile and checkout.".into();
+        entry.tool.input_schema =
+            serde_json::json!({"type":"object","properties":{},"additionalProperties":false});
+        Arc::make_mut(&mut self.tools).insert("delegate".into(), entry);
+        Ok(())
+    }
     pub(crate) fn execution(&self) -> Option<&crate::runtime::execution::ExecutionHandle> {
         self.execution.as_ref()
     }
+    pub(crate) fn remove_tool(&mut self, name: &str) {
+        Arc::make_mut(&mut self.tools).remove(name);
+    }
+    pub(crate) fn retain_names(&mut self, names: &std::collections::BTreeSet<String>) {
+        Arc::make_mut(&mut self.tools).retain(|name, _| names.contains(name));
+    }
+    /// Narrow an existing Work source grant while retaining its feature instance,
+    /// effect classification, and per-invocation execution authority.
+    pub(crate) fn pin_work_read(mut self, source: Tool) -> anyhow::Result<Self> {
+        use crate::tools::types::WorkToolRole;
+        anyhow::ensure!(
+            self.execution.is_some(),
+            "pinned Work requires an owning execution"
+        );
+        let tools = Arc::make_mut(&mut self.tools);
+        tools.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "read_file"
+                    | "context"
+                    | "work_save_artifact"
+                    | "work_report"
+                    | "work_request_input"
+            )
+        });
+        let read = tools
+            .get_mut("read_file")
+            .ok_or_else(|| anyhow::anyhow!("Work has no filesystem source grant"))?;
+        anyhow::ensure!(
+            source.name == read.tool.name
+                && read.tool.feature == source.feature
+                && read.tool.effect.work_role == Some(WorkToolRole::Source),
+            "Work source grant mismatch"
+        );
+        read.tool.handler = source.handler;
+        read.tool.description = source.description;
+        read.tool.input_schema = source.input_schema;
+        Ok(self)
+    }
+    pub(crate) fn for_controlled_work(mut self, read_only: bool) -> Self {
+        use crate::tools::types::WorkToolRole;
+        Arc::make_mut(&mut self.tools).retain(|name, entry| {
+            matches!(
+                entry.tool.effect.work_role,
+                Some(WorkToolRole::Local | WorkToolRole::Source)
+            ) || (!read_only
+                && matches!(name.as_str(), "project_edit" | "project_write")
+                && entry.tool.effect.work_role == Some(WorkToolRole::ExternalWrite))
+        });
+        self
+    }
+
     pub(crate) fn for_child(
         &self,
         child: crate::runtime::execution::ExecutionHandle,
@@ -175,6 +250,16 @@ impl ToolSetSnapshot {
         tool_name: &str,
         input: &serde_json::Value,
         context: &ToolInvocationContext,
+    ) -> anyhow::Result<ToolResult> {
+        self.execute_prepared(tool_name, input, context, None).await
+    }
+
+    pub(crate) async fn execute_prepared(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        context: &ToolInvocationContext,
+        prepared: Option<&Arc<dyn crate::tools::types::ToolHandler>>,
     ) -> anyhow::Result<ToolResult> {
         if context.feature_scope != self.scope
             || context.feature_digest.as_deref() != Some(self.feature_digest.as_str())
@@ -247,7 +332,9 @@ impl ToolSetSnapshot {
                 error: Some(error.to_string()),
             });
         }
-        if crate::runtime::blocking::Attempt::current().is_some_and(|a| a.stop.is_cancelled()) {
+        if context.stopped()
+            || crate::runtime::blocking::Attempt::current().is_some_and(|a| a.stop.is_cancelled())
+        {
             return Ok(ToolResult {
                 context_sources: Vec::new(),
                 success: false,
@@ -257,7 +344,13 @@ impl ToolSetSnapshot {
             });
         }
         let context = context.clone().with_tool_snapshot(self.clone());
-        execute_tool(&tool.tool, input, &context).await
+        if let Some(handler) = prepared {
+            let mut bound = tool.tool.clone();
+            bound.handler = handler.clone();
+            execute_tool(&bound, input, &context).await
+        } else {
+            execute_tool(&tool.tool, input, &context).await
+        }
     }
 }
 

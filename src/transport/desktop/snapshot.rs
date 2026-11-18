@@ -64,6 +64,8 @@ pub(crate) struct ChatSnapshot {
     pub memory_query: String,
     pub usage: Option<crate::agent::types::TokenUsage>,
     pub active_model: Option<String>,
+    pub harness: crate::daemon::harness::SessionHarnessView,
+    pub harness_feedback: Option<Arc<str>>,
     pub activity: Arc<Vec<String>>,
     pub submission: Option<SubmissionState>,
     pub error: Option<String>,

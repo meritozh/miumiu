@@ -161,6 +161,9 @@ fn catalog<B: Bundle>() -> miumiu_bundle::Catalog<RuntimePaths> {
             Arc::new(WorkflowFeaturePlugin)
         });
     }
+    plugins.add("miumiu.harness", |_| {
+        Arc::new(super::plugins::HarnessPlugin)
+    });
     plugins.add("miumiu.sessions", |_| Arc::new(SessionRuntimePlugin));
     plugins
 }

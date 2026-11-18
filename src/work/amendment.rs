@@ -34,6 +34,8 @@ impl BudgetAmendment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecAmendment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_goal: Option<GoalPlanInput>,
     pub base_spec_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<bool>,
@@ -78,6 +80,13 @@ impl WorkRuntime {
     ) -> WorkResult<SpecAmendment> {
         let base = self.engine.store.spec(work, patch.base_spec_revision)?;
         let state = self.engine.store.work(work)?;
+        if let Some(plan) = &patch.personal_goal {
+            plan.validate()?;
+            self.engine
+                .runtime
+                .assert_chat_session(&plan.session)
+                .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))?;
+        }
         if state.spec_revision != patch.base_spec_revision {
             return Err(WorkError::RevisionConflict {
                 expected: patch.base_spec_revision,
@@ -211,6 +220,11 @@ impl WorkRuntime {
                 })?
                 .pin)
         };
+        if let Some(plan) = &patch.personal_goal {
+            let pin = save("goal-plan", &plan.plan)?;
+            linked.push(pin.clone());
+            spec.personal_goal = Some(plan.pinned(pin));
+        }
         if let Some(goal) = &patch.goal {
             spec.goal = save("goal", goal)?;
             linked.push(spec.goal.clone());

@@ -10,6 +10,13 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Select execution harnesses and follow or control durable attempts.
+    Harness {
+        #[arg(long)]
+        data_root: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        subcommand: super::harness::HarnessCommands,
+    },
     /// Create, observe and control persistent research work.
     Work {
         /// Select an isolated daemon data root; defaults to ~/.miumiu.

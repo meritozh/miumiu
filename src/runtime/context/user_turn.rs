@@ -45,6 +45,10 @@ impl ContextTurn {
         features: crate::features::FeatureSnapshot,
     ) -> anyhow::Result<Arc<HumanTurnLease>> {
         receipt.validate(&self.coordinator.state, &self.run)?;
+        anyhow::ensure!(
+            self.run.feature_digest == features.digest,
+            "chat feature grant changed after admission"
+        );
         let lifetime = Arc::new(HumanTurnLease);
         let handle = UserTurnHandle {
             lifetime: Arc::downgrade(&lifetime),

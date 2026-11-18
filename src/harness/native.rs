@@ -1,0 +1,199 @@
+//! Native dispatch gates share the same fence as controls. Read-only turns
+//! freeze trusted file handlers in their own registry before the first step.
+use super::ledger::{ApprovalPhase, AttemptKey, AttemptLedger, AttemptPhase};
+use crate::runtime::context::ContextTurn;
+use crate::tools::registry::ToolSetSnapshot;
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+
+#[derive(Clone)]
+pub(crate) struct NativeAttempt {
+    pub delegate: Option<super::delegate::BoundDelegate>,
+    pub profile: Option<super::HarnessProfile>,
+    pub grant: super::handoff::EffectiveGrant,
+    pub ledger: AttemptLedger,
+    pub key: AttemptKey,
+    pub tools: Option<ToolSetSnapshot>,
+    pub approve_writes: bool,
+}
+
+impl NativeAttempt {
+    pub fn model_intent(
+        &self,
+        id: &str,
+        binding: Value,
+        claims: Vec<mmdb::NamespacedStateMutation>,
+    ) -> Result<()> {
+        self.ledger.model_intent(&self.key, id, binding, claims)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        let current = self
+            .ledger
+            .current(&self.key.run_id)?
+            .context("attempt missing")?;
+        ensure!(
+            current.key == self.key && current.phase == AttemptPhase::Running,
+            "attempt cancelled or fenced"
+        );
+        if let Some(binding) = current.scope.get("parent").filter(|p| !p.is_null()) {
+            let parent: super::delegate::ChildBinding = serde_json::from_value(binding.clone())?;
+            ensure!(
+                self.ledger.child_parent_active(&parent.key)?,
+                "parent grant expired"
+            );
+        }
+        Ok(())
+    }
+
+    async fn with_sources<T>(
+        &self,
+        ctx: &ContextTurn,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut pins = ctx.context_sources().await;
+        if !pins.contains(&ctx.user.pin) {
+            pins.push(ctx.user.pin.clone());
+        }
+        let epoch = ctx.window_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let owner = &ctx.coordinator;
+        let store = owner
+            .database
+            .context(owner.access(Some(&ctx.run), mmdb::native_memory::Actor::System))?;
+        let _sources = store.validate_current_guard(&pins, None, Some(epoch))?;
+        self.check()?;
+        commit()
+    }
+
+    pub async fn before_read(&self, ctx: &ContextTurn) -> Result<()> {
+        self.with_sources(ctx, || Ok(())).await
+    }
+
+    pub async fn before_effect(
+        &self,
+        ctx: &ContextTurn,
+        id: &str,
+        tool: &crate::tools::types::Tool,
+        input: &Value,
+    ) -> Result<Option<std::sync::Arc<dyn crate::tools::types::ToolHandler>>> {
+        let record = self
+            .ledger
+            .current(&self.key.run_id)?
+            .context("attempt missing")?;
+        let identity = |input: &Value| -> Result<String> {
+            Ok(blake3::hash(&serde_json::to_vec(&(
+                &self.key,
+                &record.scope,
+                &ctx.run.feature_digest,
+                &tool.name,
+                input,
+            ))?)
+            .to_hex()
+            .to_string())
+        };
+        let capture = || -> Result<_> {
+            let prepared = if self.approve_writes {
+                tool.handler.prepare_approval(input)?
+            } else {
+                None
+            };
+            let (effective, description, handler) = match prepared {
+                Some(p) => (p.effective_input, p.description, Some(p.handler)),
+                None => (
+                    tool.handler.effect_input(input)?,
+                    format!("{} · {}", tool.name, tool.description),
+                    None,
+                ),
+            };
+            Ok((identity(&effective)?, description, handler))
+        };
+        let (digest, description, handler) = capture()?;
+        if !self.approve_writes {
+            self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest))
+                .await?;
+            return Ok(None);
+        }
+        let expires = chrono::Utc::now().timestamp_millis() + 300_000;
+        let description = description
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect::<String>();
+        self.with_sources(ctx, || {
+            self.ledger
+                .request_approval(&self.key, id, &digest, &description, expires)
+        })
+        .await?;
+        loop {
+            self.check()?;
+            let record = self
+                .ledger
+                .current(&self.key.run_id)?
+                .context("attempt missing")?;
+            let decision = record
+                .approvals
+                .iter()
+                .find(|a| a.approval_id == id)
+                .context("approval missing")?;
+            if chrono::Utc::now().timestamp_millis() >= expires {
+                self.ledger
+                    .invalidate_approval(&self.key, id, &digest, "expired")?;
+                anyhow::bail!("approval expired");
+            }
+            match decision.phase {
+                ApprovalPhase::Approved => {
+                    // Resolve the real handler's effective target a second time.
+                    // A conflicting approval cannot release the original action.
+                    let valid = capture().is_ok_and(|(current, _, _)| current == digest);
+                    if !valid {
+                        self.ledger.invalidate_approval(
+                            &self.key,
+                            id,
+                            &digest,
+                            "target_changed",
+                        )?;
+                        anyhow::bail!("approved tool target changed");
+                    }
+                    let release = self
+                        .with_sources(ctx, || self.ledger.release_approval(&self.key, id, &digest))
+                        .await;
+                    if let Err(error) = release {
+                        self.ledger
+                            .invalidate_approval(&self.key, id, &digest, "grant_changed")?;
+                        return Err(error);
+                    }
+                    return Ok(handler);
+                }
+                ApprovalPhase::Pending => {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await
+                }
+                _ => anyhow::bail!("action approval denied or invalidated"),
+            }
+        }
+    }
+
+    pub fn receipt(
+        &self,
+        id: &str,
+        outcome: crate::tools::types::ToolOutcome,
+        source: Option<mmdb::context::RecordPin>,
+    ) -> Result<()> {
+        if outcome == crate::tools::types::ToolOutcome::EffectUnknown {
+            self.ledger.record_event(
+                &self.key,
+                &format!("effect-unknown-{id}"),
+                "action_unconfirmed",
+                json!({"id":id,"outcome":outcome,"source":source}),
+            )?;
+            self.ledger.finish(&self.key, AttemptPhase::NeedsReconciliation,
+                json!({"projection":"builtin","error":"tool effect could not be verified", "action_id":id,"source":source}))?;
+        } else {
+            self.ledger.action_finished(
+                &self.key,
+                id,
+                json!({"outcome":outcome,"source":source}),
+            )?;
+        }
+        Ok(())
+    }
+}

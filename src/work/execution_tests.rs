@@ -575,6 +575,15 @@ where
     let runtime = crate::runtime::chat_runtime::SessionRuntime::new(
         builder,
         crate::runtime::chat_runtime::SessionRuntimeDependencies {
+            harness: crate::harness::AttemptCoordinator::new(
+                f.runtime.clone(),
+                std::path::PathBuf::new(),
+                std::path::PathBuf::new(),
+                &crate::features::standard_snapshot(),
+                false,
+                String::new(),
+                &[],
+            ),
             store: f.runtime.clone(),
             memory: None,
             context: Some(context),

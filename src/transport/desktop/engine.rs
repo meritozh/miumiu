@@ -22,6 +22,11 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(crate) enum DesktopCommand {
+    Harness {
+        session: String,
+        generation: u64,
+        operation: super::harness::Operation,
+    },
     Submit {
         session: String,
         generation: u64,
@@ -151,6 +156,11 @@ struct Outgoing {
     prepared: bool,
 }
 enum ResultEvent {
+    Harness {
+        session: String,
+        generation: u64,
+        result: Result<String, String>,
+    },
     Panel {
         request: u64,
         query: PanelQuery,
@@ -209,6 +219,8 @@ impl Actor {
         self.snapshot.context_history = PanelData::Unloaded;
         self.snapshot.memory = PanelData::Unloaded;
         if changed {
+            self.snapshot.harness = Default::default();
+            self.snapshot.harness_feedback = None;
             self.snapshot.usage = None;
             self.snapshot.conversation = Arc::new(Vec::new());
         }
@@ -299,6 +311,30 @@ impl Actor {
         }
         let undo = matches!(&command, DesktopCommand::Undo { .. });
         match command {
+            DesktopCommand::Harness {
+                session,
+                generation,
+                operation,
+            } => {
+                if session != self.snapshot.session_id || generation != self.snapshot.generation {
+                    return;
+                }
+                let client = self.client.clone();
+                let tx = self.results.clone();
+                self.requests.spawn(async move {
+                    let result = operation
+                        .perform(&client, &session)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx
+                        .send(ResultEvent::Harness {
+                            session,
+                            generation,
+                            result,
+                        })
+                        .await;
+                });
+            }
             DesktopCommand::SelectSession(id) => {
                 self.switch(id).await;
             }
@@ -517,6 +553,15 @@ impl Actor {
     }
     async fn result(&mut self, event: ResultEvent) {
         match event {
+            ResultEvent::Harness {
+                session,
+                generation,
+                result,
+            } => {
+                if session == self.snapshot.session_id && generation == self.snapshot.generation {
+                    self.snapshot.harness_feedback = Some(result.unwrap_or_else(|e| e).into());
+                }
+            }
             ResultEvent::Panel {
                 request,
                 query,

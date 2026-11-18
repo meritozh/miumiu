@@ -1,8 +1,28 @@
 use crate::llm::{StopReason, TokenUsage};
 use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttemptKey {
+    pub run_id: String,
+    pub attempt_id: String,
+    pub fence: u64,
+}
+
+/// A replaceable public answer preview. Only the settled answer belongs to history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessDraft {
+    pub key: AttemptKey,
+    pub live_sequence: u64,
+    pub base_cursor: u64,
+    pub text: String,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentEvent {
+    HarnessDraft {
+        draft: HarnessDraft,
+    },
     TextDelta {
         delta: String,
     },
@@ -39,7 +59,8 @@ pub enum AgentEvent {
     },
     Done {
         stop_reason: StopReason,
-        usage: TokenUsage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
     },
     Error {
         message: String,

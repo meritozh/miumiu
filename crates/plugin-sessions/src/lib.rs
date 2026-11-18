@@ -15,6 +15,18 @@ pub struct SessionPool<T> {
     limit: usize,
     entries: Mutex<HashMap<String, Arc<T>>>,
 }
+#[derive(Debug)]
+pub struct SessionCapacity(pub usize);
+impl std::fmt::Display for SessionCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session capacity {} is fully occupied by active turns",
+            self.0
+        )
+    }
+}
+impl std::error::Error for SessionCapacity {}
 impl<T: Resident> SessionPool<T> {
     pub fn new(limit: usize) -> Self {
         Self {
@@ -38,12 +50,7 @@ impl<T: Resident> SessionPool<T> {
                     .filter(|(_, s)| !s.active() && Arc::strong_count(s) == 1)
                     .min_by_key(|(_, s)| s.last_active_seconds())
                     .map(|(id, _)| id.clone())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "session capacity {} is fully occupied by active turns",
-                            self.limit
-                        )
-                    })?,
+                    .ok_or(SessionCapacity(self.limit))?,
             )
         } else {
             None

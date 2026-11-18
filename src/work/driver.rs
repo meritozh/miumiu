@@ -129,10 +129,29 @@ impl WorkDriver {
 
     async fn recover(&self) -> anyhow::Result<()> {
         self.runtime.recover_intake()?;
+        let ledger =
+            crate::harness::ledger::AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+        for record in ledger
+            .pending_projections()?
+            .into_iter()
+            .filter(|a| a.work.is_some() && a.handoff.is_none())
+        {
+            if let Err(error) = self.reconcile_attempt(&record).await {
+                tracing::warn!(attempt_id=%record.key.attempt_id,%error,"Work harness outcome remains pending");
+            }
+        }
         let mut after = None;
         loop {
             let page = self.runtime.engine.store.unfinished(after.as_deref(), 50)?;
             for work in page.items {
+                if let Some(run_id) = work.active_run.as_ref() {
+                    if ledger
+                        .current(run_id)?
+                        .is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some())
+                    {
+                        continue;
+                    }
+                }
                 if !self.retire_unclaimed(&work)? && !self.park_safe_child(&work)? {
                     self.settle(work.work_id)?;
                 }
@@ -272,7 +291,7 @@ impl WorkDriver {
                 },
             },
         )?;
-        let start = super::tools::assemble(&self.runtime, &input, &spec.definition)
+        let mut start = super::tools::assemble(&self.runtime, &input, &spec.definition)
             .and_then(|tools| {
                 self.runtime
                     .engine
@@ -286,7 +305,12 @@ impl WorkDriver {
                 }
                 WorkError::Rejected(e.to_string())
             })?;
-        if let Some(start) = &start {
+        if let Some(start) = &mut start {
+            start.review = Some(super::harness::WorkReview::new(
+                self.runtime.clone(),
+                &spec.definition,
+                environment.as_ref(),
+            ));
             start.scope.set_prompt(format!(
                 concat!(
                     "You are carrying out one explicitly assigned work. ",
@@ -321,7 +345,55 @@ impl WorkDriver {
         Ok(start)
     }
 
+    /// A reconciliation command can arrive long after the original slot
+    /// disappeared. The same Work settlement validates the pinned proposal,
+    /// binding and delivered inputs for both live and recovered attempts.
+    pub(crate) async fn reconcile_attempt(
+        &self,
+        attempt: &crate::harness::ledger::AttemptRecord,
+    ) -> anyhow::Result<()> {
+        use crate::harness::ledger::{AttemptLedger, AttemptPhase};
+        let ledger = AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+        let current = ledger
+            .current(&attempt.key.run_id)?
+            .ok_or_else(|| anyhow::anyhow!("attempt missing"))?;
+        anyhow::ensure!(
+            current.key == attempt.key && current.phase == attempt.phase,
+            "stale_fence"
+        );
+        let binding = current
+            .work
+            .ok_or_else(|| anyhow::anyhow!("not a Work attempt"))?;
+        let scoped = self.runtime.engine.store.work(binding.work_id)?;
+        if scoped.active_run.as_deref() != Some(&attempt.key.run_id) {
+            // A later revision or round has already consumed the old outcome.
+            return ledger.ack_projection(&current.key);
+        }
+        let status = match current.phase {
+            AttemptPhase::Settled => RunStatus::Completed,
+            AttemptPhase::Cancelled => RunStatus::Cancelled,
+            AttemptPhase::Failed => RunStatus::Failed,
+            _ => anyhow::bail!("attempt is not settled"),
+        };
+        self.runs
+            .project_harness_outcome(
+                &current.key.run_id,
+                status,
+                current.updated_at_ms.max(0) as u64,
+                current
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.get("error"))
+                    .and_then(|v| v.as_str()),
+            )
+            .await?;
+        self.settle(binding.work_id)?;
+        Ok(())
+    }
+
     fn settle(&self, id: WorkId) -> anyhow::Result<()> {
+        let ledger =
+            crate::harness::ledger::AttemptLedger::new(self.runtime.engine.runtime.shared_state());
         for _ in 0..8 {
             let work = self.runtime.engine.store.work(id)?;
             let Some(run_id) = work.active_run.as_ref() else {
@@ -336,6 +408,13 @@ impl WorkDriver {
             if matches!(round.status, RoundStatus::Settled { .. }) {
                 anyhow::bail!("settled round is still active");
             }
+            let attempt = ledger.current(run_id)?;
+            if attempt
+                .as_ref()
+                .is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some())
+            {
+                return Ok(());
+            }
             let record = self.runs.get_run(run_id)?;
             if record
                 .as_ref()
@@ -343,12 +422,60 @@ impl WorkDriver {
             {
                 return Ok(());
             }
+            let proposal = attempt
+                .as_ref()
+                .filter(|a| {
+                    a.phase == crate::harness::ledger::AttemptPhase::Settled
+                        && a.work == Some(round.binding)
+                        && a.work_report_applicable == Some(true)
+                })
+                .and_then(|a| a.report.as_ref())
+                .and_then(|r| r.get("work_proposal"))
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value::<ReportDraft>(v.clone()))
+                .transpose()?;
+            if let (Some(outcome), Some(_)) = (&attempt, &proposal) {
+                if work.spec_revision == round.spec_revision
+                    && work.control_revision == round.control_revision
+                    && work.pause.is_none()
+                    && work.outcome.is_none()
+                    && work.recovery.is_empty()
+                {
+                    match self.runtime.replay_harness_report(outcome) {
+                        Ok(()) => {}
+                        Err(e)
+                            if matches!(
+                                e.downcast_ref::<WorkError>(),
+                                Some(WorkError::RevisionConflict { .. })
+                            ) =>
+                        {
+                            continue
+                        }
+                        Err(e)
+                            if matches!(
+                                e.downcast_ref::<WorkError>(),
+                                Some(WorkError::SourceUnavailable(_))
+                            ) =>
+                        {
+                            self.require_recovery(id, RecoveryReason::SourceUnavailable)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             let report = self
                 .runtime
                 .engine
                 .store
                 .get::<super::model::ReportProposal>(&super::store::report_key(id, run_id))?;
-            let mut report_succeeded = false;
+            let mut report_succeeded =
+                proposal
+                    .as_ref()
+                    .zip(report.as_ref())
+                    .is_some_and(|(proposal, row)| {
+                        row.value.binding == round.binding && row.value.draft == *proposal
+                    });
             let mut unknown = false;
             let mut after = None;
             loop {
@@ -416,6 +543,9 @@ impl WorkDriver {
                 Err(WorkError::RevisionConflict { .. }) => continue,
                 result => {
                     result?;
+                    if let Some(attempt) = &attempt {
+                        ledger.ack_projection(&attempt.key)?;
+                    }
                     self.runtime.wake.notify_one();
                     return Ok(());
                 }

@@ -119,6 +119,12 @@ impl ChatTuiApp {
             .active_chat_model()
             .unwrap_or_else(|| "none".to_string());
         let status = if self.pending { "working" } else { "ready" };
+        let harness = self
+            .harness
+            .latest
+            .as_ref()
+            .map(|run| format!(" · {} · {}", run.executor().unwrap_or("routing"), run.phase))
+            .unwrap_or_default();
         let marker = if self.pending { "◆" } else { "◇" };
         let status_color = if self.pending {
             THEME.live
@@ -130,14 +136,14 @@ impl ChatTuiApp {
             .map(|summary| format!("  ·  {summary}"))
             .unwrap_or_default();
         let full_context = format!(
-            "{marker} {status}{work}  ·  {model}  ·  {agent}  ·  {skill}  ·  {}",
+            "{marker} {status}{harness}{work}  ·  {model}  ·  {agent}  ·  {skill}  ·  {}",
             short_id(self.active_session.as_str())
         );
         let model_context = format!(
-            "{marker} {status}{work}  ·  {model}  ·  {}",
+            "{marker} {status}{harness}{work}  ·  {model}  ·  {}",
             short_id(self.active_session.as_str())
         );
-        let compact_context = format!("{marker} {status}{work}  ·  {model}");
+        let compact_context = format!("{marker} {status}{harness}{work}  ·  {model}");
         let width = area.width as usize;
         let shortcuts = self.action_dock(width.saturating_sub(2));
         let brand = " miumiu";
@@ -147,6 +153,10 @@ impl ChatTuiApp {
             .unwrap_or_else(|| format!("{marker} {status}"));
 
         let context_width = width.saturating_sub(display_width(brand) + 1);
+        let context = self
+            .harness
+            .draft_preview(&self.conversation)
+            .unwrap_or(context);
         let context = fit_width(&context, context_width);
         let top = Line::from(vec![
             Span::styled(

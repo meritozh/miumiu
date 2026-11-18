@@ -103,6 +103,7 @@ fn circuit_key(provider: &str, task: TaskType) -> String {
 
 pub struct LlmRouter {
     registry: Arc<Registry>,
+    auth_configuration_id: uuid::Uuid,
     adapters: Arc<LlmAdapterRegistry>,
     _adapter_registrations: Vec<LlmAdapterRegistration>,
     /// Circuit breaker states keyed by "provider_id:task_type".
@@ -110,6 +111,18 @@ pub struct LlmRouter {
 }
 
 impl LlmRouter {
+    pub(crate) async fn suggest_harness(
+        &self,
+        request: ChatRequest,
+    ) -> anyhow::Result<AssistantMessage> {
+        let (route, key) = require_keyed_route(&self.registry, request.task_type)?;
+        let adapter = self
+            .adapters
+            .get(route.provider.id)
+            .ok_or_else(|| anyhow::anyhow!("no adapter for harness adviser"))?;
+        adapter.chat(&route, &key, request).await
+    }
+
     /// One admitted request, one provider attempt. A lost reply leaves usage
     /// unknown and cannot be retried through an unmetered fallback route.
     pub(crate) async fn work_chat(
@@ -185,6 +198,7 @@ impl LlmRouter {
         Self {
             registry,
             adapters,
+            auth_configuration_id: uuid::Uuid::new_v4(),
             _adapter_registrations: registrations,
             circuits: Mutex::new(circuits),
         }
@@ -211,7 +225,7 @@ impl LlmRouter {
 
 // ── Transient error detection ─────────────────────────────────────────
 
-fn is_transient_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
     if err.is::<crate::llm::providers::agent_loop::NonReplayableAgentError>()
         || err.is::<AgentLoopError>()
     {
@@ -400,6 +414,89 @@ impl LlmRouterTrait for LlmRouter {
     }
 
     async fn run_agent(&self, mut params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
+        loop {
+            match self.run_current_route(clone_agent_params(&params)).await {
+                Err(error) if error.is::<crate::llm::providers::agent_loop::RouteChanged>() => {
+                    params.continuation =
+                        Some(error.downcast::<crate::llm::providers::agent_loop::RouteChanged>()?);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+// A subscription adapter reads its locally managed credentials when binding a
+// model. Detect replacement between steps without reading or fingerprinting
+// token bytes, account identifiers, or private credential paths.
+fn subscription_generation() -> Option<String> {
+    let meta = std::fs::metadata(plugin_config::codex::auth_file_path()?).ok()?;
+    let mut generation = blake3::Hasher::new();
+    generation.update(&meta.len().to_le_bytes());
+    generation.update(
+        &meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        generation.update(&meta.dev().to_le_bytes());
+        generation.update(&meta.ino().to_le_bytes());
+        generation.update(&meta.ctime().to_le_bytes());
+        generation.update(&meta.ctime_nsec().to_le_bytes());
+    }
+    Some(generation.finalize().to_hex().to_string())
+}
+
+impl LlmRouter {
+    fn bind_model(
+        &self,
+        task: TaskType,
+        primary: Option<&RouteConfig>,
+        route: &RoutedModel<'_>,
+        generation: u64,
+    ) -> crate::llm::providers::agent_loop::ModelBinding {
+        let catalog = self.registry.clone();
+        let adapters = self.adapters.clone();
+        let provider = route.provider.id;
+        let expected = primary.map(|primary| (primary.provider.clone(), primary.model.clone()));
+        let subscription = provider.uses_subscription();
+        let auth_generation = if subscription {
+            subscription_generation()
+        } else {
+            Some(self.auth_configuration_id.to_string())
+        };
+        let snapshot = serde_json::json!({
+            "auth_source":if subscription {"codex_subscription"} else {"provider_config"},
+            "provider_id":provider.as_route_name(),"model":route.route.model,"adapter_generation":generation,
+            "capabilities":route.model.info.capabilities,"model_limits":route.model.info.limit,
+            "credential_generation": auth_generation,
+        });
+        crate::llm::providers::agent_loop::ModelBinding {
+            snapshot,
+            changed: Arc::new(move || {
+                (subscription && subscription_generation() != auth_generation)
+                    || expected.as_ref().is_some_and(|expected| {
+                        catalog.resolve_route(task).map_or(true, |r| {
+                            (&r.route.provider, &r.route.model) != (&expected.0, &expected.1)
+                        })
+                    })
+                    || adapters
+                        .get_versioned(provider)
+                        .is_none_or(|(rev, _)| rev != generation)
+            }),
+        }
+    }
+
+    async fn run_current_route(
+        &self,
+        mut params: AgentRunParams,
+    ) -> anyhow::Result<AgentRunOutput> {
         params.validate_execution()?;
         let task = if params.control.execution.is_some() {
             TaskType::General
@@ -408,9 +505,16 @@ impl LlmRouterTrait for LlmRouter {
         };
 
         // Resolve primary route.
-        let (routed, api_key) = match require_keyed_route(&self.registry, task) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
+        let profile_model = params
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.native_attempt())
+            .and_then(|a| a.profile)
+            .and_then(|p| p.model);
+        let follow_session_route = profile_model.is_none();
+        let (routed, api_key) = match profile_model {
+            Some(binding) => resolve_fallback_route(&self.registry, &binding.route(), task)?,
+            None => require_keyed_route(&self.registry, task)?,
         };
         let provider_name = routed.provider.id.as_route_name().to_string();
         let fallback_cfg = routed.route.fallback.clone();
@@ -428,10 +532,19 @@ impl LlmRouterTrait for LlmRouter {
             &provider_name,
             self.get_circuit(&provider_name, task),
             || async {
-                let p = clone_agent_params(&params);
-                let adapter = self.adapters.get(routed.provider.id).ok_or_else(|| {
-                    anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
-                })?;
+                let mut p = clone_agent_params(&params);
+                let (generation, adapter) = self
+                    .adapters
+                    .get_versioned(routed.provider.id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
+                    })?;
+                p.binding = Some(self.bind_model(
+                    task,
+                    follow_session_route.then_some(&routed.route),
+                    &routed,
+                    generation,
+                ));
                 adapter.run_agent(&routed, &api_key, p).await
             },
             || {
@@ -444,6 +557,11 @@ impl LlmRouterTrait for LlmRouter {
 
         match primary_result {
             Ok(val) => Ok(val),
+            Err(primary_err)
+                if primary_err.is::<crate::llm::providers::agent_loop::RouteChanged>() =>
+            {
+                Err(primary_err)
+            }
             Err(primary_err) => {
                 if params
                     .replay_guard
@@ -552,16 +670,24 @@ impl LlmRouter {
         p.model_output_limit = fb_routed.model.info.limit.output;
         p.model_context_limit = fb_routed.model.info.limit.context;
         p.model_input_limit = fb_routed.model.info.limit.input;
-        let adapter = self.adapters.get(fb_routed.provider.id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "primary failed: {primary_err}; no LLM adapter registered for {}",
-                fb_routed.provider.id
-            )
-        })?;
+        let (generation, adapter) = self
+            .adapters
+            .get_versioned(fb_routed.provider.id)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "primary failed: {primary_err}; no LLM adapter registered for {}",
+                    fb_routed.provider.id
+                )
+            })?;
+        let primary = self.registry.resolve_route(task)?;
+        p.binding = Some(self.bind_model(task, Some(&primary.route), &fb_routed, generation));
         match adapter.run_agent(&fb_routed, &fb_key, p).await {
             Ok(val) => {
                 circuit.record_success();
                 Ok(val)
+            }
+            Err(error) if error.is::<crate::llm::providers::agent_loop::RouteChanged>() => {
+                Err(error)
             }
             Err(fb_err) => {
                 circuit.record_failure();
@@ -577,6 +703,8 @@ impl LlmRouter {
 
 fn clone_agent_params(p: &AgentRunParams) -> AgentRunParams {
     AgentRunParams {
+        continuation: p.continuation.clone(),
+        binding: p.binding.clone(),
         system_prompt: p.system_prompt.clone(),
         history: p.history.clone(),
         prompt: p.prompt.clone(),
@@ -636,6 +764,7 @@ where
                 circuit.record_success();
                 return Ok(val);
             }
+            Err(e) if e.is::<crate::llm::providers::agent_loop::RouteChanged>() => return Err(e),
             Err(e) => {
                 circuit.record_failure();
                 let transient = is_transient_error(&e);

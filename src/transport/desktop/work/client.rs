@@ -188,7 +188,7 @@ enum Answer {
     Changes(Page<WorkEvent, u64>),
     Read(ReadNotificationsResult),
     History(WorkId, RecordKind, HistoryPage),
-    Execution(WorkId, WorkExecutionDetail),
+    Execution(WorkId, crate::daemon::work_wire::WorkExecutionView),
     Delivery(WorkId, Delivery),
     Attention(WorkId, Attention),
     Body {
@@ -744,10 +744,23 @@ impl WorkClient {
                     for text in &detail.constraints {
                         constraints.push(read_field(&client, work, &text.pin, &mut budget).await?);
                     }
+                    let personal_goal = if let Some(p) = &detail.view.spec.definition.personal_goal
+                    {
+                        Some(GoalPlanInput {
+                            plan: read_field(&client, work, &p.plan, &mut budget).await?,
+                            session: p.session.clone(),
+                            schedule: p.schedule.clone(),
+                            max_rounds: p.max_rounds,
+                        })
+                    } else {
+                        None
+                    };
                     let resources = &detail.view.spec.definition.mandate.resources;
                     Ok(Answer::Form(
                         request,
                         ResearchSpec {
+                            personal_goal,
+                            harness: detail.view.spec.definition.harness.clone(),
                             coding: CodingProject::from_resources(resources).cloned(),
                             goal,
                             requirements,

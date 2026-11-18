@@ -734,6 +734,14 @@ impl WorkWorkspace {
                 );
                 return;
             }
+            WorkActionKind::ApprovePlan => (
+                WorkUserAction::ReviewPlan { approved: true },
+                "批准当前版本的目标计划与轮次额度。".into(),
+            ),
+            WorkActionKind::RequestPlanChanges => (
+                WorkUserAction::ReviewPlan { approved: false },
+                "要求修改当前目标计划，并暂停依据此计划的后续执行。".into(),
+            ),
             WorkActionKind::Pause => (
                 WorkUserAction::Pause,
                 "暂停此工作，保留输入和交付历史。".into(),
@@ -915,6 +923,8 @@ mod tests {
         runtime.open_admission();
         let features = crate::features::research_profile().snapshot().unwrap();
         let original = ResearchSpec {
+            personal_goal: None,
+            harness: Default::default(),
             coding: None,
             goal: "比较资料".into(),
             requirements: vec!["报告".into()],

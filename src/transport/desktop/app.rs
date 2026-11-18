@@ -74,6 +74,7 @@ struct Chat {
     section: Signal<Section>,
     session: Signal<String>,
     drafts: Stored<HashMap<String, Draft>>,
+    harness: super::harness::SelectionEditor,
     value: Signal<String>,
     awaiting_receipt: Signal<bool>,
     editor: ElementRef,
@@ -106,6 +107,7 @@ pub(super) fn chat(engine: EngineHandle, section: Signal<Section>) -> AnyElement
         session: signal(snapshot.session_id.clone()),
         value: signal(draft.text.clone()),
         awaiting_receipt: signal(draft.flight.is_some()),
+        harness: super::harness::SelectionEditor::new(),
         drafts: stored(HashMap::from([(snapshot.session_id.clone(), draft)])),
         editor: element_ref(),
         search_input: element_ref(),
@@ -201,6 +203,7 @@ impl Chat {
         }
         self.snap.set(next);
         if switched {
+            self.harness.clear();
             self.selected.set(None);
             self.detail.set(None);
             self.expansion.set(HashMap::new());
@@ -243,7 +246,8 @@ impl Chat {
         if text.trim().is_empty() {
             return;
         }
-        let submission = ChatSubmission::new(text.clone(), text.clone());
+        let mut submission = ChatSubmission::new(text.clone(), text.clone());
+        submission.harness = self.harness.selection();
         let id = submission.message_id.clone();
         if self.dispatch(DesktopCommand::Submit {
             session: snap.session_id.clone(),
@@ -256,6 +260,7 @@ impl Chat {
                 drafts.get_mut(&snap.session_id).unwrap().flight = Some((id, revision, text))
             });
             self.awaiting_receipt.set(true);
+            self.harness.clear();
         }
     }
     fn act(self, action: Action) {
@@ -569,6 +574,9 @@ impl Chat {
         let route = computed(move || self.snap.with(|s| s.active_model.clone()));
         let pending = computed(move || self.snap.with(|s| s.pending()));
         let controls = ui::row()
+            .child(ui::button("执行器…", move || {
+                self.harness.open.update(|v| *v = !*v)
+            }))
             .child(dynamic(move || {
                 ui::button(
                     route.get().unwrap_or_else(|| "命令…".into()),
@@ -595,6 +603,16 @@ impl Chat {
         widgets::reading_column()
             .child(status)
             .child(confirmation)
+            .child(when(self.harness.open, move || {
+                self.harness.panel(self.snap, move |operation| {
+                    let snap = self.snap.get_untracked();
+                    self.dispatch(DesktopCommand::Harness {
+                        session: snap.session_id.clone(),
+                        generation: snap.generation,
+                        operation,
+                    });
+                })
+            }))
             .child(editor)
             .child(controls)
     }
@@ -615,6 +633,26 @@ impl Chat {
         let reconnect = !snap.connected && snap.error.is_some();
         let retry = submission.is_some_and(|s| s.error.is_some() && s.retryable && !s.running);
         ui::column()
+            .child(snap.harness.latest.as_ref().map(|run| {
+                let decision = run.decision.as_ref();
+                let workspace = decision
+                    .and_then(|d| d.workspace.as_ref())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                ui::muted(format!(
+                    "{} · {} · {} · {}",
+                    run.executor().unwrap_or("尚未选定"),
+                    run.status(),
+                    workspace,
+                    decision.map(|d| d.reason.as_str()).unwrap_or_default()
+                ))
+            }))
+            .child(
+                snap.connected
+                    .then(|| snap.harness.draft_preview(&snap.conversation))
+                    .flatten()
+                    .map(ui::muted),
+            )
             .child(unreported.map(ui::error))
             .child(reconnect.then(|| ui::button("重新连接", move || self.act(Action::Refresh))))
             .child(retry.then(|| {

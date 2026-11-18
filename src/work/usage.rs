@@ -21,10 +21,17 @@ pub struct WorkUsage {
     pub unsettled_calls: u64,
     pub active_ms: u64,
     pub open_segments: u64,
+    /// An external loop need not report how many provider calls it made.
+    #[serde(default)]
+    pub unknown_harness_call_counts: u64,
+    #[serde(default)]
+    pub unknown_harness_token_totals: u64,
 }
 impl WorkUsage {
     pub(crate) fn blocked(&self, budget: &WorkBudget) -> Option<RecoveryReason> {
-        if (budget.max_tokens.is_some() && self.unsettled_calls > 0)
+        if (budget.max_tokens.is_some()
+            && (self.unsettled_calls > 0 || self.unknown_harness_token_totals > 0))
+            || (budget.max_model_calls.is_some() && self.unknown_harness_call_counts > 0)
             || (budget.max_active_ms.is_some() && self.open_segments > 0)
         {
             return Some(RecoveryReason::UsageUncertain);
@@ -245,7 +252,16 @@ impl WorkStore {
             .ok_or_else(|| WorkError::Corrupt("negative active segment count".into()))?;
         segment.value.elapsed_ms = Some(elapsed_ms);
         segment.value.resolution_source = evidence;
+        // Closing the active grant must also conflict with an in-flight
+        // harness action admission that just observed this segment as open.
+        let guard = super::store::harness_guard_key(id);
+        let revision = self
+            .state
+            .get(NAMESPACE, &guard)
+            .map_err(WorkError::Storage)?
+            .map_or(0, |r| r.revision);
         self.commit_usage(vec![
+            put(guard, &serde_json::Value::Null, revision)?,
             put(key, &segment.value, segment.revision)?,
             put(usage_key(id), &usage.value, usage.revision)?,
         ])
@@ -279,7 +295,7 @@ fn call_key(id: WorkId, call: &str) -> String {
         blake3::hash(call.as_bytes()).to_hex()
     )
 }
-fn segment_key(id: WorkId, run: &str) -> String {
+pub(super) fn segment_key(id: WorkId, run: &str) -> String {
     format!(
         "work/{id}/usage/active/{}",
         blake3::hash(run.as_bytes()).to_hex()
@@ -376,4 +392,82 @@ pub(super) fn usage_operation(run: &str, call: &str) -> mmdb::native_memory::Ope
 }
 pub(super) fn active_operation(run: &str) -> mmdb::native_memory::OperationId {
     crate::runtime::context::operation_id(&format!("work-active:{run}"))
+}
+
+/// The attempt head serializes exactly one reservation and one terminal cost
+/// settlement. Known provider totals and unknown dimensions stay distinct.
+fn harness_usage(
+    state: &mmdb::StateStore,
+    id: WorkId,
+    change: impl FnOnce(&mut WorkUsage) -> WorkResult<()>,
+) -> WorkResult<NamespacedStateMutation> {
+    let key = usage_key(id);
+    let entry = state.get(NAMESPACE, &key).map_err(WorkError::Storage)?;
+    let revision = entry.as_ref().map_or(0, |r| r.revision);
+    let mut usage = entry
+        .map(|r| serde_json::from_value::<WorkUsage>(r.value))
+        .transpose()?
+        .unwrap_or_default();
+    change(&mut usage)?;
+    put(key, &usage, revision)
+}
+
+pub(crate) fn reserve_harness_usage(
+    state: &mmdb::StateStore,
+    id: WorkId,
+) -> WorkResult<NamespacedStateMutation> {
+    harness_usage(state, id, |u| {
+        u.unknown_harness_call_counts = add(u.unknown_harness_call_counts, 1)?;
+        u.unknown_harness_token_totals = add(u.unknown_harness_token_totals, 1)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn settle_harness_usage(
+    state: &mmdb::StateStore,
+    id: WorkId,
+    report: &serde_json::Value,
+) -> WorkResult<NamespacedStateMutation> {
+    let not_started = report
+        .get("not_started")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let tokens = if not_started {
+        Some(TokenUsage::default())
+    } else {
+        report
+            .get("usage")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value::<TokenUsage>(v.clone()))
+            .transpose()?
+    };
+    let calls = if not_started {
+        Some(0)
+    } else {
+        report
+            .get("model_calls")
+            .and_then(serde_json::Value::as_u64)
+    };
+    harness_usage(state, id, |u| {
+        if let Some(usage) = tokens {
+            if usage.total_tokens < usage.input_tokens || usage.total_tokens < usage.output_tokens {
+                return Err(WorkError::Invalid("invalid harness usage receipt"));
+            }
+            u.input_tokens = add(u.input_tokens, usage.input_tokens)?;
+            u.output_tokens = add(u.output_tokens, usage.output_tokens)?;
+            u.total_tokens = add(u.total_tokens, usage.total_tokens)?;
+            u.unknown_harness_token_totals = u
+                .unknown_harness_token_totals
+                .checked_sub(1)
+                .ok_or_else(|| WorkError::Corrupt("missing harness token reservation".into()))?;
+        }
+        if let Some(calls) = calls {
+            u.model_calls = add(u.model_calls, calls)?;
+            u.unknown_harness_call_counts = u
+                .unknown_harness_call_counts
+                .checked_sub(1)
+                .ok_or_else(|| WorkError::Corrupt("missing harness call reservation".into()))?;
+        }
+        Ok(())
+    })
 }

@@ -110,6 +110,7 @@ impl ChatSnapshot {
                 if session.session_id != self.session_id {
                     return false;
                 }
+                self.harness.draft = None;
                 self.conversation = Arc::new(session.conversations);
                 self.working_context = Default::default();
                 self.context_history = Default::default();
@@ -154,6 +155,10 @@ impl ChatSnapshot {
                 } else {
                     return false;
                 }
+            }
+            SessionUpdate::Event(DaemonEventPayload::HarnessChanged(view)) => {
+                self.harness = view;
+                return true;
             }
             SessionUpdate::Event(DaemonEventPayload::Task(event)) => {
                 let tasks = Arc::make_mut(&mut self.tasks);

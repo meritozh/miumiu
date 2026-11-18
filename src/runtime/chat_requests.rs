@@ -2,7 +2,7 @@
 //! never permission to replay the model. Only the daemon ingress mints origin.
 use crate::llm::types::ChatContentPart;
 use crate::runtime::run::RunContext;
-use mmdb::{StateMutation, StateStore};
+use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -70,6 +70,25 @@ pub(crate) fn content_digest(
     ))
 }
 
+pub(crate) fn submission_digest(
+    canonical: &[ChatContentPart],
+    model: &[ChatContentPart],
+    selection: &crate::harness::HarnessSelection,
+) -> anyhow::Result<String> {
+    if selection.is_default() {
+        return content_digest(canonical, model);
+    }
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            "harness-selection-v1",
+            canonical,
+            model,
+            selection
+        ))?)
+    ))
+}
+
 fn key(session: &str, message: &str) -> String {
     format!(
         "{:x}",
@@ -87,19 +106,30 @@ pub(crate) fn lookup(
         !message.is_empty() && message.len() <= 128 && !message.chars().any(char::is_control),
         "invalid messageId"
     );
+    let Some(receipt) = find(state, session, message)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        receipt.content_digest == digest,
+        "messageId content conflict"
+    );
+    Ok(Some(receipt))
+}
+
+pub(crate) fn find(
+    state: &StateStore,
+    session: &str,
+    message: &str,
+) -> anyhow::Result<Option<ChatRequestReceipt>> {
     let Some(entry) = state.get(NS, key(session, message))? else {
         return Ok(None);
     };
     let receipt: ChatRequestReceipt = serde_json::from_value(entry.value)?;
     anyhow::ensure!(
-        receipt.schema_version == 1,
-        "unsupported chat request version"
-    );
-    anyhow::ensure!(
-        receipt.session_id == session
-            && receipt.message_id == message
-            && receipt.content_digest == digest,
-        "messageId content conflict"
+        receipt.schema_version == 1
+            && receipt.session_id == session
+            && receipt.message_id == message,
+        "invalid chat request receipt"
     );
     state.confirm_durable()?;
     Ok(Some(receipt))
@@ -107,28 +137,54 @@ pub(crate) fn lookup(
 
 /// The origin token can only be made in the daemon's authenticated chat route.
 /// Persist the fixed Run before any model or tool can execute.
+#[cfg(test)]
 pub(crate) fn accept(
     _origin: crate::daemon::HumanMessageOrigin,
     state: Arc<StateStore>,
     receipt: ChatRequestReceipt,
 ) -> anyhow::Result<HumanInputReceipt> {
-    anyhow::ensure!(
-        lookup(
-            &state,
-            &receipt.session_id,
-            &receipt.message_id,
-            &receipt.content_digest
-        )?
-        .is_none(),
-        "chat request already accepted"
-    );
-    state.apply(
-        NS,
-        vec![StateMutation::Put {
+    let writes = receipt_mutations(&state, &receipt)?;
+    state.apply_namespaced(writes)?;
+    Ok(admitted(state, receipt))
+}
+
+pub(crate) fn admitted(state: Arc<StateStore>, receipt: ChatRequestReceipt) -> HumanInputReceipt {
+    HumanInputReceipt { receipt, state }
+}
+
+pub(crate) fn receipt_mutations(
+    state: &StateStore,
+    receipt: &ChatRequestReceipt,
+) -> anyhow::Result<Vec<NamespacedStateMutation>> {
+    let latest = latest_key(&receipt.session_id);
+    let revision = state.get(NS, &latest)?.map_or(0, |r| r.revision);
+    Ok(vec![
+        StateMutation::Put {
             key: key(&receipt.session_id, &receipt.message_id).into_bytes(),
             value: serde_json::to_value(&receipt)?,
             expected_revision: Some(0),
-        }],
-    )?;
-    Ok(HumanInputReceipt { receipt, state })
+        },
+        StateMutation::Put {
+            key: latest.into_bytes(),
+            value: serde_json::to_value(&receipt)?,
+            expected_revision: Some(revision),
+        },
+    ]
+    .into_iter()
+    .map(|m| NamespacedStateMutation::new(NS, m))
+    .collect())
+}
+
+fn latest_key(session: &str) -> String {
+    format!("latest/{}", blake3::hash(session.as_bytes()).to_hex())
+}
+
+pub(crate) fn latest(
+    state: &StateStore,
+    session: &str,
+) -> anyhow::Result<Option<ChatRequestReceipt>> {
+    state
+        .get(NS, latest_key(session))?
+        .map(|row| Ok(serde_json::from_value(row.value)?))
+        .transpose()
 }

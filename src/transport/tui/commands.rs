@@ -135,6 +135,108 @@ impl ChatTuiApp {
         }
     }
 
+    async fn harness_command(&mut self, input: &str) -> Result<String> {
+        use crate::daemon::client::{ChatSubmission, DaemonClient};
+        use crate::daemon::harness::BoundCommand;
+        use crate::harness::{
+            inbox::InputKind, ledger::ControlReceipt, HarnessSelection, RoutingDecision,
+        };
+
+        let (action, args) = split_command_head(input);
+        let args = args.trim();
+        let session = &self.active_session;
+        let value = match action {
+            "" | "show" => {
+                let view = self.daemon.session_harness(session).await?;
+                self.inspected_attempt = view
+                    .latest
+                    .as_ref()
+                    .and_then(|run| run.key.clone().map(|key| (key, run.control_revision)));
+                serde_json::to_value(view)?
+            }
+            "control" => {
+                let (key, revision) = self
+                    .inspected_attempt
+                    .clone()
+                    .context("Inspect an attempt with /harness show before controlling it.")?;
+                let command = BoundCommand::observed(key, revision, serde_json::from_str(args)?);
+                let receipt: ControlReceipt = self
+                    .daemon
+                    .post_json("/v1/harness/attempts/control", &command)
+                    .await?;
+                serde_json::to_value(receipt)?
+            }
+            "prefer" => {
+                let profile = (!args.is_empty() && args != "auto").then_some(args);
+                self.daemon.prefer_harness(session, profile).await?;
+                return Ok("Session preference updated.".into());
+            }
+            "next-json" => {
+                self.next_harness = serde_json::from_str(args)?;
+                serde_json::to_value(&self.next_harness)?
+            }
+            "next" => {
+                let (profile, checkout) = split_command_head(args);
+                anyhow::ensure!(
+                    !profile.is_empty(),
+                    "Usage: /harness next <profile|auto> [checkout]"
+                );
+                let checkout = checkout.trim();
+                self.next_harness = HarnessSelection {
+                    fixed: (profile != "auto").then(|| profile.into()),
+                    read_only: !checkout.is_empty(),
+                    workspace: (!checkout.is_empty()).then(|| checkout.into()),
+                    ..Default::default()
+                };
+                serde_json::to_value(&self.next_harness)?
+            }
+            "candidates" => {
+                let decision: RoutingDecision = self
+                    .daemon
+                    .post_json("/v1/harness/candidates", &self.next_harness)
+                    .await?;
+                serde_json::to_value(decision)?
+            }
+            "goals" => {
+                let url = format!(
+                    "/v1/sessions/{}/goals",
+                    DaemonClient::path_segment(session)?
+                );
+                self.daemon.get_json(&url, &[]).await?
+            }
+            "followup" | "steer" | "inject" => {
+                anyhow::ensure!(!args.is_empty(), "Enter the text to deliver.");
+                let mut request = ChatSubmission::new(args.into(), args.into());
+                request.input_kind = match action {
+                    "steer" => InputKind::Steer,
+                    "inject" => InputKind::Inject,
+                    _ => InputKind::Followup,
+                };
+                if request.input_kind == InputKind::Followup {
+                    request.harness = std::mem::take(&mut self.next_harness);
+                }
+                self.retry_submission = Some(request.clone());
+                self.daemon.admit_chat(session, &request).await?
+            }
+            "retry" => {
+                let request = self
+                    .retry_submission
+                    .as_ref()
+                    .context("No previous submission in this session.")?;
+                self.daemon.admit_chat(session, request).await?
+            }
+            _ => {
+                return Ok(concat!(
+                    "/harness show | prefer <profile|auto> | next <profile|auto> [checkout] | ",
+                    "next-json <selection> | candidates | goals | control <action JSON> | ",
+                    "followup <text> | steer <text> | inject <text> | retry"
+                )
+                .into())
+            }
+        };
+        Ok(serde_json::to_string_pretty(&value)?)
+    }
+
     pub(crate) async fn handle_command(&mut self, input: &str) -> Result<()> {
         let (token, tail) = split_command_head(input);
         let command = token.trim_start_matches('/');
@@ -148,6 +250,10 @@ impl ChatTuiApp {
             SlashEntryKind::Command(SlashCommand::Help) => {
                 let help = self.help_text();
                 self.push_system_message(&help);
+            }
+            SlashEntryKind::Command(SlashCommand::Harness) => {
+                let result = self.harness_command(tail.trim()).await;
+                self.push_system_message(&result.unwrap_or_else(|e| e.to_string()));
             }
             SlashEntryKind::Command(SlashCommand::Model) => {
                 self.handle_model_command(tail.trim()).await
@@ -1053,6 +1159,10 @@ impl ChatTuiApp {
         };
 
         self.active_session = id.to_string();
+        self.harness = Default::default();
+        self.next_harness = Default::default();
+        self.retry_submission = None;
+        self.inspected_attempt = None;
         self.tools = snapshot.tools;
         self.spawn_runtime_subscribers();
         self.ensure_known_session(id);
@@ -3189,7 +3299,7 @@ mod tests {
         context
             .emit(AgentEvent::Done {
                 stop_reason: crate::llm::types::StopReason::Stop,
-                usage: crate::agent::types::TokenUsage::default(),
+                usage: Some(crate::agent::types::TokenUsage::default()),
             })
             .await
             .unwrap();

@@ -81,7 +81,8 @@ pub fn shell_tool(sandbox: Arc<Sandbox>) -> Tool {
             ]
         }),
         feature: FeatureId::new(PROCESS_SHELL).expect("static feature id is valid"),
-        effect: ToolEffectContract::non_idempotent_write(),
+        effect: ToolEffectContract::non_idempotent_write()
+            .with_cooperative_timeout(MAX_TIMEOUT_SECS * 1000),
         memory_exposure: plugin_tools::MemoryExposureContract::none(),
         handler: Arc::new(ShellHandler { sandbox }),
     }

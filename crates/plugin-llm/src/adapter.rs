@@ -82,12 +82,16 @@ impl<A: AdapterIdentity + ?Sized> LlmAdapterRegistry<A> {
     }
 
     pub fn get(&self, provider: ProviderId) -> Option<Arc<A>> {
+        self.get_versioned(provider).map(|(_, adapter)| adapter)
+    }
+
+    pub fn get_versioned(&self, provider: ProviderId) -> Option<(u64, Arc<A>)> {
         self.state
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .adapters
             .get(&provider)
-            .map(|entry| entry.adapter.clone())
+            .map(|entry| (entry.generation, entry.adapter.clone()))
     }
 
     pub fn contains(&self, provider: ProviderId) -> bool {

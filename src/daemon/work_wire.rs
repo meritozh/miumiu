@@ -54,3 +54,11 @@ pub struct ContentRequest {
     pub offset: u64,
     pub limit: usize,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkExecutionView {
+    #[serde(flatten)]
+    pub detail: crate::work::WorkExecutionDetail,
+    #[serde(default)]
+    pub harness: Option<super::harness::HarnessRunView>,
+}

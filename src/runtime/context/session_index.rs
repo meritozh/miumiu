@@ -39,6 +39,8 @@ enum Event {
     Start(ConversationTurnRecord),
     Replace(ConversationTurnRecord),
     Apply(AgentEvent, Option<String>),
+    StepInput(String, String),
+    Draft(Vec<AgentEvent>, ConversationStatus),
 }
 
 impl ContextCoordinator {
@@ -52,6 +54,10 @@ impl ContextCoordinator {
             Err(e) if recovery::unavailable(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
+        if let Some(input) = value.as_ref().and_then(|v| v.get("step_input")) {
+            let pin: crate::harness::inbox::Projection = serde_json::from_value(input.clone())?;
+            return Ok(Some(Event::StepInput(pin.event_id(), pin.text)));
+        }
         if let Some(p) = value.as_ref().and_then(|v| v.get("presentation")) {
             let mut turn: ConversationTurnRecord = serde_json::from_value(p.clone())?;
             for i in &mut turn.items {
@@ -63,9 +69,9 @@ impl ContextCoordinator {
         }
         if history.kind == HistoryKind::UserMessage
             || history.kind == HistoryKind::Notice
-                && value
-                    .as_ref()
-                    .is_some_and(|v| v.get("execution_input").is_some())
+                && value.as_ref().is_some_and(|v| {
+                    v.get("execution_input").is_some() || v.get("delegated_input").is_some()
+                })
         {
             let mut turn = if let Some(v) = value {
                 serde_json::from_value::<UserHistory>(v)?.turn
@@ -83,8 +89,54 @@ impl ContextCoordinator {
             }
             return Ok(Some(Event::Start(turn)));
         }
-        if matches!(&history.kind, HistoryKind::AssistantTerminal { .. }) {
-            return Ok(None);
+        if let HistoryKind::AssistantTerminal { status, message_id } = &history.kind {
+            let Some(payload) = value else {
+                // Inline decoding is bounded. Preserve a readable source for
+                // an unusually large confirmed message on the new protocol.
+                return Ok((message_id.contains(":step:") && *status == MessageStatus::Completed).then(||
+                    Event::Draft(vec![AgentEvent::TextDelta {delta:format!("Large assistant response ({} bytes). Open its source to read the complete content.",h.payload.bytes)}], ConversationStatus::Completed)));
+            };
+            if payload.get("model_draft") != Some(&Value::Bool(true)) {
+                return Ok(None);
+            }
+            let state = match status {
+                MessageStatus::Completed => ConversationStatus::Completed,
+                MessageStatus::Interrupted => ConversationStatus::Interrupted,
+                MessageStatus::Failed => ConversationStatus::Failed,
+            };
+            let events = if let Some(message) = payload.get("message") {
+                use rig_core::completion::{AssistantContent, Message};
+                use rig_core::message::ReasoningContent;
+                let mut events = Vec::new();
+                if let Message::Assistant { content, .. } = serde_json::from_value(message.clone())?
+                {
+                    for item in content {
+                        match item {
+                            AssistantContent::Text(t) => {
+                                events.push(AgentEvent::TextDelta { delta: t.text })
+                            }
+                            AssistantContent::Reasoning(r) => {
+                                for entry in r.content {
+                                    if let ReasoningContent::Text { text, .. }
+                                    | ReasoningContent::Summary(text) = entry
+                                    {
+                                        events.push(AgentEvent::Reasoning { delta: text });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                events
+            } else {
+                payload
+                    .get("partial")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?
+                    .unwrap_or_default()
+            };
+            return Ok(Some(Event::Draft(events, state)));
         }
         let id = match &history.kind {
             HistoryKind::AssistantStarted { message_id } => Some(message_id.clone()),
@@ -166,7 +218,7 @@ impl ContextCoordinator {
                                 sequences: vec![seq],
                             });
                         }
-                        Some(Event::Apply(..)) => {
+                        Some(Event::Apply(..) | Event::StepInput(..) | Event::Draft(..)) => {
                             if let Some(i) =
                                 by_run.get(h.provenance.run.as_deref().unwrap_or_default())
                             {
@@ -288,6 +340,25 @@ impl SessionReader<'_> {
             match self.context.read_event(&self.session, &h).await? {
                 Some(Event::Start(t) | Event::Replace(t)) => {
                     projector = Some(ConversationProjector::new(t))
+                }
+                Some(Event::StepInput(id, text)) => {
+                    if let Some(p) = &mut projector {
+                        p.apply_step_input(
+                            id,
+                            text,
+                            h.pin,
+                            h.temporal.observed_at_ms.max(0) as u64,
+                        );
+                    }
+                }
+                Some(Event::Draft(events, status)) => {
+                    if let Some(p) = &mut projector {
+                        let at = h.temporal.observed_at_ms.max(0) as u64;
+                        for e in events {
+                            p.apply_saved_event_at(e, h.pin.clone(), None, at);
+                        }
+                        p.settle_draft(status, h.pin, at);
+                    }
                 }
                 Some(Event::Apply(e, id)) => {
                     if let Some(p) = &mut projector {

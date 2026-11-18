@@ -260,6 +260,27 @@ fn header(c: Controller, w: &WorkWorkspace) -> AnyElement {
         );
     }
     let mut controls = ui::toolbar().child(action(c, w, WorkActionKind::Amend));
+    if let (Some(goal), Some(plan)) = (&d.view.personal_goal, &d.plan) {
+        let review = match goal.review {
+            PlanReview::Approved => "已批准",
+            PlanReview::Pending => "待审阅",
+            PlanReview::ChangesRequested => "待修改",
+        };
+        header = header
+            .child(ui::label(format!(
+                "计划 · {review} · 已用 {}/{} 轮",
+                goal.rounds_used, goal.max_rounds
+            )))
+            .child(ui::label(&plan.text));
+        if let Some(due) = goal.next_trigger_ms {
+            header = header.child(ui::muted(format!("下次触发 · {}", labels::time(due))));
+        }
+        if d.view.outcome.is_none() {
+            controls = controls
+                .child(action(c, w, WorkActionKind::ApprovePlan))
+                .child(action(c, w, WorkActionKind::RequestPlanChanges));
+        }
+    }
     for (show, kind) in [
         (d.view.pause.is_some(), WorkActionKind::Resume),
         (
@@ -678,6 +699,36 @@ fn records(c: Controller, w: &WorkWorkspace, work: WorkId) -> AnyElement {
         });
     }));
     if let Some((_, v)) = w.state.execution.as_ref().filter(|(id, _)| *id == work) {
+        if let Some(view) = &v.harness {
+            let workspace = view
+                .decision
+                .as_ref()
+                .and_then(|d| d.workspace.as_deref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            out = out
+                .child(ui::label(format!(
+                    "执行器 · {} · {}",
+                    view.executor().unwrap_or("尚未选定"),
+                    view.status()
+                )))
+                .child(ui::muted(format!(
+                    "{} · {}",
+                    workspace,
+                    view.decision
+                        .as_ref()
+                        .map(|d| d.reason.as_str())
+                        .unwrap_or_default()
+                )));
+            if let Some(d) = &view.decision {
+                for c in &d.candidates {
+                    if let Some(reason) = &c.reason {
+                        out = out.child(ui::muted(format!("{} · {reason}", c.profile_id)));
+                    }
+                }
+            }
+        }
+        let v = &v.detail;
         let run = &v.run;
         out = out
             .child(ui::title(format!(

@@ -170,7 +170,13 @@ pub struct RuntimeStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "purpose", rename_all = "snake_case")]
 pub(crate) enum InternalSessionPurpose {
-    WorkContent { work_id: miumiu_core::WorkId },
+    HarnessChild {
+        parent_run_id: String,
+        run_id: String,
+    },
+    WorkContent {
+        work_id: miumiu_core::WorkId,
+    },
     WorkIntake,
 }
 
@@ -1179,11 +1185,16 @@ impl RuntimeStore {
             .filter(|turn| turn.status == "running")
             .map(|turn| turn.turn_id)
             .collect::<Vec<_>>();
+        let mut interrupted = 0;
         for turn_id in &running {
+            if crate::harness::ledger::AttemptLedger::preserve_run(&self.state, turn_id)? {
+                continue;
+            }
+            interrupted += 1;
             self.finish_chat_turn(turn_id, "interrupted", Some(error))
                 .await?;
         }
-        Ok(running.len())
+        Ok(interrupted)
     }
 
     pub async fn list_chat_sessions(
@@ -1568,7 +1579,9 @@ impl RuntimeStore {
     ) -> anyhow::Result<usize> {
         let mut interrupted = 0;
         for mut turn in self.scan_state::<ConversationTurnRecord>(NS_CONVERSATION_TURNS)? {
-            if turn.status != ConversationStatus::Running {
+            if turn.status != ConversationStatus::Running
+                || crate::harness::ledger::AttemptLedger::preserve_run(&self.state, &turn.run_id)?
+            {
                 continue;
             }
             let now = now_u64();

@@ -106,6 +106,7 @@ pub(crate) struct DetailOverlay {
 }
 
 pub(crate) enum AppEvent {
+    Harness(String, crate::daemon::harness::SessionHarnessView),
     Conversation(ConversationEvent),
     Task(TaskEvent),
     SubAgent(SubAgentEvent),
@@ -129,6 +130,10 @@ pub(crate) enum AppEvent {
 pub(crate) struct ChatTuiApp {
     pub(crate) daemon: Arc<DaemonClient>,
     pub(crate) bundle_name: String,
+    pub(crate) harness: crate::daemon::harness::SessionHarnessView,
+    pub(crate) next_harness: crate::harness::HarnessSelection,
+    pub(crate) inspected_attempt: Option<(crate::harness::ledger::AttemptKey, u64)>,
+    pub(crate) retry_submission: Option<crate::daemon::client::ChatSubmission>,
     pub(crate) feature_snapshot: FeatureSnapshot,
     pub(crate) workspace_root: PathBuf,
     pub(crate) tools: Vec<crate::agent::types::AgentTool>,

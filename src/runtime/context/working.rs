@@ -211,6 +211,25 @@ impl ContextCoordinator {
         Ok(view)
     }
 }
+impl ContextCoordinator {
+    /// Follow dependencies before exporting a visible chat message. A chat can
+    /// contain text derived from a private Work, memory, or another session.
+    pub(crate) async fn can_export_chat(
+        &self,
+        run: &RunContext,
+        root: RecordPin,
+    ) -> anyhow::Result<bool> {
+        let access = self.access(Some(run), Actor::Assistant);
+        let db = self.database.clone();
+        let runtime = self.runtime.clone();
+        self.blocking
+            .run(move || -> anyhow::Result<bool> {
+                let ctx = db.context(access.clone())?;
+                chat_sources(&ctx, &root, &access, &runtime)
+            })
+            .await?
+    }
+}
 fn chat_sources(
     ctx: &ContextStore<'_>,
     root: &RecordPin,

@@ -29,6 +29,8 @@ pub(super) fn create_request(f: &Fixture) -> WorkCreateRequest {
         operation_id: OperationId::new(),
         related_work: None,
         spec: ResearchSpec {
+            personal_goal: None,
+            harness: Default::default(),
             coding: None,
             constraints: vec![],
             goal: "Compare the supplied source and save an evidence-linked report".into(),

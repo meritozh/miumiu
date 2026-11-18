@@ -22,6 +22,9 @@ pub struct ExecutionInput {
     /// and tool admission so retraction after the restart decision still wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor_run: Option<String>,
+    /// The approved plan's grant is revalidated at each dispatch; its text is private.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_grant: Option<RecordPin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continuation_sources: Vec<RecordPin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +49,11 @@ impl ExecutionInput {
         sources.extend(self.inputs.iter().map(|input| input.source.clone()));
         sources.into_iter().collect()
     }
+    pub fn guard_sources(&self) -> Vec<RecordPin> {
+        let mut sources = self.sources();
+        sources.extend(self.plan_grant.iter().cloned());
+        sources
+    }
     pub fn digest(&self) -> anyhow::Result<String> {
         Ok(blake3::hash(&serde_json::to_vec(self)?)
             .to_hex()
@@ -56,7 +64,11 @@ impl ExecutionInput {
             self.schema_version == 1 && self.run.kind == RunKind::Work && self.run.work.is_some(),
             "invalid work input frame"
         );
-        let value = serde_json::to_string(self)?;
+        let mut frame = serde_json::to_value(self)?;
+        if let Some(fields) = frame.as_object_mut() {
+            fields.remove("plan_grant");
+        }
+        let value = serde_json::to_string(&frame)?;
         anyhow::ensure!(
             value.len() <= 128 * 1024,
             "work input frame exceeds its bound"
