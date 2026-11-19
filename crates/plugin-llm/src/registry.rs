@@ -13,58 +13,9 @@ use miumiu_contracts::llm::{
     SecretString, TaskType,
 };
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum KeySource {
-    None,
-    Env(String),
-    Config,
-    Subscription,
-}
-
-impl KeySource {
-    pub fn badge(&self) -> &'static str {
-        match self {
-            Self::None => "---",
-            Self::Env(_) => "env",
-            Self::Config => "cfg",
-            Self::Subscription => "sub",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelSource {
-    Catalog,
-    UserOverride,
-    UserAdded,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProviderEntry {
-    pub id: ProviderId,
-    pub api_key: Option<SecretString>,
-    pub base_url: Option<String>,
-    /// Optional `x-session-id` header value for providers that need it.
-    /// `None` means the header is omitted (no production default).
-    pub session_id: Option<String>,
-    pub key_source: KeySource,
-    pub enabled: bool,
-    pub model_count: usize,
-}
-
-impl ProviderEntry {
-    pub fn is_authenticated(&self) -> bool {
-        self.api_key.is_some() || self.key_source == KeySource::Subscription
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedModel {
-    pub info: ModelInfo,
-    pub source: ModelSource,
-}
+pub use miumiu_contracts::model::{
+    KeySource, ModelSource, ProviderEntry, ResolvedModel, RoutedModel,
+};
 
 #[derive(Debug)]
 pub struct Registry {
@@ -74,15 +25,6 @@ pub struct Registry {
     /// without rebuilding the registry. `providers` and `models` stay
     /// immutable for the registry's lifetime.
     routing: RwLock<HashMap<TaskType, RouteConfig>>,
-}
-
-#[derive(Debug)]
-pub struct RoutedModel<'a> {
-    pub provider: &'a ProviderEntry,
-    pub model: &'a ResolvedModel,
-    /// Owned (not borrowed) so it can outlive the routing read-lock guard.
-    /// `RouteConfig` is two `String`s — cheap to clone.
-    pub route: RouteConfig,
 }
 
 impl Registry {

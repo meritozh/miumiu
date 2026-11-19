@@ -102,6 +102,7 @@ fn circuit_key(provider: &str, task: TaskType) -> String {
 // ── Router ────────────────────────────────────────────────────────────
 
 pub struct LlmRouter {
+    agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
     registry: Arc<Registry>,
     auth_configuration_id: uuid::Uuid,
     adapters: Arc<LlmAdapterRegistry>,
@@ -165,17 +166,31 @@ impl LlmRouter {
             .map(|adapter| adapters.register(adapter))
             .collect::<anyhow::Result<Vec<_>>>()
             .expect("built-in LLM adapters have unique provider ids");
-        Self::with_adapters_and_registrations(registry, adapters, registrations)
+        Self::with_adapters_and_registrations(
+            registry,
+            adapters,
+            registrations,
+            Arc::new(plugin_loop::BuiltinLoop),
+        )
     }
 
     pub fn with_adapters(registry: Arc<Registry>, adapters: Arc<LlmAdapterRegistry>) -> Self {
-        Self::with_adapters_and_registrations(registry, adapters, Vec::new())
+        Self::with_agent_loop(registry, adapters, Arc::new(plugin_loop::BuiltinLoop))
+    }
+
+    pub fn with_agent_loop(
+        registry: Arc<Registry>,
+        adapters: Arc<LlmAdapterRegistry>,
+        agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
+    ) -> Self {
+        Self::with_adapters_and_registrations(registry, adapters, Vec::new(), agent_loop)
     }
 
     fn with_adapters_and_registrations(
         registry: Arc<Registry>,
         adapters: Arc<LlmAdapterRegistry>,
         registrations: Vec<LlmAdapterRegistration>,
+        agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
     ) -> Self {
         let mut circuits = HashMap::new();
         for task in [
@@ -198,6 +213,7 @@ impl LlmRouter {
         Self {
             registry,
             adapters,
+            agent_loop,
             auth_configuration_id: uuid::Uuid::new_v4(),
             _adapter_registrations: registrations,
             circuits: Mutex::new(circuits),
@@ -368,7 +384,7 @@ fn extract_api_key(routed: &RoutedModel<'_>, task: TaskType) -> anyhow::Result<S
 // ── Trait implementation ──────────────────────────────────────────────
 
 #[async_trait]
-impl LlmRouterTrait for LlmRouter {
+impl miumiu_contracts::model::ModelCompletion for LlmRouter {
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
         let task = request.task_type;
 
@@ -411,6 +427,12 @@ impl LlmRouterTrait for LlmRouter {
                 self.chat_fallback(task, &fb, request, primary_err).await
             }
         }
+    }
+}
+#[async_trait]
+impl LlmRouterTrait for LlmRouter {
+    async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
+        miumiu_contracts::model::ModelCompletion::chat(self, request).await
     }
 
     async fn run_agent(&self, mut params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
@@ -545,7 +567,9 @@ impl LlmRouter {
                     &routed,
                     generation,
                 ));
-                adapter.run_agent(&routed, &api_key, p).await
+                adapter
+                    .run_agent(&routed, &api_key, p, self.agent_loop.as_ref())
+                    .await
             },
             || {
                 !params.replay_guard.load(Ordering::SeqCst)
@@ -681,7 +705,10 @@ impl LlmRouter {
             })?;
         let primary = self.registry.resolve_route(task)?;
         p.binding = Some(self.bind_model(task, Some(&primary.route), &fb_routed, generation));
-        match adapter.run_agent(&fb_routed, &fb_key, p).await {
+        match adapter
+            .run_agent(&fb_routed, &fb_key, p, self.agent_loop.as_ref())
+            .await
+        {
             Ok(val) => {
                 circuit.record_success();
                 Ok(val)

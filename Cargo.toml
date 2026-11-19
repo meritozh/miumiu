@@ -87,6 +87,7 @@ feature-workflow = ["feature-memory"]
 desktop = ["dep:miumiu-ui", "dep:nsh-core", "dep:nsh-platform-macos", "dep:nsh-platform-linux", "dep:nsh-platform-windows"]
 
 [dependencies]
+plugin-loop = { path = "crates/plugin-loop" }
 # Composition and domain contracts
 plugin-trace = { path = "crates/plugin-trace" }
 plugin-memory = { path = "crates/plugin-memory" }

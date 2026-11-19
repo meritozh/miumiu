@@ -1491,6 +1491,7 @@ mod integration_boundaries {
             _routed: &RoutedModel<'_>,
             _key: &str,
             params: AgentRunParams,
+            _driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
         ) -> anyhow::Result<AgentRunOutput> {
             self.requests.lock().unwrap().push(json!({
                 "prompt": params.prompt,

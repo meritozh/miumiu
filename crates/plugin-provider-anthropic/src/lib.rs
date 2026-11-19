@@ -17,7 +17,7 @@ fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<anthropic::Cl
 /// Single-shot completion (no tool loop). Used by MemoryDream/MemoryLawyer via
 /// `LlmRouterTrait::chat`.
 use miumiu_contracts::llm::ProviderId;
-use plugin_llm::{ProviderModel, RoutedModel};
+use miumiu_contracts::model::{ProviderModel, RoutedModel};
 
 pub struct AnthropicAdapter;
 impl ProviderModel for AnthropicAdapter {

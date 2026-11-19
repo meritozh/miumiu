@@ -183,6 +183,7 @@ impl Plugin for LlmRouterPlugin {
         DEPENDENCIES.get_or_init(|| {
             vec![
                 services::LLM_REGISTRY.name().to_string(),
+                miumiu_contracts::agent_loop::AGENT_LOOP.name().into(),
                 services::LLM_ADAPTERS.name().to_string(),
             ]
         })
@@ -191,11 +192,14 @@ impl Plugin for LlmRouterPlugin {
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
         let registry = ctx.service_key(services::LLM_REGISTRY)?;
         let adapters = ctx.service_key(services::LLM_ADAPTERS)?;
-        ctx.provide_key(
-            services::LLM_ROUTER,
-            Arc::new(LlmRouter::with_adapters(registry, adapters)),
-        )
-        .await
+        let router = Arc::new(LlmRouter::with_agent_loop(
+            registry,
+            adapters,
+            ctx.service_key(miumiu_contracts::agent_loop::AGENT_LOOP)?,
+        ));
+        ctx.provide_key(miumiu_contracts::model::MODEL, router.clone())
+            .await?;
+        ctx.provide_key(services::LLM_ROUTER, router).await
     }
 }
 

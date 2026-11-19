@@ -25,8 +25,8 @@ fn build_client(routed: &RoutedModel<'_>) -> Result<chatgpt::Client> {
 }
 
 use miumiu_contracts::llm::ProviderId;
-use plugin_llm::codex;
-use plugin_llm::{ProviderModel, RoutedModel};
+use miumiu_contracts::model::{ProviderModel, RoutedModel};
+use plugin_config::codex;
 
 pub struct CodexAdapter;
 impl ProviderModel for CodexAdapter {

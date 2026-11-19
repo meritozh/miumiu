@@ -524,8 +524,9 @@ where
         _: &crate::llm::registry::RoutedModel<'_>,
         _: &str,
         params: crate::llm::providers::agent_loop::AgentRunParams,
+        driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
     ) -> anyhow::Result<crate::llm::providers::agent_loop::AgentRunOutput> {
-        crate::llm::providers::agent_loop::run_agent_with_model(self.0.clone(), params).await
+        crate::llm::providers::agent_loop::run_with_driver(self.0.clone(), params, driver).await
     }
 }
 pub(super) fn sessions<M>(

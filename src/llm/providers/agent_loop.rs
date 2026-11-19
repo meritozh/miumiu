@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use futures::StreamExt;
+use miumiu_contracts::agent_loop::{AgentLoop, LoopTurn, TurnPhase};
 use rig_core::agent::{HookAction, PromptHook, ToolCallHookAction};
 use rig_core::completion::ToolDefinition;
 use rig_core::completion::{CompletionModel, GetTokenUsage, Message as RigMessage};
@@ -29,10 +30,6 @@ use crate::runtime::context::{ContextTurn, WindowBudget};
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::rig_bridge::MiumiuTool;
-
-/// A finite implementation epoch bounds the working window, not task completion.
-/// Reaching it checkpoints history and immediately resumes the same run.
-const RIG_EPOCH_MAX_TURNS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlledStop {
@@ -571,9 +568,22 @@ where
     M::StreamingResponse:
         Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
 {
+    run_with_driver(model, params, &plugin_loop::BuiltinLoop).await
+}
+
+pub(crate) async fn run_with_driver<M>(
+    model: M,
+    params: AgentRunParams,
+    driver: &dyn AgentLoop,
+) -> Result<AgentRunOutput>
+where
+    M: CompletionModel + 'static,
+    M::StreamingResponse:
+        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
+{
     params.validate_execution()?;
     let guard = params.replay_guard.clone();
-    let result = drive_model(model, params).await;
+    let result = drive_model(model, params, driver).await;
     result.map_err(|error| {
         if guard.load(Ordering::SeqCst) {
             let cause = format!("{error:#}");
@@ -600,7 +610,11 @@ async fn emit(params: &AgentRunParams, event: AgentEvent) -> Result<()> {
 
 /// Drive each model/tool boundary explicitly so persisted state is acknowledged
 /// before the next operation. Epoch rollover never completes the task by itself.
-async fn drive_model<M>(model: M, mut params: AgentRunParams) -> Result<AgentRunOutput>
+async fn drive_model<M>(
+    model: M,
+    mut params: AgentRunParams,
+    driver: &dyn AgentLoop,
+) -> Result<AgentRunOutput>
 where
     M: CompletionModel + 'static,
     M::StreamingResponse:
@@ -636,72 +650,191 @@ where
     );
     *hook.recent_calls.lock().unwrap_or_else(|e| e.into_inner()) =
         std::mem::take(&mut cursor.recent_calls);
-    let RouteChanged {
-        mut history,
-        mut epoch,
-        mut epoch_iterations,
-        mut compacted_messages,
-        mut compaction_summary,
-        mut last_output_tokens,
-        ..
-    } = cursor;
-    loop {
-        match kernel::next_step(
-            params.control.check_before_completion(hook.aborted()).err(),
-            params.binding.as_ref().is_some_and(|b| (b.changed)()),
-            epoch_iterations,
-        ) {
-            kernel::NextStep::Stop(stop) => {
-                return finish_controlled(
-                    &params,
-                    history,
-                    stop,
-                    epoch,
-                    compacted_messages,
-                    compaction_summary,
+    let mut turn = BoundTurn {
+        model,
+        params,
+        budget,
+        hook,
+        state: Some(TurnState::Model(cursor)),
+    };
+    driver.run(&mut turn).await?;
+    match turn.state {
+        Some(TurnState::Finished(output)) => Ok(output),
+        _ => anyhow::bail!("agent loop returned without a settled turn"),
+    }
+}
+
+enum TurnState {
+    Model(RouteChanged),
+    Tools {
+        cursor: RouteChanged,
+        snapshot: crate::tools::registry::ToolSetSnapshot,
+        calls: Vec<rig_core::message::ToolCall>,
+        ids: Vec<String>,
+    },
+    Finished(AgentRunOutput),
+}
+struct BoundTurn<M> {
+    model: M,
+    params: AgentRunParams,
+    budget: Option<WindowBudget>,
+    hook: AbortHook,
+    // Taking the state before dispatch also prevents retries after failed or cancelled I/O.
+    state: Option<TurnState>,
+}
+
+#[async_trait::async_trait]
+impl<M> LoopTurn for BoundTurn<M>
+where
+    M: CompletionModel + 'static,
+    M::StreamingResponse:
+        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
+{
+    fn phase(&self) -> TurnPhase {
+        match &self.state {
+            Some(TurnState::Model(cursor)) => TurnPhase::Model {
+                steps_in_window: cursor.epoch_iterations,
+            },
+            Some(TurnState::Tools { calls, .. }) => TurnPhase::Tools {
+                pending: calls.len(),
+            },
+            Some(TurnState::Finished(_)) => TurnPhase::Finished,
+            None => TurnPhase::Failed,
+        }
+    }
+
+    async fn request_model(&mut self, checkpoint: bool) -> Result<()> {
+        let state = self.state.take();
+        let Some(TurnState::Model(cursor)) = state else {
+            self.state = state;
+            anyhow::bail!("model step outside its turn boundary");
+        };
+        self.state = Some(self.model_step(cursor, checkpoint).await?);
+        Ok(())
+    }
+    async fn execute_tools(&mut self) -> Result<()> {
+        let state = self.state.take();
+        let Some(TurnState::Tools {
+            mut cursor,
+            snapshot,
+            calls,
+            ids,
+        }) = state
+        else {
+            self.state = state;
+            anyhow::bail!("no pending tool batch");
+        };
+        let results = tools::run(
+            &self.params,
+            &snapshot,
+            &self.hook,
+            self.budget.as_ref(),
+            &calls,
+            &ids,
+        )
+        .await?;
+        cursor.history.push(RigMessage::User {
+            content: OneOrMany::many(results)?,
+        });
+        self.state = Some(
+            if self
+                .params
+                .control
+                .execution
+                .as_ref()
+                .and_then(|e| e.stopped())
+                == Some(crate::runtime::execution::ExecutionStop::Reported)
+            {
+                TurnState::Finished(
+                    finish_controlled(
+                        &self.params,
+                        cursor.history,
+                        ControlledStop::Reported,
+                        cursor.epoch,
+                        cursor.compacted_messages,
+                        cursor.compaction_summary,
+                    )
+                    .await?,
                 )
-                .await;
+            } else {
+                TurnState::Model(cursor)
+            },
+        );
+        Ok(())
+    }
+}
+
+impl<M> BoundTurn<M>
+where
+    M: CompletionModel + 'static,
+    M::StreamingResponse:
+        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
+{
+    async fn model_step(&self, cursor: RouteChanged, checkpoint: bool) -> Result<TurnState> {
+        let params = &self.params;
+        let budget = &self.budget;
+        let model = &self.model;
+        let hook = &self.hook;
+        let RouteChanged {
+            mut history,
+            mut epoch,
+            mut epoch_iterations,
+            mut compacted_messages,
+            mut compaction_summary,
+            mut last_output_tokens,
+            ..
+        } = cursor;
+
+        if let Err(stop) = params.control.check_before_completion(hook.aborted()) {
+            return finish_controlled(
+                params,
+                history,
+                stop,
+                epoch,
+                compacted_messages,
+                compaction_summary,
+            )
+            .await
+            .map(TurnState::Finished);
+        }
+        if params.binding.as_ref().is_some_and(|b| (b.changed)()) {
+            let recent_calls = hook
+                .recent_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            return Err(RouteChanged {
+                history,
+                epoch,
+                epoch_iterations,
+                compacted_messages,
+                compaction_summary,
+                last_output_tokens,
+                recent_calls,
             }
-            kernel::NextStep::Rebind => {
-                let recent_calls = hook
-                    .recent_calls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                return Err(RouteChanged {
-                    history,
-                    epoch,
-                    epoch_iterations,
-                    compacted_messages,
-                    compaction_summary,
-                    last_output_tokens,
-                    recent_calls,
-                }
-                .into());
+            .into());
+        }
+        if checkpoint {
+            // Canonicalize before making any summary; request-only prefixes may
+            // never become recalled knowledge or the next epoch's preamble.
+            canonicalize_model_prompt(params, &mut history);
+            if let Some(context) = &params.context {
+                context
+                    .coordinator
+                    .request_compaction(&context.run.thread_id)
+                    .await?;
+            } else {
+                let dropped = compact_epoch_history(
+                    &mut history,
+                    params.max_context_messages,
+                    params.max_context_tokens,
+                );
+                compacted_messages = compacted_messages.saturating_add(dropped.len() as u64);
+                merge_compaction_summary(&mut compaction_summary, &dropped);
             }
-            kernel::NextStep::Checkpoint => {
-                // Canonicalize before making any summary; request-only prefixes may
-                // never become recalled knowledge or the next epoch's preamble.
-                canonicalize_model_prompt(&params, &mut history);
-                if let Some(context) = &params.context {
-                    context
-                        .coordinator
-                        .request_compaction(&context.run.thread_id)
-                        .await?;
-                } else {
-                    let dropped = compact_epoch_history(
-                        &mut history,
-                        params.max_context_messages,
-                        params.max_context_tokens,
-                    );
-                    compacted_messages = compacted_messages.saturating_add(dropped.len() as u64);
-                    merge_compaction_summary(&mut compaction_summary, &dropped);
-                }
-                emit_progress(&params, epoch, compacted_messages).await?;
-                epoch = epoch.saturating_add(1);
-                epoch_iterations = 0;
-            }
-            kernel::NextStep::RequestModel => {}
+            emit_progress(params, epoch, compacted_messages).await?;
+            epoch = epoch.saturating_add(1);
+            epoch_iterations = 0;
         }
         let mut snapshot_attempt = 0;
         let (tool_snapshot, tools) = loop {
@@ -763,12 +896,12 @@ where
                     parameters: tool.input_schema,
                 })
                 .collect::<Vec<_>>();
-            if let (Some(context), Some(budget)) = (&params.context, &budget) {
-                let system = model_preamble(&params, compaction_summary.as_deref());
+            if let (Some(context), Some(budget)) = (&params.context, budget) {
+                let system = model_preamble(params, compaction_summary.as_deref());
                 let old_len = history.len();
                 let prepared = context
                     .prepare_window_with_control(
-                        &model,
+                        model,
                         &mut history,
                         system.as_deref(),
                         &tools,
@@ -788,14 +921,15 @@ where
                         .or_else(|| params.control.stopped())
                     {
                         return finish_controlled(
-                            &params,
+                            params,
                             history,
                             params.control.stop(stop),
                             epoch,
                             compacted_messages,
                             compaction_summary,
                         )
-                        .await;
+                        .await
+                        .map(TurnState::Finished);
                     }
                     return Err(error);
                 }
@@ -812,12 +946,12 @@ where
         };
         // Checkpoint generation may have consumed an iteration; refresh the
         // remaining-response guidance before dispatching the task completion.
-        let system = model_preamble(&params, compaction_summary.as_deref());
+        let system = model_preamble(params, compaction_summary.as_deref());
         let turn = match params.control.before_completion(hook.aborted()) {
             Ok(turn) => turn,
             Err(stop) => {
                 return finish_controlled(
-                    &params,
+                    params,
                     history,
                     stop,
                     epoch,
@@ -825,6 +959,7 @@ where
                     compaction_summary,
                 )
                 .await
+                .map(TurnState::Finished)
             }
         };
         epoch_iterations += 1;
@@ -837,9 +972,9 @@ where
             .as_ref()
             .is_some_and(|c| c.native_attempt().is_some())
         {
-            emit(&params, AgentEvent::TurnStart { turn }).await?;
+            emit(params, AgentEvent::TurnStart { turn }).await?;
         }
-        if let (Some(context), Some(budget)) = (&params.context, &budget) {
+        if let (Some(context), Some(budget)) = (&params.context, budget) {
             context.stage_step_inputs(
                 turn as u64,
                 &mut history,
@@ -868,7 +1003,7 @@ where
                 Ok(bound) => bound,
                 Err(stop) => {
                     return finish_controlled(
-                        &params,
+                        params,
                         history,
                         stop,
                         epoch,
@@ -876,6 +1011,7 @@ where
                         compaction_summary,
                     )
                     .await
+                    .map(TurnState::Finished)
                 }
             }
         } else {
@@ -891,7 +1027,7 @@ where
         } else {
             crate::runtime::execution::ModelCallKind::Task
         };
-        let mut observation = match (&params.context, &budget) {
+        let mut observation = match (&params.context, budget) {
             (Some(context), Some(budget)) => {
                 context
                     .observe_model_dispatch(
@@ -959,8 +1095,8 @@ where
                 None
             };
             let dispatched = request::stream_response(
-                &model,
-                &params,
+                model,
+                params,
                 request.clone(),
                 observation.as_mut(),
                 frozen.is_some(),
@@ -1018,14 +1154,15 @@ where
                         o.finish(dispatch_status(stop), None);
                     }
                     return finish_controlled(
-                        &params,
+                        params,
                         history,
                         stop,
                         epoch,
                         compacted_messages,
                         compaction_summary,
                     )
-                    .await;
+                    .await
+                    .map(TurnState::Finished);
                 }
             }
         };
@@ -1057,14 +1194,15 @@ where
                 o.finish(dispatch_status(stop), observed_usage);
             }
             return finish_controlled(
-                &params,
+                params,
                 history,
                 stop,
                 epoch,
                 compacted_messages,
                 compaction_summary,
             )
-            .await;
+            .await
+            .map(TurnState::Finished);
         }
         let outcome = match kernel::Response::classify(&stream.choice, meaningful) {
             Ok(outcome) => outcome,
@@ -1079,7 +1217,7 @@ where
             }
         };
         let calls = outcome.calls();
-        let call_ids = tools::call_ids(&params, turn, calls);
+        let call_ids = tools::call_ids(params, turn, calls);
         let message = RigMessage::Assistant {
             id: stream.message_id.clone(),
             content: stream.choice.clone(),
@@ -1115,7 +1253,7 @@ where
                 observed_usage,
             );
         }
-        canonicalize_model_prompt(&params, &mut history);
+        canonicalize_model_prompt(params, &mut history);
         history.push(message);
         if matches!(outcome, kernel::Response::Complete) {
             let stop_reason = determine_stop_reason(
@@ -1126,40 +1264,33 @@ where
                 }),
             );
             return finish_output(
-                &params,
+                params,
                 history,
                 stop_reason,
                 epoch,
                 compacted_messages,
                 compaction_summary,
             )
-            .await;
+            .await
+            .map(TurnState::Finished);
         }
-        let results = tools::run(
-            &params,
-            &tool_snapshot,
-            &hook,
-            budget.as_ref(),
-            calls,
-            &call_ids,
-        )
-        .await?;
-        history.push(RigMessage::User {
-            content: OneOrMany::many(results)?,
-        });
-        if params.control.execution.as_ref().and_then(|e| e.stopped())
-            == Some(crate::runtime::execution::ExecutionStop::Reported)
-        {
-            return finish_controlled(
-                &params,
+        let kernel::Response::RunTools(calls) = outcome else {
+            unreachable!()
+        };
+        Ok(TurnState::Tools {
+            cursor: RouteChanged {
                 history,
-                ControlledStop::Reported,
                 epoch,
+                epoch_iterations,
                 compacted_messages,
                 compaction_summary,
-            )
-            .await;
-        }
+                last_output_tokens,
+                recent_calls: Vec::new(),
+            },
+            snapshot: tool_snapshot,
+            calls,
+            ids: call_ids,
+        })
     }
 }
 
@@ -1439,7 +1570,7 @@ mod tests {
 
     #[cfg(feature = "provider-custom")]
     #[tokio::test]
-    async fn registered_custom_provider_runs_the_local_agent_driver() {
+    async fn registered_custom_provider_runs_with_an_independent_loop() {
         use crate::llm::{
             providers::{LlmAdapterRegistry, PROVIDERS},
             registry::Registry,
@@ -1463,7 +1594,24 @@ mod tests {
             .find(|p| p.id == ProviderId::Custom)
             .unwrap();
         let token = adapters.register((custom.adapter)()).unwrap();
-        let router = LlmRouter::with_adapters(Arc::new(registry), adapters);
+        struct SingleCompletion(Arc<AtomicBool>);
+        #[async_trait::async_trait]
+        impl AgentLoop for SingleCompletion {
+            async fn run(&self, turn: &mut dyn LoopTurn) -> Result<()> {
+                assert!(matches!(turn.phase(), TurnPhase::Model { .. }));
+                assert!(turn.execute_tools().await.is_err());
+                turn.request_model(false).await?;
+                assert_eq!(turn.phase(), TurnPhase::Finished);
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let observed = Arc::new(AtomicBool::new(false));
+        let router = LlmRouter::with_agent_loop(
+            Arc::new(registry),
+            adapters,
+            Arc::new(SingleCompletion(observed.clone())),
+        );
         let delta = json!({"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"delta":"wire reply"});
         let done = json!({"type":"response.completed","sequence_number":1,"response":{
             "id":"resp_local", "object":"response", "created_at":0, "status":"completed",
@@ -1484,6 +1632,7 @@ mod tests {
             .await
             .unwrap();
         endpoint.assert_async().await;
+        assert!(observed.load(Ordering::SeqCst));
         assert_eq!(out.stop_reason, StopReason::Stop);
         assert_eq!(
             (out.usage.total_tokens, out.usage.cached_input_tokens),
@@ -1493,6 +1642,32 @@ mod tests {
             .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "wire reply")));
         drop(token);
         assert!(!router.has_provider(ProviderId::Custom));
+    }
+
+    #[tokio::test]
+    async fn early_loop_return_cannot_settle_a_turn() {
+        struct EarlyReturn;
+        #[async_trait::async_trait]
+        impl AgentLoop for EarlyReturn {
+            async fn run(&self, _: &mut dyn LoopTurn) -> Result<()> {
+                Ok(())
+            }
+        }
+        let model =
+            MockCompletionModel::from_stream_turns([vec![MockStreamEvent::text("unreached")]]);
+        let (events, mut receiver) = broadcast::channel(16);
+        let result = run_with_driver(
+            model,
+            params(Vec::new(), RigMessage::user("hello"), false, events),
+            &EarlyReturn,
+        )
+        .await;
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("without a settled turn"));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

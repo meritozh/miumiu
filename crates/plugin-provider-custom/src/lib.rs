@@ -77,7 +77,7 @@ fn build_model(routed: &RoutedModel<'_>, api_key: &str) -> Result<ResponsesCompl
 }
 
 use miumiu_contracts::llm::ProviderId;
-use plugin_llm::{ProviderModel, RoutedModel};
+use miumiu_contracts::model::{ProviderModel, RoutedModel};
 
 pub struct CustomAdapter;
 impl ProviderModel for CustomAdapter {

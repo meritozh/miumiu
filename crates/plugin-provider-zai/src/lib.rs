@@ -22,7 +22,7 @@ fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<zai::Client> 
 }
 
 use miumiu_contracts::llm::ProviderId;
-use plugin_llm::{ProviderModel, RoutedModel};
+use miumiu_contracts::model::{ProviderModel, RoutedModel};
 
 pub struct ZAiAdapter;
 impl ProviderModel for ZAiAdapter {

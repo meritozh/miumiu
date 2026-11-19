@@ -4640,35 +4640,6 @@ mod tests {
                 .retain(|instance| instance.feature.as_str() == crate::features::WORKSPACE_READ);
             profile
         }
-        fn source(paths: crate::memory::paths::RuntimePaths) -> nucleus_core::StaticSource {
-            <crate::composition::DefaultBundle as crate::composition::Bundle>::source(paths)
-        }
-        fn host_plugins() -> Vec<nucleus_core::MountSpec> {
-            [
-                "miumiu.config",
-                "miumiu.state-database",
-                "miumiu.runtime-store",
-                "miumiu.context",
-                "miumiu.working-context",
-                "miumiu.llm-registry",
-                "miumiu.provider.openrouter",
-                "miumiu.llm-router",
-                "miumiu.sandbox",
-                "miumiu.tool-runtime",
-                "miumiu.metrics",
-                "miumiu.runs",
-                "miumiu.subagents",
-                "miumiu.tasks",
-                "miumiu.prompts",
-                "miumiu.agents",
-                "miumiu.extensions",
-                "miumiu.feature.workspace-read",
-                "miumiu.sessions",
-            ]
-            .into_iter()
-            .map(nucleus_core::MountSpec::new)
-            .collect()
-        }
         fn compiled_features() -> &'static [&'static str] {
             &[crate::features::WORKSPACE_READ]
         }

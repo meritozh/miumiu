@@ -1,32 +1,8 @@
 //! Pure transitions at a complete step boundary. The driver performs I/O
 //! only after the corresponding host checks and durable request/response.
-use super::{ControlledStop, RIG_EPOCH_MAX_TURNS};
 use anyhow::{ensure, Result};
 use rig_core::{completion::AssistantContent, message::ToolCall, OneOrMany};
 use std::collections::HashSet;
-
-pub(super) enum NextStep {
-    Stop(ControlledStop),
-    Rebind,
-    Checkpoint,
-    RequestModel,
-}
-
-pub(super) fn next_step(
-    stopped: Option<ControlledStop>,
-    route_changed: bool,
-    epoch_steps: usize,
-) -> NextStep {
-    if let Some(stop) = stopped {
-        NextStep::Stop(stop)
-    } else if route_changed {
-        NextStep::Rebind
-    } else if epoch_steps >= RIG_EPOCH_MAX_TURNS {
-        NextStep::Checkpoint
-    } else {
-        NextStep::RequestModel
-    }
-}
 
 pub(super) enum Response {
     Complete,

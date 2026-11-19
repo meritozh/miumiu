@@ -3,7 +3,7 @@ name = "plugin-provider-codex"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
+plugin-config = { path = "../plugin-config" }
 miumiu-contracts = { path = "../miumiu-contracts" }
-plugin-llm = { path = "../plugin-llm" }
 anyhow = "1"
 rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }

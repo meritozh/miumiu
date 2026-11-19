@@ -15,7 +15,7 @@ fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<deepseek::Cli
 }
 
 use miumiu_contracts::llm::ProviderId;
-use plugin_llm::{ProviderModel, RoutedModel};
+use miumiu_contracts::model::{ProviderModel, RoutedModel};
 
 pub struct DeepSeekAdapter;
 impl ProviderModel for DeepSeekAdapter {

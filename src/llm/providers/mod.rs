@@ -24,6 +24,7 @@ pub trait LlmAdapter: Send + Sync {
         routed: &RoutedModel<'_>,
         api_key: &str,
         params: AgentRunParams,
+        driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
     ) -> Result<AgentRunOutput>;
 }
 
@@ -37,7 +38,8 @@ impl plugin_llm::adapter::AdapterIdentity for dyn LlmAdapter {
 #[async_trait]
 impl<P> LlmAdapter for P
 where
-    P: plugin_llm::ProviderModel,
+    P: miumiu_contracts::model::ProviderModel,
+    P::Model: rig_core::completion::CompletionModel,
     <P::Model as rig_core::completion::CompletionModel>::StreamingResponse: 'static,
     <P::Model as rig_core::completion::CompletionModel>::Response: 'static,
 {
@@ -63,6 +65,7 @@ where
         routed: &RoutedModel<'_>,
         key: &str,
         params: AgentRunParams,
+        driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
     ) -> Result<AgentRunOutput> {
         use tracing::Instrument;
         let span = plugin_trace::model_run_span(
@@ -71,7 +74,7 @@ where
             params.run_context.as_ref().map(|r| r.run_id.as_str()),
             params.run_context.as_ref().map(|r| r.thread_id.as_str()),
         );
-        agent_loop::run_agent_with_model(self.model(routed, key)?, params)
+        agent_loop::run_with_driver(self.model(routed, key)?, params, driver)
             .instrument(span)
             .await
     }

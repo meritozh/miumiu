@@ -51,8 +51,24 @@ compile_error!("select exactly one MiuMiu bundle feature");
 pub trait Bundle {
     fn name() -> &'static str;
     fn default_profile() -> crate::features::FeatureProfile;
-    fn source(paths: RuntimePaths) -> StaticSource;
-    fn host_plugins() -> Vec<MountSpec>;
+    fn source(paths: RuntimePaths) -> StaticSource
+    where
+        Self: Sized,
+    {
+        catalog::<Self>().source(paths)
+    }
+
+    fn host_plugins() -> Vec<MountSpec>
+    where
+        Self: Sized,
+    {
+        catalog::<Self>().mounts()
+    }
+
+    fn agent_loop() -> Arc<dyn miumiu_contracts::agent_loop::AgentLoop> {
+        Arc::new(plugin_loop::BuiltinLoop)
+    }
+
     fn compiled_features() -> &'static [&'static str];
     fn compiled_providers() -> &'static [ProviderId];
 }
@@ -85,6 +101,9 @@ fn catalog<B: Bundle>() -> miumiu_bundle::Catalog<RuntimePaths> {
             });
         }
     }
+    plugins.add("miumiu.agent-loop", |_| {
+        Arc::new(plugin_loop::LoopPlugin(B::agent_loop()))
+    });
     plugins.add("miumiu.llm-router", |_| Arc::new(LlmRouterPlugin));
     plugins.add("miumiu.sandbox", |_| Arc::new(SandboxPlugin));
     plugins.add("miumiu.tool-runtime", |_| Arc::new(ToolRuntimePlugin));
@@ -178,14 +197,6 @@ impl Bundle for StandardBundle {
         crate::features::standard_profile()
     }
 
-    fn source(paths: RuntimePaths) -> StaticSource {
-        catalog::<Self>().source(paths)
-    }
-
-    fn host_plugins() -> Vec<MountSpec> {
-        catalog::<Self>().mounts()
-    }
-
     fn compiled_features() -> &'static [&'static str] {
         &[
             #[cfg(feature = "feature-work")]
@@ -217,14 +228,6 @@ impl Bundle for MinimalBundle {
         crate::features::minimal_profile()
     }
 
-    fn source(paths: RuntimePaths) -> StaticSource {
-        catalog::<Self>().source(paths)
-    }
-
-    fn host_plugins() -> Vec<MountSpec> {
-        catalog::<Self>().mounts()
-    }
-
     fn compiled_features() -> &'static [&'static str] {
         &[
             crate::features::WORKSPACE_READ,
@@ -245,14 +248,6 @@ impl Bundle for ResearchBundle {
 
     fn default_profile() -> crate::features::FeatureProfile {
         crate::features::research_profile()
-    }
-
-    fn source(paths: RuntimePaths) -> StaticSource {
-        catalog::<Self>().source(paths)
-    }
-
-    fn host_plugins() -> Vec<MountSpec> {
-        catalog::<Self>().mounts()
     }
 
     fn compiled_features() -> &'static [&'static str] {

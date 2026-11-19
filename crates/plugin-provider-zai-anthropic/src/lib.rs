@@ -15,7 +15,7 @@ fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<zai::Anthropi
 }
 
 use miumiu_contracts::llm::ProviderId;
-use plugin_llm::{ProviderModel, RoutedModel};
+use miumiu_contracts::model::{ProviderModel, RoutedModel};
 
 pub struct ZAiAnthropicAdapter;
 impl ProviderModel for ZAiAnthropicAdapter {
