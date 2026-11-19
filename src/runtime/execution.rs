@@ -7,7 +7,6 @@ use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::types::Tool;
 use crate::tools::types::WorkToolRole;
 use mmdb::context::RecordPin;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -15,43 +14,12 @@ use std::sync::{
     Arc,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ExecutionStop {
-    #[error("work execution stopped or authorization changed")]
-    Revoked,
-    #[error("execution report was durably submitted")]
-    Reported,
-    #[error("work budget exhausted")]
-    Budget,
-    #[error("work usage requires reconciliation")]
-    UsageUncertain,
-    #[error("work source is unavailable")]
-    SourceUnavailable,
-}
+pub(crate) use miumiu_contracts::execution::{
+    ExecutionAuthority, ExecutionStop, ModelCall, ModelCallKind,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ModelCallKind {
-    Task,
-    Checkpoint,
-    GraphNode,
-    Planner,
-    Delegate,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ModelCall {
-    pub id: String,
-    pub run_id: String,
-    pub kind: ModelCallKind,
-    pub estimated_input_tokens: u64,
-    pub max_output_tokens: u64,
-}
-
-/// Implementations own admission ordering, durable reservations and settlement.
-/// Returning from admission marks an action in flight; no lock spans its I/O.
-#[async_trait::async_trait]
-pub(crate) trait ExecutionAuthority: Send + Sync {
+/// The Work owner atomically creates child graphs inside its own store.
+pub(crate) trait WorkExecutionAuthority: ExecutionAuthority {
     fn create_child(
         &self,
         store: &crate::runtime::graph::GraphStore,
@@ -59,12 +27,6 @@ pub(crate) trait ExecutionAuthority: Send + Sync {
         plan: crate::runtime::graph::model::PlanRevision,
         event: crate::runtime::graph::model::RunEvent,
     ) -> anyhow::Result<crate::runtime::graph::store::Stored<crate::runtime::graph::GraphRun>>;
-    fn stopped(&self) -> Option<ExecutionStop>;
-    async fn admit_model(&self, call: ModelCall) -> anyhow::Result<()>;
-    async fn settle_model(&self, id: &str, usage: Option<TokenUsage>) -> anyhow::Result<()>;
-    async fn admit_tool(&self) -> anyhow::Result<()>;
-    async fn inputs_delivered(&self, history: RecordPin) -> anyhow::Result<()>;
-    async fn finish_active(&self, elapsed_ms: u64) -> anyhow::Result<()>;
 }
 
 /// An actual tool instance and its operation policy, assembled by trusted code.
@@ -175,7 +137,7 @@ struct ExecutionInner {
     scope: FeatureScopeId,
     features: Arc<FeatureSnapshot>,
     commands: BTreeMap<String, (WorkToolRole, Option<BTreeSet<String>>)>,
-    authority: Arc<dyn ExecutionAuthority>,
+    authority: Arc<dyn WorkExecutionAuthority>,
     root: RunContext,
     revoked: Arc<AtomicBool>,
 }
@@ -204,7 +166,7 @@ impl ExecutionScope {
         registry: &ToolRegistry,
         input: &ExecutionInput,
         features: Arc<FeatureSnapshot>,
-        authority: Arc<dyn ExecutionAuthority>,
+        authority: Arc<dyn WorkExecutionAuthority>,
         tools: Vec<ExecutionTool>,
     ) -> anyhow::Result<Arc<Self>> {
         let run = input.run.clone();

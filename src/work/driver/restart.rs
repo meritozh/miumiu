@@ -1,6 +1,7 @@
 //! Recovery reads durable facts before opening work admission. A continuation
 //! rotates the dispatch lease exactly once; the old session remains work-owned.
 use super::*;
+use crate::work::environment::ResolveCodingProject;
 use crate::work::{
     model::{Assignment, ReportProposal},
     store::report_key,

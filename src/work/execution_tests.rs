@@ -529,8 +529,9 @@ where
         crate::llm::providers::agent_loop::run_with_driver(self.0.clone(), params, driver).await
     }
 }
-pub(super) fn sessions<M>(
+pub(super) async fn sessions<M>(
     f: &Fixture,
+    work: &Arc<crate::work::WorkRuntime>,
     context: Arc<ContextCoordinator>,
     tools: Arc<ToolRegistry>,
     model: M,
@@ -567,28 +568,32 @@ where
     ));
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(
-        router,
-        tools,
+        router.clone(),
+        tools.clone(),
         prompts.clone(),
         Arc::new(crate::features::standard_snapshot()),
         Default::default(),
     ));
+    let harness = crate::harness::AttemptCoordinator::new(
+        f.runtime.clone(),
+        std::path::PathBuf::new(),
+        std::path::PathBuf::new(),
+        &crate::features::standard_snapshot(),
+        false,
+        String::new(),
+        &[],
+    );
+    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+    harness.configure(router, tools, crate::features::standard_snapshot(), false);
+    harness.restore(&context, &runs, Some(work)).await.unwrap();
     let runtime = crate::runtime::chat_runtime::SessionRuntime::new(
         builder,
         crate::runtime::chat_runtime::SessionRuntimeDependencies {
-            harness: crate::harness::AttemptCoordinator::new(
-                f.runtime.clone(),
-                std::path::PathBuf::new(),
-                std::path::PathBuf::new(),
-                &crate::features::standard_snapshot(),
-                false,
-                String::new(),
-                &[],
-            ),
+            harness,
             store: f.runtime.clone(),
             memory: None,
             context: Some(context),
-            run_engine: Arc::new(RunEngine::new(f.runtime.clone())),
+            run_engine: runs,
             prompts,
             metrics: Arc::new(crate::runtime::metrics::Metrics::new()),
             memory_wakeup_tx: None,
@@ -643,7 +648,9 @@ async fn session_worker_and_checkpoint_share_cumulative_budget_and_restore_as_wo
         .request_compaction(&input.run.thread_id)
         .await
         .unwrap());
-    let (sessions, _lease) = sessions(&f, context.clone(), tools.clone(), model.clone());
+    let work = f.work_runtime();
+    let (sessions, _lease) =
+        sessions(&f, &work, context.clone(), tools.clone(), model.clone()).await;
     assert!(sessions
         .try_create_session(&input.run.thread_id)
         .await

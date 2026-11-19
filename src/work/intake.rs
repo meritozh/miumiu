@@ -1,5 +1,6 @@
 //! One frozen proposal per human message. Each item owns its own atomic work
 //! command and receipt; there is deliberately no cross-work transaction.
+use super::environment::ResolveCodingProject;
 use super::*;
 use super::{
     context::{operation, put},

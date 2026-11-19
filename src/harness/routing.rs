@@ -1,78 +1,14 @@
 //! Routing has no execution authority. Only a committed attempt may start a driver.
 use super::{
     drivers::ExternalDriver,
-    profiles::{self, Components, HarnessProfile, ModelBinding},
+    profiles::{self, Components},
 };
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-pub const BUILTIN: &str = "builtin";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HarnessSelection {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delegate: Option<super::DelegateGrant>,
-    pub fixed: Option<String>,
-    pub preference: Option<String>,
-    pub read_only: bool,
-    pub approve_writes: bool,
-    pub disclose_history: bool,
-    pub disclose_preferences: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preference_sources: Vec<mmdb::context::RecordPin>,
-    pub workspace: Option<PathBuf>,
-}
-
-impl HarnessSelection {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Capabilities {
-    pub read_only: bool,
-    pub controlled_writes: bool,
-    pub interrupt: bool,
-    pub native_resume: bool,
-    pub hard_model_budget: bool,
-    pub pinned_git_reads: bool,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Candidate {
-    #[serde(default)]
-    pub capabilities: Capabilities,
-    #[serde(default)]
-    pub checkout_revision: Option<String>,
-    #[serde(default)]
-    pub model: Option<ModelBinding>,
-    #[serde(default)]
-    pub profile: Option<HarnessProfile>,
-    pub profile_id: String,
-    pub version: String,
-    pub profile_rev: String,
-    pub available: bool,
-    pub reason: Option<String>,
-    pub detail: Option<String>,
-    pub probed_at_ms: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RoutingDecision {
-    pub policy_version: u32,
-    #[serde(default)]
-    pub host: String,
-    #[serde(default)]
-    pub advice: Option<serde_json::Value>,
-    pub selected: Option<String>,
-    pub reason: String,
-    pub candidates: Vec<Candidate>,
-    pub workspace: Option<PathBuf>,
-    pub profile_rev: Option<String>,
-}
-
+pub use miumiu_contracts::harness::{
+    Candidate, Capabilities, HarnessSelection, RoutingDecision, BUILTIN,
+};
 pub(super) struct HarnessRouter {
     pub state: Arc<mmdb::StateStore>,
     pub components: OnceLock<Components>,

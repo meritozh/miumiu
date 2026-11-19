@@ -31,15 +31,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct DelegateGrant {
-    pub profile: String,
-    pub task: String,
-    #[serde(default)]
-    pub fork: bool,
-}
-
+pub use miumiu_contracts::harness::DelegateGrant;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct GrantRevision {
     pub profile: String,

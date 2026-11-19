@@ -1,72 +1,11 @@
 //! A personal goal binds a reviewed plan to a Work. All actual execution,
 //! pause, input consumption and delivery still belong to that Work.
 use super::{contracts::*, model::WorkState, *};
-use chrono::{DateTime, FixedOffset};
 use mmdb::context::RecordPin;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalPlanInput {
-    pub session: String,
-    pub plan: String,
-    pub max_rounds: u64,
-    #[serde(default)]
-    pub schedule: Option<GoalSchedule>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalSchedule {
-    /// Absolute trigger with its explicit time zone offset. Repetition uses
-    /// elapsed seconds, so no ambiguous local clock time is reinterpreted.
-    pub first_at: DateTime<FixedOffset>,
-    #[serde(default)]
-    pub interval_seconds: Option<u32>,
-    pub missed: MissedTrigger,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MissedTrigger {
-    Skip,
-    Latest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalPlan {
-    pub session: String,
-    pub plan: RecordPin,
-    pub max_rounds: u64,
-    pub schedule: Option<GoalSchedule>,
-}
-impl GoalPlanInput {
-    pub(super) fn pinned(&self, plan: RecordPin) -> GoalPlan {
-        GoalPlan {
-            session: self.session.clone(),
-            plan,
-            max_rounds: self.max_rounds,
-            schedule: self.schedule.clone(),
-        }
-    }
-    pub(super) fn validate(&self) -> WorkResult<()> {
-        if self.session.trim().is_empty()
-            || self.session.len() > 128
-            || self.session.chars().any(char::is_control)
-            || self.plan.trim().is_empty()
-            || self.plan.len() > 16 * 1024
-            || self.max_rounds == 0
-            || self
-                .schedule
-                .as_ref()
-                .is_some_and(|s| s.first_at.timestamp_millis() < 0 || s.interval_seconds == Some(0))
-        {
-            return Err(WorkError::Invalid(
-                "a goal needs a session, plan, positive round allowance and valid schedule",
-            ));
-        }
-        Ok(())
-    }
-}
+pub use miumiu_contracts::work::{GoalPlan, GoalPlanInput, GoalSchedule, MissedTrigger};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanReview {
@@ -135,25 +74,6 @@ impl WorkState {
             && self.current_delivery.is_none())
         .then_some(g.next_trigger_ms)
         .flatten()
-    }
-}
-impl GoalSchedule {
-    pub(super) fn occurrence(
-        &self,
-        due: u64,
-        now: u64,
-        eligible_since_ms: u64,
-    ) -> WorkResult<(u64, Option<u64>, bool)> {
-        let elapsed = now
-            .checked_sub(due)
-            .ok_or(WorkError::Blocked("trigger is not due"))?;
-        let step = self.interval_seconds.map(|n| u64::from(n) * 1000);
-        let latest = step.map_or(due, |n| now - elapsed % n);
-        let next = step
-            .map(|n| latest.checked_add(n).ok_or(WorkError::LimitExceeded))
-            .transpose()?;
-        let deliver = self.missed == MissedTrigger::Latest || latest >= eligible_since_ms;
-        Ok((latest, next, deliver))
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

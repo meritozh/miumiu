@@ -35,6 +35,15 @@ impl Fixture {
         }
     }
 
+    fn work_runtime(&self) -> Arc<crate::work::WorkRuntime> {
+        let sandbox =
+            crate::tools::sandbox::Sandbox::new(self.dir.path().to_owned(), Default::default())
+                .unwrap();
+        let runtime = crate::work::WorkRuntime::new(self.engine.clone(), sandbox);
+        runtime.open_admission();
+        runtime
+    }
+
     fn reopen(self) -> Self {
         let Self {
             dir,

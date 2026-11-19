@@ -7,7 +7,6 @@ mod process;
 
 use anyhow::{ensure, Context, Result};
 use checkout::Checkout;
-use serde::{Deserialize, Serialize};
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -22,54 +21,9 @@ pub enum ExternalDriver {
     ClaudeCode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Probe {
-    pub available: bool,
-    pub version: String,
-    pub reason: Option<String>,
-    pub profile_rev: String,
-    pub checkout_rev: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct NativeBinding {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub profile_rev: String,
-    pub storage_id: String,
-}
-
-pub struct ExternalStart {
-    pub run_id: String,
-    pub attempt_id: String,
-    pub fence: u64,
-    pub profile_rev: String,
-    pub workspace: PathBuf,
-    pub prompt: String,
-    pub resume: Option<NativeBinding>,
-}
-
-pub enum ExternalEvent {
-    Evidence {
-        path: String,
-        commit: String,
-        blob: String,
-        offset: u64,
-        text: String,
-        ack: tokio::sync::oneshot::Sender<Result<(), String>>,
-    },
-    Accepted {
-        binding: NativeBinding,
-    },
-    Progress {
-        text: String,
-    },
-    Usage {
-        input_tokens: u64,
-        output_tokens: u64,
-    },
-}
-
+pub use miumiu_contracts::harness::{
+    ExternalEvent, ExternalObservation, ExternalOutcome, ExternalStart, NativeBinding, Probe,
+};
 /// A backend can only receive a blob page after the host has committed the
 /// exact text and its offset. Enumeration uses the same frozen tree.
 struct ReviewReads<'a> {
@@ -138,30 +92,6 @@ impl<'a> ReviewReads<'a> {
         self.bytes += text.len();
         Ok(page)
     }
-}
-
-#[derive(Debug, Clone)]
-pub enum ExternalOutcome {
-    Completed {
-        text: String,
-        binding: NativeBinding,
-    },
-    Failed {
-        reason: String,
-    },
-    NotStarted {
-        reason: String,
-    },
-    Cancelled,
-    NeedsReconciliation {
-        reason: String,
-    },
-}
-
-pub enum ExternalObservation {
-    Active,
-    Finished(ExternalOutcome),
-    Unknown,
 }
 
 struct NativeState {

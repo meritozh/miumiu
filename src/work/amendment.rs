@@ -2,74 +2,9 @@
 use super::context::SaveContent;
 use super::*;
 use mmdb::{context::RecordPin, native_memory::OperationId};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TextAmendment {
-    Add { text: String },
-    Replace { reference: RecordPin, text: String },
-    Remove { reference: RecordPin },
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum BudgetAmendment {
-    #[default]
-    Keep,
-    Set(u64),
-    Clear,
-}
-impl BudgetAmendment {
-    fn apply(&self, value: &mut Option<u64>) {
-        match self {
-            Self::Keep => {}
-            Self::Set(v) => *value = Some(*v),
-            Self::Clear => *value = None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpecAmendment {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personal_goal: Option<GoalPlanInput>,
-    pub base_spec_revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shell: Option<bool>,
-    #[serde(default)]
-    pub goal: Option<String>,
-    #[serde(default)]
-    pub requirements: Vec<TextAmendment>,
-    #[serde(default)]
-    pub constraints: Vec<TextAmendment>,
-    #[serde(default)]
-    pub add_directories: Vec<PathBuf>,
-    #[serde(default)]
-    pub remove_directories: Vec<PathBuf>,
-    #[serde(default)]
-    pub add_web_origins: Vec<String>,
-    #[serde(default)]
-    pub remove_web_origins: Vec<String>,
-    #[serde(default)]
-    pub completion: Option<CompletionPolicy>,
-    #[serde(default)]
-    pub max_model_calls: BudgetAmendment,
-    #[serde(default)]
-    pub max_tokens: BudgetAmendment,
-    #[serde(default)]
-    pub max_active_ms: BudgetAmendment,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AttentionVersion {
-    pub attention: u64,
-    pub revision: u64,
-}
-
+pub use miumiu_contracts::work::{AttentionVersion, BudgetAmendment, SpecAmendment, TextAmendment};
 impl WorkRuntime {
     /// Validate all references and resource changes before freezing an intent.
     pub(super) fn normalize_amendment(

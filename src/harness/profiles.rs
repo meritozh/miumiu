@@ -5,57 +5,17 @@ use crate::{
     features::{FeatureScopeId, FeatureSnapshot},
     llm::{
         router::LlmRouter,
-        types::{ProviderId, RouteConfig, TaskType},
+        types::{ProviderId, TaskType},
     },
     tools::registry::ToolRegistry,
 };
 use anyhow::{ensure, Context, Result};
 use mmdb::{StateMutation, StateStore};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 const NS: &str = "runtime.harness_profiles_v1";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ModelBinding {
-    pub provider: String,
-    pub model: String,
-}
-
-impl ModelBinding {
-    pub(crate) fn route(&self) -> RouteConfig {
-        RouteConfig {
-            provider: self.provider.clone(),
-            model: self.model.clone(),
-            fallback: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessProfile {
-    pub id: String,
-    pub revision: u64,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default)]
-    pub approve_writes: bool,
-    #[serde(default)]
-    pub model: Option<ModelBinding>,
-    /// None inherits the current authorized tools. An explicit empty set grants none.
-    #[serde(default)]
-    pub tools: Option<BTreeSet<String>>,
-    #[serde(default)]
-    pub model_call_limit: Option<std::num::NonZeroUsize>,
-    #[serde(default)]
-    pub token_limit: Option<std::num::NonZeroU64>,
-}
-
+pub use miumiu_contracts::harness::{HarnessProfile, ModelBinding};
 pub(super) struct Components {
     pub model: Arc<LlmRouter>,
     pub tools: Arc<ToolRegistry>,

@@ -1,10 +1,6 @@
 use super::*;
 use crate::runtime::{context::ContextCoordinator, run::RunEngine};
-use crate::tools::{
-    registry::ToolRegistry,
-    sandbox::{Sandbox, SandboxLimits},
-    types::ToolOutcome,
-};
+use crate::tools::{registry::ToolRegistry, types::ToolOutcome};
 use crate::work::{
     context::{SaveContent, WorkContext},
     driver::WorkDriver,
@@ -18,10 +14,7 @@ pub(super) fn features() -> FeatureSnapshot {
     crate::features::research_profile().snapshot().unwrap()
 }
 pub(super) fn runtime(f: &Fixture) -> Arc<WorkRuntime> {
-    let sandbox = Sandbox::new(f.dir.path().to_path_buf(), SandboxLimits::default()).unwrap();
-    let runtime = WorkRuntime::new(f.engine.clone(), sandbox);
-    runtime.open_admission();
-    runtime
+    f.work_runtime()
 }
 pub(super) fn create_request(f: &Fixture) -> WorkCreateRequest {
     WorkCreateRequest {
@@ -312,7 +305,7 @@ async fn driver_reports_waits_resumes_and_delivers_only_after_terminal_receipts(
     let tools = Arc::new(ToolRegistry::new());
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, context, tools.clone(), model.clone());
+        super::execution_tests::sessions(&f, &runtime, context, tools.clone(), model.clone()).await;
     let driver = WorkDriver::start(runtime.clone(), runs.clone(), Arc::new(sessions), tools)
         .await
         .unwrap();
@@ -456,7 +449,8 @@ async fn recovery_requires_a_matching_report_tool_receipt_even_with_completed_ru
     drop(start);
     let model = MockCompletionModel::default();
     let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, context, registry.clone(), model.clone());
+        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
+            .await;
     let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
         .await
         .unwrap();
@@ -529,8 +523,14 @@ async fn shutdown_timeout_joins_execution_and_restart_preserves_unknown_usage() 
         active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    let (sessions, adapter) =
-        super::execution_tests::sessions(&f, context.clone(), registry.clone(), model.clone());
+    let (sessions, adapter) = super::execution_tests::sessions(
+        &f,
+        &runtime,
+        context.clone(),
+        registry.clone(),
+        model.clone(),
+    )
+    .await;
     let driver = WorkDriver::start(
         runtime.clone(),
         runs.clone(),
@@ -556,16 +556,48 @@ async fn shutdown_timeout_joins_execution_and_restart_preserves_unknown_usage() 
     assert_eq!(f.view(id).usage.open_segments, 1);
     drop(driver);
     drop(adapter);
+    use crate::harness::ledger::{
+        AttemptLedger, AttemptPhase, ControlAction, ControlCommand, ControlStatus,
+    };
+    let ledger = AttemptLedger::new(f.runtime.shared_state());
+    let run = f.view(id).active_run.unwrap();
+    let original = ledger.current(&run).unwrap().unwrap();
+    ledger.recover().unwrap();
     context.recover_pending().await.unwrap();
     runs.recover_incomplete().await.unwrap();
     let quiet = MockCompletionModel::default();
     let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, context, registry.clone(), quiet.clone());
+        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), quiet.clone())
+            .await;
     let restarted = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
         .await
         .unwrap();
     assert_eq!(quiet.request_count(), 0);
     command(&runtime, &f, id, WorkUserAction::Resume);
+    let unresolved = ledger.current(&run).unwrap().unwrap();
+    assert_eq!(unresolved.key, original.key);
+    assert_eq!(unresolved.phase, AttemptPhase::NeedsReconciliation);
+    assert_eq!(f.view(id).active_run.as_deref(), Some(run.as_str()));
+    assert_eq!(quiet.request_count(), 0);
+    let receipt = ledger
+        .control(
+            &unresolved.key,
+            &ControlCommand {
+                command_id: "observe-local-stop".into(),
+                control_revision: unresolved.control_revision,
+                action: ControlAction::Reconcile {
+                    outcome: AttemptPhase::Cancelled,
+                    actor: "fixture-operator".into(),
+                    evidence: "original local execution joined; provider usage unavailable".into(),
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ControlStatus::Accepted);
+    restarted
+        .reconcile_attempt(&ledger.current(&run).unwrap().unwrap())
+        .await
+        .unwrap();
     let view = wait_for(&f, id, WorkPhase::NeedsRecovery).await;
     assert!(view.recovery.contains(&RecoveryReason::UsageUncertain));
     assert_eq!(quiet.request_count(), 0);
@@ -646,7 +678,8 @@ async fn two_works_rotate_and_answer_priority_cannot_starve_the_other_work() {
         calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, context, registry.clone(), model.clone());
+        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
+            .await;
     let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
         .await
         .unwrap();
@@ -698,10 +731,12 @@ async fn shutdown_waits_for_a_disconnected_call_that_still_owns_storage() {
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     let (sessions, _adapter) = super::execution_tests::sessions(
         &f,
+        &runtime,
         context,
         registry.clone(),
         MockCompletionModel::default(),
-    );
+    )
+    .await;
     let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
         .await
         .unwrap();
@@ -766,7 +801,8 @@ async fn failed_stop_receipt_still_reclaims_the_execution_task() {
         calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, context, registry.clone(), model.clone());
+        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
+            .await;
     let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
         .await
         .unwrap();
@@ -844,10 +880,12 @@ async fn shutdown_drains_context_storage_after_the_turn_caller_is_aborted() {
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     let (sessions, _) = super::execution_tests::sessions(
         &f,
+        &runtime,
         context.clone(),
         registry.clone(),
         MockCompletionModel::default(),
-    );
+    )
+    .await;
     let driver = WorkDriver::start(runtime, runs, Arc::new(sessions), registry)
         .await
         .unwrap();
@@ -907,18 +945,13 @@ async fn shutdown_drains_context_storage_after_the_turn_caller_is_aborted() {
 async fn b3_two_slots_overlap_and_a_waiter_releases_its_slot() {
     let f = Fixture::new();
     let runtime = runtime(&f);
-    let a = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
-    let b = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
-    let c = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
+    let [a, b, c] = ["first", "second", "third"].map(|name| {
+        let root = f.dir.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let mut request = create_request(&f);
+        request.spec.directories = vec![root];
+        runtime.create(features(), request).unwrap().work_id
+    });
     let registry = Arc::new(ToolRegistry::new());
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
@@ -934,7 +967,8 @@ async fn b3_two_slots_overlap_and_a_waiter_releases_its_slot() {
         release: Arc::new(tokio::sync::Semaphore::new(0)),
     };
     let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, context, registry.clone(), model.clone());
+        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
+            .await;
     let driver = WorkDriver::start_with_limits(
         2,
         false,

@@ -1,8 +1,7 @@
 //! A durable intent owns one private checkout. Only a confirmed registration
 //! and directory identity may be used by an execution or maintenance action.
 use super::{
-    context::put, store::NAMESPACE, ContentKind, ContentRecord, WorkError, WorkResource,
-    WorkResult, WorkRuntime,
+    context::put, store::NAMESPACE, ContentKind, ContentRecord, WorkError, WorkResult, WorkRuntime,
 };
 use crate::tools::sandbox::Sandbox;
 use miumiu_core::WorkId;
@@ -15,20 +14,13 @@ use std::{
 };
 
 const OUTPUT_LIMIT: usize = 768 * 1024;
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodingProject {
-    pub repository: PathBuf,
-    #[serde(default = "head")]
-    pub base: String,
-    #[serde(default)]
-    pub shell: bool,
+pub use miumiu_contracts::work::CodingProject;
+pub(super) trait ResolveCodingProject {
+    fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()>;
+    fn authorize_chat(&self, text: &str) -> anyhow::Result<()>;
 }
-fn head() -> String {
-    "HEAD".into()
-}
-impl CodingProject {
-    pub(super) fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()> {
+impl ResolveCodingProject for CodingProject {
+    fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()> {
         self.repository = sandbox.jail(
             self.repository
                 .to_str()
@@ -57,7 +49,7 @@ impl CodingProject {
         anyhow::ensure!(self.valid_resolved(), "invalid resolved base");
         Ok(())
     }
-    pub(super) fn authorize_chat(&self, text: &str) -> anyhow::Result<()> {
+    fn authorize_chat(&self, text: &str) -> anyhow::Result<()> {
         let repo = self
             .repository
             .to_str()
@@ -87,20 +79,6 @@ impl CodingProject {
         anyhow::ensure!(line==format!("在 {repo}{base} {verb}") || line==format!("请在 {repo}{base} {verb}") || line == format!("{en} in {repo}{base}"),
             "coding authority needs the human's exact project, base and actions in the first line; ask for ‘在 {repo}{base} {verb}’ followed by the task, or use the desktop coding form");
         Ok(())
-    }
-    pub(super) fn valid_resolved(&self) -> bool {
-        self.repository.is_absolute()
-            && matches!(self.base.len(), 40 | 64)
-            && self.base.bytes().all(|c| c.is_ascii_hexdigit())
-    }
-    pub(crate) fn from_resources(resources: &[WorkResource]) -> Option<&Self> {
-        resources.iter().find_map(|r| {
-            if let WorkResource::CodingProject(p) = r {
-                Some(p)
-            } else {
-                None
-            }
-        })
     }
 }
 

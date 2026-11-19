@@ -1,5 +1,6 @@
 //! The transport-facing work interface. Adapters provide text and intent;
 //! trusted authority, durable originals and domain commands are coordinated here.
+use super::environment::ResolveCodingProject;
 use super::{
     context::{operation, put, SaveContent, WorkContext},
     *,
@@ -21,96 +22,9 @@ use std::{
 
 const NS: &str = "runtime.work_intake_v1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResearchSpec {
-    #[serde(
-        default,
-        skip_serializing_if = "crate::harness::HarnessSelection::is_default"
-    )]
-    pub harness: crate::harness::HarnessSelection,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personal_goal: Option<super::GoalPlanInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coding: Option<CodingProject>,
-    pub goal: String,
-    pub requirements: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub constraints: Vec<String>,
-    #[serde(default)]
-    pub directories: Vec<PathBuf>,
-    #[serde(default)]
-    pub web_origins: Vec<String>,
-    #[serde(default = "human_review")]
-    pub completion: CompletionPolicy,
-    #[serde(default)]
-    pub budget: WorkBudget,
-}
-fn human_review() -> CompletionPolicy {
-    CompletionPolicy::HumanReview
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkCreateRequest {
-    pub operation_id: OperationId,
-    pub spec: ResearchSpec,
-    pub related_work: Option<WorkId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub related_artifacts: Vec<mmdb::context::RecordPin>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkCommandRequest {
-    pub operation_id: OperationId,
-    pub expected_revision: u64,
-    pub text: String,
-    pub action: WorkUserAction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WorkUserAction {
-    ReviewPlan {
-        approved: bool,
-    },
-    ReconcileChild {
-        child: ChildDecision,
-        observation: ChildEffectObservation,
-    },
-    ArchiveEnvironment,
-    CleanEnvironment,
-    FollowUp {
-        amendment: Option<SpecAmendment>,
-        purpose: InputPurpose,
-        resume: bool,
-        answer: Option<AttentionVersion>,
-    },
-    Append {
-        purpose: InputPurpose,
-    },
-    Revise {
-        spec: ResearchSpec,
-    },
-    Pause,
-    Resume,
-    Cancel,
-    Answer {
-        attention: u64,
-        expected_attention_revision: u64,
-    },
-    Accept {
-        cycle_no: u64,
-        spec_revision: u64,
-        delivery_version: u64,
-    },
-    Retry,
-    Reopen {
-        spec: Option<ResearchSpec>,
-    },
-}
-
+pub use miumiu_contracts::work::{
+    ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkUserAction,
+};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum IntakeRequest {
     Create(WorkCreateRequest),
@@ -163,19 +77,7 @@ struct RejectedIntake {
     error: IntakeRejection,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum WorkOperationStatus {
-    Accepted {
-        receipt: WorkReceipt,
-    },
-    Rejected {
-        message: String,
-    },
-    Pending,
-    /// Absence is not proof that a request had no effect.
-    Unknown,
-}
+pub use miumiu_contracts::work::WorkOperationStatus;
 #[derive(Serialize, Deserialize)]
 enum IntakeRejection {
     Revision { expected: u64, actual: u64 },

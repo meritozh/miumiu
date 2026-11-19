@@ -507,8 +507,7 @@ impl WorkAuthority {
     }
 }
 
-#[async_trait::async_trait]
-impl ExecutionAuthority for WorkAuthority {
+impl crate::runtime::execution::WorkExecutionAuthority for WorkAuthority {
     fn create_child(
         &self,
         store: &crate::runtime::graph::GraphStore,
@@ -552,6 +551,10 @@ impl ExecutionAuthority for WorkAuthority {
         );
         store.insert_run(run, plan, event)
     }
+}
+
+#[async_trait::async_trait]
+impl ExecutionAuthority for WorkAuthority {
     fn stopped(&self) -> Option<ExecutionStop> {
         let control = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if control.uncertain.is_none()
