@@ -3945,6 +3945,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "miumiu-contracts",
  "nucleus-core",
  "serde",
  "tokio",
@@ -4075,6 +4076,7 @@ name = "plugin-metrics"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "miumiu-contracts",
  "nucleus-core",
  "serde",
  "serde_json",
@@ -4085,6 +4087,7 @@ name = "plugin-prompts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "miumiu-contracts",
  "miumiu-core",
  "serde_json",
 ]
@@ -4261,6 +4264,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "miumiu-contracts",
  "nucleus-core",
  "serde",
  "tokio",

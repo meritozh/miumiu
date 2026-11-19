@@ -2,8 +2,6 @@ use crate::agent::core::{Agent, AgentTurn};
 use crate::agent::factory::AgentFactory;
 #[cfg(test)]
 use crate::agent::prompt::{format_standing_orders, system_prompt as agent_system_prompt};
-use crate::agent::prompt::{PromptRequest, PromptRuntime};
-use crate::agent::subagent::SubAgentRegistry;
 #[cfg(test)]
 use crate::agent::types::AgentConfig;
 use crate::agent::types::AgentEvent;
@@ -28,10 +26,14 @@ use crate::runtime::run::{
     RunContext, RunEngine, RunGuard, RunKind, RunPhase, RunRecord, RunStatus,
 };
 use crate::runtime::store::RuntimeStore;
-use crate::runtime::task_broker::TaskBroker;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
 use crate::workflow::WorkflowRunner;
+use miumiu_contracts::metrics::RuntimeMetrics;
+use miumiu_contracts::progress::{
+    SubagentProgress, TaskProgress, SUBAGENT_PROGRESS, TASK_PROGRESS,
+};
+use miumiu_contracts::prompt::{PromptRequest, Prompts};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -64,8 +66,8 @@ pub struct SessionAgent {
     memory: Option<Arc<AssistantMemory>>,
     context: Option<Arc<ContextCoordinator>>,
     run_engine: Arc<RunEngine>,
-    prompts: Arc<PromptRuntime>,
-    metrics: Arc<crate::runtime::metrics::Metrics>,
+    prompts: Arc<dyn Prompts>,
+    metrics: Arc<dyn RuntimeMetrics>,
     conversation_tx: broadcast::Sender<ConversationEvent>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     feature_snapshot: Arc<FeatureSnapshot>,
@@ -95,8 +97,8 @@ pub struct SessionRuntime {
     memory: Option<Arc<AssistantMemory>>,
     context: Option<Arc<ContextCoordinator>>,
     run_engine: Arc<RunEngine>,
-    prompts: Arc<PromptRuntime>,
-    metrics: Arc<crate::runtime::metrics::Metrics>,
+    prompts: Arc<dyn Prompts>,
+    metrics: Arc<dyn RuntimeMetrics>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     default_session: Arc<SessionAgent>,
     sessions: plugin_sessions::SessionPool<SessionAgent>,
@@ -108,8 +110,8 @@ pub(crate) struct SessionRuntimeDependencies {
     pub memory: Option<Arc<AssistantMemory>>,
     pub context: Option<Arc<ContextCoordinator>>,
     pub run_engine: Arc<RunEngine>,
-    pub prompts: Arc<PromptRuntime>,
-    pub metrics: Arc<crate::runtime::metrics::Metrics>,
+    pub prompts: Arc<dyn Prompts>,
+    pub metrics: Arc<dyn RuntimeMetrics>,
     pub memory_wakeup_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -179,7 +181,7 @@ impl SessionRuntime {
     }
 
     #[cfg(test)]
-    pub(crate) fn prompts(&self) -> &Arc<PromptRuntime> {
+    pub(crate) fn prompts(&self) -> &Arc<dyn Prompts> {
         &self.prompts
     }
 
@@ -663,7 +665,7 @@ impl SessionAgent {
         } = prepared;
         let turn_id = context.run_id.clone();
         self.metrics.turn_started();
-        let _turn_guard = TurnGuard::new(&self.metrics, &turn_id, &self.session_id);
+        let _turn_guard = TurnGuard::new(self.metrics.as_ref(), &turn_id, &self.session_id);
         tracing::info!(turn_id = %turn_id, session_id = %self.session_id, "starting turn");
 
         let start_event = ConversationEvent::TurnStarted {
@@ -847,7 +849,7 @@ impl SessionAgent {
                 run: model_context,
                 turn: agent_turn,
                 agent: &self.agent,
-                prompts: &self.prompts,
+                prompts: self.prompts.as_ref(),
                 features: &self.feature_snapshot,
                 context: context.clone(),
                 canonical: &input.canonical_user_parts,
@@ -1421,17 +1423,13 @@ impl Drop for ActiveTurnGuard<'_> {
 /// RAII guard that decrements the active-turn counter on drop. Ensures the
 /// counter is always decremented even if a turn exits via `?` or panic.
 struct TurnGuard<'a> {
-    metrics: &'a crate::runtime::metrics::Metrics,
+    metrics: &'a dyn RuntimeMetrics,
     turn_id: &'a str,
     session_id: &'a str,
 }
 
 impl<'a> TurnGuard<'a> {
-    fn new(
-        metrics: &'a crate::runtime::metrics::Metrics,
-        turn_id: &'a str,
-        session_id: &'a str,
-    ) -> Self {
+    fn new(metrics: &'a dyn RuntimeMetrics, turn_id: &'a str, session_id: &'a str) -> Self {
         Self {
             metrics,
             turn_id,
@@ -1508,6 +1506,7 @@ async fn wait_for_runtime_drivers(
 }
 
 pub struct Runtime {
+    pub(crate) run_log: Arc<dyn miumiu_contracts::log::RunLog>,
     pub(crate) context: Arc<ContextCoordinator>,
     router: Arc<crate::llm::router::LlmRouter>,
     composition_app: nucleus_core::App,
@@ -1529,16 +1528,17 @@ pub struct Runtime {
     /// Broker for background work (memory dream cycle, shell,
     /// MCP calls). Producers submit and report progress; the TUI right panel
     /// subscribes for live updates.
-    pub(crate) task_broker: Arc<TaskBroker>,
+    pub(crate) task_broker: Arc<dyn TaskProgress>,
     /// Registry for child agents spawned by tool surface. The TUI right panel
     /// subscribes for live updates; today empty until agents-as-tools is wired.
-    pub(crate) sub_agents: Arc<SubAgentRegistry>,
+    pub(crate) sub_agents: Arc<dyn SubagentProgress>,
+    subagent_registry: Arc<plugin_agents::SubAgentRegistry>,
     /// Model catalog + per-task routing resolution. The router uses it to
     /// pick providers; the TUI right panel reads it to render the Providers
     /// section.
     pub(crate) llm_registry: Arc<LlmRegistry>,
     /// Runtime metrics counters.
-    pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
+    pub(crate) metrics: Arc<dyn RuntimeMetrics>,
     /// Tool registry (interior-mutable for hot-reload).
     pub(crate) tool_registry: Arc<ToolRegistry>,
     /// Resolved paths for config, database, etc.
@@ -1750,7 +1750,7 @@ impl Runtime {
             .map(|mcp| mcp.plugin_servers.clone())
             .unwrap_or_else(|| Arc::new(BTreeMap::new()));
         let mcp_tool_bridge = mcp.as_ref().map(|mcp| mcp.bridge.clone());
-        let sub_agents = mounted.service_key(services::SUBAGENTS)?;
+        let sub_agents = mounted.service_key(SUBAGENT_PROGRESS)?;
         let graph_engine = graph.as_ref().map(|graph| graph.engine.clone());
         let workflow_runner = mounted.try_service_key(services::WORKFLOWS);
 
@@ -1759,9 +1759,10 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("{} bundle did not provide sessions", B::name()))?;
         let metrics = mounted.service_key(services::METRICS)?;
 
-        let task_broker = mounted.service_key(services::TASKS)?;
+        let task_broker = mounted.service_key(TASK_PROGRESS)?;
 
         let runtime = Self {
+            run_log: mounted.service_key(miumiu_contracts::log::RUN_LOG)?,
             work_services: mounted.try_service_key(services::WORK),
             composition_app,
             bundle_name: B::name(),
@@ -1783,6 +1784,7 @@ impl Runtime {
             workflow_runner,
             task_broker,
             sub_agents,
+            subagent_registry: mounted.service_key(services::SUBAGENTS)?,
             llm_registry,
             session_runtime,
             metrics,
@@ -2336,7 +2338,7 @@ impl Runtime {
         // Also abort any running sub-agents spawned by the delegate tool.
         // These run as independent tokio tasks and won't see the parent
         // agent's abort flag unless we explicitly cancel them.
-        self.sub_agents.abort_all();
+        self.subagent_registry.abort_all();
     }
 
     /// Graceful shutdown: flush database (WAL checkpoint), disconnect MCP

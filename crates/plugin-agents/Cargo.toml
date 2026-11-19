@@ -5,6 +5,7 @@ edition = "2021"
 description = "Nucleus service for subagents"
 
 [dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
 nucleus-core = { workspace = true }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }

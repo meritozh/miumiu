@@ -4,7 +4,6 @@ use std::sync::Arc;
 use nucleus_core::ServiceKey;
 
 use crate::agent::factory::AgentFactory;
-use crate::agent::prompt::PromptRuntime;
 use crate::llm::providers::LlmAdapterRegistry;
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
@@ -36,7 +35,7 @@ pub(crate) const MEMORY: ServiceKey<MemoryRuntimeServices> = ServiceKey::new("mi
 pub use plugin_agents::SUBAGENTS;
 pub use plugin_runs::RUNS;
 pub const AGENTS: ServiceKey<AgentFactory> = ServiceKey::new("miumiu/agents");
-pub const PROMPTS: ServiceKey<PromptRuntime> = ServiceKey::new("miumiu/prompts");
+pub use miumiu_contracts::prompt::PROMPTS;
 pub use plugin_tasks::TASKS;
 pub const SKILLS: ServiceKey<Vec<SkillPackage>> = ServiceKey::new("miumiu/skills");
 pub const WORKFLOWS: ServiceKey<WorkflowRunner> = ServiceKey::new("miumiu/workflows");

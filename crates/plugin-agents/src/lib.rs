@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -22,50 +21,9 @@ const SNAPSHOT_CAP: usize = 32;
 const CHANNEL_CAP: usize = 256;
 const LAST_TEXT_MAX: usize = 240;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SubAgentStatus {
-    Spawning,
-    Running,
-    Done,
-    Failed,
-    /// Sub-agent was aborted because its parent turn was cancelled or the
-    /// runtime is shutting down. Distinct from `Failed` so the UI can show
-    /// "aborted" rather than a generic error.
-    Aborted,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubAgentInfo {
-    pub id: String,
-    pub parent_id: Option<String>,
-    pub label: String,
-    pub status: SubAgentStatus,
-    pub started_at_ts: i64,
-    pub finished_at_ts: Option<i64>,
-    pub last_text: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum SubAgentEvent {
-    Registered(SubAgentInfo),
-    Status {
-        id: String,
-        status: SubAgentStatus,
-    },
-    Text {
-        id: String,
-        delta: String,
-    },
-    Finished {
-        id: String,
-        status: SubAgentStatus,
-        error: Option<String>,
-    },
-}
-
+pub use miumiu_contracts::progress::{
+    SubAgentEvent, SubAgentInfo, SubAgentStatus, SubagentProgress, SUBAGENT_PROGRESS,
+};
 pub struct SubAgentRegistry {
     inner: Mutex<Vec<SubAgentInfo>>,
     tx: broadcast::Sender<SubAgentEvent>,
@@ -577,6 +535,14 @@ mod tests {
     }
 }
 
+impl SubagentProgress for SubAgentRegistry {
+    fn snapshot(&self) -> Vec<SubAgentInfo> {
+        SubAgentRegistry::snapshot(self)
+    }
+    fn subscribe(&self) -> broadcast::Receiver<SubAgentEvent> {
+        SubAgentRegistry::subscribe(self)
+    }
+}
 use nucleus_core::{Plugin, ServiceKey};
 pub const SUBAGENTS: ServiceKey<SubAgentRegistry> = ServiceKey::new("miumiu/subagents");
 
@@ -589,7 +555,8 @@ impl Plugin for SubagentRuntimePlugin {
     }
 
     async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(SUBAGENTS, Arc::new(SubAgentRegistry::new()))
-            .await
+        let registry = Arc::new(SubAgentRegistry::new());
+        ctx.provide_key(SUBAGENT_PROGRESS, registry.clone()).await?;
+        ctx.provide_key(SUBAGENTS, registry).await
     }
 }

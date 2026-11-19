@@ -9,10 +9,9 @@ use crate::daemon::memory_wire::{
 };
 use crate::daemon::protocol::{
     DaemonBootstrap, DaemonEvent, DaemonEventPayload, LimitQuery, ModelRouteRequest, ModelSummary,
-    ProviderSummary, RecentLogs, RhaiWorkflowSummary, SessionHistoryRequest,
-    SessionHistoryResponse, SessionPageQuery, SessionSnapshot, ToolExecuteRequest,
-    ToolExecuteResponse, WorkflowSummary, WorkspaceFiles, DAEMON_API_VERSION,
-    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    ProviderSummary, RhaiWorkflowSummary, SessionHistoryRequest, SessionHistoryResponse,
+    SessionPageQuery, SessionSnapshot, ToolExecuteRequest, ToolExecuteResponse, WorkflowSummary,
+    WorkspaceFiles, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
 };
 use crate::llm::types::ChatContentPart;
 use crate::memory::system::{
@@ -1993,15 +1992,15 @@ async fn recent_logs_handler(
     Query(query): Query<LimitQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(20).min(1_000);
-    let turns = match runtime.store.list_recent_turns(limit).await {
+    let turns = match runtime.run_log.recent_turns(limit).await {
         Ok(turns) => turns,
         Err(error) => return internal_error("listTurns", &error),
     };
-    let tools = match runtime.store.list_recent_tool_calls(limit).await {
+    let tools = match runtime.run_log.recent_tool_calls(limit).await {
         Ok(tools) => tools,
         Err(error) => return internal_error("listToolCalls", &error),
     };
-    Json(RecentLogs { turns, tools }).into_response()
+    Json(super::protocol::RecentLogs { turns, tools }).into_response()
 }
 
 async fn catalog_handler(
@@ -2331,11 +2330,7 @@ async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
         })
         .collect();
     let session_count = runtime.session_count().await;
-    let active_turns = runtime.metrics.active_turns();
-    let turns_processed = runtime
-        .metrics
-        .turns_processed
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let metrics = runtime.metrics.snapshot();
     let features = runtime
         .feature_snapshot()
         .grants
@@ -2344,7 +2339,7 @@ async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
         .collect::<Vec<_>>();
     Json(json!({
         "status": "ok",
-        "uptimeSecs": runtime.metrics.uptime_secs(),
+        "uptimeSecs": metrics.uptime_secs,
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "bundle": runtime.bundle_name(),
@@ -2359,8 +2354,8 @@ async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
             "named": session_count,
         },
         "turns": {
-            "active": active_turns,
-            "processed": turns_processed,
+            "active": metrics.active_turns,
+            "processed": metrics.turns_processed,
         },
         "mcp": mcp,
     }))
@@ -5642,18 +5637,14 @@ mod tests {
         let response = chat_cancel_handler(
             State(runtime.clone()),
             Path("cancel-me".to_string()),
-            headers,
+            headers.clone(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert!(prepared.is_aborted());
 
-        let missing = chat_cancel_handler(
-            State(runtime.clone()),
-            Path("missing".to_string()),
-            HeaderMap::new(),
-        )
-        .await;
+        let missing =
+            chat_cancel_handler(State(runtime.clone()), Path("missing".to_string()), headers).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }

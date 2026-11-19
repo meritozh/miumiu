@@ -8,59 +8,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 const SNAPSHOT_CAP: usize = 64;
 const CHANNEL_CAP: usize = 256;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskKind {
-    Shell,
-    MemoryDream,
-    Mcp,
-    Workflow,
-    Other(String),
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Pending,
-    Running,
-    Completed,
-    Failed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskInfo {
-    pub id: String,
-    pub kind: TaskKind,
-    pub label: String,
-    pub status: TaskStatus,
-    pub started_at_ts: i64,
-    pub finished_at_ts: Option<i64>,
-    pub progress: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum TaskEvent {
-    Started(TaskInfo),
-    Progress {
-        id: String,
-        message: String,
-    },
-    Finished {
-        id: String,
-        status: TaskStatus,
-        error: Option<String>,
-    },
-}
-
+pub use miumiu_contracts::progress::{
+    TaskEvent, TaskInfo, TaskKind, TaskProgress, TaskStatus, TASK_PROGRESS,
+};
 pub struct TaskBroker {
     inner: Mutex<Vec<TaskInfo>>,
     tx: broadcast::Sender<TaskEvent>,
@@ -314,6 +270,14 @@ mod tests {
     }
 }
 
+impl TaskProgress for TaskBroker {
+    fn snapshot(&self) -> Vec<TaskInfo> {
+        TaskBroker::snapshot(self)
+    }
+    fn subscribe(&self) -> broadcast::Receiver<TaskEvent> {
+        TaskBroker::subscribe(self)
+    }
+}
 use nucleus_core::{Plugin, ServiceKey};
 pub const TASKS: ServiceKey<TaskBroker> = ServiceKey::new("miumiu/tasks");
 
@@ -326,6 +290,8 @@ impl Plugin for TaskRuntimePlugin {
     }
 
     async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(TASKS, Arc::new(TaskBroker::new())).await
+        let registry = Arc::new(TaskBroker::new());
+        ctx.provide_key(TASK_PROGRESS, registry.clone()).await?;
+        ctx.provide_key(TASKS, registry).await
     }
 }

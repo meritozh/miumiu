@@ -69,18 +69,7 @@ pub fn configured_system_prompt(standing_orders: &[serde_json::Value]) -> String
     system_prompt(&format_standing_orders(standing_orders))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PromptTarget {
-    System,
-    Ephemeral,
-}
-
-#[derive(Debug, Clone)]
-pub struct PromptRequest {
-    pub session_id: String,
-}
-
-type PromptRenderer = Arc<dyn Fn(&PromptRequest) -> String + Send + Sync>;
+pub use miumiu_contracts::prompt::*;
 
 #[derive(Clone)]
 struct RegisteredContribution {
@@ -124,7 +113,30 @@ impl PromptRuntime {
         feature: Option<FeatureId>,
         render: impl Fn(&PromptRequest) -> String + Send + Sync + 'static,
     ) -> anyhow::Result<PromptRegistration> {
-        let id = id.into();
+        self.register_contribution(
+            scope,
+            PromptContribution {
+                id: id.into(),
+                priority,
+                target,
+                feature,
+                render: Arc::new(render),
+            },
+        )
+    }
+
+    fn register_contribution(
+        &self,
+        scope: FeatureScopeId,
+        contribution: PromptContribution,
+    ) -> anyhow::Result<PromptRegistration> {
+        let PromptContribution {
+            id,
+            priority,
+            target,
+            feature,
+            render,
+        } = contribution;
         let mut state = self
             .state
             .write()
@@ -145,7 +157,7 @@ impl PromptRuntime {
                 priority,
                 target,
                 feature,
-                render: Arc::new(render),
+                render,
             },
         );
         Ok(PromptRegistration {
@@ -186,6 +198,8 @@ impl PromptRuntime {
                 }
             }
         }
+        // A renderer may update its plugin's registrations while building this snapshot.
+        drop(state);
         let mut contributions = contributions.into_values().collect::<Vec<_>>();
         contributions.sort_by(|left, right| {
             (left.target, left.priority, &left.id).cmp(&(right.target, right.priority, &right.id))
@@ -227,16 +241,62 @@ impl Drop for PromptRegistration {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptSnapshot {
-    pub system: String,
-    pub ephemeral: Vec<String>,
+impl Prompts for PromptRuntime {
+    fn contribute(
+        &self,
+        scope: FeatureScopeId,
+        c: PromptContribution,
+    ) -> anyhow::Result<Box<dyn Send + Sync>> {
+        let handle = self.register_contribution(scope, c)?;
+        Ok(Box::new(handle))
+    }
+
+    fn render(
+        &self,
+        scope: FeatureScopeId,
+        features: &FeatureSnapshot,
+        request: &PromptRequest,
+    ) -> PromptSnapshot {
+        PromptRuntime::render(self, scope, features, request)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use miumiu_core::profiles::{standard_snapshot, FeatureId, NETWORK_WEB};
+
+    #[test]
+    fn dropping_a_contribution_preserves_already_rendered_prompts() {
+        let runtime = PromptRuntime::new();
+        let prompts: &dyn Prompts = &runtime;
+        let scope = FeatureScopeId::GLOBAL;
+        let request = PromptRequest {
+            session_id: "s".into(),
+        };
+        let features = FeatureSnapshot::default();
+        let held = Arc::new(std::sync::Mutex::new(None));
+        let during_render = Arc::clone(&held);
+        let lease = prompts
+            .contribute(
+                scope,
+                PromptContribution {
+                    id: "instructions".into(),
+                    priority: 0,
+                    target: PromptTarget::System,
+                    feature: None,
+                    render: Arc::new(move |r| {
+                        during_render.lock().unwrap().take();
+                        format!("turn for {}", r.session_id)
+                    }),
+                },
+            )
+            .unwrap();
+        *held.lock().unwrap() = Some(lease);
+        let frozen = prompts.render(scope, &features, &request);
+        assert!(prompts.render(scope, &features, &request).system.is_empty());
+        assert_eq!(frozen.system, "turn for s");
+    }
 
     #[test]
     fn configured_prompt_omits_empty_standing_orders() {

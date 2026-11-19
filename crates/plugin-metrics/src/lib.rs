@@ -110,20 +110,7 @@ impl Default for Metrics {
     }
 }
 
-/// A point-in-time snapshot of all metrics, suitable for JSON serialization.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct MetricsSnapshot {
-    pub uptime_secs: u64,
-    pub turns_processed: u64,
-    pub tool_calls: u64,
-    pub tool_errors: u64,
-    pub memory_writes: u64,
-    pub memory_reads: u64,
-    pub dream_cycles: u64,
-    pub tokens_used: u64,
-    pub active_turns: u64,
-}
-
+pub use miumiu_contracts::metrics::{MetricsSnapshot, RuntimeMetrics, METRICS};
 /// Shared metrics handle.
 pub type SharedMetrics = Arc<Metrics>;
 
@@ -162,8 +149,39 @@ mod tests {
     }
 }
 
-use nucleus_core::{Plugin, ServiceKey};
-pub const METRICS: ServiceKey<Metrics> = ServiceKey::new("miumiu/metrics");
+use nucleus_core::Plugin;
+impl RuntimeMetrics for Metrics {
+    fn turn_started(&self) {
+        Metrics::turn_started(self)
+    }
+    fn turn_finished(&self) {
+        Metrics::turn_finished(self)
+    }
+    fn inc_turns(&self) {
+        Metrics::inc_turns(self)
+    }
+    fn inc_tool_calls(&self) {
+        Metrics::inc_tool_calls(self)
+    }
+    fn inc_tool_errors(&self) {
+        Metrics::inc_tool_errors(self)
+    }
+    fn inc_memory_writes(&self) {
+        Metrics::inc_memory_writes(self)
+    }
+    fn inc_memory_reads(&self) {
+        Metrics::inc_memory_reads(self)
+    }
+    fn inc_dream_cycles(&self) {
+        Metrics::inc_dream_cycles(self)
+    }
+    fn add_tokens(&self, tokens: u64) {
+        Metrics::add_tokens(self, tokens)
+    }
+    fn snapshot(&self) -> MetricsSnapshot {
+        Metrics::snapshot(self)
+    }
+}
 
 pub struct MetricsPlugin;
 

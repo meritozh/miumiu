@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
 use crate::agent::core::Agent;
-use crate::agent::prompt::{PromptRequest, PromptRuntime};
 use crate::agent::types::{AgentConfig, AgentRunBudget};
 use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::llm::router::LlmRouter;
 use crate::tools::registry::ToolRegistry;
+use miumiu_contracts::prompt::{PromptRequest, Prompts};
 
 /// Creates isolated agents against one immutable feature profile.
 pub struct AgentFactory {
     router: Arc<LlmRouter>,
     tools: Arc<ToolRegistry>,
-    prompts: Arc<PromptRuntime>,
+    prompts: Arc<dyn Prompts>,
     default_features: Arc<FeatureSnapshot>,
     run_budget: AgentRunBudget,
 }
@@ -20,7 +20,7 @@ impl AgentFactory {
     pub fn new(
         router: Arc<LlmRouter>,
         tools: Arc<ToolRegistry>,
-        prompts: Arc<PromptRuntime>,
+        prompts: Arc<dyn Prompts>,
         default_features: Arc<FeatureSnapshot>,
         run_budget: AgentRunBudget,
     ) -> Self {
@@ -104,7 +104,7 @@ impl AgentFactory {
         &self.default_features
     }
 
-    pub fn prompts(&self) -> &Arc<PromptRuntime> {
+    pub fn prompts(&self) -> &Arc<dyn Prompts> {
         &self.prompts
     }
 }

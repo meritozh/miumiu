@@ -24,6 +24,7 @@ impl Plugin for WorkPlugin {
                 services::SESSIONS.name().into(),
                 services::HARNESS.name().into(),
                 services::TOOLS.name().into(),
+                miumiu_contracts::scope::FEATURE_SCOPES.name().into(),
                 services::LLM_ROUTER.name().into(),
                 services::PROMPTS.name().into(),
                 services::SANDBOX.name().into(),
@@ -84,23 +85,28 @@ impl Plugin for WorkPlugin {
             registry.clone(),
             ctx.service_key(services::LLM_ROUTER)?,
         );
+        let scope = ctx
+            .service_key(miumiu_contracts::scope::FEATURE_SCOPES)?
+            .for_component(ctx.scope());
         let registrations = crate::work::front_tools::tools(intake.clone())
             .into_iter()
-            .map(|tool| registry.register_scoped(crate::features::FeatureScopeId::GLOBAL, tool))
+            .map(|tool| registry.register_scoped(scope, tool))
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|e| Error::ApplyFailed(self.name().into(), e.to_string()))?;
         let prompt = ctx
             .service_key(services::PROMPTS)?
-            .register(
-                crate::features::FeatureScopeId::GLOBAL,
-                "feature/work-intake",
-                30,
-                crate::agent::prompt::PromptTarget::Ephemeral,
-                Some(
-                    crate::features::FeatureId::new(crate::features::ORCHESTRATION_WORK)
-                        .expect("static feature"),
-                ),
-                |_| crate::work::front_tools::GUIDANCE.into(),
+            .contribute(
+                scope,
+                miumiu_contracts::prompt::PromptContribution {
+                    id: "feature/work-intake".into(),
+                    priority: 30,
+                    target: miumiu_contracts::prompt::PromptTarget::Ephemeral,
+                    feature: Some(
+                        crate::features::FeatureId::new(crate::features::ORCHESTRATION_WORK)
+                            .expect("static feature"),
+                    ),
+                    render: Arc::new(|_| crate::work::front_tools::GUIDANCE.into()),
+                },
             )
             .map_err(|e| Error::ApplyFailed(self.name().into(), e.to_string()))?;
         ctx.effect_fn(move || async move {
