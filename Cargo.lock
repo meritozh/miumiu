@@ -2930,9 +2930,17 @@ dependencies = [
 name = "miumiu-contracts"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "chrono",
  "miumiu-core",
+ "mmdb",
+ "nucleus-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.19",
+ "tokio",
 ]
 
 [[package]]

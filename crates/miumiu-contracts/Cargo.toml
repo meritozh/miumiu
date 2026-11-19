@@ -2,9 +2,17 @@
 name = "miumiu-contracts"
 version = "0.1.0"
 edition = "2021"
-description = "Shared request, routing, credential and usage types"
+description = "Public capability interfaces, execution facts and plugin registration contracts"
 
 [dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["sync"] }
+anyhow = "1"
+async-trait = "0.1"
+nucleus-core.workspace = true
+mmdb.workspace = true
+blake3 = "1"
+thiserror = "2"
 miumiu-core = { path = "../miumiu-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
