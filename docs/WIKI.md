@@ -108,15 +108,16 @@ leases.
 
 The root package contains the daemon, transports and code that needs a live
 Work authorization or coordinates several services. The following workspace
-packages own the shared implementations.
+packages define the shared types and provide their implementations.
 
 | Packages | Responsibility |
 |---|---|
-| [miumiu-core](../crates/miumiu-core/) and [miumiu-contracts](../crates/miumiu-contracts/) | Run and work identities, feature profiles, tool effect roles, model requests and usage |
+| [miumiu-core](../crates/miumiu-core/) | Run and Work identity, feature scopes and snapshots, tool effects and outcomes |
+| [miumiu-contracts](../crates/miumiu-contracts/src/lib.rs) | Rust interfaces, scoped service keys and durable facts exchanged between plugins and the host |
 | [miumiu-bundle](../crates/miumiu-bundle/) and [composition](../src/composition/) | A single daemon startup path, ordered plugin factories, product grants and typed service registration |
 | [plugin-config](../crates/plugin-config/) and [plugin-store](../crates/plugin-store/) | Validate configuration, resolve paths and check database compatibility before recovery |
-| [plugin-llm](../crates/plugin-llm/), the provider packages and [plugin-trace](../crates/plugin-trace/) | Register models and adapters, convert and send requests, record dispatch outcomes and reported usage |
-| [plugin-tools](../crates/plugin-tools/), [plugin-sandbox](../crates/plugin-sandbox/), [plugin-workspace](../crates/plugin-workspace/), [plugin-shell](../crates/plugin-shell/) and [plugin-web](../crates/plugin-web/) | Describe and register tools, enforce rooted file access, own child process groups and validate every HTTP hop |
+| [plugin-llm](../crates/plugin-llm/), the provider packages, [plugin-loop](../crates/plugin-loop/) and [plugin-trace](../crates/plugin-trace/) | Resolve models, implement provider requests, schedule authorized model and tool steps, and record dispatch outcomes |
+| [plugin-tools](../crates/plugin-tools/), [plugin-sandbox](../crates/plugin-sandbox/), [plugin-workspace](../crates/plugin-workspace/), [plugin-shell](../crates/plugin-shell/) and [plugin-web](../crates/plugin-web/) | Contribute native tools, enforce rooted file access, own child process groups and validate HTTP redirects. The plugin-tools crate retains the former import path |
 | [plugin-context](../crates/plugin-context/), [plugin-working-context](../crates/plugin-working-context/) and [plugin-memory](../crates/plugin-memory/) | Read and record MMDB originals, bound the model window, persist per-run references and control evidence disclosure |
 | [plugin-runs](../crates/plugin-runs/), [plugin-graph](../crates/plugin-graph/) and [plugin-workflow](../crates/plugin-workflow/) | Own durable run records, graph revisions, validation, frontier changes and workflow compilation |
 | [plugin-sessions](../crates/plugin-sessions/), [plugin-agents](../crates/plugin-agents/) and [plugin-prompts](../crates/plugin-prompts/) | Restore and evict sessions, project conversations, track subagents and assemble scoped prompts |
@@ -240,13 +241,39 @@ Each profile becomes an immutable `FeatureSnapshot` containing:
 Child agents receive an attenuation of their parent snapshot. They may remove
 exact instances but cannot add an instance or change its configuration.
 
+## Plugin contracts
+
+A plugin can implement a capability or consume it through `miumiu-contracts`.
+The shared crate depends on MiuMiu core types, MMDB record types and Nucleus
+service keys. The bundle chooses the service implementations.
+
+| Contract modules | What crosses the boundary | Implementation and ownership |
+|---|---|---|
+| `llm`, `model`, `agent_loop`, `agent_event` | Model requests, usage, provider model creation, turn phases and streamed events | Provider plugins supply models. The router binds a route, and the selected Loop drives the turn through host-authorized calls. |
+| `scope`, `tool`, `prompt`, `workspace` | Tool definitions and handlers, prompt contributions and snapshots, bounded workspace access and approved targets | The registry owns tool scopes and execution checks. The prompt plugin owns contribution order and disposal. The sandbox checks each target. |
+| `execution`, `harness`, `work` | Model reservations and settlement, harness capabilities and native receipts, versioned Work commands, grants and operation results | The host issues the lease, chooses the harness, commits effects and settles usage. A serialized Work request carries intent and its expected revision. |
+| `session`, `run`, `context`, `working_context`, `memory` | Conversation events, durable run inputs and tool receipts, source pages, per-run pins and memory inference | Session and Run implementations project durable facts. The context and memory owners check access and current source revisions when resolving them. |
+| `graph`, `workflow`, `extensions`, `mcp` | Planner and node executor requests, effect uncertainty, workflow definitions and triggers, skill discovery and MCP tool calls | The graph engine persists recovery decisions. The workflow compiler, extension loader and MCP connection manager own their respective execution resources. |
+| `log`, `metrics`, `progress`, `paths` | Run log queries, dispatch diagnostics, runtime counters, task and child-agent observations, installation paths | Store, trace, metrics, task, subagent and config plugins publish these views. HTTP and desktop consumers read the same facts. |
+
+Native tool and prompt contributions share the mount group’s feature scope. A plugin resolves it with `ctx.service_key(FEATURE_SCOPES)?.for_component(ctx.scope())`. Registrations have a scoped lifetime. Dropping the
+registration removes its contribution from subsequent snapshots. An already
+frozen turn keeps its tool and prompt selection. The host rechecks execution
+authority before dispatch.
+
+The remaining direct dependencies between plugin packages share implementations.
+Extension discovery uses the skill loader. The LLM package and Codex provider
+share Codex credential handling from the config plugin. Working Context uses the
+context token estimator and supplies the trace plugin's default sink for standalone
+callers. The daemon injects its selected sink.
+
 ## Plugin Composition
 
 Host plugins provide shared runtimes:
 
 - config and paths;
 - runtime store and metrics;
-- LLM registry, provider adapters, and router;
+- LLM registry, provider adapters, agent loop, dispatch trace, and router;
 - sandbox, tool registry, prompt registry, and agent factory;
 - run, session, and subagent runtimes;
 - optional memory, graph, MCP, skills, and workflow runtimes.
@@ -286,18 +313,25 @@ A session goal names a Work and a pinned plan. The Work engine applies user revi
 
 ## LLM Runtime
 
-[`LlmAdapterRegistry`](../src/llm/providers/mod.rs) maps `ProviderId` to an
-`LlmAdapter`. Provider plugins register independently; the router contains no
-central provider dispatch match.
+The host adapter registry maps each compiled `ProviderId` to its model factory.
+Provider packages implement the shared `ProviderModel` trait. The host adapts the
+returned Rig model to single completions and streaming agent turns. See the
+[provider registry](../src/llm/providers/mod.rs).
 
-The router still owns route selection, retries, fallback, and circuit breaking.
+A custom Bundle overrides `agent_loop()` to select an `AgentLoop`. The Loop can
+request one model step or execute the tool batch frozen for that response.
+The host controls budget reservation, routing changes, cancellation, and
+durable receipts. A Loop that returns before the host reaches a terminal
+phase produces an error. The built-in Loop requests a checkpoint after 32
+model steps in the same window.
+
+The router owns route selection, retries, fallback, and circuit breaking.
 Provider modules are compiled only when their Cargo feature is enabled.
 
-Adding a provider requires:
-
-1. an `LlmAdapter` implementation;
-2. a provider plugin factory;
-3. inclusion in a Bundle's compiled provider set.
+To add a provider, implement `ProviderModel` in its package, register the
+adapter in the host provider table under its Cargo feature, and include its
+`ProviderId` in the intended Bundle. The [OpenAI provider](../crates/plugin-provider-openai/src/lib.rs)
+shows the factory boundary.
 
 The standard bundle includes a Custom Responses adapter. Configure its
 `baseUrl`, API key and model ID explicitly. The adapter uses the Responses
