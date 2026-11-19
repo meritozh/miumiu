@@ -5,14 +5,16 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::features::{FeatureId, FeatureInstanceId, FeatureScopeId, EXTENSION_MCP};
-use crate::mcp::client::{McpClientManager, McpToolInfo};
+#[cfg(test)]
+use crate::mcp::client::McpClientManager;
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use miumiu_contracts::mcp::{McpToolInfo, McpTools};
 
 struct McpToolHandler {
     server_name: String,
     tool_name: String,
-    manager: Arc<McpClientManager>,
+    manager: Arc<dyn McpTools>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,14 +40,14 @@ struct BridgeState {
 /// removed by a disconnected server are unregistered, changed schemas replace
 /// their prior definitions, and same-scope name collisions fail closed.
 pub struct McpToolBridge {
-    manager: Arc<McpClientManager>,
+    manager: Arc<dyn McpTools>,
     scope: FeatureScopeId,
     reconcile_lock: tokio::sync::Mutex<()>,
     state: Mutex<BridgeState>,
 }
 
 impl McpToolBridge {
-    pub fn new(manager: Arc<McpClientManager>, scope: FeatureScopeId) -> Self {
+    pub fn new(manager: Arc<dyn McpTools>, scope: FeatureScopeId) -> Self {
         Self {
             manager,
             scope,
@@ -137,7 +139,7 @@ impl ToolHandler for McpToolHandler {
     }
 }
 
-fn imported_tool(manager: Arc<McpClientManager>, tool: &McpToolInfo) -> Tool {
+fn imported_tool(manager: Arc<dyn McpTools>, tool: &McpToolInfo) -> Tool {
     let handler = McpToolHandler {
         server_name: tool.server_name.clone(),
         tool_name: tool.tool_name.clone(),

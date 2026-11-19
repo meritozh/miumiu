@@ -147,7 +147,7 @@ impl ToolHandler for Bound {
     fn prepare_approval(
         &self,
         input: &Value,
-    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+    ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
         if !matches!(self.kind, Kind::Write | Kind::Edit) {
             return Ok(None);
         }
@@ -189,7 +189,7 @@ impl ToolHandler for Bound {
         let effective_input = json!({"environment":self.env.id,"path":target.path(),"target":target.witness(),"args":args});
         let mut bound = self.clone();
         bound.approved_file = Some(Arc::new(target));
-        Ok(Some(plugin_tools::PreparedEffect {
+        Ok(Some(miumiu_contracts::tool::PreparedEffect {
             effective_input,
             description,
             handler: Arc::new(bound),

@@ -32,10 +32,10 @@ impl Plugin for DatabasePlugin {
     }
     fn inject(&self) -> &[String] {
         static DEPS: OnceLock<Vec<String>> = OnceLock::new();
-        DEPS.get_or_init(|| vec![plugin_config::PATHS.name().into()])
+        DEPS.get_or_init(|| vec![miumiu_contracts::paths::INSTALLATION_PATHS.name().into()])
     }
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let paths = ctx.service_key(plugin_config::PATHS)?;
+        let paths = ctx.service_key(miumiu_contracts::paths::INSTALLATION_PATHS)?;
         let err = |e: anyhow::Error| Error::ApplyFailed(self.name().into(), e.to_string());
         let state = open(&paths.runtime_store_dir).map_err(err)?;
         (self.validate)(&state).map_err(err)?;

@@ -5,7 +5,7 @@ edition = "2021"
 description = "Skill package discovery, validation and script tools"
 
 [dependencies]
-plugin-tools = { path = "../plugin-tools" }
+miumiu-contracts = { path = "../miumiu-contracts" }
 miumiu-core = { path = "../miumiu-core" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"

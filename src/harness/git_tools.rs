@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Result};
-use plugin_tools::{
+use miumiu_contracts::tool::{
     MemoryExposureContract, NativeHandler, NativeTool, Stopped, ToolEffectContract,
 };
 use serde_json::{json, Value};

@@ -2,7 +2,7 @@ use super::{
     registry::ToolRegistry,
     types::{Tool, ToolHandler, ToolInvocationContext},
 };
-use plugin_tools::{NativeHandler, NativeTool};
+use miumiu_contracts::tool::{NativeHandler, NativeTool};
 use std::sync::Arc;
 struct Handler(Arc<dyn NativeHandler>);
 #[async_trait::async_trait]
@@ -10,11 +10,11 @@ impl ToolHandler for Handler {
     fn prepare_approval(
         &self,
         input: &serde_json::Value,
-    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+    ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
         Ok(self
             .0
             .prepare_approval(input)?
-            .map(|p| plugin_tools::PreparedEffect {
+            .map(|p| miumiu_contracts::tool::PreparedEffect {
                 effective_input: p.effective_input,
                 description: p.description,
                 handler: Arc::new(Handler(p.handler)) as Arc<dyn ToolHandler>,
@@ -34,7 +34,13 @@ impl ToolHandler for Handler {
 pub(crate) fn bind(tool: NativeTool) -> Tool {
     tool.map_handler(|h| Arc::new(Handler(h)) as Arc<dyn ToolHandler>)
 }
-impl plugin_tools::NativeRegistry for ToolRegistry {
+impl miumiu_contracts::scope::FeatureScopes for ToolRegistry {
+    fn for_component(&self, component: nucleus_core::ScopeId) -> miumiu_core::FeatureScopeId {
+        self.scope_for_component(component)
+    }
+}
+
+impl miumiu_contracts::tool::NativeRegistry for ToolRegistry {
     fn install(
         &self,
         scope: nucleus_core::ScopeId,

@@ -1,7 +1,9 @@
 use miumiu_core::profiles::{FeatureId, NETWORK_WEB};
 
 use futures::StreamExt;
-use plugin_tools::{NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract};
+use miumiu_contracts::tool::{
+    NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract,
+};
 use reqwest::{header, StatusCode, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -230,7 +232,7 @@ fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
-            memory_exposure: plugin_tools::MemoryExposureContract::none(),
+            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             handler: Arc::new(WebSearchHandler { http: http.clone() }),
         },
         Tool {
@@ -261,7 +263,7 @@ fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
-            memory_exposure: plugin_tools::MemoryExposureContract::none(),
+            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             handler: Arc::new(WebFetchHandler { http }),
         },
     ]
@@ -648,10 +650,10 @@ impl nucleus_core::Plugin for WebFeaturePlugin {
     }
     fn inject(&self) -> &[String] {
         static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        DEPS.get_or_init(|| vec![plugin_tools::NATIVE_TOOLS.name().into()])
+        DEPS.get_or_init(|| vec![miumiu_contracts::tool::NATIVE_TOOLS.name().into()])
     }
     async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
         let tools = search_tools();
-        plugin_tools::install(&ctx, self.name(), tools)
+        miumiu_contracts::tool::install(&ctx, self.name(), tools)
     }
 }

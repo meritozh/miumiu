@@ -1,13 +1,15 @@
 use miumiu_core::profiles::{FeatureId, WORKSPACE_READ, WORKSPACE_WRITE};
 
-use plugin_sandbox::Sandbox;
-use plugin_tools::{NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract};
+use miumiu_contracts::tool::{
+    NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract,
+};
+use miumiu_contracts::workspace::{Workspace, WORKSPACE};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
 struct ReadHandler {
-    sandbox: Arc<Sandbox>,
+    sandbox: Arc<dyn Workspace>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for ReadHandler {
@@ -54,22 +56,20 @@ impl ToolHandler for ReadHandler {
 }
 
 struct WriteHandler {
-    sandbox: Arc<Sandbox>,
-    approved: Option<Arc<plugin_sandbox::rooted_file::PinnedTarget>>,
+    sandbox: Arc<dyn Workspace>,
+    approved: Option<Arc<dyn miumiu_contracts::workspace::ApprovedTarget>>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for WriteHandler {
     fn prepare_approval(
         &self,
         input: &serde_json::Value,
-    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
-        let target = Arc::new(
-            self.sandbox.pin_target(
-                input["path"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("missing path"))?,
-            )?,
-        );
+    ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
+        let target = self.sandbox.pin_target(
+            input["path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing path"))?,
+        )?;
         let content = input["content"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing content"))?;
@@ -84,7 +84,7 @@ impl ToolHandler for WriteHandler {
             content.len()
         );
         let effective_input = serde_json::json!({"workspace":self.sandbox.root(),"path":target.path(),"target":target.witness(),"content":content});
-        Ok(Some(plugin_tools::PreparedEffect {
+        Ok(Some(miumiu_contracts::tool::PreparedEffect {
             effective_input,
             description,
             handler: Arc::new(Self {
@@ -126,22 +126,20 @@ impl ToolHandler for WriteHandler {
 }
 
 struct EditHandler {
-    sandbox: Arc<Sandbox>,
-    approved: Option<Arc<plugin_sandbox::rooted_file::PinnedTarget>>,
+    sandbox: Arc<dyn Workspace>,
+    approved: Option<Arc<dyn miumiu_contracts::workspace::ApprovedTarget>>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for EditHandler {
     fn prepare_approval(
         &self,
         input: &serde_json::Value,
-    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
-        let target = Arc::new(
-            self.sandbox.pin_target(
-                input["path"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("missing path"))?,
-            )?,
-        );
+    ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
+        let target = self.sandbox.pin_target(
+            input["path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing path"))?,
+        )?;
         let prior = target
             .prior_bytes()
             .ok_or_else(|| anyhow::anyhow!("edit target missing"))?;
@@ -159,7 +157,7 @@ impl ToolHandler for EditHandler {
             new.len()
         );
         let effective_input = serde_json::json!({"workspace":self.sandbox.root(),"path":target.path(),"target":target.witness(),"oldText":old,"newText":new});
-        Ok(Some(plugin_tools::PreparedEffect {
+        Ok(Some(miumiu_contracts::tool::PreparedEffect {
             effective_input,
             description,
             handler: Arc::new(Self {
@@ -215,7 +213,7 @@ impl ToolHandler for EditHandler {
 }
 
 struct GlobHandler {
-    sandbox: Arc<Sandbox>,
+    sandbox: Arc<dyn Workspace>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for GlobHandler {
@@ -252,7 +250,7 @@ impl ToolHandler for GlobHandler {
 }
 
 struct GrepHandler {
-    sandbox: Arc<Sandbox>,
+    sandbox: Arc<dyn Workspace>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for GrepHandler {
@@ -453,7 +451,7 @@ fn grep_file(
 
 /// Register file tools (read, write, edit, glob, grep) as complete `Tool` structs.
 
-pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
+pub fn file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
     vec![
         Tool {
             name: "read".into(),
@@ -474,7 +472,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: plugin_tools::MemoryExposureContract::none(),
+            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             handler: Arc::new(ReadHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -497,7 +495,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: plugin_tools::MemoryExposureContract::none(),
+            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             handler: Arc::new(WriteHandler {
                 approved:None, sandbox: sandbox.clone(),
             }),
@@ -521,7 +519,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: plugin_tools::MemoryExposureContract::none(),
+            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             handler: Arc::new(EditHandler {
                 approved:None, sandbox: sandbox.clone(),
             }),
@@ -549,7 +547,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: plugin_tools::MemoryExposureContract::none(),
+            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             handler: Arc::new(GlobHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -585,7 +583,7 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: plugin_tools::MemoryExposureContract::none(),
+            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             handler: Arc::new(GrepHandler { sandbox }),
         },
     ]
@@ -594,9 +592,9 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plugin_sandbox::SandboxLimits;
+    use plugin_sandbox::{Sandbox, SandboxLimits};
 
-    fn fresh_sandbox(tmp: &tempfile::TempDir) -> Arc<Sandbox> {
+    fn fresh_sandbox(tmp: &tempfile::TempDir) -> Arc<dyn Workspace> {
         Sandbox::new(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap()
     }
 
@@ -871,17 +869,17 @@ impl nucleus_core::Plugin for WorkspaceReadFeaturePlugin {
         static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
         DEPS.get_or_init(|| {
             vec![
-                plugin_tools::NATIVE_TOOLS.name().into(),
-                plugin_sandbox::SANDBOX.name().into(),
+                miumiu_contracts::tool::NATIVE_TOOLS.name().into(),
+                WORKSPACE.name().into(),
             ]
         })
     }
     async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let tools = file_tools(ctx.service_key(plugin_sandbox::SANDBOX)?)
+        let tools = file_tools(ctx.service_key(WORKSPACE)?)
             .into_iter()
             .filter(|t| t.feature.as_str() == WORKSPACE_READ)
             .collect();
-        plugin_tools::install(&ctx, self.name(), tools)
+        miumiu_contracts::tool::install(&ctx, self.name(), tools)
     }
 }
 
@@ -895,16 +893,16 @@ impl nucleus_core::Plugin for WorkspaceWriteFeaturePlugin {
         static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
         DEPS.get_or_init(|| {
             vec![
-                plugin_tools::NATIVE_TOOLS.name().into(),
-                plugin_sandbox::SANDBOX.name().into(),
+                miumiu_contracts::tool::NATIVE_TOOLS.name().into(),
+                WORKSPACE.name().into(),
             ]
         })
     }
     async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let tools = file_tools(ctx.service_key(plugin_sandbox::SANDBOX)?)
+        let tools = file_tools(ctx.service_key(WORKSPACE)?)
             .into_iter()
             .filter(|t| t.feature.as_str() == WORKSPACE_WRITE)
             .collect();
-        plugin_tools::install(&ctx, self.name(), tools)
+        miumiu_contracts::tool::install(&ctx, self.name(), tools)
     }
 }

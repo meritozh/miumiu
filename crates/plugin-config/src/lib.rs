@@ -68,6 +68,14 @@ impl Plugin for ConfigPlugin {
                     ))
                 }
             };
+        ctx.provide_key(
+            miumiu_contracts::paths::INSTALLATION_PATHS,
+            Arc::new(miumiu_contracts::paths::InstallationPaths {
+                runtime_store_dir: self.paths.runtime_store_dir.clone().into(),
+                workspace_root: config.workspace_root.as_ref().map(std::path::PathBuf::from),
+            }),
+        )
+        .await?;
         ctx.provide_key(PATHS, Arc::new(self.paths.clone())).await?;
         ctx.provide_key(CONFIG, config).await
     }

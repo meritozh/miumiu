@@ -22,52 +22,8 @@ use tokio::sync::{Mutex, Semaphore};
 // Configuration
 // ---------------------------------------------------------------------------
 
-pub use miumiu_contracts::mcp::{McpStdioConfig, PluginCwdBoundary, PluginProcessContext};
+pub use miumiu_contracts::mcp::*;
 
-#[derive(Debug, Clone)]
-pub struct McpHttpConfig {
-    pub url: String,
-    pub headers: HashMap<String, String>,
-}
-
-#[derive(Debug, Clone)]
-pub enum McpServerConfig {
-    Stdio(McpStdioConfig),
-    StreamableHttp(McpHttpConfig),
-}
-
-impl From<McpStdioConfig> for McpServerConfig {
-    fn from(config: McpStdioConfig) -> Self {
-        Self::Stdio(config)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tool / status types
-// ---------------------------------------------------------------------------
-
-/// Information about a discovered MCP tool.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct McpToolInfo {
-    pub server_name: String,
-    pub tool_name: String,
-    pub qualified_name: String, // "serverName:toolName"
-    pub description: String,
-    pub input_schema: Value,
-}
-
-/// Connection status of a single MCP server.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpConnectionStatus {
-    pub server_name: String,
-    pub connected: bool,
-    pub error: Option<String>,
-    pub tool_count: usize,
-}
-
-// ---------------------------------------------------------------------------
 // Internal connection state
 // ---------------------------------------------------------------------------
 
@@ -1061,5 +1017,15 @@ mod tests {
         assert_eq!(state.generation, 2);
         assert_eq!(state.tools.len(), 1);
         assert!(state.error.is_none());
+    }
+}
+
+#[async_trait::async_trait]
+impl McpTools for McpClientManager {
+    async fn list_tools(&self) -> Vec<McpToolInfo> {
+        self.list_tools().await
+    }
+    async fn call_tool(&self, server_name: &str, tool_name: &str, args: Value) -> Result<Value> {
+        self.call_tool(server_name, tool_name, args).await
     }
 }

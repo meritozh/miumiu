@@ -188,7 +188,7 @@ pub trait ToolHandler: Send + Sync {
     fn prepare_approval(
         &self,
         _input: &serde_json::Value,
-    ) -> anyhow::Result<Option<plugin_tools::PreparedEffect<Arc<dyn ToolHandler>>>> {
+    ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
         Ok(None)
     }
     /// Frontend tools are visible only to a live admitted human root turn.
@@ -222,7 +222,7 @@ pub trait ToolHandler: Send + Sync {
     ) -> anyhow::Result<serde_json::Value>;
 }
 
-pub type Tool = plugin_tools::Tool<Arc<dyn ToolHandler>>;
+pub type Tool = miumiu_contracts::tool::Tool<Arc<dyn ToolHandler>>;
 
 /// Result of a tool execution.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

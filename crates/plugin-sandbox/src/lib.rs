@@ -2,30 +2,8 @@ pub mod rooted_file;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Hard limits for filesystem-touching tools. Conservative defaults; raise via
-/// config if needed. The point is to make a hostile LLM-driven prompt unable
-/// to DOS the daemon by walking `/`, reading `/dev/zero`, or overwriting
-/// `~/.zshrc`.
-#[derive(Debug, Clone, Copy)]
-pub struct SandboxLimits {
-    pub max_read_bytes: u64,
-    pub max_write_bytes: u64,
-    pub max_walk_depth: usize,
-    pub max_walk_total_bytes: u64,
-    pub max_walk_files: usize,
-}
-
-impl Default for SandboxLimits {
-    fn default() -> Self {
-        Self {
-            max_read_bytes: 5 * 1024 * 1024, // 5 MiB
-            max_write_bytes: 1024 * 1024,    // 1 MiB
-            max_walk_depth: 16,
-            max_walk_total_bytes: 32 * 1024 * 1024, // 32 MiB
-            max_walk_files: 5_000,
-        }
-    }
-}
+pub use miumiu_contracts::workspace::SandboxLimits;
+use miumiu_contracts::workspace::{ApprovedTarget, Workspace, WORKSPACE};
 
 /// Workspace jail. All file-tool paths must canonicalize to a descendant of
 /// `root`. Symlinks that escape the root are rejected.
@@ -183,6 +161,45 @@ mod tests {
     }
 }
 
+impl Workspace for Sandbox {
+    fn root(&self) -> &Path {
+        self.root()
+    }
+    fn limits(&self) -> SandboxLimits {
+        self.limits()
+    }
+    fn jail(&self, candidate: &str) -> anyhow::Result<PathBuf> {
+        self.jail(candidate)
+    }
+    fn open_regular(&self, resolved: &Path) -> anyhow::Result<std::fs::File> {
+        self.open_regular(resolved)
+    }
+    fn replace(&self, resolved: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        self.replace(resolved, bytes)
+    }
+    fn pin_target(&self, candidate: &str) -> anyhow::Result<Arc<dyn ApprovedTarget>> {
+        Ok(Arc::new(self.pin_target(candidate)?))
+    }
+}
+
+impl ApprovedTarget for rooted_file::PinnedTarget {
+    fn path(&self) -> &Path {
+        self.path()
+    }
+    fn prior_bytes(&self) -> Option<u64> {
+        self.prior_bytes()
+    }
+    fn witness(&self) -> String {
+        self.witness()
+    }
+    fn open_regular(&self) -> anyhow::Result<std::fs::File> {
+        self.open_regular()
+    }
+    fn replace(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.replace(bytes)
+    }
+}
+
 pub const SANDBOX: nucleus_core::ServiceKey<Sandbox> =
     nucleus_core::ServiceKey::new("miumiu/sandbox");
 
@@ -198,12 +215,12 @@ impl Plugin for SandboxPlugin {
     fn inject(&self) -> &[String] {
         {
             static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-            KEYS.get_or_init(|| vec![plugin_config::CONFIG.name().into()])
+            KEYS.get_or_init(|| vec![miumiu_contracts::paths::INSTALLATION_PATHS.name().into()])
         }
     }
 
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let config = ctx.service_key(plugin_config::CONFIG)?;
+        let config = ctx.service_key(miumiu_contracts::paths::INSTALLATION_PATHS)?;
         let root = match config.workspace_root.as_deref() {
             Some(path) => std::path::PathBuf::from(path),
             None => std::env::current_dir().map_err(|error| {
@@ -213,6 +230,7 @@ impl Plugin for SandboxPlugin {
         let sandbox = Sandbox::new(root, SandboxLimits::default()).map_err(|error| {
             nucleus_core::Error::ApplyFailed(self.name().into(), error.to_string())
         })?;
+        ctx.provide_key(WORKSPACE, sandbox.clone()).await?;
         ctx.provide_key(SANDBOX, sandbox).await
     }
 }

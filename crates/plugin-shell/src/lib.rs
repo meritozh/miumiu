@@ -1,8 +1,10 @@
 pub mod process;
 use miumiu_core::profiles::{FeatureId, PROCESS_SHELL};
 
-use plugin_sandbox::Sandbox;
-use plugin_tools::{NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract};
+use miumiu_contracts::tool::{
+    NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract,
+};
+use miumiu_contracts::workspace::{Workspace, WORKSPACE};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +13,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 120;
 
 struct ShellHandler {
-    sandbox: Arc<Sandbox>,
+    sandbox: Arc<dyn Workspace>,
 }
 
 #[async_trait::async_trait]
@@ -51,7 +53,7 @@ pub fn shell_arguments(input: &serde_json::Value) -> anyhow::Result<(&str, u64)>
     Ok((command, timeout))
 }
 
-pub fn shell_tool(sandbox: Arc<Sandbox>) -> Tool {
+pub fn shell_tool(sandbox: Arc<dyn Workspace>) -> Tool {
     Tool {
         name: "shell".into(),
         description: "Run a shell command in the workspace".into(),
@@ -83,7 +85,7 @@ pub fn shell_tool(sandbox: Arc<Sandbox>) -> Tool {
         feature: FeatureId::new(PROCESS_SHELL).expect("static feature id is valid"),
         effect: ToolEffectContract::non_idempotent_write()
             .with_cooperative_timeout(MAX_TIMEOUT_SECS * 1000),
-        memory_exposure: plugin_tools::MemoryExposureContract::none(),
+        memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
         handler: Arc::new(ShellHandler { sandbox }),
     }
 }
@@ -98,13 +100,13 @@ impl nucleus_core::Plugin for ShellFeaturePlugin {
         static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
         DEPS.get_or_init(|| {
             vec![
-                plugin_tools::NATIVE_TOOLS.name().into(),
-                plugin_sandbox::SANDBOX.name().into(),
+                miumiu_contracts::tool::NATIVE_TOOLS.name().into(),
+                WORKSPACE.name().into(),
             ]
         })
     }
     async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let tools = vec![shell_tool(ctx.service_key(plugin_sandbox::SANDBOX)?)];
-        plugin_tools::install(&ctx, self.name(), tools)
+        let tools = vec![shell_tool(ctx.service_key(WORKSPACE)?)];
+        miumiu_contracts::tool::install(&ctx, self.name(), tools)
     }
 }

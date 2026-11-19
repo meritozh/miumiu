@@ -5,7 +5,7 @@ edition = "2021"
 description = "Rooted file access and workspace policy"
 
 [dependencies]
-plugin-config = { path = "../plugin-config" }
+miumiu-contracts = { path = "../miumiu-contracts" }
 nucleus-core = { workspace = true }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }

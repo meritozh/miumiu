@@ -1,10 +1,9 @@
 use anyhow::{bail, Context};
-use plugin_mcp::{
+use miumiu_contracts::mcp::{
     McpHttpConfig, McpServerConfig, McpStdioConfig, PluginCwdBoundary, PluginProcessContext,
 };
 use plugin_skills::{load_agent_plugin_skill, SkillPackage};
 use reqwest::header::{HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -15,35 +14,7 @@ pub const AGENT_PLUGINS_VERSION: &str = "1.0.0";
 pub const PLUGIN_SCHEMA_V1: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
 pub const MCP_SCHEMA_V1: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPlugin {
-    pub instance_id: String,
-    pub name: String,
-    pub version: Option<String>,
-    pub description: Option<String>,
-    pub root_path: String,
-    pub data_path: String,
-    pub skill_ids: Vec<String>,
-    pub mcp_server_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginLoadDiagnostic {
-    pub path: String,
-    pub plugin: Option<String>,
-    pub component: String,
-    pub error: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PluginLoadReport {
-    pub plugins: Vec<AgentPlugin>,
-    pub skills: Vec<SkillPackage>,
-    pub mcp_servers: BTreeMap<String, McpServerConfig>,
-    pub diagnostics: Vec<PluginLoadDiagnostic>,
-}
+pub use miumiu_contracts::extensions::{AgentPlugin, PluginLoadDiagnostic, PluginLoadReport};
 
 #[derive(Debug)]
 struct ValidatedManifest {

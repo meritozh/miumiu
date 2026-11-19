@@ -226,6 +226,6 @@ impl AttemptCoordinator {
                 "tools":{"type":"array","maxItems":128,"items":{"type":"string"}},"model_call_limit":{"type":"integer","minimum":1},"token_limit":{"type":"integer","minimum":1}
             }}),output_schema:serde_json::json!({"type":"object","required":["state","profile"]}),
             feature:crate::features::FeatureId::new(crate::features::ORCHESTRATION_DELEGATE).expect("static feature"),
-            effect:plugin_tools::ToolEffectContract::read_only(),memory_exposure:plugin_tools::MemoryExposureContract::none(),handler:Arc::new(Propose(Arc::downgrade(self)))}
+            effect:miumiu_contracts::tool::ToolEffectContract::read_only(),memory_exposure:miumiu_contracts::tool::MemoryExposureContract::none(),handler:Arc::new(Propose(Arc::downgrade(self)))}
     }
 }

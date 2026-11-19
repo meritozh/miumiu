@@ -136,6 +136,6 @@ impl AttemptCoordinator {
         Tool{name:"review_evidence".into(),description:"Read the saved report and actual Git excerpts from a completed review in this conversation. Omit parameters to list the latest review; pass run and artifact for an exact immutable page.".into(),
             input_schema:json!({"type":"object","properties":{"run":{"type":"string"},"attempt":{"type":"object","required":["run_id","attempt_id","fence"],"properties":{"run_id":{"type":"string"},"attempt_id":{"type":"string"},"fence":{"type":"integer","minimum":1}}},"artifact":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}),
             output_schema:json!({"type":"object"}),feature:crate::features::FeatureId::new(crate::features::WORKSPACE_READ).expect("static feature"),
-            effect:plugin_tools::ToolEffectContract::read_only(),memory_exposure:plugin_tools::MemoryExposureContract::none(),handler:Arc::new(ReadEvidence(Arc::downgrade(self)))}
+            effect:miumiu_contracts::tool::ToolEffectContract::read_only(),memory_exposure:miumiu_contracts::tool::MemoryExposureContract::none(),handler:Arc::new(ReadEvidence(Arc::downgrade(self)))}
     }
 }

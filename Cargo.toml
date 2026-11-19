@@ -112,7 +112,6 @@ plugin-provider-openai = { path = "crates/plugin-provider-openai", optional = tr
 plugin-provider-openrouter = { path = "crates/plugin-provider-openrouter", optional = true }
 plugin-provider-zai = { path = "crates/plugin-provider-zai", optional = true }
 plugin-provider-zai-anthropic = { path = "crates/plugin-provider-zai-anthropic", optional = true }
-plugin-tools = { path = "crates/plugin-tools" }
 plugin-workspace = { path = "crates/plugin-workspace" }
 plugin-shell = { path = "crates/plugin-shell" }
 plugin-web = { path = "crates/plugin-web" }

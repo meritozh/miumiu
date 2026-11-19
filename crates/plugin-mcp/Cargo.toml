@@ -5,6 +5,7 @@ edition = "2021"
 description = "Scoped MCP clients, bounded transports and process recovery"
 
 [dependencies]
+async-trait = "0.1"
 miumiu-contracts = { path = "../miumiu-contracts" }
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }

@@ -215,9 +215,11 @@ impl Plugin for ToolRuntimePlugin {
 
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
         let registry = Arc::new(ToolRegistry::new());
+        ctx.provide_key(miumiu_contracts::scope::FEATURE_SCOPES, registry.clone())
+            .await?;
         ctx.provide_key(
-            plugin_tools::NATIVE_TOOLS,
-            registry.clone() as Arc<dyn plugin_tools::NativeRegistry>,
+            miumiu_contracts::tool::NATIVE_TOOLS,
+            registry.clone() as Arc<dyn miumiu_contracts::tool::NativeRegistry>,
         )
         .await?;
         ctx.provide_key(services::TOOLS, registry).await

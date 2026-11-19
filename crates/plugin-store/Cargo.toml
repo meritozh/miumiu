@@ -5,8 +5,8 @@ edition = "2021"
 description = "Operational database ownership and startup compatibility checks"
 
 [dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
 mmdb = { workspace = true }
-plugin-config = { path = "../plugin-config" }
 nucleus-core = { workspace = true }
 async-trait = "0.1"
 anyhow = "1"
