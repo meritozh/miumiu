@@ -28,15 +28,7 @@ const NS_MCP_TOOLS: &str = "runtime.mcp_tools";
 const NS_SKILLS: &str = "runtime.skills";
 pub use plugin_store::runtime_store_format;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatTurnEntry {
-    pub turn_id: String,
-    pub session_id: String,
-    pub status: String,
-    pub error: Option<String>,
-    pub started_at_ts: u64,
-    pub completed_at_ts: Option<u64>,
-}
+pub use miumiu_contracts::log::ChatTurnEntry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSessionSummary {
@@ -2176,5 +2168,15 @@ mod tests {
         assert_eq!(recovered.committed_assistant_message_id, None);
         assert!(recovered.model_started);
         assert_eq!(recovered.tool_outcome_ids, ["call-1"]);
+    }
+}
+
+#[async_trait::async_trait]
+impl miumiu_contracts::log::RunLog for RuntimeStore {
+    async fn recent_turns(&self, limit: usize) -> anyhow::Result<Vec<ChatTurnEntry>> {
+        self.list_recent_turns(limit.min(1_000)).await
+    }
+    async fn recent_tool_calls(&self, limit: usize) -> anyhow::Result<Vec<ToolCallEntry>> {
+        self.list_recent_tool_calls(limit.min(1_000)).await
     }
 }

@@ -6,11 +6,13 @@ pub use plugin_runs::{
 };
 pub(crate) use plugin_runs::{ReservedRunCommit, ReservedStart};
 use std::sync::Arc;
-#[async_trait::async_trait]
-impl plugin_runs::RunProjections for RuntimeStore {
+impl plugin_runs::RunStorage for RuntimeStore {
     fn shared_state(&self) -> Arc<mmdb::StateStore> {
         RuntimeStore::shared_state(self)
     }
+}
+#[async_trait::async_trait]
+impl miumiu_contracts::run::RunProjections for RuntimeStore {
     fn preserve_unresolved_run(&self, id: &str) -> anyhow::Result<bool> {
         crate::harness::ledger::AttemptLedger::preserve_run(self.state(), id)
     }

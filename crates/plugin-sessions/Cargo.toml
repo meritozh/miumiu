@@ -6,7 +6,6 @@ description = "Bounded live sessions and durable, revisioned conversation projec
 [dependencies]
 miumiu-core = { path = "../miumiu-core" }
 miumiu-contracts = { path = "../miumiu-contracts" }
-plugin-runs = { path = "../plugin-runs" }
 mmdb.workspace = true
 anyhow = "1"
 tokio = { version = "1", features = ["sync"] }

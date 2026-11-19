@@ -389,7 +389,7 @@ impl ContextCoordinator {
         self.runtime.cache_conversation_turn(&turn)?;
         self.working_boundary(
             &run,
-            plugin_working_context::Boundary::Start {
+            miumiu_contracts::working_context::Boundary::Start {
                 original: receipt.pin.clone(),
                 goal: None,
                 constraints: vec![],
@@ -429,7 +429,7 @@ impl ContextCoordinator {
         };
         self.working_boundary(
             run,
-            plugin_working_context::Boundary::Start {
+            miumiu_contracts::working_context::Boundary::Start {
                 original: receipt.pin.clone(),
                 goal: Some(receipt.pin.clone()),
                 constraints: sources.clone(),
@@ -492,7 +492,7 @@ impl ContextCoordinator {
         execution.inputs_delivered(receipt.pin.clone()).await?;
         self.working_boundary(
             &input.run,
-            plugin_working_context::Boundary::Start {
+            miumiu_contracts::working_context::Boundary::Start {
                 original: receipt.pin.clone(),
                 goal: Some(input.goal.clone()),
                 constraints: input.constraints.clone(),

@@ -1,12 +1,12 @@
 //! Convert a canonical receipt to the evidence class, bounded native bytes
 //! and explicit provider-facing allowlist. A tool result's presence or success
 //! alone never authorizes disclosure of any argument, output or error.
+use miumiu_contracts::run::ToolCallEntry;
 use miumiu_core::{
     tool::{MemoryExposureContract, ToolEffectContract, ToolOutcome},
     EffectClass,
 };
 use mmdb::native_memory::EvidenceClass;
-use plugin_runs::ToolCallEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 // Keeping each projection view small makes the aggregate Dream request stay

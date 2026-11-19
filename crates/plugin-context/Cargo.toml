@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "MMDB context history protocol, source reads and window budgeting"
 [dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
 anyhow = "1"
 mmdb = { workspace = true }
 serde = { version = "1", features = ["derive"] }

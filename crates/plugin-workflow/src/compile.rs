@@ -3,11 +3,11 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use super::{WorkflowDefinition, WorkflowStep};
-use plugin_graph::model::{
+use miumiu_contracts::graph::model::{
     EdgeWhen, EffectClass, GraphDefinition, GraphEdge, GraphLimits, GraphNode, NodeInputBinding,
     NodeKind, RetryPolicy, ValueBinding, GRAPH_SCHEMA_VERSION,
 };
-use plugin_graph::validator::MAX_GRAPH_NODES;
+use miumiu_contracts::graph::MAX_GRAPH_NODES;
 
 /// Compile a legacy, ordered workflow into an equivalent linear graph.
 ///

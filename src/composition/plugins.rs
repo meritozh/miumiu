@@ -68,8 +68,10 @@ impl Plugin for StorePlugin {
     }
 
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let store = RuntimeStore::new(ctx.service_key(plugin_store::STATE)?);
-        ctx.provide_key(services::STORE, Arc::new(store)).await
+        let store = Arc::new(RuntimeStore::new(ctx.service_key(plugin_store::STATE)?));
+        ctx.provide_key(miumiu_contracts::log::RUN_LOG, store.clone())
+            .await?;
+        ctx.provide_key(services::STORE, store).await
     }
 }
 
@@ -319,7 +321,7 @@ impl Plugin for MemoryPlugin {
                 services::CONTEXT.name().to_string(),
                 services::RUNS.name().to_string(),
                 services::TOOLS.name().to_string(),
-                services::LLM_ROUTER.name().to_string(),
+                miumiu_contracts::model::MODEL.name().to_string(),
             ]
         })
     }
@@ -327,7 +329,7 @@ impl Plugin for MemoryPlugin {
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
         let config = ctx.service_key(services::CONFIG)?;
         let store = ctx.service_key(services::STORE)?;
-        let router = ctx.service_key(services::LLM_ROUTER)?;
+        let router = ctx.service_key(miumiu_contracts::model::MODEL)?;
         let coordinator = ctx.service_key(services::CONTEXT)?;
         let tools = ctx.service_key(services::TOOLS)?;
         let registration = tools

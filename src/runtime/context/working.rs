@@ -2,7 +2,8 @@
 //! projects only committed events and never dispatches a model or a work tool.
 use super::*;
 use crate::composition::services;
-use plugin_working_context::{Boundary, DispatchObservation, ProductionRequest, WorkingContext};
+use miumiu_contracts::working_context::Boundary;
+use plugin_working_context::{DispatchObservation, ProductionRequest, WorkingContext};
 use std::sync::OnceLock;
 
 pub const WORKING_CONTEXT: nucleus_core::ServiceKey<WorkingContext> =
@@ -19,6 +20,7 @@ impl nucleus_core::Plugin for WorkingContextPlugin {
             vec![
                 services::CONTEXT.name().into(),
                 services::CONFIG.name().into(),
+                miumiu_contracts::log::TRACE.name().into(),
             ]
         })
     }
@@ -26,10 +28,11 @@ impl nucleus_core::Plugin for WorkingContextPlugin {
         let coordinator = ctx.service_key(services::CONTEXT)?;
         let config = ctx.service_key(services::CONFIG)?;
         let wc = Arc::new(
-            WorkingContext::new(
+            WorkingContext::with_trace(
                 coordinator.database.clone(),
                 coordinator.state.clone(),
                 config.shadow_planner_enabled,
+                ctx.service_key(miumiu_contracts::log::TRACE)?,
             )
             .map_err(|e| nucleus_core::Error::ApplyFailed(self.name().into(), e.to_string()))?,
         );
@@ -162,7 +165,7 @@ impl ContextCoordinator {
                     .map(|s| bounded_lines(&s.progress))
                     .unwrap_or_default();
                 for event in &snapshot.recent {
-                    use plugin_working_context::Milestone as M;
+                    use miumiu_contracts::working_context::Milestone as M;
                     let label = match event.kind {
                         M::ToolSucceeded => "工具已完成",
                         M::ToolRejected => "工具调用已拒绝",

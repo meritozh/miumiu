@@ -1281,8 +1281,6 @@ mod tests {
     };
     use mmdb::StateStore;
 
-    use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
-    use crate::llm::router::LlmRouterTrait;
     use crate::llm::types::{AssistantMessage, ChatRequest, StopReason, TaskType};
     use crate::memory::inference::{
         DreamChange, DreamClaimDomain, DreamInput, DreamOutput, LawyerInput, LawyerOutput,
@@ -1296,6 +1294,7 @@ mod tests {
     use crate::runtime::run::RunKind;
     use crate::runtime::store::RuntimeStore;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+    use miumiu_contracts::model::ModelCompletion;
 
     use super::*;
 
@@ -1849,7 +1848,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl LlmRouterTrait for CapturingRouter {
+    impl ModelCompletion for CapturingRouter {
         async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
             let response = match request.task_type {
                 TaskType::MemoryDream => {
@@ -1867,10 +1866,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 stop_reason: StopReason::Stop,
             })
-        }
-
-        async fn run_agent(&self, _params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
-            anyhow::bail!("memory inference must not enter the agent loop")
         }
     }
 

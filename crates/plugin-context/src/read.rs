@@ -1,48 +1,7 @@
 use mmdb::context::*;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ContextReadRequest {
-    History {
-        session: String,
-        after: u64,
-        limit: usize,
-    },
-    Source {
-        session: String,
-        sequence: u64,
-        offset: u64,
-        limit: usize,
-    },
-    Read {
-        pin: RecordPin,
-        offset: u64,
-        limit: usize,
-    },
-    Inspect {
-        pin: RecordPin,
-    },
-    Search {
-        query: HistoryQuery,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContextSourcePage {
-    pub pin: RecordPin,
-    pub page: PayloadPage,
-}
-
-#[derive(Serialize)]
-pub struct ContextTextPage {
-    pub text: String,
-    pub offset: u64,
-    pub next_offset: Option<u64>,
-    pub total_bytes: u64,
-}
-
+pub use miumiu_contracts::context::{ContextReadRequest, ContextSourcePage, ContextTextPage};
 pub fn text_page(
     page: PayloadPage,
     from: u64,
@@ -104,9 +63,12 @@ pub fn source_at(
         page,
     })
 }
-impl ContextReadRequest {
+pub trait ExecuteContextRead {
+    fn execute(self, store: &ContextStore<'_>) -> ContextResult<Value>;
+}
+impl ExecuteContextRead for ContextReadRequest {
     /// The handle already carries the scopes and actor selected by the host.
-    pub fn execute(self, store: &ContextStore<'_>) -> ContextResult<Value> {
+    fn execute(self, store: &ContextStore<'_>) -> ContextResult<Value> {
         Ok(match self {
             Self::History {
                 session,

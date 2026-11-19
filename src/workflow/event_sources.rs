@@ -23,31 +23,7 @@ use crate::workflow::WorkflowRunner;
 
 // ── Event types ──────────────────────────────────────────────────────
 
-/// An event that can trigger a workflow.
-#[derive(Debug, Clone)]
-pub struct WorkflowEvent {
-    pub source: String,
-    pub workflow_name: String,
-    pub payload: serde_json::Value,
-    pub triggered_at_ts: i64,
-}
-
-// ── EventSource trait ────────────────────────────────────────────────
-
-/// Something that can produce events over time.
-#[async_trait::async_trait]
-pub trait EventSource: Send + Sync {
-    /// Human-readable name for logging.
-    fn name(&self) -> &str;
-
-    /// Start producing events. Sends events on `tx`. Runs until `shutdown`
-    /// resolves.
-    async fn run(
-        &self,
-        tx: mpsc::Sender<WorkflowEvent>,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> anyhow::Result<()>;
-}
+pub use miumiu_contracts::workflow::{EventSource, WorkflowEvent};
 
 // ── TimerEventSource ─────────────────────────────────────────────────
 

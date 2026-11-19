@@ -1,6 +1,5 @@
 use mmdb::context::RecordPin;
 use rig_core::completion::{AssistantContent, Message, ToolDefinition};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub fn estimate_window_tokens(prefix_bytes: usize, body_bytes: usize, messages: usize) -> usize {
     prefix_bytes
@@ -127,14 +126,7 @@ fn bounded_text_page(value: &Value, max_bytes: usize) -> Option<String> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckpointSummary {
-    pub goal: String,
-    pub constraints: Vec<String>,
-    pub progress: Vec<String>,
-    pub next_step: String,
-}
+pub use miumiu_contracts::context::CheckpointSummary;
 
 /// A bounded recovery input made from available originals. It is never a
 /// replacement summary: the model must save/read-confirm its checkpoint before

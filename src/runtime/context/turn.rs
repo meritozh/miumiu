@@ -427,12 +427,14 @@ impl ContextTurn {
             _ => {}
         }
         let milestone = match &event {
-            AgentEvent::Done { .. } => Some(plugin_working_context::Milestone::Finished),
-            AgentEvent::Error { .. } => Some(plugin_working_context::Milestone::Failed),
-            AgentEvent::Progress { .. } => Some(plugin_working_context::Milestone::Progress),
+            AgentEvent::Done { .. } => Some(miumiu_contracts::working_context::Milestone::Finished),
+            AgentEvent::Error { .. } => Some(miumiu_contracts::working_context::Milestone::Failed),
+            AgentEvent::Progress { .. } => {
+                Some(miumiu_contracts::working_context::Milestone::Progress)
+            }
             AgentEvent::ToolEnd { outcome, .. } => {
                 use crate::tools::types::ToolOutcome as O;
-                use plugin_working_context::Milestone as M;
+                use miumiu_contracts::working_context::Milestone as M;
                 Some(match outcome {
                     O::Succeeded => M::ToolSucceeded,
                     O::EffectUnknown => M::EffectUnknown,
@@ -443,11 +445,13 @@ impl ContextTurn {
             _ => None,
         }
         .map(|kind| {
-            plugin_working_context::Boundary::Event(plugin_working_context::EventRef {
-                kind,
-                pin: source.clone(),
-                sequence: state.last_sequence,
-            })
+            miumiu_contracts::working_context::Boundary::Event(
+                miumiu_contracts::working_context::EventRef {
+                    kind,
+                    pin: source.clone(),
+                    sequence: state.last_sequence,
+                },
+            )
         });
         let message_id = state.active_message.clone();
         let updates =
@@ -609,7 +613,7 @@ impl ContextTurn {
         self.coordinator
             .working_boundary(
                 &self.run,
-                plugin_working_context::Boundary::Selection {
+                miumiu_contracts::working_context::Boundary::Selection {
                     original: self.user.pin.clone(),
                     sources: selected,
                 },

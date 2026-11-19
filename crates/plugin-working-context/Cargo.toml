@@ -5,6 +5,7 @@ edition = "2021"
 description = "Source-bound working context and shadow dispatch telemetry"
 
 [dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
 plugin-trace = { path = "../plugin-trace" }
 anyhow = "1"
 blake3 = "1"

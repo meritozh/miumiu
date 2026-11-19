@@ -90,6 +90,9 @@ fn catalog<B: Bundle>() -> miumiu_bundle::Catalog<RuntimePaths> {
     });
     plugins.add("miumiu.runtime-store", |_| Arc::new(StorePlugin));
     plugins.add("miumiu.context", |_| Arc::new(ContextPlugin));
+    plugins.add("miumiu.dispatch-trace", |_| {
+        Arc::new(plugin_trace::TracePlugin)
+    });
     plugins.add("miumiu.working-context", |_| {
         Arc::new(crate::runtime::context::WorkingContextPlugin)
     });

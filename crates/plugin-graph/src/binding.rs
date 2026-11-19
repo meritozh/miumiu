@@ -133,10 +133,7 @@ pub fn record_expanded_node_output(
     Ok(())
 }
 
-pub fn stable_hash(value: &Value) -> anyhow::Result<String> {
-    let encoded = serde_json::to_vec(value)?;
-    Ok(blake3::hash(&encoded).to_hex().to_string())
-}
+pub use miumiu_contracts::graph::stable_hash;
 
 pub fn stable_effect_key(run_id: &str, plan_revision: u32, node_id: &str) -> String {
     let material = format!("{run_id}\0{plan_revision}\0{node_id}");

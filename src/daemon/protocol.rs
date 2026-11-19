@@ -7,7 +7,7 @@ use crate::llm::types::{ModelInfo, ProviderId, RouteConfig};
 use crate::mcp::client::McpConnectionStatus;
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::metrics::MetricsSnapshot;
-use crate::runtime::store::{ChatSessionSummary, ChatTurnEntry, ToolCallEntry};
+use crate::runtime::store::ChatSessionSummary;
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::skills::SkillPackage;
 
@@ -249,12 +249,7 @@ pub struct DaemonEvent {
     pub payload: DaemonEventPayload,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecentLogs {
-    pub turns: Vec<ChatTurnEntry>,
-    pub tools: Vec<ToolCallEntry>,
-}
+pub use miumiu_contracts::log::RecentLogs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

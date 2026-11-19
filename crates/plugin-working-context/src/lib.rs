@@ -3,8 +3,8 @@
 //! source validity, including after an application or store restart.
 mod telemetry;
 use anyhow::{ensure, Context, Result};
-use mmdb::context::{ContextAccess, RecordBody, RecordPin, MAX_CONTEXT_SOURCES};
-use mmdb::native_memory::{EraId, MemoryDatabase};
+use mmdb::context::{ContextAccess, RecordBody, MAX_CONTEXT_SOURCES};
+use mmdb::native_memory::MemoryDatabase;
 use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -18,105 +18,25 @@ const SCHEMA: u32 = 1;
 const REVISIONS: u64 = 8;
 const MAX_RECENT: usize = 8;
 
-/// Sources are role-tagged, never copies of user messages or tool output.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Milestone {
-    ToolSucceeded,
-    ToolRejected,
-    ToolFailed,
-    EffectUnknown,
-    Progress,
-    Finished,
-    Failed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventRef {
-    pub sequence: u64,
-    pub kind: Milestone,
-    pub pin: RecordPin,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunSnapshot {
-    pub schema: u32,
-    pub revision: u64,
-    pub era: EraId,
-    pub run_id: String,
-    pub session: String,
-    pub original: RecordPin,
-    /// Set only for a work run that received an authorized execution input.
-    pub goal: Option<RecordPin>,
-    pub constraints: Vec<RecordPin>,
-    /// The confirmed checkpoint contains goal, constraints, progress and next_step.
-    /// Its plan is an inference, never execution authority.
-    pub checkpoint: Option<RecordPin>,
-    #[serde(default)]
-    pub selected_sources: Vec<RecordPin>,
-    #[serde(default)]
-    pub omitted_sources: usize,
-    pub recent: Vec<EventRef>,
-}
-
-#[derive(Clone)]
-pub enum Boundary {
-    Start {
-        original: RecordPin,
-        goal: Option<RecordPin>,
-        constraints: Vec<RecordPin>,
-    },
-    Checkpoint(RecordPin),
-    Selection {
-        original: RecordPin,
-        sources: Vec<RecordPin>,
-    },
-    Event(EventRef),
-}
-
-impl RunSnapshot {
-    pub fn source_count(&self) -> usize {
-        self.pins().len()
-    }
-    fn pins(&self) -> Vec<RecordPin> {
-        std::iter::once(&self.original)
-            .chain(self.goal.iter())
-            .chain(&self.constraints)
-            .chain(self.checkpoint.iter())
-            .chain(&self.selected_sources)
-            .chain(self.recent.iter().map(|e| &e.pin))
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-    fn check(&self, b: &Backing, access: &ContextAccess) -> Result<()> {
-        ensure!(
-            self.schema == SCHEMA && self.revision > 0,
-            "unsupported working-context revision"
-        );
-        ensure!(
-            self.era == b.db.era_id()
-                && Some(&self.run_id) == access.run.as_ref()
-                && Some(&self.session) == access.session.as_ref(),
-            "working-context identity mismatch"
-        );
-        ensure!(
-            self.recent.len() <= MAX_RECENT && self.pins().len() <= MAX_CONTEXT_SOURCES,
-            "working-context source budget exceeded"
-        );
-        Ok(())
-    }
-}
-
-/// A derived view of current task facts. Confirmed checkpoint text is read
-/// from its native revision on demand, subject to the same revocation checks
-/// as the pin manifest. A work mandate is independently authoritative and is
-/// never replaced by a checkpoint inference.
-#[derive(Serialize)]
-pub struct WorkingView {
-    pub snapshot: RunSnapshot,
-    pub confirmed_checkpoint: Option<plugin_context::window::CheckpointSummary>,
+pub use miumiu_contracts::working_context::{
+    Boundary, EventRef, Milestone, RunSnapshot, WorkingView,
+};
+fn check(snapshot: &RunSnapshot, b: &Backing, access: &ContextAccess) -> Result<()> {
+    ensure!(
+        snapshot.schema == SCHEMA && snapshot.revision > 0,
+        "unsupported working-context revision"
+    );
+    ensure!(
+        snapshot.era == b.db.era_id()
+            && Some(&snapshot.run_id) == access.run.as_ref()
+            && Some(&snapshot.session) == access.session.as_ref(),
+        "working-context identity mismatch"
+    );
+    ensure!(
+        snapshot.recent.len() <= MAX_RECENT && snapshot.pins().len() <= MAX_CONTEXT_SOURCES,
+        "working-context source budget exceeded"
+    );
+    Ok(())
 }
 
 fn resolve(b: &Backing, access: &ContextAccess, snapshot: RunSnapshot) -> Result<WorkingView> {
@@ -143,16 +63,26 @@ struct Backing {
 pub struct WorkingContext {
     backing: RwLock<Option<Backing>>,
     observe: telemetry::Writer,
+    trace: Arc<dyn miumiu_contracts::log::DispatchTrace>,
     shadow: bool,
     generation: mmdb::native_memory::OperationId,
 }
 
 impl WorkingContext {
     pub fn new(db: Arc<MemoryDatabase>, state: Arc<StateStore>, shadow: bool) -> Result<Self> {
+        Self::with_trace(db, state, shadow, Arc::new(plugin_trace::TracingSink))
+    }
+    pub fn with_trace(
+        db: Arc<MemoryDatabase>,
+        state: Arc<StateStore>,
+        shadow: bool,
+        trace: Arc<dyn miumiu_contracts::log::DispatchTrace>,
+    ) -> Result<Self> {
         let observe = telemetry::Writer::new(state.clone())?;
         Ok(Self {
             backing: RwLock::new(Some(Backing { db, state })),
             observe,
+            trace,
             shadow,
             generation: mmdb::native_memory::OperationId::new(),
         })
@@ -188,7 +118,7 @@ impl WorkingContext {
                     .map(|e| serde_json::from_value::<RunSnapshot>(e.value.clone()))
                     .transpose()?;
                 if let Some(old) = &old {
-                    old.check(b, &access)?;
+                    check(&old, b, &access)?;
                 }
                 let mut next = match (&boundary, &old) {
                     (
@@ -298,7 +228,7 @@ impl WorkingContext {
                     .revision
                     .checked_add(1)
                     .context("working-context revision exhausted")?;
-                next.check(b, &access)?;
+                check(&next, b, &access)?;
                 let pins = next.pins();
                 let value = serde_json::to_value(&next)?;
                 let writes = vec![
@@ -375,7 +305,7 @@ fn load(b: &Backing, access: &ContextAccess, revision: Option<u64>) -> Result<Op
         return Ok(None);
     };
     let snapshot: RunSnapshot = serde_json::from_value(entry.value)?;
-    snapshot.check(b, access)?;
+    check(&snapshot, b, access)?;
     if revision.is_some_and(|rev| rev != snapshot.revision) {
         return Ok(None);
     }

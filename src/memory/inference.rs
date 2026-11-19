@@ -1,11 +1,11 @@
-//! Trusted routing is a host capability. Opaque inference tokens, evidence
-//! eligibility and provider-safe projection belong to plugin-memory.
-use crate::llm::router::LlmRouterTrait;
+//! The host validates route trust and runs the single-completion inference adapter.
+//! The shared memory contract validates tokenized input and provider-visible output.
 use crate::llm::types::{ChatMessage, ChatRequest, LlmConfig, RouteConfig, StopReason, TaskType};
 use async_trait::async_trait;
+pub use miumiu_contracts::memory::*;
+use miumiu_contracts::model::ModelCompletion;
 #[cfg(test)]
 use mmdb::native_memory::{EvidenceClass, Scope, TemporalFacts};
-pub use plugin_memory::inference::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -41,12 +41,12 @@ PIN is exactly {"source":"evidence","token":EVIDENCE_TOKEN} or {"source":"candid
 Evidence temporal/lifecycle metadata and candidate temporal/state/relation metadata are authoritative audit inputs. Every EVIDENCE_TOKEN and CANDIDATE_TOKEN must be copied exactly from the input. A non-approve verdict requires at least one finding. An approve verdict cannot carry an insufficiency, contradiction, scope, temporal, unsafe-mutation, ambiguous-identity, or unsupported-change finding. Lawyer records a review only; it never activates or rejects semantic records itself."#;
 
 pub struct LlmMemoryInference {
-    router: Arc<dyn LlmRouterTrait>,
+    router: Arc<dyn ModelCompletion>,
 }
 
 impl LlmMemoryInference {
     pub fn from_config(
-        router: Arc<dyn LlmRouterTrait>,
+        router: Arc<dyn ModelCompletion>,
         config: &LlmConfig,
     ) -> anyhow::Result<Self> {
         validate_memory_route_trust(config)?;
@@ -54,7 +54,7 @@ impl LlmMemoryInference {
     }
 
     #[cfg(test)]
-    pub(crate) fn trusted_for_test(router: Arc<dyn LlmRouterTrait>) -> Self {
+    pub(crate) fn trusted_for_test(router: Arc<dyn ModelCompletion>) -> Self {
         Self { router }
     }
 
@@ -175,7 +175,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
     use crate::llm::types::{
         AssistantMessage, MemoryInferenceConfig, ProviderId, RouteConfig, StopReason,
     };
@@ -190,7 +189,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl LlmRouterTrait for FakeRouter {
+    impl ModelCompletion for FakeRouter {
         async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
             self.tasks.lock().unwrap().push(request.task_type);
             self.requests.lock().unwrap().push(request);
@@ -200,10 +199,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 stop_reason: self.stop_reason.clone(),
             })
-        }
-
-        async fn run_agent(&self, _params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
-            anyhow::bail!("memory inference never runs an agent loop")
         }
     }
 

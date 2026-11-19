@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt;
 
 use super::model::{
     EdgeWhen, EffectClass, GraphDefinition, GraphNode, NodeKind, PlanRevision, PlanRevisionReason,
@@ -11,60 +10,15 @@ pub const MAX_RETRY_BACKOFF_MS: u64 = 5 * 60 * 1_000;
 pub const MAX_NODE_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
 pub const MAX_NODE_INPUT_BINDINGS: usize = 64;
 pub const MAX_GRAPH_DEFINITION_BYTES: usize = 1024 * 1024;
-pub const MAX_GRAPH_NODES: usize = 128;
 pub const MAX_GRAPH_FANOUT: usize = 16;
 pub const MAX_GRAPH_SUBGRAPH_DEPTH: usize = 4;
 pub const MAX_GRAPH_REPLANS: u32 = 2;
 const MAX_JSON_POINTER_BYTES: usize = 4_096;
 const MAX_JSON_POINTER_SEGMENTS: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GraphValidationCode {
-    Empty,
-    Duplicate,
-    MissingReference,
-    InvalidPointer,
-    InvalidLimit,
-    LimitExceeded,
-    InvalidTopology,
-    Cycle,
-    InvalidBinding,
-    InvalidNodeKind,
-    UnsafeRetry,
-    InvalidRevision,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphValidationError {
-    pub code: GraphValidationCode,
-    pub path: String,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphValidationErrors {
-    pub errors: Vec<GraphValidationError>,
-}
-
-impl GraphValidationErrors {
-    pub fn contains_code(&self, code: GraphValidationCode) -> bool {
-        self.errors.iter().any(|error| error.code == code)
-    }
-}
-
-impl fmt::Display for GraphValidationErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, error) in self.errors.iter().enumerate() {
-            if index > 0 {
-                f.write_str("; ")?;
-            }
-            write!(f, "{}: {}", error.path, error.message)?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for GraphValidationErrors {}
+pub use miumiu_contracts::graph::{
+    GraphValidationCode, GraphValidationError, GraphValidationErrors, MAX_GRAPH_NODES,
+};
 
 pub struct GraphValidator;
 

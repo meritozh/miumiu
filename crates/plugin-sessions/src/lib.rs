@@ -5,11 +5,7 @@ pub mod conversation;
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
-pub trait Resident: Send + Sync {
-    fn active(&self) -> bool;
-    fn last_active_seconds(&self) -> u64;
-    fn cancel(&self);
-}
+pub use miumiu_contracts::session::Resident;
 
 pub struct SessionPool<T> {
     limit: usize,

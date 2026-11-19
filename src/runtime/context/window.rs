@@ -295,7 +295,7 @@ impl ContextTurn {
         self.coordinator
             .working_boundary(
                 &self.run,
-                plugin_working_context::Boundary::Checkpoint(record.header.pin.clone()),
+                miumiu_contracts::working_context::Boundary::Checkpoint(record.header.pin.clone()),
             )
             .await;
         Ok(serde_json::to_value(record)?)

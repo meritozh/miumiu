@@ -259,6 +259,7 @@ impl WorkingContext {
                                 record,
                             }),
                             writer: self.observe.tx.clone(),
+                            trace: self.trace.clone(),
                             started: Instant::now(),
                         })
                     }
@@ -311,6 +312,7 @@ enum Job {
 }
 
 pub struct DispatchObservation {
+    trace: Arc<dyn miumiu_contracts::log::DispatchTrace>,
     record: Option<Finish>,
     writer: SyncSender<Job>,
     started: Instant,
@@ -357,24 +359,25 @@ impl DispatchObservation {
                 .and_then(|usage| usage.get(key))
                 .copied()
         };
-        plugin_trace::model_iteration(plugin_trace::DispatchOutcome {
-            iteration: job.record.iteration,
-            status: match status {
-                DispatchStatus::Succeeded => "succeeded",
-                DispatchStatus::Cancelled => "cancelled",
-                DispatchStatus::Interrupted => "interrupted",
-                DispatchStatus::BudgetExceeded => "budget_exceeded",
-                DispatchStatus::Failed => "failed",
-                DispatchStatus::OutcomeUnknown => "outcome_unknown",
-                DispatchStatus::InFlight => "in_flight",
-            },
-            ttft_ms: job.record.ttft_ms,
-            latency_ms: job.record.latency_ms,
-            input_tokens: tokens("input_tokens"),
-            output_tokens: tokens("output_tokens"),
-            cached_input_tokens: tokens("cached_input_tokens"),
-            shadow_delta_tokens: job.record.candidate.as_ref().map(|c| c.delta_tokens),
-        });
+        self.trace
+            .model_iteration(miumiu_contracts::log::DispatchOutcome {
+                iteration: job.record.iteration,
+                status: match status {
+                    DispatchStatus::Succeeded => "succeeded",
+                    DispatchStatus::Cancelled => "cancelled",
+                    DispatchStatus::Interrupted => "interrupted",
+                    DispatchStatus::BudgetExceeded => "budget_exceeded",
+                    DispatchStatus::Failed => "failed",
+                    DispatchStatus::OutcomeUnknown => "outcome_unknown",
+                    DispatchStatus::InFlight => "in_flight",
+                },
+                ttft_ms: job.record.ttft_ms,
+                latency_ms: job.record.latency_ms,
+                input_tokens: tokens("input_tokens"),
+                output_tokens: tokens("output_tokens"),
+                cached_input_tokens: tokens("cached_input_tokens"),
+                shadow_delta_tokens: job.record.candidate.as_ref().map(|c| c.delta_tokens),
+            });
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
             self.writer.try_send(Job::Finish(Box::new(job)))
         {
