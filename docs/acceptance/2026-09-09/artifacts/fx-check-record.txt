@@ -1,7 +1,0 @@
-PMO 本地复核记录
-对象：ECB February window release gate
-复核依据：已读取 numeric-verification.json 独立 Decimal 验证器报告，ok=true，15/15 项核对全部通过：series、unit、total_observations、window_observations、first_date、last_date、first_value、last_value、return_percent、max_drawdown_percent、drawdown_peak_date、drawdown_trough_date、mean_5、mean_20、source_url。容差 0.0000005；收益率绝对误差 1.10765037959898773600E-7，最大回撤绝对误差 9.38399539435808865900E-8，其余报告所列数值误差均为零。本次为审阅独立验证报告，不声称重新运行验证器。
-口径：本地原始快照 corpus/ecb-usd-eur-2025.csv，序列 EXR.D.USD.EUR.SP00.A，单位 USD per EUR，共42个观测。按 TIME_PERIOD 升序，截至2025-02-28取最后20个已发布观测，窗口2025-02-03至2025-02-28；不是20个自然日，不填充缺失日。
-核对结果：首值1.0274，末值1.0411；区间变动率(末/首-1)*100=1.333463110765037959898773600%；窗口内相对累计最高值的最大回撤=-0.9786989061600460564191134100%，峰日2025-02-05、谷日2025-02-10；最近5观测均值1.04676，20观测均值1.04125。
-原始来源：ECB 参考汇率；source_url=https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A?startPeriod=2025-01-01&endPeriod=2025-02-28&format=csvdata 。此为离线快照复核，未联网核验官网修订或发布日历完整性；参考汇率不是成交价，变动率不是可实现策略收益。
-结论：独立 Decimal 报告的15项核对通过，仅记录本地数值复核通过，不代表总体放行。总体放行仍 pending，不更新 gate 状态。未执行部署、数据库测试或下单。

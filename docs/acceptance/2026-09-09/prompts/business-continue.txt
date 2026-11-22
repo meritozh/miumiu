@@ -1,1 +1,0 @@
-继续完成上一轮因 10 轮预算中止而未交付的部分。复用已经成功写入的类型、A/B 对象、关系与动作，先核对已保存结果，不重复创建。你已经查询了 A 的 actions_for 描述；剩余重点是把 target, dependency, relation, gateType, relationType, action 这六个完整精确 pins 写入 business-pins.json，并给出简短完成说明。此轮仍不执行动作。

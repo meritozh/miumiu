@@ -1,1 +1,0 @@
-PMO acceptance test-v1: public SQLite cache release checks remain pending; no deployment or test execution is claimed.

@@ -1,1 +1,0 @@
-你是负责本地行情缓存项目的 research agent。请阅读 corpus/sqlite-wal.txt 和 corpus/sqlite-isolation.txt 中的 SQLite 官方公开资料，为单机多进程、持续写入、同时提供长时间回放读取的部署写一份研究备忘录 research-report.md。回答：读写并发和写入数量限制、网络共享目录是否可用、长读事务与 checkpoint 的影响、WAL 文件备份边界，以及截至资料快照的 WAL 版本修复要求。给出建议及依据，区分资料明确结论与需要本机实验验证的性能判断。每项关键结论附官方 URL 和本地行号，避免大段摘录。为后续 PMO 交接自主保存必要上下文与来源。只使用工作区公开资料，不联网、不执行 shell。最后简要报告产物。

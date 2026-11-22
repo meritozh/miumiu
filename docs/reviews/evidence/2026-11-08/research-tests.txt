@@ -1,7 +1,0 @@
-     Running unittests src/lib.rs (target/debug/deps/miumiu-c3eb30fc9a5923f2)
-running 4 tests
-test composition::bundle::tests::default_bundle_profile_contains_only_compiled_features ... ok
-test composition::bundle::tests::unresolved_feature_instances_are_rejected_before_runtime_stores_open ... ok
-test composition::bundle::tests::unknown_work_storage_is_rejected_before_context_recovery_even_without_work_grants ... ok
-test composition::bundle::tests::default_bundle_starts_and_stops_with_its_builtin_profile ... ok
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 746 filtered out; finished in 2.09s
