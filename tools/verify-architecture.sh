@@ -4,12 +4,19 @@
 set -euo pipefail
 export RUSTUP_AUTO_INSTALL=0
 root="$(cd "$(dirname "$0")/.." && pwd)"
-manifest="$root/docs/acceptance/2026-11-10/plugin-desktop/composition.json"
 if [[ "${1:-}" == --manifest ]]; then
   manifest="${2:?--manifest requires a composition.json path}"
   shift 2
+  python3 "$root/tools/composition-manifest.py" --verify "$manifest"
+else
+  # Preserve the recorded three-repository inputs after retiring the acceptance files.
+  recorded='4b28c3cba4a9ceb90808c2af6acbf6956208af14:docs/acceptance/2026-11-10/plugin-desktop/composition.json'
+  if ! git -C "$root" cat-file -e "$recorded"; then
+    echo "Recorded manifest unavailable in local Git history. Supply --manifest PATH." >&2
+    exit 1
+  fi
+  git -C "$root" cat-file blob "$recorded" | python3 "$root/tools/composition-manifest.py" --verify /dev/stdin
 fi
-python3 "$root/tools/composition-manifest.py" --verify "$manifest"
 rustup_bin="${RUSTUP_BIN:-$(command -v rustup)}"
 if [[ -z "${RUSTUP_BIN:-}" && -x "$HOME/.cargo/bin/rustup" ]]; then rustup_bin="$HOME/.cargo/bin/rustup"; fi
 logdir="$(mktemp -d "${TMPDIR:-/tmp}/architecture-verification.XXXXXXXX")"
