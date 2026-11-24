@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Root Cargo.lock covers the workspace package and every crates/* member.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  # Claude Agent SDK adapter. package.json pins @anthropic-ai/claude-agent-sdk
+  # and zod, and this directory has no lockfile, so raise those exact versions.
+  - package-ecosystem: "npm"
+    directory: "/src/harness/drivers/claude-sdk"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: "increase"
