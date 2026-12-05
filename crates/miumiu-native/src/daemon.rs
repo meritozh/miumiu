@@ -57,8 +57,13 @@ struct EnrichedTurn {
 
 impl DaemonHttpClient {
     pub(crate) fn new(conn: DaemonConnection) -> Self {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("daemon HTTP client");
         Self {
-            http: reqwest::Client::new(),
+            http,
             conn,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -210,8 +215,11 @@ impl DaemonHttpClient {
             .get("message")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
-        if !has_non_empty_message {
-            if let Some(text) = map.get("text").and_then(Value::as_str).map(str::to_owned) {
+        if let Some(text) = map
+            .remove("text")
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            if !has_non_empty_message {
                 map.insert("message".into(), Value::String(text));
             }
         }
@@ -488,14 +496,20 @@ pub(crate) fn attachments_from_paths(paths: Vec<PathBuf>) -> Vec<AttachmentRef> 
         .collect()
 }
 
-pub(crate) fn read_image_data_url(path: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_image_data_url(
+    path: &str,
+    workspace_root: &str,
+) -> anyhow::Result<Option<String>> {
     let trimmed = path.trim();
-    if trimmed.is_empty() {
+    let ws_trimmed = workspace_root.trim();
+    if trimmed.is_empty() || ws_trimmed.is_empty() {
         return Ok(None);
     }
-    let canonical = match std::fs::canonicalize(trimmed) {
-        Ok(p) => p,
-        Err(_) => return Ok(None),
+    let Some(canonical) = miumiu_contracts::session::confine_existing_to_workspace(
+        Path::new(trimmed),
+        Path::new(ws_trimmed),
+    ) else {
+        return Ok(None);
     };
     let meta = match std::fs::metadata(&canonical) {
         Ok(m) if m.is_file() && m.len() <= MAX_IMAGE_DATA_URL_BYTES => m,

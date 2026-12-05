@@ -270,18 +270,14 @@ function sortProjects(list: ProjectRecord[]): ProjectRecord[] {
   return [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
 }
 
-async function ensureImageDataUrlsForTurns(turnList: EnrichedTurn[]): Promise<void> {
+async function ensureImageDataUrlsForTurns(
+  turnList: EnrichedTurn[],
+  wsRoot: string,
+): Promise<void> {
   const paths: string[] = [];
   for (const turn of turnList) {
     for (const art of turn.artifacts ?? []) {
-      if (art.isImage) paths.push(art.path);
-    }
-    for (const item of turn.items) {
-      if (item.content.type === "user_message" && item.content.attachments) {
-        for (const att of item.content.attachments) {
-          if (att.isImage) paths.push(att.path);
-        }
-      }
+      if (art.isImage && art.exists) paths.push(art.path);
     }
   }
   const cache = imageDataUrls();
@@ -289,7 +285,7 @@ async function ensureImageDataUrlsForTurns(turnList: EnrichedTurn[]): Promise<vo
     if (path in cache || imageLoadingPaths.has(path)) continue;
     imageLoadingPaths.add(path);
     bridge
-      .readImageDataUrl(path)
+      .readImageDataUrl(path, wsRoot)
       .then((url) => {
         imageDataUrls.update((prev) => ({ ...prev, [path]: url }));
       })
@@ -339,11 +335,12 @@ function subscribeToSessionEvents(sessionId: string): void {
 
 async function loadSessionTurns(sessionId: string): Promise<void> {
   const seq = ++sessionLoadSeq;
-  const res = await bridge.loadSession(sessionId, activeWorkspaceRoot());
+  const wsRoot = activeWorkspaceRoot();
+  const res = await bridge.loadSession(sessionId, wsRoot);
   if (seq !== sessionLoadSeq || activeSessionId() !== sessionId) return;
   turns.set(res.turns ?? []);
   toolsCatalog.set(res.tools ?? []);
-  void ensureImageDataUrlsForTurns(res.turns ?? []);
+  void ensureImageDataUrlsForTurns(res.turns ?? [], wsRoot);
 }
 
 export function cleanupStore(): void {
@@ -399,7 +396,7 @@ export async function connectAndLoadWorkspace(): Promise<void> {
     sessions.set(sortedSessions);
     providers.set(bootstrap.providers ?? []);
     models.set(bootstrap.models ?? []);
-    chatRoute.set(settings?.chatRoute ?? bootstrap.chatRoute ?? null);
+    chatRoute.set(bootstrap.chatRoute ?? settings?.chatRoute ?? null);
     settingsSnapshot.set(settings ?? null);
     activeSessionId.set(initialSessionId);
     settingsOpen.set(false);
@@ -878,7 +875,7 @@ export async function copyMessageText(id: string, text: string): Promise<void> {
 
 export async function openArtifact(path: string, reveal = false): Promise<void> {
   try {
-    await bridge.openPath(path, reveal);
+    await bridge.openPath(path, reveal, activeWorkspaceRoot());
   } catch (err) {
     showError(err);
   }
@@ -944,9 +941,6 @@ export async function saveSettingsPatch(input: {
     }
     if (res.settings.workspaceRoot) {
       workspaceRoot.set(res.settings.workspaceRoot);
-    }
-    if (res.settings.chatRoute) {
-      chatRoute.set(res.settings.chatRoute);
     }
     return { restartRequired: res.restartRequired };
   } catch (err) {

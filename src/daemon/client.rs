@@ -146,11 +146,58 @@ pub struct DaemonClient {
     active_chat_requests: Arc<Mutex<HashMap<String, String>>>,
 }
 
+fn build_daemon_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("daemon HTTP client")
+}
+
+async fn verify_daemon_health_identity(
+    http: &reqwest::Client,
+    port: u16,
+    capability: &str,
+    data_root: &str,
+) -> anyhow::Result<()> {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let response = http
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .header(
+            miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER,
+            &nonce,
+        )
+        .send()
+        .await
+        .with_context(|| format!("failed to verify daemon identity on 127.0.0.1:{port}"))?;
+    anyhow::ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "refusing to connect to listener on 127.0.0.1:{port}: /health returned HTTP {}",
+        response.status().as_u16()
+    );
+    let proof = response
+        .headers()
+        .get(miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    anyhow::ensure!(
+        miumiu_contracts::daemon::verify_daemon_identity_proof(
+            capability,
+            DAEMON_API_VERSION,
+            data_root,
+            &nonce,
+            proof,
+        ),
+        "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
+    );
+    Ok(())
+}
+
 impl DaemonClient {
     #[cfg(test)]
     pub(crate) fn connected_for_test(port: u16, capability: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_daemon_http_client(),
             base_url: format!("http://127.0.0.1:{port}"),
             auth_token: None,
             memory_operator_capability: capability,
@@ -161,7 +208,7 @@ impl DaemonClient {
     #[cfg(test)]
     pub(crate) fn disconnected_for_test() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_daemon_http_client(),
             base_url: "test://disconnected".to_string(),
             auth_token: None,
             memory_operator_capability: "test-capability-0000000000000000".to_string(),
@@ -218,7 +265,8 @@ impl DaemonClient {
                 Ok(bootstrap) => break bootstrap,
                 Err(error) => {
                     // The setup listener hands this socket to the full runtime.
-                    let status = reqwest::Client::new()
+                    let status = client
+                        .client
                         .get(format!("{}/health", client.base_url))
                         .send()
                         .await;
@@ -271,8 +319,11 @@ impl DaemonClient {
         );
         let memory_operator_capability =
             crate::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
+        let http = build_daemon_http_client();
+        verify_daemon_health_identity(&http, config.port, &memory_operator_capability, &paths.root)
+            .await?;
         let client = Self {
-            client: reqwest::Client::new(),
+            client: http,
             base_url: format!("http://127.0.0.1:{}", config.port),
             auth_token: config.auth_token.or_else(|| {
                 std::env::var("MIUMIU_DAEMON_TOKEN")
@@ -1484,7 +1535,7 @@ pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEv
 }
 
 pub async fn poll_health(port: u16, timeout_ms: u64) -> bool {
-    let client = reqwest::Client::new();
+    let client = build_daemon_http_client();
     let url = format!("http://127.0.0.1:{port}/health");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
@@ -1506,7 +1557,7 @@ pub async fn poll_health(port: u16, timeout_ms: u64) -> bool {
 }
 
 pub async fn post_new_session(port: u16, local_capability: &str) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = build_daemon_http_client();
     let url = format!("http://127.0.0.1:{port}/chat/new");
     let resp = client
         .post(&url)
@@ -1531,7 +1582,7 @@ pub async fn post_chat_turn(
     session_id: &str,
     message: &str,
 ) -> anyhow::Result<reqwest::Response> {
-    let client = reqwest::Client::new();
+    let client = build_daemon_http_client();
     let url = format!("http://127.0.0.1:{port}/chat");
     let resp = client
         .post(&url)
@@ -1551,7 +1602,7 @@ pub async fn post_memory_operator(
 ) -> anyhow::Result<MemoryResponse> {
     let wire = MemoryOperatorRequestV1::from_application(command)?;
     let request_id = wire.request_id.clone();
-    let client = reqwest::Client::new();
+    let client = build_daemon_http_client();
     let url = format!("http://127.0.0.1:{port}/memory/operator");
     let request = authenticated(
         client.post(&url).json(&wire),
@@ -1590,7 +1641,7 @@ pub async fn post_artifact_snapshot(
     let file = tokio::fs::File::from_std(file);
     let request_id = uuid::Uuid::new_v4().to_string();
     let url = format!("http://127.0.0.1:{port}/memory/artifacts/snapshots");
-    let request = reqwest::Client::new()
+    let request = build_daemon_http_client()
         .post(url)
         .header(MEMORY_API_VERSION_HEADER, MEMORY_OPERATOR_API_VERSION)
         .header(MEMORY_REQUEST_ID_HEADER, &request_id)
@@ -1634,7 +1685,7 @@ pub async fn download_artifact_snapshot(
 ) -> anyhow::Result<MemoryDownloadReceipt> {
     let url = format!("http://127.0.0.1:{port}/memory/artifacts/snapshots/{snapshot_id}/content");
     let response = authenticated(
-        reqwest::Client::new().get(url),
+        build_daemon_http_client().get(url),
         auth_token,
         memory_operator_capability,
     )
@@ -1652,7 +1703,7 @@ pub async fn download_evidence_source(
 ) -> anyhow::Result<MemoryDownloadReceipt> {
     let url = format!("http://127.0.0.1:{port}/memory/evidence/{evidence_id}/source");
     let response = authenticated(
-        reqwest::Client::new().get(url),
+        build_daemon_http_client().get(url),
         auth_token,
         memory_operator_capability,
     )
@@ -1880,7 +1931,7 @@ pub async fn post_context_read(
     capability: &str,
     command: &crate::runtime::context::ContextReadRequest,
 ) -> anyhow::Result<serde_json::Value> {
-    let request = reqwest::Client::new()
+    let request = build_daemon_http_client()
         .post(format!("http://127.0.0.1:{port}/context/read"))
         .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
         .json(command);
@@ -1913,7 +1964,7 @@ pub async fn post_graph_constraints(
         .pop_if_empty()
         .push(run_id)
         .push("constraints");
-    let request = reqwest::Client::new()
+    let request = build_daemon_http_client()
         .post(url)
         .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
         .json(&serde_json::json!({"expectedRevision":expected_revision,"constraints":constraints}));
@@ -2055,5 +2106,65 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn connect_for_setup_rejects_impostor_without_sending_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "daemon": { "port": port, "authToken": "secret-bearer-token" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let leaked_secret = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaked_secret_srv = leaked_secret.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("x-miumiu-memory-capability")
+                    || req.contains("authorization:")
+                    || req.contains("/v1/setup")
+                {
+                    leaked_secret_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = r#"{"status":"setup"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let err = DaemonClient::connect_for_setup(&paths)
+            .await
+            .err()
+            .expect("impostor without identity proof must be rejected");
+        assert!(
+            err.to_string().contains("identity proof"),
+            "unexpected error: {err}"
+        );
+        server.await.unwrap();
+        assert!(!leaked_secret.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

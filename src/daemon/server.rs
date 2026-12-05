@@ -211,6 +211,7 @@ async fn rate_limit_middleware(
 pub(super) struct AuthState {
     pub(super) general_token: Option<String>,
     pub(super) memory_operator_capability: String,
+    pub(super) data_root: String,
 }
 
 fn requires_local_capability(path: &str) -> bool {
@@ -235,9 +236,32 @@ pub(super) async fn auth_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     // The /health endpoint is always accessible so monitoring tools can check
-    // liveness without credentials.
+    // liveness without credentials. When a client presents a valid health nonce,
+    // attach a keyed proof so local clients authenticate the daemon before
+    // sending control-plane credentials.
     if req.uri().path() == "/health" {
-        return Ok(next.run(req).await);
+        let nonce = req
+            .headers()
+            .get(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|nonce| miumiu_contracts::daemon::is_valid_health_nonce(nonce))
+            .map(str::to_owned);
+        let mut response = next.run(req).await;
+        if let Some(nonce) = nonce {
+            let proof = miumiu_contracts::daemon::daemon_identity_proof(
+                &auth.memory_operator_capability,
+                DAEMON_API_VERSION,
+                &auth.data_root,
+                &nonce,
+            );
+            if let Ok(value) = HeaderValue::from_str(&proof) {
+                response.headers_mut().insert(
+                    HeaderName::from_static(miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER),
+                    value,
+                );
+            }
+        }
+        return Ok(response);
     }
 
     if requires_local_capability(req.uri().path()) {
@@ -5164,6 +5188,7 @@ impl ChatServer {
         runtime.recover_chat_queue().await?;
         let rate_limiter = RateLimiter::new(60); // 60-second sliding window
 
+        let data_root = runtime.paths().root.clone();
         let app = Router::new()
             .merge(super::work::routes())
             .merge(super::harness::routes())
@@ -5337,6 +5362,7 @@ impl ChatServer {
                 AuthState {
                     general_token: auth_token,
                     memory_operator_capability,
+                    data_root,
                 },
                 auth_middleware,
             ))

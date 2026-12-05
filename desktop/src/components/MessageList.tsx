@@ -2,6 +2,7 @@ import { colorScheme, Image, Scroll, signal, Text, View } from "nsh";
 import { Input, TextView } from "nsh/base";
 import {
   activeSessionId,
+  activeWorkspaceRoot,
   cancelEditTurn,
   copiedId,
   copyMessageText,
@@ -329,13 +330,33 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                 selectable={true}
                 links="report"
                 onLinkPress={(e) => {
+                  const raw = e.url.trim();
+                  const withoutScheme = raw.replace(/^file:\/\//i, "");
+                  const clean = withoutScheme.split("#")[0];
+                  let decoded = clean;
+                  try {
+                    decoded = decodeURIComponent(clean);
+                  } catch {
+                    decoded = clean.replace(/%20/g, " ");
+                  }
+                  const wsRoot = activeWorkspaceRoot().replace(/\/+$/, "");
+                  const wsResolved =
+                    !decoded.startsWith("/") && wsRoot && wsRoot !== "."
+                      ? `${wsRoot}/${decoded}`
+                      : null;
                   const match = (props.turn.artifacts ?? []).find(
-                    (a) => a.path === e.url || a.name === e.url,
+                    (a) =>
+                      a.exists &&
+                      (a.path === raw ||
+                        a.path === clean ||
+                        a.path === decoded ||
+                        (wsResolved !== null && a.path === wsResolved) ||
+                        a.name === raw ||
+                        a.name === decoded ||
+                        (!decoded.startsWith("/") && a.path.endsWith(`/${decoded}`))),
                   );
                   if (match) {
                     void openArtifact(match.path, false);
-                  } else if (e.url.startsWith("/")) {
-                    void openArtifact(e.url, false);
                   }
                 }}
               />

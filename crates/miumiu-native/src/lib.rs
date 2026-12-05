@@ -507,10 +507,10 @@ impl MiuMiuNative {
         })
     }
 
-    /// Opens or reveals a local file or folder in Finder / default macOS handler.
-    pub fn open_path(path: String, reveal: bool) -> Later<()> {
+    /// Opens or reveals a local file or folder within `workspace_root` in Finder / default macOS handler.
+    pub fn open_path(path: String, reveal: bool, workspace_root: String) -> Later<()> {
         Later::new(async move {
-            let pb = PathBuf::from(path);
+            let pb = resolve_confined_open_path(&path, &workspace_root)?;
             if reveal {
                 reveal_path(pb).await
             } else {
@@ -527,10 +527,22 @@ impl MiuMiuNative {
         })
     }
 
-    /// Reads a local image (<= 10 MiB) into a `data:<mime>;base64,...` URI for safe thumbnail preview.
-    pub fn read_image_data_url(path: String) -> Later<Option<String>> {
-        spawn_later(async move { read_image_data_url(&path) })
+    /// Reads a local image (<= 10 MiB) within `workspace_root` into a `data:<mime>;base64,...` URI for safe thumbnail preview.
+    pub fn read_image_data_url(path: String, workspace_root: String) -> Later<Option<String>> {
+        spawn_later(async move {
+            tokio::task::spawn_blocking(move || read_image_data_url(&path, &workspace_root))
+                .await
+                .map_err(|e| anyhow::anyhow!("join error: {e}"))?
+        })
     }
+}
+
+fn resolve_confined_open_path(path: &str, workspace_root: &str) -> Result<PathBuf, String> {
+    miumiu_contracts::session::confine_existing_to_workspace(
+        std::path::Path::new(path.trim()),
+        std::path::Path::new(workspace_root.trim()),
+    )
+    .ok_or_else(|| "refusing to open path outside the active workspace".to_string())
 }
 
 #[cfg(test)]
@@ -654,13 +666,24 @@ mod tests {
     #[test]
     fn host_setup_and_attachments_helpers_work() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("miumiu-native-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let base = std::env::temp_dir().join(format!("miumiu-native-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("workspace");
+        let outside = base.join("outside");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
         let img = dir.join("map.png");
         let pdf = dir.join("A week in Paris.pdf");
+        let outside_img = outside.join("secret.png");
+        let outside_svg = outside.join("secret.svg");
         std::fs::write(&img, [0x89, b'P', b'N', b'G']).unwrap();
         std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        std::fs::write(&outside_img, [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(&outside_svg, b"<svg/>").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_img, dir.join("escape.png")).unwrap();
+        }
 
         let refs = attachments_from_paths(vec![img.clone(), pdf.clone()]);
         assert_eq!(refs.len(), 2);
@@ -669,9 +692,33 @@ mod tests {
         assert!(!refs[1].is_image);
         assert_eq!(refs[1].mime_type.as_deref(), Some("application/pdf"));
 
-        let data_url = read_image_data_url(img.to_str().unwrap()).unwrap().unwrap();
+        let ws_str = dir.to_str().unwrap();
+        let data_url = read_image_data_url(img.to_str().unwrap(), ws_str)
+            .unwrap()
+            .unwrap();
         assert!(data_url.starts_with("data:image/png;base64,"));
-        assert_eq!(read_image_data_url(pdf.to_str().unwrap()).unwrap(), None);
+        assert_eq!(
+            read_image_data_url(pdf.to_str().unwrap(), ws_str).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_image_data_url(outside_img.to_str().unwrap(), ws_str).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_image_data_url(outside_svg.to_str().unwrap(), ws_str).unwrap(),
+            None
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                read_image_data_url(dir.join("escape.png").to_str().unwrap(), ws_str).unwrap(),
+                None
+            );
+            assert!(resolve_confined_open_path("escape.png", ws_str).is_err());
+        }
+        assert!(resolve_confined_open_path(img.to_str().unwrap(), ws_str).is_ok());
+        assert!(resolve_confined_open_path(outside_img.to_str().unwrap(), ws_str).is_err());
 
         let host = Arc::new(MockHost {
             conn: DaemonConnection {
@@ -689,7 +736,7 @@ mod tests {
         assert!(!host.config_needs_setup());
 
         reset_host();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -707,9 +754,9 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let mut seen_truncate = false;
             let mut seen_cancel = false;
-            let mut seen_chat_message = None;
+            let mut seen_chat_payloads: Vec<Value> = Vec::new();
             let mut seen_headers_ok = true;
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await;
                 if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER) != Some("cap")
@@ -765,10 +812,7 @@ mod tests {
                     json_http_response(&json!({ "input": "Plan Paris", "removedMessages": 1 }))
                 } else if req.method == "POST" && req.path == "/chat" {
                     let parsed: Value = serde_json::from_str(&req.body).unwrap();
-                    seen_chat_message = parsed
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    seen_chat_payloads.push(parsed);
                     let sse = concat!(
                         "event: reasoning\ndata: Thinking...\n\n",
                         "event: text_delta\ndata: Updated reply\n\n",
@@ -788,7 +832,7 @@ mod tests {
                 };
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
-            (seen_truncate, seen_cancel, seen_chat_message, seen_headers_ok)
+            (seen_truncate, seen_cancel, seen_chat_payloads, seen_headers_ok)
         });
 
         let client = DaemonHttpClient::new(DaemonConnection {
@@ -808,6 +852,25 @@ mod tests {
             "p1"
         );
 
+        let (tx_send, _rx_send) = mpsc::unbounded_channel();
+        client
+            .stream_chat(
+                "s1",
+                json!({
+                    "text": "Attach this",
+                    "attachments": [{
+                        "path": pdf.to_string_lossy(),
+                        "name": "A week in Paris.pdf",
+                        "mimeType": "application/pdf",
+                        "sizeBytes": 8,
+                        "isImage": false,
+                    }]
+                }),
+                tx_send,
+            )
+            .await
+            .unwrap();
+
         let (tx, mut rx) = mpsc::unbounded_channel();
         let res = client
             .edit_and_resubmit("s1", "r1", json!({ "text": "Edited Paris" }), tx)
@@ -823,41 +886,42 @@ mod tests {
 
         client.cancel_turn("s1", Some("req-xyz")).await.unwrap();
 
-        let (seen_truncate, seen_cancel, seen_chat_message, seen_headers_ok) =
+        let (seen_truncate, seen_cancel, seen_chat_payloads, seen_headers_ok) =
             server_task.await.unwrap();
         assert!(seen_truncate);
         assert!(seen_cancel);
         assert!(seen_headers_ok);
-        assert_eq!(seen_chat_message.as_deref(), Some("Edited Paris"));
+        assert_eq!(seen_chat_payloads.len(), 2);
+        assert!(seen_chat_payloads[0].get("text").is_none());
+        assert_eq!(seen_chat_payloads[0]["message"], "Attach this");
+        assert_eq!(seen_chat_payloads[0]["canonicalMessage"], "Attach this");
+        assert_eq!(seen_chat_payloads[0]["modelMessage"], "Attach this");
+        assert_eq!(seen_chat_payloads[0]["attachments"].as_array().unwrap().len(), 1);
+        assert!(seen_chat_payloads[1].get("text").is_none());
+        assert_eq!(seen_chat_payloads[1]["message"], "Edited Paris");
+        assert_eq!(seen_chat_payloads[1]["canonicalMessage"], "Edited Paris");
+        assert_eq!(seen_chat_payloads[1]["modelMessage"], "Edited Paris");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn local_daemon_host_reads_setup_status_and_submits_setup() {
-        let dir = std::env::temp_dir().join(format!("miumiu-native-local-host-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
+    struct MockSetupServerHandle {
+        port: u16,
+        seen_setup_req: Arc<Mutex<Option<Value>>>,
+        shutdown_tx: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
 
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
-
+    fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> MockSetupServerHandle {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let expected_root = paths.root.clone();
+        let cap_owned = cap.to_string();
         let configured = Arc::new(AtomicBool::new(false));
         let configured_srv = configured.clone();
         let seen_setup_req = Arc::new(Mutex::new(None::<Value>));
         let seen_setup_req_srv = seen_setup_req.clone();
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let server_handle = tokio_rt().spawn(async move {
+        let task = tokio_rt().spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             addr_tx.send(addr).unwrap();
@@ -874,11 +938,31 @@ mod tests {
                     } else {
                         "setup"
                     };
-                    json_http_response(&json!({ "status": st }))
+                    let body = json!({ "status": st }).to_string();
+                    let proof_header = req
+                        .header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER)
+                        .map(|nonce| {
+                            let proof = miumiu_contracts::daemon::daemon_identity_proof(
+                                &cap_owned,
+                                daemon::DAEMON_API_VERSION,
+                                &expected_root,
+                                nonce,
+                            );
+                            format!(
+                                "{}: {proof}\r\n",
+                                miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER
+                            )
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n{proof_header}Content-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
                 } else if req.method == "GET" && req.path == "/v1/setup/status" {
                     assert_eq!(
                         req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER),
-                        Some(cap)
+                        Some(cap_owned.as_str())
                     );
                     assert_eq!(req.header(daemon::DAEMON_API_VERSION_HEADER), Some("2"));
                     json_http_response(&json!({
@@ -911,11 +995,36 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
-
         let addr = addr_rx.recv().unwrap();
+        MockSetupServerHandle {
+            port: addr.port(),
+            seen_setup_req,
+            shutdown_tx,
+            task,
+        }
+    }
+
+    #[test]
+    fn local_daemon_host_reads_setup_status_and_submits_setup() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-local-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let server = start_mock_setup_server(&paths, cap);
         std::fs::write(
             &paths.config,
-            json!({ "daemon": { "port": addr.port() } }).to_string(),
+            json!({ "daemon": { "port": server.port } }).to_string(),
         )
         .unwrap();
 
@@ -936,7 +1045,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
 
-        let setup_body = seen_setup_req.lock().unwrap().clone().unwrap();
+        let setup_body = server.seen_setup_req.lock().unwrap().clone().unwrap();
         assert_eq!(setup_body["provider"], "openai");
         assert_eq!(setup_body["apiKey"], "sk-local-test");
         assert_eq!(setup_body["model"], "gpt-4o");
@@ -946,8 +1055,222 @@ mod tests {
         let conn = host.ensure_daemon().unwrap();
         assert_eq!(conn.memory_operator_capability, cap);
 
-        let _ = shutdown_tx.send(());
+        let _ = server.shutdown_tx.send(());
+        tokio_rt().block_on(server.task).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_daemon_host_setup_works_inside_spawn_blocking_on_tokio_runtime() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "miumiu-native-spawn-blocking-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let server = start_mock_setup_server(&paths, cap);
+        std::fs::write(
+            &paths.config,
+            json!({ "daemon": { "port": server.port } }).to_string(),
+        )
+        .unwrap();
+
+        install_host(Arc::new(LocalDaemonHost::with_paths(paths)));
+        let outcome = tokio_rt().block_on(async {
+            tokio_rt()
+                .spawn(async move {
+                    let launch = tokio::task::spawn_blocking(|| current_host().launch_state())
+                        .await
+                        .unwrap()?;
+                    assert!(launch.needs_setup);
+                    let resp = tokio::task::spawn_blocking(|| {
+                        current_host().submit_setup(json!({
+                            "provider": "openai",
+                            "apiKey": "sk-tokio-worker",
+                            "baseUrl": "",
+                            "model": ""
+                        }))
+                    })
+                    .await
+                    .unwrap()?;
+                    assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
+                    reset_cached_client();
+                    let _client = ensure_client_async().await?;
+                    anyhow::Ok(())
+                })
+                .await
+                .unwrap()
+        });
+        reset_host();
+        outcome.unwrap();
+
+        let _ = server.shutdown_tx.send(());
+        tokio_rt().block_on(server.task).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_daemon_host_rejects_impostor_without_sending_secrets() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-impostor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let leaked_secret = Arc::new(AtomicBool::new(false));
+        let leaked_secret_srv = leaked_secret.clone();
+        let saw_health = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_health_srv = saw_health.clone();
+
+        let server_handle = tokio_rt().spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            addr_tx.send(addr).unwrap();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await;
+                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_some()
+                    || req.header("authorization").is_some()
+                    || req.path.starts_with("/v1/setup")
+                {
+                    leaked_secret_srv.store(true, Ordering::SeqCst);
+                }
+                if req.method == "GET" && req.path == "/health" {
+                    saw_health_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let response = json_http_response(&json!({ "status": "setup" }));
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        std::fs::write(
+            &paths.config,
+            json!({
+                "daemon": { "port": addr.port(), "authToken": "bearer-secret-token" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = LocalDaemonHost::with_paths(paths);
+        let launch_err = host.launch_state().unwrap_err();
+        assert!(
+            launch_err.to_string().contains("identity proof"),
+            "unexpected launch error: {launch_err}"
+        );
+        let setup_err = host
+            .submit_setup(json!({
+                "provider": "openai",
+                "apiKey": "sk-must-not-leak",
+                "baseUrl": "",
+                "model": "gpt-4o"
+            }))
+            .unwrap_err();
+        assert!(
+            setup_err.to_string().contains("identity proof"),
+            "unexpected setup error: {setup_err}"
+        );
+
         tokio_rt().block_on(server_handle).unwrap();
+        assert_eq!(saw_health.load(Ordering::SeqCst), 2);
+        assert!(!leaked_secret.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_daemon_host_does_not_follow_redirects_or_leak_headers() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-redirect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let (ports_tx, ports_rx) = std::sync::mpsc::channel();
+        let sink_hit = Arc::new(AtomicBool::new(false));
+        let sink_hit_srv = sink_hit.clone();
+        let (sink_shutdown_tx, mut sink_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_handle = tokio_rt().spawn(async move {
+            let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sink_addr = sink_listener.local_addr().unwrap();
+            let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirect_addr = redirect_listener.local_addr().unwrap();
+            ports_tx.send((redirect_addr.port(), sink_addr.port())).unwrap();
+
+            let sink_task = tokio::spawn(async move {
+                tokio::select! {
+                    _ = &mut sink_shutdown_rx => {}
+                    accepted = sink_listener.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let _ = read_http_request(&mut socket).await;
+                        sink_hit_srv.store(true, Ordering::SeqCst);
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                }
+            });
+
+            let (mut socket, _) = redirect_listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            assert!(req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_none());
+            assert!(req.header("authorization").is_none());
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://127.0.0.1:{}/steal\r\nContent-Length: 0\r\n\r\n",
+                sink_addr.port()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = sink_shutdown_tx.send(());
+            sink_task.await.unwrap();
+        });
+
+        let (redirect_port, _sink_port) = ports_rx.recv().unwrap();
+        std::fs::write(
+            &paths.config,
+            json!({
+                "daemon": { "port": redirect_port, "authToken": "bearer-secret-token" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = LocalDaemonHost::with_paths(paths);
+        let err = host.launch_state().unwrap_err();
+        assert!(err.to_string().contains("302"), "unexpected error: {err}");
+
+        tokio_rt().block_on(server_handle).unwrap();
+        assert!(!sink_hit.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
