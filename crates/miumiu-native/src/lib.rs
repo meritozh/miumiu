@@ -507,10 +507,10 @@ impl MiuMiuNative {
         })
     }
 
-    /// Opens or reveals a local file or folder in Finder / default macOS handler.
-    pub fn open_path(path: String, reveal: bool) -> Later<()> {
+    /// Opens or reveals a local file or folder within `workspace_root` in Finder / default macOS handler.
+    pub fn open_path(path: String, reveal: bool, workspace_root: String) -> Later<()> {
         Later::new(async move {
-            let pb = PathBuf::from(path);
+            let pb = resolve_confined_open_path(&path, &workspace_root)?;
             if reveal {
                 reveal_path(pb).await
             } else {
@@ -527,10 +527,22 @@ impl MiuMiuNative {
         })
     }
 
-    /// Reads a local image (<= 10 MiB) into a `data:<mime>;base64,...` URI for safe thumbnail preview.
-    pub fn read_image_data_url(path: String) -> Later<Option<String>> {
-        spawn_later(async move { read_image_data_url(&path) })
+    /// Reads a local image (<= 10 MiB) within `workspace_root` into a `data:<mime>;base64,...` URI for safe thumbnail preview.
+    pub fn read_image_data_url(path: String, workspace_root: String) -> Later<Option<String>> {
+        spawn_later(async move {
+            tokio::task::spawn_blocking(move || read_image_data_url(&path, &workspace_root))
+                .await
+                .map_err(|e| anyhow::anyhow!("join error: {e}"))?
+        })
     }
+}
+
+fn resolve_confined_open_path(path: &str, workspace_root: &str) -> Result<PathBuf, String> {
+    miumiu_contracts::session::confine_existing_to_workspace(
+        std::path::Path::new(path.trim()),
+        std::path::Path::new(workspace_root.trim()),
+    )
+    .ok_or_else(|| "refusing to open path outside the active workspace".to_string())
 }
 
 #[cfg(test)]
@@ -654,13 +666,24 @@ mod tests {
     #[test]
     fn host_setup_and_attachments_helpers_work() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("miumiu-native-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let base = std::env::temp_dir().join(format!("miumiu-native-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("workspace");
+        let outside = base.join("outside");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
         let img = dir.join("map.png");
         let pdf = dir.join("A week in Paris.pdf");
+        let outside_img = outside.join("secret.png");
+        let outside_svg = outside.join("secret.svg");
         std::fs::write(&img, [0x89, b'P', b'N', b'G']).unwrap();
         std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        std::fs::write(&outside_img, [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(&outside_svg, b"<svg/>").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_img, dir.join("escape.png")).unwrap();
+        }
 
         let refs = attachments_from_paths(vec![img.clone(), pdf.clone()]);
         assert_eq!(refs.len(), 2);
@@ -669,9 +692,33 @@ mod tests {
         assert!(!refs[1].is_image);
         assert_eq!(refs[1].mime_type.as_deref(), Some("application/pdf"));
 
-        let data_url = read_image_data_url(img.to_str().unwrap()).unwrap().unwrap();
+        let ws_str = dir.to_str().unwrap();
+        let data_url = read_image_data_url(img.to_str().unwrap(), ws_str)
+            .unwrap()
+            .unwrap();
         assert!(data_url.starts_with("data:image/png;base64,"));
-        assert_eq!(read_image_data_url(pdf.to_str().unwrap()).unwrap(), None);
+        assert_eq!(
+            read_image_data_url(pdf.to_str().unwrap(), ws_str).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_image_data_url(outside_img.to_str().unwrap(), ws_str).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_image_data_url(outside_svg.to_str().unwrap(), ws_str).unwrap(),
+            None
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                read_image_data_url(dir.join("escape.png").to_str().unwrap(), ws_str).unwrap(),
+                None
+            );
+            assert!(resolve_confined_open_path("escape.png", ws_str).is_err());
+        }
+        assert!(resolve_confined_open_path(img.to_str().unwrap(), ws_str).is_ok());
+        assert!(resolve_confined_open_path(outside_img.to_str().unwrap(), ws_str).is_err());
 
         let host = Arc::new(MockHost {
             conn: DaemonConnection {
@@ -689,7 +736,7 @@ mod tests {
         assert!(!host.config_needs_setup());
 
         reset_host();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

@@ -493,14 +493,20 @@ pub(crate) fn attachments_from_paths(paths: Vec<PathBuf>) -> Vec<AttachmentRef> 
         .collect()
 }
 
-pub(crate) fn read_image_data_url(path: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_image_data_url(
+    path: &str,
+    workspace_root: &str,
+) -> anyhow::Result<Option<String>> {
     let trimmed = path.trim();
-    if trimmed.is_empty() {
+    let ws_trimmed = workspace_root.trim();
+    if trimmed.is_empty() || ws_trimmed.is_empty() {
         return Ok(None);
     }
-    let canonical = match std::fs::canonicalize(trimmed) {
-        Ok(p) => p,
-        Err(_) => return Ok(None),
+    let Some(canonical) = miumiu_contracts::session::confine_existing_to_workspace(
+        Path::new(trimmed),
+        Path::new(ws_trimmed),
+    ) else {
+        return Ok(None);
     };
     let meta = match std::fs::metadata(&canonical) {
         Ok(m) if m.is_file() && m.len() <= MAX_IMAGE_DATA_URL_BYTES => m,

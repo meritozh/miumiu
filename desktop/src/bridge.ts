@@ -231,15 +231,22 @@ export const bridge = {
     return MiuMiuNative.pickFolder();
   },
 
-  async openPath(path: string, reveal = false): Promise<void> {
-    await MiuMiuNative.openPath(path, reveal);
+  async openPath(
+    path: string,
+    reveal = false,
+    workspaceRoot: string,
+  ): Promise<void> {
+    await MiuMiuNative.openPath(path, reveal, workspaceRoot);
   },
 
   async copyText(text: string): Promise<void> {
     await MiuMiuNative.copyText(text);
   },
 
-  async readImageDataUrl(path: string): Promise<string | null> {
-    return MiuMiuNative.readImageDataUrl(path);
+  async readImageDataUrl(
+    path: string,
+    workspaceRoot: string,
+  ): Promise<string | null> {
+    return MiuMiuNative.readImageDataUrl(path, workspaceRoot);
   },
 };

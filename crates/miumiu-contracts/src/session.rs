@@ -240,23 +240,125 @@ pub fn mime_type_for_path(path: &Path) -> (Option<String>, bool) {
     }
 }
 
+fn has_uri_scheme(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
 fn decode_file_target(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
         .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '<' | '>'));
-    if trimmed.is_empty()
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("mailto:")
-        || trimmed.starts_with('#')
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("javascript:")
     {
         return None;
     }
-    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let without_scheme = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        &trimmed[7..]
+    } else if has_uri_scheme(trimmed) {
+        return None;
+    } else {
+        trimmed
+    };
     let clean = without_scheme.split('#').next().unwrap_or(without_scheme);
     let decoded = clean.replace("%20", " ");
     (!decoded.is_empty()).then_some(decoded)
+}
+
+fn confine_existing_to_canonical_root(candidate: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return None;
+    }
+    let combined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    let canonical = std::fs::canonicalize(&combined).ok()?;
+    (canonical != canonical_root && canonical.starts_with(canonical_root)).then_some(canonical)
+}
+
+fn confine_to_canonical_root(candidate: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(existing) = confine_existing_to_canonical_root(candidate, canonical_root) {
+        return Some(existing);
+    }
+    let combined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    // If the entry itself exists (including a dangling symlink or the root directory),
+    // `confine_existing_to_canonical_root` already rejected it.
+    if std::fs::symlink_metadata(&combined).is_ok() {
+        return None;
+    }
+    let mut trailing = Vec::new();
+    let mut cursor = combined.as_path();
+    let canonical_ancestor = loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            break canon;
+        }
+        let name = cursor.file_name()?;
+        trailing.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    };
+    if !canonical_ancestor.starts_with(canonical_root) {
+        return None;
+    }
+    let tail = combined.strip_prefix(cursor).ok()?;
+    if tail
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut rebuilt = canonical_ancestor;
+    for component in trailing.into_iter().rev() {
+        rebuilt.push(component);
+    }
+    (rebuilt != canonical_root && rebuilt.starts_with(canonical_root)).then_some(rebuilt)
+}
+
+/// Resolves an existing path inside `workspace_root`, rejecting any missing path,
+/// workspace root itself, `..` traversal, or symlink escaping outside `workspace_root`.
+pub fn confine_existing_to_workspace(candidate: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() || workspace_root.as_os_str().is_empty() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(workspace_root).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    confine_existing_to_canonical_root(candidate, &canonical_root)
+}
+
+/// Resolves an existing or not-yet-created path inside `workspace_root`, rejecting
+/// any path or symlink whose resolved ancestor escapes `workspace_root`.
+pub fn confine_to_workspace(candidate: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() || workspace_root.as_os_str().is_empty() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(workspace_root).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    confine_to_canonical_root(candidate, &canonical_root)
 }
 
 fn extract_markdown_targets(text: &str) -> Vec<(String, bool)> {
@@ -315,7 +417,7 @@ fn extract_backtick_targets(text: &str) -> Vec<String> {
 
 fn push_artifact_candidate(
     raw: &str,
-    workspace_root: &Path,
+    canonical_workspace_root: &Path,
     require_exists_or_explicit: bool,
     hint_image: bool,
     seen: &mut HashSet<String>,
@@ -325,12 +427,9 @@ fn push_artifact_candidate(
         return;
     };
     let candidate = Path::new(&decoded);
-    let resolved: PathBuf = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace_root.join(candidate)
+    let Some(canonical) = confine_to_canonical_root(candidate, canonical_workspace_root) else {
+        return;
     };
-    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     let exists = canonical.is_file();
     if require_exists_or_explicit && !exists && !hint_image {
         return;
@@ -365,6 +464,12 @@ pub fn extract_turn_artifacts(
     turn: &ConversationTurnRecord,
     workspace_root: &Path,
 ) -> Vec<ArtifactRef> {
+    let Ok(canonical_root) = std::fs::canonicalize(workspace_root) else {
+        return Vec::new();
+    };
+    if !canonical_root.is_dir() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for item in &turn.items {
@@ -380,14 +485,21 @@ pub fn extract_turn_artifacts(
                     .strip_suffix(')')
                     .and_then(|_| raw.rfind(" (").map(|idx| &raw[..idx]))
                     .unwrap_or(raw);
-                push_artifact_candidate(trimmed, workspace_root, false, false, &mut seen, &mut out);
+                push_artifact_candidate(
+                    trimmed,
+                    &canonical_root,
+                    false,
+                    false,
+                    &mut seen,
+                    &mut out,
+                );
             }
             ConversationItemContent::AssistantMessage { text } => {
                 for (target, is_image) in extract_markdown_targets(text) {
                     let has_ext = Path::new(&target).extension().is_some();
                     push_artifact_candidate(
                         &target,
-                        workspace_root,
+                        &canonical_root,
                         !has_ext,
                         is_image,
                         &mut seen,
@@ -397,7 +509,7 @@ pub fn extract_turn_artifacts(
                 for target in extract_backtick_targets(text) {
                     push_artifact_candidate(
                         &target,
-                        workspace_root,
+                        &canonical_root,
                         true,
                         false,
                         &mut seen,
@@ -428,7 +540,7 @@ pub fn extract_turn_artifacts(
                     if ext_ok {
                         push_artifact_candidate(
                             cleaned,
-                            workspace_root,
+                            &canonical_root,
                             true,
                             false,
                             &mut seen,
@@ -574,6 +686,97 @@ mod tests {
         assert_eq!(artifacts[2].mime_type.as_deref(), Some("image/png"));
         assert!(artifacts[2].is_image);
         assert!(artifacts[2].exists);
+    }
+
+    #[test]
+    fn extract_turn_artifacts_and_confinement_reject_paths_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("miumiu-confine-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inside_png = ws.join("inside.png");
+        let outside_png = outside.join("secret.png");
+        let outside_svg = outside.join("secret.svg");
+        let outside_txt = outside.join("secret.txt");
+        std::fs::write(&inside_png, b"png").unwrap();
+        std::fs::write(&outside_png, b"secret-png").unwrap();
+        std::fs::write(&outside_svg, b"<svg/>").unwrap();
+        std::fs::write(&outside_txt, b"secret-text").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_png, ws.join("link-file.png")).unwrap();
+            std::os::unix::fs::symlink(&outside, ws.join("link-dir")).unwrap();
+        }
+
+        let mut turn = ConversationTurnRecord::new("s1", "r1", RunKind::Chat, "Check files");
+        turn.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "r1:1".into(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 10,
+            completed_at_ts: Some(12),
+            content: ConversationItemContent::ToolCall {
+                tool_call_id: "c1".into(),
+                tool_name: "write".into(),
+                category: ToolCategory::Change,
+                summary: format!("Wrote {} (11 chars)", outside_txt.display()),
+            },
+        });
+        turn.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "r1:2".into(),
+            sequence: 2,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 12,
+            completed_at_ts: Some(15),
+            content: ConversationItemContent::AssistantMessage {
+                text: format!(
+                    concat!(
+                        "![Inside](inside.png) ",
+                        "![OutsideAbs]({}) ",
+                        "![OutsideSvg]({}) ",
+                        "![OutsideFileUri](FILE://{}) ",
+                        "![MissingOutside](/definitely-outside-missing.png) ",
+                        "[Traversal](../outside/secret.txt) ",
+                        "`{}` ",
+                        "![SymFile](link-file.png) ",
+                        "[SymDir](link-dir/secret.txt)"
+                    ),
+                    outside_png.display(),
+                    outside_svg.display(),
+                    outside_png.display(),
+                    outside_txt.display(),
+                ),
+            },
+        });
+
+        let artifacts = extract_turn_artifacts(&turn, &ws);
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].name, "inside.png");
+
+        assert!(confine_existing_to_workspace(Path::new("inside.png"), &ws).is_some());
+        assert!(confine_existing_to_workspace(&inside_png, &ws).is_some());
+        assert!(confine_existing_to_workspace(&ws, &ws).is_none());
+        assert!(confine_existing_to_workspace(&outside_png, &ws).is_none());
+        assert!(confine_existing_to_workspace(Path::new("../outside/secret.png"), &ws).is_none());
+        assert!(confine_existing_to_workspace(Path::new("missing.png"), &ws).is_none());
+        assert!(confine_to_workspace(Path::new("new-inside.png"), &ws).is_some());
+        assert!(confine_to_workspace(Path::new("../outside/new.png"), &ws).is_none());
+        #[cfg(unix)]
+        {
+            assert!(confine_existing_to_workspace(Path::new("link-file.png"), &ws).is_none());
+            assert!(confine_existing_to_workspace(Path::new("link-dir/secret.txt"), &ws).is_none());
+            assert!(confine_to_workspace(Path::new("link-dir/new.txt"), &ws).is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

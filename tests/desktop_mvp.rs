@@ -500,10 +500,15 @@ async fn chat_handler(
         let ws = Path::new(&s.workspace_root);
         let pdf_path = ws.join("A week in Paris.pdf");
         let png_path = ws.join("paris_map.png");
+        let outside_dir = ws.parent().unwrap().join("outside");
+        let outside_png = outside_dir.join("secret_leak.png");
+        let outside_txt = outside_dir.join("secret_note.txt");
         let reply = format!(
-            "Response for \"{prompt}\": Open `{}` and inspect `{}`.",
+            "Response for \"{prompt}\": Open `{}` and inspect `{}` (ignore ![secret]({}) and [secret]({})).",
             pdf_path.display(),
-            png_path.display()
+            png_path.display(),
+            outside_png.display(),
+            outside_txt.display(),
         );
         let turn = json!({
             "schemaVersion": 1,
@@ -650,10 +655,14 @@ fn compiled_desktop_bundle() -> &'static Bundle {
 fn spawn_test_app(needs_setup: bool) -> TestHarness {
     let temp = tempfile::tempdir().expect("tempdir");
     let ws = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
     std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(ws.join("A week in Paris.pdf"), b"%PDF-1.4\n").unwrap();
     std::fs::write(ws.join("paris_map.png"), TINY_PNG).unwrap();
     std::fs::write(ws.join("notes.md"), "# Paris notes\n").unwrap();
+    std::fs::write(outside.join("secret_leak.png"), TINY_PNG).unwrap();
+    std::fs::write(outside.join("secret_note.txt"), b"top secret\n").unwrap();
 
     let state = Arc::new(Mutex::new(MockDaemonState::new(
         ws.to_string_lossy().into_owned(),
@@ -845,6 +854,10 @@ fn chat_streaming_worked_toggle_artifacts_copy_edit_and_fork() {
     h.app.wait_for("Worked for 9s").unwrap();
     h.app.wait_for("A week in Paris.pdf").unwrap();
     h.app.wait_for("id:artifact-image-run-1-0").unwrap();
+    assert!(!h.app.screen().matches("id:artifact-image-run-1-1").unwrap());
+    assert!(!h.app.screen().matches("id:artifact-file-run-1-1").unwrap());
+    assert!(!h.app.screen().shows("secret_leak.png"));
+    assert!(!h.app.screen().shows("secret_note.txt"));
 
     // Expand "Worked for 9s" to reveal reasoning + tool call details.
     h.app.press("id:worked-toggle-run-1").unwrap();
