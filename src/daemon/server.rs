@@ -1043,10 +1043,10 @@ pub(super) fn setup_error(error: &anyhow::Error) -> Response {
 async fn setup_status_handler(
     State(runtime): State<Arc<Runtime>>,
 ) -> Json<crate::daemon::protocol::ControlStatus> {
-    Json(crate::daemon::protocol::ControlStatus {
-        api_version: DAEMON_API_VERSION,
-        data_root: runtime.paths().root.clone(),
-    })
+    Json(super::setup::build_control_status(
+        runtime.paths(),
+        crate::transport::setup::config_needs_setup(runtime.paths()),
+    ))
 }
 
 async fn setup_handler(

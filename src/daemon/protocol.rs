@@ -12,9 +12,9 @@ use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::skills::SkillPackage;
 
-pub const DAEMON_API_VERSION: u32 = 2;
-pub const DAEMON_API_VERSION_HEADER: &str = "x-miumiu-api-version";
-pub const DAEMON_REQUEST_ID_HEADER: &str = "x-miumiu-request-id";
+pub use miumiu_contracts::daemon::{
+    SetupProviderOption, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+};
 /// Transport budgets are independent of the size of durable originals.
 // Retain the control-plane ceiling for the first page's existing tool catalog.
 // History pages are also bounded by item count and per-field previews.
@@ -113,6 +113,12 @@ pub struct UpdateSettingsResponse {
 pub struct ControlStatus {
     pub api_version: u32,
     pub data_root: String,
+    #[serde(default)]
+    pub needs_setup: bool,
+    #[serde(default)]
+    pub appearance: String,
+    #[serde(default)]
+    pub setup_providers: Vec<SetupProviderOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
