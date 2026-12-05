@@ -9,10 +9,11 @@ use crate::daemon::memory_wire::{
 use crate::daemon::protocol::{
     ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, ForkSessionRequest,
     ModelRouteRequest, RecentLogs, SessionHistoryRequest, SessionHistoryResponse, SessionSnapshot,
-    ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest, UpdateSessionRequest,
-    DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
-    MAX_SESSION_PAGE_BYTES,
+    SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest,
+    UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MAX_SESSION_PAGE_BYTES,
 };
+use crate::runtime::conversation::AttachmentRef;
 use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
@@ -51,6 +52,8 @@ pub struct ChatSubmission {
     pub harness: crate::harness::HarnessSelection,
     pub canonical_message: String,
     pub model_message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
 }
 impl ChatSubmission {
     pub fn new(canonical_message: String, model_message: String) -> Self {
@@ -60,6 +63,7 @@ impl ChatSubmission {
             harness: Default::default(),
             canonical_message,
             model_message,
+            attachments: Vec::new(),
         }
     }
 }
@@ -712,6 +716,7 @@ impl DaemonClient {
             "sessionId":session, "messageId":submission.message_id, "inputKind":submission.input_kind,
             "message":submission.canonical_message, "canonicalMessage":submission.canonical_message,
             "modelMessage":submission.model_message, "harness":submission.harness,
+            "attachments":submission.attachments,
         }))
     }
 
@@ -982,6 +987,17 @@ impl DaemonClient {
             .await?;
         let _: serde_json::Value = self.decode_json(response).await?;
         Ok(())
+    }
+
+    pub async fn get_settings(&self) -> anyhow::Result<SettingsSnapshot> {
+        self.get_json("/v1/settings", &[]).await
+    }
+
+    pub async fn update_settings(
+        &self,
+        request: &UpdateSettingsRequest,
+    ) -> anyhow::Result<UpdateSettingsResponse> {
+        self.post_json("/v1/settings", request).await
     }
 
     pub async fn execute_memory(

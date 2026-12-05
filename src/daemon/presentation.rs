@@ -109,9 +109,12 @@ fn preview_value(value: &Value, source: &Value) -> Value {
 fn item_preview(item: &ConversationItemRecord, session: &str, run: &str) -> ConversationItemRecord {
     let source = history_source(session, run, item.source.as_ref());
     let content = match &item.content {
-        ConversationItemContent::UserMessage { text } => ConversationItemContent::UserMessage {
-            text: preview_text(text, &source),
-        },
+        ConversationItemContent::UserMessage { text, attachments } => {
+            ConversationItemContent::UserMessage {
+                text: preview_text(text, &source),
+                attachments: attachments.clone(),
+            }
+        }
         ConversationItemContent::AssistantMessage { text } => {
             ConversationItemContent::AssistantMessage {
                 text: preview_text(text, &source),
@@ -171,6 +174,7 @@ fn turn_header(turn: &ConversationTurnRecord) -> ConversationTurnRecord {
         disposition: turn.disposition,
         started_at_ts: turn.started_at_ts,
         completed_at_ts: turn.completed_at_ts,
+        elapsed_ms: turn.elapsed_ms,
         error: turn
             .error
             .as_ref()

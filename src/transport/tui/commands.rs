@@ -2667,7 +2667,7 @@ fn export_conversation_markdown(
     {
         for item in &turn.items {
             let (label, body) = match &item.content {
-                ConversationItemContent::UserMessage { text } => ("User", text.clone()),
+                ConversationItemContent::UserMessage { text, .. } => ("User", text.clone()),
                 ConversationItemContent::AssistantMessage { text } => ("Assistant", text.clone()),
                 ConversationItemContent::Reasoning { text } => ("Reasoning", text.clone()),
                 ConversationItemContent::ToolCall {
@@ -2705,7 +2705,7 @@ fn export_conversation_markdown(
 
 fn turn_user_text(turn: &ConversationTurnRecord) -> Option<&str> {
     turn.items.iter().find_map(|item| match &item.content {
-        ConversationItemContent::UserMessage { text } => Some(text.as_str()),
+        ConversationItemContent::UserMessage { text, .. } => Some(text.as_str()),
         _ => None,
     })
 }

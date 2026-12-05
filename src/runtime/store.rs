@@ -395,7 +395,7 @@ impl RuntimeStore {
         else {
             return Ok(RecoverBeginSource::MissingCanonicalUserMessage);
         };
-        let ConversationItemContent::UserMessage { text } = &item.content else {
+        let ConversationItemContent::UserMessage { text, .. } = &item.content else {
             unreachable!("the canonical user item was matched above")
         };
         Ok(RecoverBeginSource::Ready {
@@ -450,7 +450,7 @@ impl RuntimeStore {
         let Some(item) = turn.items.iter().find(|item| {
             matches!(
                 &item.content,
-                ConversationItemContent::UserMessage { text } if text == expected_text
+                ConversationItemContent::UserMessage { text, .. } if text == expected_text
             )
         }) else {
             return Ok(None);
@@ -2266,7 +2266,7 @@ fn conversation_entry(
 
 fn conversation_text_bytes(content: &ConversationItemContent) -> anyhow::Result<Vec<u8>> {
     match content {
-        ConversationItemContent::UserMessage { text }
+        ConversationItemContent::UserMessage { text, .. }
         | ConversationItemContent::AssistantMessage { text } => Ok(text.as_bytes().to_vec()),
         _ => anyhow::bail!("only user or assistant messages can back text evidence"),
     }
@@ -2301,6 +2301,7 @@ fn finalize_recovered_conversation(
         .unwrap_or_else(now_u64);
     turn.status = status;
     turn.completed_at_ts = Some(completed_at_ts);
+    turn.elapsed_ms = Some(completed_at_ts.saturating_sub(turn.started_at_ts));
     turn.error = match status {
         ConversationStatus::Completed => None,
         ConversationStatus::Failed
@@ -2330,7 +2331,7 @@ fn conversation_turn_key_from_ids(session_id: &str, run_id: &str) -> Vec<u8> {
 
 fn conversation_user_text(turn: &ConversationTurnRecord) -> Option<&str> {
     turn.items.iter().find_map(|item| match &item.content {
-        ConversationItemContent::UserMessage { text } => Some(text.as_str()),
+        ConversationItemContent::UserMessage { text, .. } => Some(text.as_str()),
         _ => None,
     })
 }
@@ -2399,7 +2400,7 @@ fn turns_to_chat_messages(turns: &[&ConversationTurnRecord]) -> Vec<ChatMessage>
     for turn in turns {
         for item in &turn.items {
             match &item.content {
-                ConversationItemContent::UserMessage { text } if !text.is_empty() => {
+                ConversationItemContent::UserMessage { text, .. } if !text.is_empty() => {
                     messages.push(ChatMessage::User(text.clone()));
                 }
                 ConversationItemContent::AssistantMessage { text } if !text.is_empty() => {

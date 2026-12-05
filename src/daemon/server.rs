@@ -9,10 +9,11 @@ use crate::daemon::memory_wire::{
 };
 use crate::daemon::protocol::{
     ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, DaemonEventPayload,
-    ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary, ProviderSummary,
-    RhaiWorkflowSummary, SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery,
-    SessionSnapshot, ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest,
-    UpdateSessionRequest, WorkflowSummary, WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
+    ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary, ProviderSettingsView,
+    ProviderSummary, RhaiWorkflowSummary, SessionHistoryRequest, SessionHistoryResponse,
+    SessionPageQuery, SessionSnapshot, SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse,
+    UpdateProjectRequest, UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse,
+    WorkflowSummary, WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
     DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
 };
 use crate::llm::types::ChatContentPart;
@@ -808,6 +809,8 @@ struct ChatRequest {
     model_message: Option<String>,
     #[serde(default)]
     messages: Vec<IncomingChatMessage>,
+    #[serde(default)]
+    attachments: Vec<crate::runtime::conversation::AttachmentRef>,
     #[serde(default, rename = "sessionId")]
     session_id: Option<String>,
 }
@@ -1288,7 +1291,7 @@ async fn session_history_handler(
             };
             let turn = &turns[turn_index];
             let input = turn.items.iter().find_map(|item| match &item.content {
-                crate::runtime::conversation::ConversationItemContent::UserMessage { text } => {
+                crate::runtime::conversation::ConversationItemContent::UserMessage { text, .. } => {
                     Some(text.clone())
                 }
                 _ => None,
@@ -1338,7 +1341,7 @@ async fn session_history_handler(
                             && candidate.items.iter().any(|item| {
                                 matches!(
                                     &item.content,
-                                    crate::runtime::conversation::ConversationItemContent::UserMessage { text }
+                                    crate::runtime::conversation::ConversationItemContent::UserMessage { text, .. }
                                         if text == last_user
                                 )
                             })
@@ -1941,7 +1944,7 @@ async fn session_command_handler(
         .await
     {
         Ok(Some(turn)) => {
-            if turn.run_kind != kind || !turn.items.iter().any(|item| matches!(&item.content, ConversationItemContent::UserMessage { text } if text == &input)) {
+            if turn.run_kind != kind || !turn.items.iter().any(|item| matches!(&item.content, ConversationItemContent::UserMessage { text, .. } if text == &input)) {
                 return (StatusCode::CONFLICT, Json(json!({"error":"operationId belongs to another command"}))).into_response();
             }
             if matches!(
@@ -2465,6 +2468,286 @@ async fn set_chat_route_handler(
         }
         Err(error) => bad_graph_request(error.to_string()),
     }
+}
+
+fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.len() >= 10 {
+        let suffix: String = trimmed
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("••••{suffix}")
+    } else {
+        "••••".to_string()
+    }
+}
+
+fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
+    let raw_disk = std::fs::read_to_string(&runtime.paths().config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let appearance = raw_disk
+        .as_ref()
+        .and_then(|v| v.get("desktop"))
+        .and_then(|v| v.get("appearance"))
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "system" | "light" | "dark"))
+        .unwrap_or("system")
+        .to_string();
+    let workspace_root = raw_disk
+        .as_ref()
+        .and_then(|v| v.get("workspaceRoot"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| runtime.workspace_root().to_string_lossy().into_owned());
+    let llm_cfg = raw_disk
+        .as_ref()
+        .and_then(|v| crate::runtime::config::load_llm_config(v).ok());
+    let chat_route = llm_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.routing.get(&crate::llm::types::TaskType::Chat).cloned())
+        .or_else(|| runtime.llm_registry.route_for(crate::llm::types::TaskType::Chat));
+
+    let providers = super::setup::setup_providers()
+        .iter()
+        .map(|pid| {
+            let id_str = pid.as_route_name();
+            let disk_provider = llm_cfg.as_ref().and_then(|cfg| cfg.providers.get(id_str));
+            let live = runtime.llm_registry.provider(*pid);
+            let base_url = disk_provider
+                .and_then(|p| p.base_url.clone())
+                .or_else(|| live.and_then(|l| l.base_url.clone()));
+            let config_key = disk_provider
+                .and_then(|p| p.api_key.as_ref().map(|s| s.expose().to_string()))
+                .filter(|s| !s.trim().is_empty());
+            let enabled = if let Some(ref cfg) = llm_cfg {
+                let allowed = cfg
+                    .enabled_providers
+                    .as_ref()
+                    .is_none_or(|allow| allow.contains(pid));
+                let denied = cfg.disabled_providers.contains(pid);
+                allowed && !denied
+            } else {
+                live.is_some_and(|l| l.enabled)
+            };
+            let has_api_key = config_key.is_some() || live.is_some_and(|l| l.is_authenticated());
+            let api_key_masked = config_key.as_deref().map(mask_api_key);
+            let key_source = if config_key.is_some() {
+                crate::llm::registry::KeySource::Config
+            } else if let Some(live) = live {
+                live.key_source.clone()
+            } else {
+                crate::llm::registry::KeySource::None
+            };
+            ProviderSettingsView {
+                id: id_str.to_string(),
+                base_url,
+                has_api_key,
+                api_key_masked,
+                enabled,
+                authenticated: has_api_key,
+                key_source,
+            }
+        })
+        .collect();
+
+    SettingsSnapshot {
+        appearance,
+        workspace_root,
+        chat_route,
+        providers,
+        data_root: runtime.paths().root.clone(),
+    }
+}
+
+async fn settings_get_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    Json(build_settings_snapshot(&runtime)).into_response()
+}
+
+async fn settings_update_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<UpdateSettingsRequest>,
+) -> Response {
+    if let Some(ref appearance) = request.appearance {
+        if !matches!(appearance.as_str(), "system" | "light" | "dark") {
+            return bad_graph_request(format!(
+                "appearance must be 'system', 'light', or 'dark', got '{appearance}'"
+            ));
+        }
+    }
+    if let Some(Some(ref root)) = request.workspace_root {
+        if let Err(error) = crate::runtime::config::validate_workspace_root(root) {
+            return bad_graph_request(error.to_string());
+        }
+    }
+    let allowed_providers = super::setup::setup_providers();
+    let mut normalized_providers = Vec::new();
+    for (raw_id, patch) in &request.providers {
+        let Some(pid) = crate::llm::types::ProviderId::from_route_name(raw_id) else {
+            return bad_graph_request(format!("unknown provider `{raw_id}`"));
+        };
+        if !allowed_providers.contains(&pid) {
+            return bad_graph_request(format!("provider `{raw_id}` is not compiled in this bundle"));
+        }
+        normalized_providers.push((pid, patch.clone()));
+    }
+    if let Some(ref route) = request.chat_route {
+        let Some(pid) = crate::llm::types::ProviderId::from_route_name(&route.provider) else {
+            return bad_graph_request(format!("unknown provider `{}`", route.provider));
+        };
+        if !allowed_providers.contains(&pid) {
+            return bad_graph_request(format!(
+                "provider `{}` is not compiled in this bundle",
+                route.provider
+            ));
+        }
+        if route.model.trim().is_empty() {
+            return bad_graph_request("chatRoute.model must not be empty");
+        }
+    }
+
+    let providers_changed = !normalized_providers.is_empty();
+    let workspace_changed = request.workspace_root.is_some();
+
+    let persist_result = super::setup::update_config_json(runtime.paths(), true, |root, _| {
+        if let Some(ref appearance) = request.appearance {
+            let desktop = root.entry("desktop").or_insert_with(|| json!({}));
+            let desktop = desktop
+                .as_object_mut()
+                .context("desktop configuration must be an object")?;
+            desktop.insert("appearance".into(), json!(appearance));
+        }
+        if let Some(ref workspace_root) = request.workspace_root {
+            match workspace_root {
+                Some(path) => {
+                    let canonical = crate::runtime::config::validate_workspace_root(path)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    root.insert(
+                        "workspaceRoot".into(),
+                        json!(canonical.to_string_lossy().into_owned()),
+                    );
+                }
+                None => {
+                    root.remove("workspaceRoot");
+                }
+            }
+        }
+        if providers_changed || request.chat_route.is_some() {
+            let llm = root.entry("llm").or_insert_with(|| json!({}));
+            let llm = llm
+                .as_object_mut()
+                .context("llm configuration must be an object")?;
+            if providers_changed {
+                {
+                    let providers = llm.entry("providers").or_insert_with(|| json!({}));
+                    let providers = providers
+                        .as_object_mut()
+                        .context("llm.providers must be an object")?;
+                    for (pid, patch) in &normalized_providers {
+                        let key = pid.as_route_name();
+                        let entry = providers.entry(key).or_insert_with(|| json!({}));
+                        let entry = entry
+                            .as_object_mut()
+                            .context("provider entry must be an object")?;
+                        if !pid.uses_subscription() {
+                            if patch.clear_api_key {
+                                entry.remove("apiKey");
+                            } else if let Some(ref api_key) = patch.api_key {
+                                let trimmed = api_key.trim();
+                                if !trimmed.is_empty() {
+                                    entry.insert("apiKey".into(), json!(trimmed));
+                                }
+                            }
+                            if let Some(ref base_url) = patch.base_url {
+                                match base_url {
+                                    Some(url) if !url.trim().is_empty() => {
+                                        entry.insert("baseUrl".into(), json!(url.trim()));
+                                    }
+                                    _ => {
+                                        entry.remove("baseUrl");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (pid, patch) in &normalized_providers {
+                    let key = pid.as_route_name();
+                    if let Some(enabled) = patch.enabled {
+                        if let Some(Value::Array(disabled)) = llm.get_mut("disabled_providers") {
+                            disabled.retain(|v| v.as_str() != Some(key));
+                            if !enabled {
+                                disabled.push(json!(key));
+                            }
+                        } else if !enabled {
+                            llm.insert("disabled_providers".into(), json!([key]));
+                        }
+                        if let Some(Value::Array(allow)) = llm.get_mut("enabled_providers") {
+                            allow.retain(|v| v.as_str() != Some(key));
+                            if enabled {
+                                allow.push(json!(key));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref route) = request.chat_route {
+                let canonical_provider = crate::llm::types::ProviderId::from_route_name(&route.provider)
+                    .map(|p| p.as_route_name().to_string())
+                    .unwrap_or_else(|| route.provider.clone());
+                let routing = llm.entry("routing").or_insert_with(|| json!({}));
+                let routing = routing
+                    .as_object_mut()
+                    .context("llm.routing must be an object")?;
+                let chat = routing.entry("chat").or_insert_with(|| json!({}));
+                let chat = chat
+                    .as_object_mut()
+                    .context("llm.routing.chat must be an object")?;
+                chat.insert("provider".into(), json!(canonical_provider));
+                chat.insert("model".into(), json!(route.model.trim()));
+                match route.reasoning_effort {
+                    Some(effort) => {
+                        chat.insert("reasoningEffort".into(), json!(effort));
+                    }
+                    None => {
+                        chat.remove("reasoningEffort");
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    if let Err(error) = persist_result {
+        return setup_error(&error);
+    }
+
+    let mut restart_required = providers_changed || workspace_changed;
+    if !restart_required {
+        if let Some(ref route) = request.chat_route {
+            if runtime
+                .llm_registry
+                .set_chat_route(&route.provider, route.model.trim(), route.reasoning_effort)
+                .is_err()
+            {
+                restart_required = true;
+            }
+        }
+    }
+
+    let settings = build_settings_snapshot(&runtime);
+    Json(UpdateSettingsResponse {
+        saved: true,
+        restart_required,
+        settings,
+    })
+    .into_response()
 }
 
 async fn event_stream_handler(
@@ -4205,7 +4488,15 @@ async fn chat_handler(
     use crate::harness::inbox::{self, InputKind};
     let kind = body.input_kind;
     let harness = body.harness.clone();
-    let user_parts = match request_parts(body) {
+    let (resolved_attachments, attachment_parts) = match resolve_chat_attachments(&body.attachments)
+    {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+        }
+    };
+    let display_text = canonical_message.clone();
+    let user_parts = match request_parts(body, !resolved_attachments.is_empty()) {
         Ok(parts) => parts,
         Err(error) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
@@ -4215,16 +4506,27 @@ async fn chat_handler(
     let req_id = request_id.clone();
     let sess_id = session_id.clone();
 
-    let canonical_parts = if canonical_message.is_empty() {
+    let image_only_parts: Vec<ChatContentPart> = attachment_parts
+        .iter()
+        .filter(|part| matches!(part, ChatContentPart::Image { .. }))
+        .cloned()
+        .collect();
+    let mut canonical_parts = if canonical_message.is_empty() {
         user_parts.clone()
     } else {
         vec![ChatContentPart::text(canonical_message)]
     };
-    let model_parts = if model_message.is_empty() {
+    if canonical_parts.is_empty() {
+        canonical_parts = attachment_parts.clone();
+    } else {
+        canonical_parts.extend(image_only_parts);
+    }
+    let mut model_parts = if model_message.is_empty() {
         user_parts
     } else {
         vec![ChatContentPart::text(model_message)]
     };
+    model_parts.extend(attachment_parts);
     let digest = match inbox::digest(kind, &canonical_parts, &model_parts, &harness) {
         Ok(value) => value,
         Err(error) => return internal_error("chatDigest", &error),
@@ -4283,7 +4585,11 @@ async fn chat_handler(
                 .into_response();
         }
     };
-    let mut prepared = session.prepare_turn_parts(canonical_parts.clone());
+    let mut prepared = session.prepare_turn_with_attachments(
+        display_text,
+        canonical_parts.clone(),
+        resolved_attachments,
+    );
     prepared.bind_request_id(request_id.clone());
     prepared.bind_harness(harness.clone());
     let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
@@ -4705,7 +5011,78 @@ fn error_event(message: impl Into<String>) -> Event {
     ))
 }
 
-fn request_parts(body: ChatRequest) -> Result<Vec<ChatContentPart>, String> {
+fn resolve_chat_attachments(
+    raw: &[crate::runtime::conversation::AttachmentRef],
+) -> Result<(Vec<crate::runtime::conversation::AttachmentRef>, Vec<ChatContentPart>), String> {
+    const MAX_CHAT_ATTACHMENTS: usize = 16;
+    const MAX_CHAT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+    if raw.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(format!("too many attachments (max {MAX_CHAT_ATTACHMENTS})"));
+    }
+    let mut resolved = Vec::with_capacity(raw.len());
+    let mut parts = Vec::with_capacity(raw.len());
+    for item in raw {
+        let trimmed = item.path.trim();
+        if trimmed.is_empty() {
+            return Err("attachment path must not be empty".to_string());
+        }
+        let canonical = std::fs::canonicalize(trimmed)
+            .map_err(|error| format!("attachment '{trimmed}' cannot be accessed: {error}"))?;
+        let meta = std::fs::metadata(&canonical).map_err(|error| {
+            format!(
+                "attachment '{}' cannot be inspected: {error}",
+                canonical.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "attachment '{}' must be a regular file",
+                canonical.display()
+            ));
+        }
+        let (detected_mime, is_image) = crate::runtime::conversation::mime_type_for_path(&canonical);
+        let size_bytes = meta.len();
+        if is_image && size_bytes > MAX_CHAT_IMAGE_BYTES {
+            return Err(format!(
+                "image attachment '{}' exceeds 32 MiB limit",
+                canonical.display()
+            ));
+        }
+        let name = if !item.name.trim().is_empty() {
+            item.name.trim().to_string()
+        } else {
+            canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string()
+        };
+        let mime_type = detected_mime.or_else(|| item.mime_type.clone());
+        let canonical_path = canonical.to_string_lossy().into_owned();
+        if is_image {
+            parts.push(ChatContentPart::Image {
+                source: crate::llm::types::ImageSource::LocalPath {
+                    path: canonical_path.clone(),
+                },
+                alt: Some(name.clone()),
+            });
+        } else {
+            parts.push(ChatContentPart::text(format!(
+                "[Attached file: {name} ({canonical_path})]"
+            )));
+        }
+        resolved.push(crate::runtime::conversation::AttachmentRef {
+            path: canonical_path,
+            name,
+            mime_type,
+            size_bytes: Some(size_bytes),
+            is_image,
+        });
+    }
+    Ok((resolved, parts))
+}
+
+fn request_parts(body: ChatRequest, allow_empty: bool) -> Result<Vec<ChatContentPart>, String> {
     if !body.message.is_empty() {
         return Ok(vec![ChatContentPart::text(body.message)]);
     }
@@ -4716,13 +5093,27 @@ fn request_parts(body: ChatRequest) -> Result<Vec<ChatContentPart>, String> {
         .rev()
         .find(|message| message.role == "user")
     else {
-        return Err("missing message or user messages".to_string());
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err("missing message or user messages".to_string())
+        };
     };
 
     match message.content {
-        IncomingChatContent::Text(text) => Ok(vec![ChatContentPart::text(text)]),
+        IncomingChatContent::Text(text) => {
+            if text.is_empty() && allow_empty {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![ChatContentPart::text(text)])
+            }
+        }
         IncomingChatContent::Parts(parts) if parts.is_empty() => {
-            Err("user message content parts cannot be empty".to_string())
+            if allow_empty {
+                Ok(Vec::new())
+            } else {
+                Err("user message content parts cannot be empty".to_string())
+            }
         }
         IncomingChatContent::Parts(parts) => Ok(parts),
     }
@@ -4782,6 +5173,10 @@ impl ChatServer {
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))
             .route("/v1/setup", post(setup_handler))
+            .route(
+                "/v1/settings",
+                get(settings_get_handler).post(settings_update_handler),
+            )
             .route("/v1/events", get(event_stream_handler))
             .route(
                 "/v1/projects",
@@ -5136,7 +5531,7 @@ mod tests {
             1
         );
         assert!(
-            matches!(&turns[0].items[0].content,crate::runtime::conversation::ConversationItemContent::UserMessage{text} if text==&submission.canonical_message)
+            matches!(&turns[0].items[0].content,crate::runtime::conversation::ConversationItemContent::UserMessage{text, ..} if text==&submission.canonical_message)
         );
         let fresh = ChatSubmission::new(
             submission.canonical_message.clone(),
@@ -5674,10 +6069,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&native[0].items[0].content, ConversationItemContent::UserMessage { text } if text.len() > 256*1024)
+            matches!(&native[0].items[0].content, ConversationItemContent::UserMessage { text, .. } if text.len() > 256*1024)
         );
         assert!(
-            matches!(&merged.conversations[0].items[0].content, ConversationItemContent::UserMessage { text } if text.contains("Preview of") && text.contains("page-turn-0"))
+            matches!(&merged.conversations[0].items[0].content, ConversationItemContent::UserMessage { text, .. } if text.contains("Preview of") && text.contains("page-turn-0"))
         );
         server.client.clear_session("default").await.unwrap();
         let stale: anyhow::Result<SessionSnapshot> = server
@@ -7347,5 +7742,184 @@ mod tests {
         let src_json = serde_json::to_string(&src_window).unwrap();
         assert!(src_json.contains("Day 1 museums"));
         assert!(!src_json.contains("Day 2 food"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_attachments_validate_and_persist_user_message_metadata() {
+        use crate::daemon::client::{ChatResponse, ChatSubmission};
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let ws = runtime.workspace_root().to_path_buf();
+        let pdf_path = ws.join("itinerary.pdf");
+        let img_path = ws.join("map.png");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+        std::fs::write(
+            &img_path,
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let created = server
+            .client
+            .create_session_in_project(None, Some("Attachments Test".to_string()))
+            .await
+            .unwrap();
+
+        // Missing path should be rejected with 400.
+        let mut bad_sub = ChatSubmission::new("check".into(), "check".into());
+        bad_sub.attachments.push(crate::runtime::conversation::AttachmentRef {
+            path: ws.join("does-not-exist.pdf").to_string_lossy().into_owned(),
+            name: String::new(),
+            mime_type: None,
+            size_bytes: None,
+            is_image: false,
+        });
+        let err = match server.client.submit_chat(&created.session_id, &bad_sub).await {
+            Ok(_) => panic!("expected 400 error for missing attachment"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("400"));
+
+        // Valid PDF + PNG attachments succeed even with empty text.
+        let mut sub = ChatSubmission::new(String::new(), String::new());
+        sub.attachments.push(crate::runtime::conversation::AttachmentRef {
+            path: pdf_path.to_string_lossy().into_owned(),
+            name: String::new(),
+            mime_type: None,
+            size_bytes: None,
+            is_image: false,
+        });
+        sub.attachments.push(crate::runtime::conversation::AttachmentRef {
+            path: img_path.to_string_lossy().into_owned(),
+            name: String::new(),
+            mime_type: None,
+            size_bytes: None,
+            is_image: true,
+        });
+        match server
+            .client
+            .submit_chat(&created.session_id, &sub)
+            .await
+            .unwrap()
+        {
+            ChatResponse::Stream { mut events, .. } => {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while events.recv().await.is_some() {}
+                })
+                .await
+                .unwrap();
+                events.shutdown().await;
+            }
+            ChatResponse::Existing(_) => panic!("expected live stream"),
+        }
+
+        let snap = server.client.session(&created.session_id).await.unwrap();
+        let turn = &snap.conversations[0];
+        assert!(turn.elapsed_ms.is_some());
+        match &turn.items[0].content {
+            crate::runtime::conversation::ConversationItemContent::UserMessage {
+                text,
+                attachments,
+            } => {
+                assert_eq!(text, "");
+                assert_eq!(attachments.len(), 2);
+                assert_eq!(attachments[0].name, "itinerary.pdf");
+                assert_eq!(attachments[0].mime_type.as_deref(), Some("application/pdf"));
+                assert!(!attachments[0].is_image);
+                assert_eq!(attachments[1].name, "map.png");
+                assert_eq!(attachments[1].mime_type.as_deref(), Some("image/png"));
+                assert!(attachments[1].is_image);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_get_and_post_mask_keys_validate_and_preserve_existing_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let config_path = std::path::PathBuf::from(&runtime.paths().config);
+        let mut disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        disk["llm"]["providers"]["openai"]["apiKey"] = serde_json::json!("sk-secret-key-9876");
+        std::fs::write(&config_path, serde_json::to_string_pretty(&disk).unwrap()).unwrap();
+
+        let initial = server.client.get_settings().await.unwrap();
+        assert_eq!(initial.appearance, "system");
+        let openai = initial
+            .providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .expect("openai provider view");
+        assert!(openai.has_api_key);
+        assert_eq!(openai.api_key_masked.as_deref(), Some("••••9876"));
+        let serialized_initial = serde_json::to_string(&initial).unwrap();
+        assert!(!serialized_initial.contains("sk-secret-key-9876"));
+
+        // Updating only appearance requires no restart and preserves apiKey + 0600 permissions.
+        let res = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                appearance: Some("dark".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(res.saved);
+        assert!(!res.restart_required);
+        assert_eq!(res.settings.appearance, "dark");
+        let raw_after = std::fs::read_to_string(&config_path).unwrap();
+        assert!(raw_after.contains("sk-secret-key-9876"));
+        let mode = std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Invalid appearance returns 400 and leaves file intact.
+        let err = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                appearance: Some("neon".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("400"));
+        let refreshed = server.client.get_settings().await.unwrap();
+        assert_eq!(refreshed.appearance, "dark");
+
+        // Updating baseUrl marks restartRequired and omits plaintext secret from response.
+        let mut patches = std::collections::HashMap::new();
+        patches.insert(
+            "openai".to_string(),
+            crate::daemon::protocol::ProviderSettingsPatch {
+                base_url: Some(Some("https://example.invalid/v1".to_string())),
+                ..Default::default()
+            },
+        );
+        let res2 = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                providers: patches,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(res2.restart_required);
+        let openai2 = res2
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .unwrap();
+        assert_eq!(
+            openai2.base_url.as_deref(),
+            Some("https://example.invalid/v1")
+        );
+        assert_eq!(openai2.api_key_masked.as_deref(), Some("••••9876"));
     }
 }

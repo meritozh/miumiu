@@ -47,7 +47,7 @@ impl Package {
                 let mut items = Vec::new();
                 for item in turn.items {
                     let (role, text) = match item.content {
-                        ConversationItemContent::UserMessage { text } => ("user", text),
+                        ConversationItemContent::UserMessage { text, .. } => ("user", text),
                         ConversationItemContent::AssistantMessage { text } => ("assistant", text),
                         _ => continue,
                     };

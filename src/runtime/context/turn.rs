@@ -462,6 +462,7 @@ impl ContextTurn {
         if running.status != ConversationStatus::Running {
             running.status = ConversationStatus::Running;
             running.completed_at_ts = None;
+            running.elapsed_ms = None;
             running.error = None;
         }
         self.coordinator.runtime.cache_conversation_turn(&running)?;

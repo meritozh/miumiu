@@ -19,7 +19,8 @@ use crate::memory::system::{
 use crate::plugins::AgentPlugin;
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{
-    ConversationEvent, ConversationProjector, ConversationStatus, ConversationTurnRecord,
+    AttachmentRef, ConversationEvent, ConversationItemContent, ConversationProjector,
+    ConversationStatus, ConversationTurnRecord,
 };
 use crate::runtime::graph::{EffectResolution, GraphEngine, GraphRun, GraphRunStatus};
 use crate::runtime::run::{
@@ -183,7 +184,6 @@ impl SessionRuntime {
         self.store.ensure_chat_session("default", "chat").await
     }
 
-    #[cfg(test)]
     pub(crate) fn prompts(&self) -> &Arc<dyn Prompts> {
         &self.prompts
     }
@@ -519,6 +519,43 @@ impl SessionAgent {
         prepared
     }
 
+    pub fn prepare_turn_with_attachments(
+        &self,
+        display_text: impl Into<String>,
+        canonical_parts: Vec<ChatContentPart>,
+        attachments: Vec<AttachmentRef>,
+    ) -> PreparedChatTurn {
+        let display_text = display_text.into();
+        let context = RunContext::chat(&self.session_id, &self.feature_snapshot);
+        let mut initial_turn = ConversationTurnRecord::new(
+            &self.session_id,
+            &context.run_id,
+            RunKind::Chat,
+            &display_text,
+        );
+        if let Some(ConversationItemContent::UserMessage {
+            attachments: slot, ..
+        }) = initial_turn.items.first_mut().map(|item| &mut item.content)
+        {
+            *slot = attachments;
+        }
+        let canonical_user_text = if display_text.is_empty() {
+            content_parts_text(&canonical_parts)
+        } else {
+            display_text
+        };
+        PreparedChatTurn {
+            selection: Default::default(),
+            human_input: None,
+            context,
+            initial_turn,
+            agent_turn: self.agent.new_turn(),
+            request_id: None,
+            canonical_user_parts: canonical_parts,
+            canonical_user_text,
+        }
+    }
+
     pub fn cancel_active_turn(&self) -> bool {
         let active = self
             .active_turn
@@ -614,12 +651,56 @@ impl SessionAgent {
     ) -> PreparedChatTurn {
         let mut prepared = self.prepare_turn_parts(input.canonical.clone());
         prepared.context = input.admission.run.clone();
+        let attachments: Vec<AttachmentRef> = input
+            .canonical
+            .iter()
+            .filter_map(|part| match part {
+                ChatContentPart::Image {
+                    source: crate::llm::types::ImageSource::LocalPath { path },
+                    alt,
+                } => {
+                    let file_path = std::path::Path::new(path);
+                    let (mime_type, _) = crate::runtime::conversation::mime_type_for_path(file_path);
+                    let name = alt
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            file_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| path.clone());
+                    let size_bytes = std::fs::metadata(file_path).ok().map(|m| m.len());
+                    Some(AttachmentRef {
+                        path: path.clone(),
+                        name,
+                        mime_type,
+                        size_bytes,
+                        is_image: true,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
         prepared.initial_turn = ConversationTurnRecord::new(
             self.session_id(),
             prepared.run_id(),
             RunKind::Chat,
             &prepared.canonical_user_text,
         );
+        if !attachments.is_empty() {
+            if let Some(ConversationItemContent::UserMessage {
+                attachments: slot, ..
+            }) = prepared
+                .initial_turn
+                .items
+                .first_mut()
+                .map(|item| &mut item.content)
+            {
+                *slot = attachments;
+            }
+        }
         prepared.bind_request_id(input.receipt.request_id.clone());
         prepared.bind_harness(input.selection.clone());
         prepared
@@ -734,8 +815,11 @@ impl SessionAgent {
         let run = match self.run_engine.begin(context).await {
             Ok(run) => run,
             Err(error) => {
+                let completed_at_ts = now_u64();
                 initial_turn.status = ConversationStatus::Failed;
-                initial_turn.completed_at_ts = Some(now_u64());
+                initial_turn.completed_at_ts = Some(completed_at_ts);
+                initial_turn.elapsed_ms =
+                    Some(completed_at_ts.saturating_sub(initial_turn.started_at_ts));
                 initial_turn.error = Some(error.to_string());
                 let _ = self.store.upsert_conversation_turn(&initial_turn).await;
                 let _ = self.conversation_tx.send(ConversationEvent::TurnCompleted {
@@ -1111,6 +1195,7 @@ impl SessionAgent {
                     let mut running_turn = terminal_turn.clone();
                     running_turn.status = ConversationStatus::Running;
                     running_turn.completed_at_ts = None;
+                    running_turn.elapsed_ms = None;
                     running_turn.error = None;
                     store.upsert_conversation_turn(&running_turn).await?;
                     return anyhow::Ok(RecordedConversation {
@@ -1313,6 +1398,7 @@ fn finalize_conversation_projection(
 ) {
     turn.status = status;
     turn.completed_at_ts = Some(completed_at_ts);
+    turn.elapsed_ms = Some(completed_at_ts.saturating_sub(turn.started_at_ts));
     turn.error = error;
     for item in &mut turn.items {
         let should_finalize = item.status == ConversationStatus::Running
