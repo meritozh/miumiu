@@ -874,7 +874,27 @@ mod tests {
                     } else {
                         "setup"
                     };
-                    json_http_response(&json!({ "status": st }))
+                    let body = json!({ "status": st }).to_string();
+                    let proof_header = req
+                        .header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER)
+                        .map(|nonce| {
+                            let proof = miumiu_contracts::daemon::daemon_identity_proof(
+                                cap,
+                                daemon::DAEMON_API_VERSION,
+                                &expected_root,
+                                nonce,
+                            );
+                            format!(
+                                "{}: {proof}\r\n",
+                                miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER
+                            )
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n{proof_header}Content-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
                 } else if req.method == "GET" && req.path == "/v1/setup/status" {
                     assert_eq!(
                         req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER),
@@ -948,6 +968,158 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         tokio_rt().block_on(server_handle).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_daemon_host_rejects_impostor_without_sending_secrets() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-impostor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let leaked_secret = Arc::new(AtomicBool::new(false));
+        let leaked_secret_srv = leaked_secret.clone();
+        let saw_health = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_health_srv = saw_health.clone();
+
+        let server_handle = tokio_rt().spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            addr_tx.send(addr).unwrap();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await;
+                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_some()
+                    || req.header("authorization").is_some()
+                    || req.path.starts_with("/v1/setup")
+                {
+                    leaked_secret_srv.store(true, Ordering::SeqCst);
+                }
+                if req.method == "GET" && req.path == "/health" {
+                    saw_health_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let response = json_http_response(&json!({ "status": "setup" }));
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        std::fs::write(
+            &paths.config,
+            json!({
+                "daemon": { "port": addr.port(), "authToken": "bearer-secret-token" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = LocalDaemonHost::with_paths(paths);
+        let launch_err = host.launch_state().unwrap_err();
+        assert!(
+            launch_err.to_string().contains("identity proof"),
+            "unexpected launch error: {launch_err}"
+        );
+        let setup_err = host
+            .submit_setup(json!({
+                "provider": "openai",
+                "apiKey": "sk-must-not-leak",
+                "baseUrl": "",
+                "model": "gpt-4o"
+            }))
+            .unwrap_err();
+        assert!(
+            setup_err.to_string().contains("identity proof"),
+            "unexpected setup error: {setup_err}"
+        );
+
+        tokio_rt().block_on(server_handle).unwrap();
+        assert_eq!(saw_health.load(Ordering::SeqCst), 2);
+        assert!(!leaked_secret.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_daemon_host_does_not_follow_redirects_or_leak_headers() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-redirect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let (ports_tx, ports_rx) = std::sync::mpsc::channel();
+        let sink_hit = Arc::new(AtomicBool::new(false));
+        let sink_hit_srv = sink_hit.clone();
+        let (sink_shutdown_tx, mut sink_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_handle = tokio_rt().spawn(async move {
+            let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sink_addr = sink_listener.local_addr().unwrap();
+            let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirect_addr = redirect_listener.local_addr().unwrap();
+            ports_tx.send((redirect_addr.port(), sink_addr.port())).unwrap();
+
+            let sink_task = tokio::spawn(async move {
+                tokio::select! {
+                    _ = &mut sink_shutdown_rx => {}
+                    accepted = sink_listener.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let _ = read_http_request(&mut socket).await;
+                        sink_hit_srv.store(true, Ordering::SeqCst);
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                }
+            });
+
+            let (mut socket, _) = redirect_listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            assert!(req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_none());
+            assert!(req.header("authorization").is_none());
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://127.0.0.1:{}/steal\r\nContent-Length: 0\r\n\r\n",
+                sink_addr.port()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = sink_shutdown_tx.send(());
+            sink_task.await.unwrap();
+        });
+
+        let (redirect_port, _sink_port) = ports_rx.recv().unwrap();
+        std::fs::write(
+            &paths.config,
+            json!({
+                "daemon": { "port": redirect_port, "authToken": "bearer-secret-token" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = LocalDaemonHost::with_paths(paths);
+        let err = host.launch_state().unwrap_err();
+        assert!(err.to_string().contains("302"), "unexpected error: {err}");
+
+        tokio_rt().block_on(server_handle).unwrap();
+        assert!(!sink_hit.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

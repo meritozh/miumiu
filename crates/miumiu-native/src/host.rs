@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use miumiu_contracts::daemon::{
-    read_capability, SetupProviderOption, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER,
+    read_capability, verify_daemon_identity_proof, SetupProviderOption, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER,
     MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use plugin_config::{load_daemon_config, RuntimePaths};
@@ -86,10 +87,7 @@ impl LocalDaemonHost {
     ) -> anyhow::Result<(DaemonConnection, String, ControlStatusPayload)> {
         self.paths.bootstrap_directories()?;
         let (port, auth_token) = read_daemon_endpoint(&self.paths)?;
-        let http = reqwest::Client::builder()
-            .timeout(CONTROL_HTTP_TIMEOUT)
-            .build()
-            .context("failed to build daemon control HTTP client")?;
+        let http = build_control_http_client()?;
 
         run_sync_future(async {
             if let Some(found) =
@@ -235,18 +233,14 @@ impl DaemonHost for LocalDaemonHost {
         if health_status == "setup" || status.needs_setup == Some(true) {
             anyhow::bail!("daemon requires configuration; complete onboarding first");
         }
-        let http = reqwest::Client::builder()
-            .timeout(CONTROL_HTTP_TIMEOUT)
-            .build()?;
+        let http = build_control_http_client()?;
         run_sync_future(wait_for_bootstrap(&http, &conn))?;
         Ok(conn)
     }
 
     fn submit_setup(&self, payload: Value) -> anyhow::Result<Value> {
         let (conn, _, status) = self.ensure_control_connection()?;
-        let http = reqwest::Client::builder()
-            .timeout(CONTROL_HTTP_TIMEOUT)
-            .build()?;
+        let http = build_control_http_client()?;
         let providers = if status.setup_providers.is_empty() {
             fallback_setup_providers()
         } else {
@@ -445,34 +439,66 @@ fn detect_cua_driver() -> Option<String> {
     None
 }
 
+fn build_control_http_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(CONTROL_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .context("failed to build daemon control HTTP client")
+}
+
 async fn try_existing_daemon(
     http: &reqwest::Client,
     port: u16,
     auth_token: Option<&str>,
     paths: &RuntimePaths,
 ) -> anyhow::Result<Option<(DaemonConnection, String, ControlStatusPayload)>> {
+    let Ok(capability) = read_capability(&paths.memory_operator_capability()) else {
+        return Ok(None);
+    };
     let base_url = format!("http://127.0.0.1:{port}");
-    let Ok(health_resp) = http.get(format!("{base_url}/health")).send().await else {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let Ok(health_resp) = http
+        .get(format!("{base_url}/health"))
+        .header(DAEMON_HEALTH_NONCE_HEADER, &nonce)
+        .send()
+        .await
+    else {
         return Ok(None);
     };
-    if !health_resp.status().is_success() {
-        return Ok(None);
+    if health_resp.status() != reqwest::StatusCode::OK {
+        anyhow::bail!(
+            "refusing to connect to listener on 127.0.0.1:{port}: /health returned HTTP {}",
+            health_resp.status().as_u16()
+        );
     }
-    let Ok(health_json) = health_resp.json::<Value>().await else {
-        return Ok(None);
-    };
-    let Some(health_status) = health_json
+    let proof = health_resp
+        .headers()
+        .get(DAEMON_IDENTITY_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    anyhow::ensure!(
+        verify_daemon_identity_proof(
+            &capability,
+            DAEMON_API_VERSION,
+            &paths.root,
+            &nonce,
+            proof,
+        ),
+        "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
+    );
+    let health_json = health_resp
+        .json::<Value>()
+        .await
+        .context("invalid daemon /health payload")?;
+    let health_status = health_json
         .get("status")
         .and_then(Value::as_str)
         .filter(|s| matches!(*s, "ok" | "setup"))
         .map(str::to_owned)
-    else {
-        return Ok(None);
-    };
+        .context("unexpected daemon /health status")?;
 
-    let Ok(capability) = read_capability(&paths.memory_operator_capability()) else {
-        return Ok(None);
-    };
     let conn = DaemonConnection {
         base_url,
         auth_token: auth_token.map(str::to_owned),

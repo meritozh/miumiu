@@ -57,8 +57,13 @@ struct EnrichedTurn {
 
 impl DaemonHttpClient {
     pub(crate) fn new(conn: DaemonConnection) -> Self {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("daemon HTTP client");
         Self {
-            http: reqwest::Client::new(),
+            http,
             conn,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
         }

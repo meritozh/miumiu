@@ -346,6 +346,7 @@ pub(crate) async fn serve_until_configured(
                         .filter(|token| !token.is_empty())
                 }),
                 memory_operator_capability: capability,
+                data_root: paths.root.clone(),
             },
             super::server::auth_middleware,
         ))
@@ -802,6 +803,34 @@ mod tests {
         let capability =
             super::super::memory_wire::read_capability(&paths.memory_operator_capability())
                 .unwrap();
+        let plain_health = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert!(plain_health
+            .headers()
+            .get(miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
+            .is_none());
+        let nonce = "setup-nonce-0123456789";
+        let setup_health = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER, nonce)
+            .send()
+            .await
+            .unwrap();
+        let setup_proof = setup_health
+            .headers()
+            .get(miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(miumiu_contracts::daemon::verify_daemon_identity_proof(
+            &capability,
+            DAEMON_API_VERSION,
+            &paths.root,
+            nonce,
+            setup_proof,
+        ));
         let client =
             crate::daemon::client::DaemonClient::connected_for_test(port, capability.clone());
         let status: ControlStatus = client.get_json("/v1/setup/status", &[]).await.unwrap();
@@ -847,12 +876,34 @@ mod tests {
             runtime.clone(),
             retained,
             None,
-            capability,
+            capability.clone(),
             production_rx,
         )
         .await
         .unwrap();
         assert_eq!(production.port, port);
+        let prod_nonce = "prod-nonce-0123456789";
+        let prod_health = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .header(
+                miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER,
+                prod_nonce,
+            )
+            .send()
+            .await
+            .unwrap();
+        let prod_proof = prod_health
+            .headers()
+            .get(miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(miumiu_contracts::daemon::verify_daemon_identity_proof(
+            &capability,
+            DAEMON_API_VERSION,
+            &paths.root,
+            prod_nonce,
+            prod_proof,
+        ));
         let bootstrap = client.bootstrap().await.unwrap();
         assert_eq!(bootstrap.data_root, paths.root);
         assert_eq!(bootstrap.api_version, DAEMON_API_VERSION);
