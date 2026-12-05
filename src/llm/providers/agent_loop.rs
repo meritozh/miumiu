@@ -516,6 +516,7 @@ pub struct AgentRunParams {
     pub model_context_limit: u32,
     pub model_input_limit: Option<u32>,
     pub explicit_context_budget: Option<usize>,
+    pub additional_params: Option<serde_json::Value>,
 }
 
 impl AgentRunParams {
@@ -1051,6 +1052,9 @@ where
         if output_bound > 0 {
             request = request.max_tokens(output_bound);
         }
+        if let Some(extra) = self.params.additional_params.clone() {
+            request = request.additional_params(extra);
+        }
         let request = request.build();
         let frozen = match &params.context {
             Some(ctx) => {
@@ -1565,6 +1569,7 @@ mod tests {
             model_context_limit: 0,
             model_input_limit: None,
             explicit_context_budget: None,
+            additional_params: None,
         }
     }
 

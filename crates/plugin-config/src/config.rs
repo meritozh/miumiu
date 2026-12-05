@@ -19,6 +19,13 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct DesktopConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -35,6 +42,8 @@ pub struct AppConfig {
     /// working directory at runtime startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub desktop: DesktopConfig,
     #[serde(default)]
     pub mcp: McpConfig,
     #[serde(default)]
@@ -605,18 +614,7 @@ fn load_config_impl(
 
     // Validate workspace_root is safe (not "/").
     if let Some(ref root) = workspace_root {
-        let canonical = std::fs::canonicalize(root).map_err(|e| {
-            ConfigError::Validation(format!(
-                "workspaceRoot '{}' cannot be canonicalized: {e}",
-                root
-            ))
-        })?;
-        if canonical == std::path::Path::new("/") {
-            return Err(ConfigError::Validation(
-                "workspaceRoot cannot be '/' — refusing to grant access to entire filesystem"
-                    .into(),
-            ));
-        }
+        validate_workspace_root(root)?;
     }
 
     let codex_status = llm
@@ -696,6 +694,23 @@ fn load_config_impl(
         .transpose()
         .map_err(|e| ConfigError::Validation(format!("disabledHarnesses: {e}")))?
         .unwrap_or_default();
+    let desktop: DesktopConfig = parsed
+        .get("desktop")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: format!("desktop config: {e}"),
+        })?
+        .unwrap_or_default();
+    if let Some(ref mode) = desktop.appearance {
+        if !matches!(mode.as_str(), "system" | "light" | "dark") {
+            return Err(ConfigError::Validation(format!(
+                "desktop.appearance must be 'system', 'light', or 'dark', got '{mode}'"
+            )));
+        }
+    }
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
         harness_advisor: parsed
             .get("harnessAdvisor")
@@ -710,6 +725,7 @@ fn load_config_impl(
         llm,
         agents,
         workspace_root,
+        desktop,
         mcp,
         skills,
         plugins,
@@ -718,6 +734,34 @@ fn load_config_impl(
         standing_orders,
         daemon,
     })))
+}
+
+pub fn validate_workspace_root(root: &str) -> Result<std::path::PathBuf, ConfigError> {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Validation(
+            "workspaceRoot must not be empty".into(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(trimmed).map_err(|e| {
+        ConfigError::Validation(format!(
+            "workspaceRoot '{}' cannot be canonicalized: {e}",
+            root
+        ))
+    })?;
+    if canonical.parent().is_none() || canonical == std::path::Path::new("/") {
+        return Err(ConfigError::Validation(
+            "workspaceRoot cannot be '/' — refusing to grant access to entire filesystem"
+                .into(),
+        ));
+    }
+    if !canonical.is_dir() {
+        return Err(ConfigError::Validation(format!(
+            "workspaceRoot '{}' must be a directory",
+            root
+        )));
+    }
+    Ok(canonical)
 }
 
 #[cfg(test)]
@@ -903,5 +947,65 @@ mod tests {
         let config = load_plugins_config(&paths).unwrap();
 
         assert_eq!(config.paths, vec!["./plugins/demo"]);
+    }
+
+    #[test]
+    fn validate_workspace_root_checks_path_safety() {
+        assert!(validate_workspace_root("").is_err());
+        assert!(validate_workspace_root("/").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hi").unwrap();
+        assert!(validate_workspace_root(file.to_str().unwrap()).is_err());
+        assert!(validate_workspace_root(dir.path().to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn load_config_validates_desktop_appearance() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let paths = RuntimePaths {
+            config: config_path.to_string_lossy().to_string(),
+            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
+        };
+
+        for valid in ["system", "light", "dark"] {
+            let json = serde_json::json!({
+                "llm": {
+                    "providers": { "testprov": { "apiKey": "sk-test" } },
+                    "routing": {
+                        "chat": { "provider": "testprov", "model": "m1" },
+                        "memory_dream": { "provider": "testprov", "model": "m2" },
+                        "memory_lawyer": { "provider": "testprov", "model": "m3" },
+                        "general": { "provider": "testprov", "model": "m4" }
+                    }
+                },
+                "desktop": { "appearance": valid }
+            });
+            std::fs::write(&config_path, serde_json::to_string(&json).unwrap()).unwrap();
+            let result = load_config(&paths).unwrap();
+            match result {
+                LoadConfigResult::Ok(cfg) => {
+                    assert_eq!(cfg.desktop.appearance.as_deref(), Some(valid));
+                }
+                LoadConfigResult::StubWritten { .. } => panic!("expected Ok"),
+            }
+        }
+
+        let invalid = serde_json::json!({
+            "llm": {
+                "providers": { "testprov": { "apiKey": "sk-test" } },
+                "routing": {
+                    "chat": { "provider": "testprov", "model": "m1" },
+                    "memory_dream": { "provider": "testprov", "model": "m2" },
+                    "memory_lawyer": { "provider": "testprov", "model": "m3" },
+                    "general": { "provider": "testprov", "model": "m4" }
+                }
+            },
+            "desktop": { "appearance": "sepia" }
+        });
+        std::fs::write(&config_path, serde_json::to_string(&invalid).unwrap()).unwrap();
+        let err = load_config(&paths).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(msg) if msg.contains("desktop.appearance")));
     }
 }

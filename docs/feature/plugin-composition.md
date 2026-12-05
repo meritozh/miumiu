@@ -2,7 +2,7 @@
 
 Status: shipped
 
-A bundle selects the implementations available to the daemon. A feature profile selects which of those capabilities an agent may use. Custom bundles can replace a service or the agent loop while keeping host authorization and durable receipts.
+MiuMiu uses **compile-time static plugin composition** within a single Cargo workspace (`crates/mmdb*` and `crates/nucleus-core` are in-repo; there is no WASM or dynamic runtime plugin loading). A bundle selects the implementations available to the daemon. A feature profile selects which of those capabilities an agent may use. Custom bundles can replace a service or the agent loop while keeping host authorization and durable receipts.
 
 ## Bundles
 
@@ -196,9 +196,11 @@ packages define the shared types and provide their implementations.
 
 | Packages | Responsibility |
 |---|---|
+| [mmdb](../../crates/mmdb/) and [nucleus-core](../../crates/nucleus-core/) | In-repo multimodal database (storage, vector, graph, blob, context) and compile-time plugin container/effect lifecycle |
 | [miumiu-core](../../crates/miumiu-core/) | Run and Work identity, feature scopes and snapshots, tool effects and outcomes |
 | [miumiu-contracts](../../crates/miumiu-contracts/src/lib.rs) | Rust interfaces, scoped service keys and durable facts exchanged between plugins and the host |
 | [miumiu-bundle](../../crates/miumiu-bundle/) and [composition](../../src/composition/) | A single daemon startup path, ordered plugin factories, product grants and typed service registration |
+| [miumiu-native](../../crates/miumiu-native/) | NSH native module (`"miumiu/native"`) exposing daemon HTTP/SSE operations, attachments, artifacts and macOS desktop helpers to `desktop/` TSX |
 | [plugin-config](../../crates/plugin-config/) and [plugin-store](../../crates/plugin-store/) | Validate configuration, resolve paths and check database compatibility before recovery |
 | [plugin-llm](../../crates/plugin-llm/), the provider packages, [plugin-loop](../../crates/plugin-loop/) and [plugin-trace](../../crates/plugin-trace/) | Resolve models, implement provider requests, schedule authorized model and tool steps, and record dispatch outcomes |
 | [plugin-tools](../../crates/plugin-tools/), [plugin-sandbox](../../crates/plugin-sandbox/), [plugin-workspace](../../crates/plugin-workspace/), [plugin-shell](../../crates/plugin-shell/) and [plugin-web](../../crates/plugin-web/) | Contribute native tools, enforce rooted file access, own child process groups and validate HTTP redirects. The plugin-tools crate retains the former import path |

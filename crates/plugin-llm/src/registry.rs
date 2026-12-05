@@ -9,8 +9,8 @@ use anyhow::{bail, Result};
 
 use miumiu_contracts::llm::{
     Capabilities, Cost, LlmConfig, LlmProviderConfig, Modalities, Modality, ModelInfo, ModelLimit,
-    ModelStatus, PartialCapabilities, PartialModalities, PartialModelInfo, ProviderId, RouteConfig,
-    SecretString, TaskType,
+    ModelStatus, PartialCapabilities, PartialModalities, PartialModelInfo, ProviderId,
+    ReasoningEffort, RouteConfig, SecretString, TaskType,
 };
 
 pub use miumiu_contracts::model::{
@@ -161,7 +161,12 @@ impl Registry {
     /// Swap the chat task's route at runtime (the `/model` command). Validates
     /// that the target model exists (or the provider is OpenRouter, which is
     /// permissive) and that the provider is authenticated, before committing.
-    pub fn set_chat_route(&self, provider: &str, model: &str) -> Result<()> {
+    pub fn set_chat_route(
+        &self,
+        provider: &str,
+        model: &str,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<()> {
         let pid = ProviderId::from_route_name(provider)
             .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider}'"))?;
         let entry = self
@@ -181,12 +186,18 @@ impl Registry {
                 pid.api_key_env_var().unwrap_or("the provider API key")
             );
         }
-        if self.get_model(pid, model).is_none() && pid != ProviderId::OpenRouter {
+        let catalog_model = self.get_model(pid, model);
+        if catalog_model.is_none() && pid != ProviderId::OpenRouter {
             bail!(
                 "model {pid}/{model} not in registry — add it under providers.{}.models",
                 pid.as_route_name()
             );
         }
+        let normalized_effort = if catalog_model.is_some_and(|m| !m.info.capabilities.reasoning) {
+            None
+        } else {
+            reasoning_effort
+        };
         let mut routing = self.routing.write().expect("routing lock poisoned");
         routing.insert(
             TaskType::Chat,
@@ -194,6 +205,7 @@ impl Registry {
                 provider: provider.to_string(),
                 model: model.to_string(),
                 fallback: None,
+                reasoning_effort: normalized_effort,
             },
         );
         Ok(())
@@ -251,6 +263,7 @@ impl Registry {
                 provider: pid.as_route_name().to_string(),
                 model: model_id.to_string(),
                 fallback: None,
+                reasoning_effort: None,
             },
         })
     }
@@ -523,6 +536,7 @@ mod tests {
                     provider: provider.into(),
                     model: model.into(),
                     fallback: None,
+                    reasoning_effort: None,
                 },
             );
         }
@@ -708,11 +722,14 @@ mod tests {
             "claude-sonnet-4-6"
         );
 
-        registry.set_chat_route("openai", "gpt-5.2").unwrap();
+        registry
+            .set_chat_route("openai", "gpt-5.2", Some(ReasoningEffort::High))
+            .unwrap();
 
         let routed = registry.resolve_route(TaskType::Chat).unwrap();
         assert_eq!(routed.model.info.id, "gpt-5.2");
         assert_eq!(routed.route.provider, "openai");
+        assert_eq!(routed.route.reasoning_effort, Some(ReasoningEffort::High));
         // Non-chat tasks are unaffected by a chat-route swap.
         assert_eq!(
             registry
@@ -728,7 +745,9 @@ mod tests {
     #[test]
     fn set_chat_route_rejects_unknown_model() {
         let registry = keyed_registry();
-        let err = registry.set_chat_route("anthropic", "ghost").unwrap_err();
+        let err = registry
+            .set_chat_route("anthropic", "ghost", None)
+            .unwrap_err();
         assert!(err.to_string().contains("not in registry"));
         // Original route is untouched on failure.
         assert_eq!(
@@ -747,7 +766,7 @@ mod tests {
         std::env::remove_var("DEEPSEEK_API_KEY");
         let registry = keyed_registry(); // deepseek has no key here
         let err = registry
-            .set_chat_route("deepseek", "deepseek-chat")
+            .set_chat_route("deepseek", "deepseek-chat", None)
             .unwrap_err();
         assert!(err.to_string().contains("no API key"));
     }
@@ -755,7 +774,7 @@ mod tests {
     #[test]
     fn set_chat_route_rejects_unknown_provider() {
         let registry = keyed_registry();
-        let err = registry.set_chat_route("nope", "x").unwrap_err();
+        let err = registry.set_chat_route("nope", "x", None).unwrap_err();
         assert!(err.to_string().contains("unknown provider"));
     }
 }

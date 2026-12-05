@@ -6,7 +6,7 @@
 
 ## 验证入口
 
-当前改动按影响范围运行检查。需要覆盖完整工作区和桌面端时，运行 `cargo test --locked --offline --workspace --features desktop`。`bash tools/verify-architecture.sh` 用于复验已记录的三仓库组合，默认从本地 Git 历史读取原始构建清单。要验证另一份已知清单，使用 `bash tools/verify-architecture.sh --manifest <path>`。
+当前改动按影响范围运行检查。需要覆盖完整单仓库工作区和 macOS 桌面端时，运行 `cargo test --locked --offline --workspace --features desktop`；验证精简装配组合时分别运行 `--no-default-features --features bundle-minimal` 与 `--no-default-features --features bundle-research`。
 
 ## 1. 逻辑正确性优先于改动最小
 

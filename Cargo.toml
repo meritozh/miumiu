@@ -3,10 +3,25 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.dependencies]
-nsh-core = "=0.4.0"
-nsh-base = { version = "=0.4.0", default-features = false }
-nucleus-core = { path = "../nucleus/crates/nucleus-core" }
-mmdb = { path = "../mmdb/crates/mmdb" }
+nsh-core = "=0.8.1"
+nsh-base = "=0.8.1"
+nsh-bundler = "=0.8.1"
+nsh-engine = "=0.8.1"
+nucleus-core = { path = "crates/nucleus-core" }
+mmdb = { path = "crates/mmdb" }
+fjall = "2.4"
+ulid = { version = "1.1", features = ["serde"] }
+bytes = "1.7"
+smallvec = { version = "1.13", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+blake3 = "1.5"
+anyhow = "1"
+tracing = "0.1"
+hnsw_rs = "0.3"
+dashmap = "6"
+roaring = "0.10"
 
 [package]
 name = "miumiu"
@@ -84,7 +99,7 @@ feature-mcp = ["feature-memory"]
 feature-delegate = ["feature-memory"]
 feature-workflow = ["feature-memory"]
 
-desktop = ["dep:miumiu-ui", "dep:nsh-core", "dep:nsh-platform-macos", "dep:nsh-platform-linux", "dep:nsh-platform-windows"]
+desktop = ["dep:miumiu-native", "dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine", "dep:nsh-platform-macos"]
 
 [dependencies]
 plugin-loop = { path = "crates/plugin-loop" }
@@ -153,7 +168,7 @@ sse-stream = "0.2"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
-ratatui = "0.29"
+ratatui = { version = "0.30", default-features = false, features = ["all-widgets", "crossterm_0_28", "layout-cache", "macros", "underline-color"] }
 crossterm = "0.28"
 pulldown-cmark = "0.13.4"
 unicode-width = "0.2"
@@ -196,22 +211,19 @@ tempfile = "3"
 # Workflow scripting
 rhai = { version = "1", features = ["sync"] }
 
-# Native desktop (optional; enabled by `--features desktop`)
-miumiu-ui = { path = "crates/miumiu-ui", optional = true }
+# Native desktop (macOS-only; enabled by `--features desktop`)
+miumiu-native = { path = "crates/miumiu-native", optional = true }
+nsh-base = { workspace = true, optional = true }
+nsh-bundler = { workspace = true, optional = true }
 nsh-core = { workspace = true, optional = true }
+nsh-engine = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.4.0", default-features = false, optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.4.0", default-features = false, optional = true }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "=0.4.0", default-features = false, optional = true }
+nsh-platform-macos = { version = "=0.8.1", optional = true }
 
 [dev-dependencies]
-nsh-engine = { version = "=0.4.0", default-features = false }
-nsh-testing = { version = "=0.4.0", default-features = false }
+nsh-engine = { workspace = true }
+nsh-testing = { version = "=0.8.1", features = ["bundle"] }
 assert_cmd = "2"
 predicates = "3"
 mockito = "1"

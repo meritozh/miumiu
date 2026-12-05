@@ -8,10 +8,13 @@ use crate::daemon::memory_wire::{
     MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
 use crate::daemon::protocol::{
-    DaemonBootstrap, DaemonEvent, DaemonEventPayload, LimitQuery, ModelRouteRequest, ModelSummary,
+    ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, DaemonEventPayload,
+    ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary, ProviderSettingsView,
     ProviderSummary, RhaiWorkflowSummary, SessionHistoryRequest, SessionHistoryResponse,
-    SessionPageQuery, SessionSnapshot, ToolExecuteRequest, ToolExecuteResponse, WorkflowSummary,
-    WorkspaceFiles, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    SessionPageQuery, SessionSnapshot, SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse,
+    UpdateProjectRequest, UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse,
+    WorkflowSummary, WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
 };
 use crate::llm::types::ChatContentPart;
 use crate::memory::system::{
@@ -35,7 +38,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
 use futures::StreamExt;
@@ -806,6 +809,8 @@ struct ChatRequest {
     model_message: Option<String>,
     #[serde(default)]
     messages: Vec<IncomingChatMessage>,
+    #[serde(default)]
+    attachments: Vec<crate::runtime::conversation::AttachmentRef>,
     #[serde(default, rename = "sessionId")]
     session_id: Option<String>,
 }
@@ -1088,6 +1093,10 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
             }
         })
         .collect();
+    let projects = match runtime.store.list_projects().await {
+        Ok(projects) => projects,
+        Err(error) => return internal_error("bootstrapProjects", &error),
+    };
     let sessions = match runtime.store.list_chat_sessions(100).await {
         Ok(sessions) => sessions,
         Err(error) => return internal_error("bootstrapSessions", &error),
@@ -1133,6 +1142,7 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
         default_session_id: runtime.default_session().session_id().to_string(),
         feature_snapshot: runtime.feature_snapshot().clone(),
         tools: runtime.default_session().agent.tool_definitions(),
+        projects,
         sessions,
         tasks: runtime.task_broker.snapshot(),
         sub_agents: runtime.sub_agents.snapshot(),
@@ -1228,12 +1238,26 @@ async fn session_history_handler(
     Path(session_id): Path<String>,
     Json(request): Json<SessionHistoryRequest>,
 ) -> Response {
-    let Some(session) = runtime.get_session(&session_id).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": "unknown session" })),
-        )
-            .into_response();
+    let session = match runtime.get_session(&session_id).await {
+        Some(session) => session,
+        None => {
+            let exists = match runtime.store.get_chat_session_summary(&session_id).await {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(error) => return internal_error("loadSession", &error),
+            };
+            if !exists {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "unknown session" })),
+                )
+                    .into_response();
+            }
+            match runtime.try_create_session(&session_id).await {
+                Ok(session) => session,
+                Err(error) => return internal_error("openSession", &error),
+            }
+        }
     };
     let Some(_history_guard) = session.try_lock_history() else {
         return (
@@ -1267,7 +1291,7 @@ async fn session_history_handler(
             };
             let turn = &turns[turn_index];
             let input = turn.items.iter().find_map(|item| match &item.content {
-                crate::runtime::conversation::ConversationItemContent::UserMessage { text } => {
+                crate::runtime::conversation::ConversationItemContent::UserMessage { text, .. } => {
                     Some(text.clone())
                 }
                 _ => None,
@@ -1317,7 +1341,7 @@ async fn session_history_handler(
                             && candidate.items.iter().any(|item| {
                                 matches!(
                                     &item.content,
-                                    crate::runtime::conversation::ConversationItemContent::UserMessage { text }
+                                    crate::runtime::conversation::ConversationItemContent::UserMessage { text, .. }
                                         if text == last_user
                                 )
                             })
@@ -1375,6 +1399,89 @@ async fn session_history_handler(
                 Err(error) => internal_error("requestCompaction", &error),
             }
         }
+        SessionHistoryRequest::TruncateFrom { run_id } => {
+            let removed = match runtime
+                .store
+                .truncate_conversation_from(&session_id, &run_id)
+                .await
+            {
+                Ok(removed) => removed,
+                Err(error) => {
+                    let msg = error.to_string();
+                    if msg.contains("not found") {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "ok": false, "error": msg })),
+                        )
+                            .into_response();
+                    }
+                    return internal_error("truncateSession", &error);
+                }
+            };
+            match runtime.context.restore_window(&session_id).await {
+                Ok(window) => session.agent.restore_model_window(window).await,
+                Err(error) => return internal_error("restoreTruncatedWindow", &error),
+            }
+            broadcast_sessions(&runtime).await;
+            Json(SessionHistoryResponse {
+                input: None,
+                removed_messages: removed,
+                compaction_requested: false,
+            })
+            .into_response()
+        }
+    }
+}
+
+async fn fork_session_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request: ForkSessionRequest = if body.is_empty() {
+        ForkSessionRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(error) => return bad_graph_request(format!("invalid fork request: {error}")),
+        }
+    };
+    if let Some(session) = runtime.get_session(&session_id).await {
+        if session.try_lock_history().is_none() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": "session has an active turn" })),
+            )
+                .into_response();
+        }
+    }
+    match runtime
+        .store
+        .fork_session(&session_id, request.up_to_run_id.as_deref(), request.title)
+        .await
+    {
+        Ok(summary) => {
+            broadcast_sessions(&runtime).await;
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
+        Err(error) => {
+            let msg = error.to_string();
+            if msg.contains("unknown session") || msg.contains("not found") {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": msg })),
+                )
+                    .into_response()
+            } else if msg.contains("running") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": msg })),
+                )
+                    .into_response()
+            } else {
+                bad_graph_request(msg)
+            }
+        }
     }
 }
 
@@ -1393,6 +1500,9 @@ async fn execute_tool_handler(
             .into_response();
     };
     let _operation_guard = session.lock_operation().await;
+    if let Err(error) = session.sync_project_workspace_tools() {
+        return internal_error("syncWorkspaceTools", &error);
+    }
     execute_tool_request(&runtime, &session, request).await
 }
 
@@ -1834,7 +1944,7 @@ async fn session_command_handler(
         .await
     {
         Ok(Some(turn)) => {
-            if turn.run_kind != kind || !turn.items.iter().any(|item| matches!(&item.content, ConversationItemContent::UserMessage { text } if text == &input)) {
+            if turn.run_kind != kind || !turn.items.iter().any(|item| matches!(&item.content, ConversationItemContent::UserMessage { text, .. } if text == &input)) {
                 return (StatusCode::CONFLICT, Json(json!({"error":"operationId belongs to another command"}))).into_response();
             }
             if matches!(
@@ -2075,7 +2185,171 @@ async fn plugins_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     .into_response()
 }
 
-async fn workspace_files_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+async fn broadcast_projects(runtime: &Runtime) {
+    if let Ok(projects) = runtime.store.list_projects().await {
+        runtime.emit_control_event(DaemonEventPayload::ProjectsChanged(projects));
+    }
+}
+
+async fn broadcast_sessions(runtime: &Runtime) {
+    if let Ok(sessions) = runtime.store.list_chat_sessions(100).await {
+        runtime.emit_control_event(DaemonEventPayload::SessionsChanged(sessions));
+    }
+}
+
+async fn list_projects_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    match runtime.store.list_projects().await {
+        Ok(projects) => Json(json!({ "projects": projects })).into_response(),
+        Err(error) => internal_error("listProjects", &error),
+    }
+}
+
+async fn create_project_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<CreateProjectRequest>,
+) -> Response {
+    match runtime
+        .store
+        .create_project(&request.name, request.workspace_root, request.instructions)
+        .await
+    {
+        Ok(project) => {
+            broadcast_projects(&runtime).await;
+            (StatusCode::CREATED, Json(project)).into_response()
+        }
+        Err(error) => bad_graph_request(error.to_string()),
+    }
+}
+
+async fn update_project_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(project_id): Path<String>,
+    Json(request): Json<UpdateProjectRequest>,
+) -> Response {
+    match runtime
+        .store
+        .update_project(
+            &project_id,
+            request.name,
+            request.workspace_root,
+            request.instructions,
+        )
+        .await
+    {
+        Ok(Some(project)) => {
+            broadcast_projects(&runtime).await;
+            Json(project).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown project" })),
+        )
+            .into_response(),
+        Err(error) => bad_graph_request(error.to_string()),
+    }
+}
+
+async fn delete_project_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(project_id): Path<String>,
+) -> Response {
+    match runtime.store.delete_project(&project_id).await {
+        Ok(true) => {
+            broadcast_projects(&runtime).await;
+            broadcast_sessions(&runtime).await;
+            Json(json!({ "ok": true, "deleted": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown project" })),
+        )
+            .into_response(),
+        Err(error) => internal_error("deleteProject", &error),
+    }
+}
+
+async fn update_session_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    Json(request): Json<UpdateSessionRequest>,
+) -> Response {
+    match runtime
+        .store
+        .update_session_metadata(&session_id, request.title, request.project_id)
+        .await
+    {
+        Ok(Some(summary)) => {
+            broadcast_sessions(&runtime).await;
+            Json(summary).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session" })),
+        )
+            .into_response(),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("persistent work") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": message })),
+                )
+                    .into_response()
+            } else {
+                bad_graph_request(message)
+            }
+        }
+    }
+}
+
+async fn delete_session_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let live = runtime.get_session(&session_id).await;
+    let _history_guard = match live.as_ref() {
+        Some(session) => match session.try_lock_history() {
+            Some(guard) => Some(guard),
+            None => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": "session has an active turn" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    match runtime.store.delete_session(&session_id).await {
+        Ok(true) => {
+            runtime.drop_session(&session_id).await;
+            broadcast_sessions(&runtime).await;
+            Json(json!({ "ok": true, "deleted": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session" })),
+        )
+            .into_response(),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("persistent work") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": message })),
+                )
+                    .into_response()
+            } else {
+                internal_error("deleteSession", &error)
+            }
+        }
+    }
+}
+
+async fn workspace_files_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Query(query): Query<WorkspaceFilesQuery>,
+) -> Response {
     fn collect(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
         if depth > 16 || out.len() >= 5_000 {
             return;
@@ -2112,15 +2386,60 @@ async fn workspace_files_handler(State(runtime): State<Arc<Runtime>>) -> Respons
         }
     }
 
+    let root: std::path::PathBuf = if let Some(project_id) = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match runtime.store.get_project(project_id).await {
+            Ok(Some(project)) => project
+                .workspace_root
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| runtime.workspace_root().to_path_buf()),
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "unknown project" })),
+                )
+                    .into_response();
+            }
+            Err(error) => return internal_error("loadProjectWorkspace", &error),
+        }
+    } else if let Some(session_id) = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match runtime.store.session_project(session_id).await {
+            Ok(Some(project)) => project
+                .workspace_root
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| runtime.workspace_root().to_path_buf()),
+            Ok(None) => runtime.workspace_root().to_path_buf(),
+            Err(error) => return internal_error("loadSessionWorkspace", &error),
+        }
+    } else {
+        runtime.workspace_root().to_path_buf()
+    };
+
     let mut files = Vec::new();
-    collect(
-        runtime.workspace_root(),
-        runtime.workspace_root(),
-        0,
-        &mut files,
-    );
+    collect(&root, &root, 0, &mut files);
     files.sort();
     files.dedup();
+    if let Some(filter) = query
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let needle = filter.to_lowercase();
+        files.retain(|file| file.to_lowercase().contains(&needle));
+    }
+    if let Some(limit) = query.limit {
+        files.truncate(limit.min(5_000));
+    }
     Json(WorkspaceFiles { files }).into_response()
 }
 
@@ -2136,13 +2455,299 @@ async fn set_chat_route_handler(
             "provider `{provider}` has no adapter in this runtime"
         ));
     }
-    match runtime
-        .llm_registry
-        .set_chat_route(&request.provider, &request.model)
-    {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+    match runtime.llm_registry.set_chat_route(
+        &request.provider,
+        &request.model,
+        request.reasoning_effort,
+    ) {
+        Ok(()) => {
+            let route = runtime
+                .llm_registry
+                .route_for(crate::llm::types::TaskType::Chat);
+            Json(json!({ "ok": true, "route": route })).into_response()
+        }
         Err(error) => bad_graph_request(error.to_string()),
     }
+}
+
+fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.len() >= 10 {
+        let suffix: String = trimmed
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("••••{suffix}")
+    } else {
+        "••••".to_string()
+    }
+}
+
+fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
+    let raw_disk = std::fs::read_to_string(&runtime.paths().config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let appearance = raw_disk
+        .as_ref()
+        .and_then(|v| v.get("desktop"))
+        .and_then(|v| v.get("appearance"))
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "system" | "light" | "dark"))
+        .unwrap_or("system")
+        .to_string();
+    let workspace_root = raw_disk
+        .as_ref()
+        .and_then(|v| v.get("workspaceRoot"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| runtime.workspace_root().to_string_lossy().into_owned());
+    let llm_cfg = raw_disk
+        .as_ref()
+        .and_then(|v| crate::runtime::config::load_llm_config(v).ok());
+    let chat_route = llm_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.routing.get(&crate::llm::types::TaskType::Chat).cloned())
+        .or_else(|| runtime.llm_registry.route_for(crate::llm::types::TaskType::Chat));
+
+    let providers = super::setup::setup_providers()
+        .iter()
+        .map(|pid| {
+            let id_str = pid.as_route_name();
+            let disk_provider = llm_cfg.as_ref().and_then(|cfg| cfg.providers.get(id_str));
+            let live = runtime.llm_registry.provider(*pid);
+            let base_url = disk_provider
+                .and_then(|p| p.base_url.clone())
+                .or_else(|| live.and_then(|l| l.base_url.clone()));
+            let config_key = disk_provider
+                .and_then(|p| p.api_key.as_ref().map(|s| s.expose().to_string()))
+                .filter(|s| !s.trim().is_empty());
+            let enabled = if let Some(ref cfg) = llm_cfg {
+                let allowed = cfg
+                    .enabled_providers
+                    .as_ref()
+                    .is_none_or(|allow| allow.contains(pid));
+                let denied = cfg.disabled_providers.contains(pid);
+                allowed && !denied
+            } else {
+                live.is_some_and(|l| l.enabled)
+            };
+            let has_api_key = config_key.is_some() || live.is_some_and(|l| l.is_authenticated());
+            let api_key_masked = config_key.as_deref().map(mask_api_key);
+            let key_source = if config_key.is_some() {
+                crate::llm::registry::KeySource::Config
+            } else if let Some(live) = live {
+                live.key_source.clone()
+            } else {
+                crate::llm::registry::KeySource::None
+            };
+            ProviderSettingsView {
+                id: id_str.to_string(),
+                base_url,
+                has_api_key,
+                api_key_masked,
+                enabled,
+                authenticated: has_api_key,
+                key_source,
+            }
+        })
+        .collect();
+
+    SettingsSnapshot {
+        appearance,
+        workspace_root,
+        chat_route,
+        providers,
+        data_root: runtime.paths().root.clone(),
+    }
+}
+
+async fn settings_get_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    Json(build_settings_snapshot(&runtime)).into_response()
+}
+
+async fn settings_update_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<UpdateSettingsRequest>,
+) -> Response {
+    if let Some(ref appearance) = request.appearance {
+        if !matches!(appearance.as_str(), "system" | "light" | "dark") {
+            return bad_graph_request(format!(
+                "appearance must be 'system', 'light', or 'dark', got '{appearance}'"
+            ));
+        }
+    }
+    if let Some(Some(ref root)) = request.workspace_root {
+        if let Err(error) = crate::runtime::config::validate_workspace_root(root) {
+            return bad_graph_request(error.to_string());
+        }
+    }
+    let allowed_providers = super::setup::setup_providers();
+    let mut normalized_providers = Vec::new();
+    for (raw_id, patch) in &request.providers {
+        let Some(pid) = crate::llm::types::ProviderId::from_route_name(raw_id) else {
+            return bad_graph_request(format!("unknown provider `{raw_id}`"));
+        };
+        if !allowed_providers.contains(&pid) {
+            return bad_graph_request(format!("provider `{raw_id}` is not compiled in this bundle"));
+        }
+        normalized_providers.push((pid, patch.clone()));
+    }
+    if let Some(ref route) = request.chat_route {
+        let Some(pid) = crate::llm::types::ProviderId::from_route_name(&route.provider) else {
+            return bad_graph_request(format!("unknown provider `{}`", route.provider));
+        };
+        if !allowed_providers.contains(&pid) {
+            return bad_graph_request(format!(
+                "provider `{}` is not compiled in this bundle",
+                route.provider
+            ));
+        }
+        if route.model.trim().is_empty() {
+            return bad_graph_request("chatRoute.model must not be empty");
+        }
+    }
+
+    let providers_changed = !normalized_providers.is_empty();
+    let workspace_changed = request.workspace_root.is_some();
+
+    let persist_result = super::setup::update_config_json(runtime.paths(), true, |root, _| {
+        if let Some(ref appearance) = request.appearance {
+            let desktop = root.entry("desktop").or_insert_with(|| json!({}));
+            let desktop = desktop
+                .as_object_mut()
+                .context("desktop configuration must be an object")?;
+            desktop.insert("appearance".into(), json!(appearance));
+        }
+        if let Some(ref workspace_root) = request.workspace_root {
+            match workspace_root {
+                Some(path) => {
+                    let canonical = crate::runtime::config::validate_workspace_root(path)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    root.insert(
+                        "workspaceRoot".into(),
+                        json!(canonical.to_string_lossy().into_owned()),
+                    );
+                }
+                None => {
+                    root.remove("workspaceRoot");
+                }
+            }
+        }
+        if providers_changed || request.chat_route.is_some() {
+            let llm = root.entry("llm").or_insert_with(|| json!({}));
+            let llm = llm
+                .as_object_mut()
+                .context("llm configuration must be an object")?;
+            if providers_changed {
+                {
+                    let providers = llm.entry("providers").or_insert_with(|| json!({}));
+                    let providers = providers
+                        .as_object_mut()
+                        .context("llm.providers must be an object")?;
+                    for (pid, patch) in &normalized_providers {
+                        let key = pid.as_route_name();
+                        let entry = providers.entry(key).or_insert_with(|| json!({}));
+                        let entry = entry
+                            .as_object_mut()
+                            .context("provider entry must be an object")?;
+                        if !pid.uses_subscription() {
+                            if patch.clear_api_key {
+                                entry.remove("apiKey");
+                            } else if let Some(ref api_key) = patch.api_key {
+                                let trimmed = api_key.trim();
+                                if !trimmed.is_empty() {
+                                    entry.insert("apiKey".into(), json!(trimmed));
+                                }
+                            }
+                            if let Some(ref base_url) = patch.base_url {
+                                match base_url {
+                                    Some(url) if !url.trim().is_empty() => {
+                                        entry.insert("baseUrl".into(), json!(url.trim()));
+                                    }
+                                    _ => {
+                                        entry.remove("baseUrl");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (pid, patch) in &normalized_providers {
+                    let key = pid.as_route_name();
+                    if let Some(enabled) = patch.enabled {
+                        if let Some(Value::Array(disabled)) = llm.get_mut("disabled_providers") {
+                            disabled.retain(|v| v.as_str() != Some(key));
+                            if !enabled {
+                                disabled.push(json!(key));
+                            }
+                        } else if !enabled {
+                            llm.insert("disabled_providers".into(), json!([key]));
+                        }
+                        if let Some(Value::Array(allow)) = llm.get_mut("enabled_providers") {
+                            allow.retain(|v| v.as_str() != Some(key));
+                            if enabled {
+                                allow.push(json!(key));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref route) = request.chat_route {
+                let canonical_provider = crate::llm::types::ProviderId::from_route_name(&route.provider)
+                    .map(|p| p.as_route_name().to_string())
+                    .unwrap_or_else(|| route.provider.clone());
+                let routing = llm.entry("routing").or_insert_with(|| json!({}));
+                let routing = routing
+                    .as_object_mut()
+                    .context("llm.routing must be an object")?;
+                let chat = routing.entry("chat").or_insert_with(|| json!({}));
+                let chat = chat
+                    .as_object_mut()
+                    .context("llm.routing.chat must be an object")?;
+                chat.insert("provider".into(), json!(canonical_provider));
+                chat.insert("model".into(), json!(route.model.trim()));
+                match route.reasoning_effort {
+                    Some(effort) => {
+                        chat.insert("reasoningEffort".into(), json!(effort));
+                    }
+                    None => {
+                        chat.remove("reasoningEffort");
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    if let Err(error) = persist_result {
+        return setup_error(&error);
+    }
+
+    let mut restart_required = providers_changed || workspace_changed;
+    if !restart_required {
+        if let Some(ref route) = request.chat_route {
+            if runtime
+                .llm_registry
+                .set_chat_route(&route.provider, route.model.trim(), route.reasoning_effort)
+                .is_err()
+            {
+                restart_required = true;
+            }
+        }
+    }
+
+    let settings = build_settings_snapshot(&runtime);
+    Json(UpdateSettingsResponse {
+        saved: true,
+        restart_required,
+        settings,
+    })
+    .into_response()
 }
 
 async fn event_stream_handler(
@@ -2176,6 +2781,7 @@ async fn event_stream_handler(
     let mut presentations = runtime.context.subscribe_presentations();
     let mut tasks = runtime.task_broker.subscribe();
     let mut sub_agents = runtime.sub_agents.subscribe();
+    let mut control = runtime.subscribe_control_events();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let session_guard = session;
     let owner = runtime.clone();
@@ -2229,6 +2835,11 @@ async fn event_stream_handler(
                     },
                     event = sub_agents.recv() => match event {
                         Ok(event) => DaemonEventPayload::SubAgent(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    event = control.recv() => match event {
+                        Ok(payload) => payload,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
@@ -2383,11 +2994,33 @@ async fn reload_handler(State(runtime): State<Arc<Runtime>>) -> axum::response::
     }
 }
 
-async fn chat_new_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+async fn chat_new_handler(
+    State(runtime): State<Arc<Runtime>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request: ChatNewRequest = if body.is_empty() {
+        ChatNewRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(error) => return bad_graph_request(format!("invalid session request: {error}")),
+        }
+    };
+    if let Some(pid) = request
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match runtime.store.get_project(pid).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return bad_graph_request(format!("unknown project `{pid}`")),
+            Err(error) => return internal_error("loadProjectForSession", &error),
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
-    match runtime.try_create_session(&id).await {
-        Ok(_) => Json(json!({ "ok": true, "sessionId": id })).into_response(),
-        Err(error) => (
+    if let Err(error) = runtime.try_create_session(&id).await {
+        return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "ok": false,
@@ -2395,8 +3028,18 @@ async fn chat_new_handler(State(runtime): State<Arc<Runtime>>) -> Response {
                 "error": sanitize_error(&error),
             })),
         )
-            .into_response(),
+            .into_response();
     }
+    let summary = match runtime
+        .store
+        .create_session_metadata(&id, "chat", request.title, request.project_id)
+        .await
+    {
+        Ok(summary) => summary,
+        Err(error) => return bad_graph_request(error.to_string()),
+    };
+    broadcast_sessions(&runtime).await;
+    Json(json!({ "ok": true, "sessionId": id, "session": summary })).into_response()
 }
 
 async fn memory_search_handler(
@@ -3845,7 +4488,15 @@ async fn chat_handler(
     use crate::harness::inbox::{self, InputKind};
     let kind = body.input_kind;
     let harness = body.harness.clone();
-    let user_parts = match request_parts(body) {
+    let (resolved_attachments, attachment_parts) = match resolve_chat_attachments(&body.attachments)
+    {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+        }
+    };
+    let display_text = canonical_message.clone();
+    let user_parts = match request_parts(body, !resolved_attachments.is_empty()) {
         Ok(parts) => parts,
         Err(error) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
@@ -3855,16 +4506,27 @@ async fn chat_handler(
     let req_id = request_id.clone();
     let sess_id = session_id.clone();
 
-    let canonical_parts = if canonical_message.is_empty() {
+    let image_only_parts: Vec<ChatContentPart> = attachment_parts
+        .iter()
+        .filter(|part| matches!(part, ChatContentPart::Image { .. }))
+        .cloned()
+        .collect();
+    let mut canonical_parts = if canonical_message.is_empty() {
         user_parts.clone()
     } else {
         vec![ChatContentPart::text(canonical_message)]
     };
-    let model_parts = if model_message.is_empty() {
+    if canonical_parts.is_empty() {
+        canonical_parts = attachment_parts.clone();
+    } else {
+        canonical_parts.extend(image_only_parts);
+    }
+    let mut model_parts = if model_message.is_empty() {
         user_parts
     } else {
         vec![ChatContentPart::text(model_message)]
     };
+    model_parts.extend(attachment_parts);
     let digest = match inbox::digest(kind, &canonical_parts, &model_parts, &harness) {
         Ok(value) => value,
         Err(error) => return internal_error("chatDigest", &error),
@@ -3923,7 +4585,11 @@ async fn chat_handler(
                 .into_response();
         }
     };
-    let mut prepared = session.prepare_turn_parts(canonical_parts.clone());
+    let mut prepared = session.prepare_turn_with_attachments(
+        display_text,
+        canonical_parts.clone(),
+        resolved_attachments,
+    );
     prepared.bind_request_id(request_id.clone());
     prepared.bind_harness(harness.clone());
     let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
@@ -4345,7 +5011,78 @@ fn error_event(message: impl Into<String>) -> Event {
     ))
 }
 
-fn request_parts(body: ChatRequest) -> Result<Vec<ChatContentPart>, String> {
+fn resolve_chat_attachments(
+    raw: &[crate::runtime::conversation::AttachmentRef],
+) -> Result<(Vec<crate::runtime::conversation::AttachmentRef>, Vec<ChatContentPart>), String> {
+    const MAX_CHAT_ATTACHMENTS: usize = 16;
+    const MAX_CHAT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+    if raw.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(format!("too many attachments (max {MAX_CHAT_ATTACHMENTS})"));
+    }
+    let mut resolved = Vec::with_capacity(raw.len());
+    let mut parts = Vec::with_capacity(raw.len());
+    for item in raw {
+        let trimmed = item.path.trim();
+        if trimmed.is_empty() {
+            return Err("attachment path must not be empty".to_string());
+        }
+        let canonical = std::fs::canonicalize(trimmed)
+            .map_err(|error| format!("attachment '{trimmed}' cannot be accessed: {error}"))?;
+        let meta = std::fs::metadata(&canonical).map_err(|error| {
+            format!(
+                "attachment '{}' cannot be inspected: {error}",
+                canonical.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "attachment '{}' must be a regular file",
+                canonical.display()
+            ));
+        }
+        let (detected_mime, is_image) = crate::runtime::conversation::mime_type_for_path(&canonical);
+        let size_bytes = meta.len();
+        if is_image && size_bytes > MAX_CHAT_IMAGE_BYTES {
+            return Err(format!(
+                "image attachment '{}' exceeds 32 MiB limit",
+                canonical.display()
+            ));
+        }
+        let name = if !item.name.trim().is_empty() {
+            item.name.trim().to_string()
+        } else {
+            canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string()
+        };
+        let mime_type = detected_mime.or_else(|| item.mime_type.clone());
+        let canonical_path = canonical.to_string_lossy().into_owned();
+        if is_image {
+            parts.push(ChatContentPart::Image {
+                source: crate::llm::types::ImageSource::LocalPath {
+                    path: canonical_path.clone(),
+                },
+                alt: Some(name.clone()),
+            });
+        } else {
+            parts.push(ChatContentPart::text(format!(
+                "[Attached file: {name} ({canonical_path})]"
+            )));
+        }
+        resolved.push(crate::runtime::conversation::AttachmentRef {
+            path: canonical_path,
+            name,
+            mime_type,
+            size_bytes: Some(size_bytes),
+            is_image,
+        });
+    }
+    Ok((resolved, parts))
+}
+
+fn request_parts(body: ChatRequest, allow_empty: bool) -> Result<Vec<ChatContentPart>, String> {
     if !body.message.is_empty() {
         return Ok(vec![ChatContentPart::text(body.message)]);
     }
@@ -4356,13 +5093,27 @@ fn request_parts(body: ChatRequest) -> Result<Vec<ChatContentPart>, String> {
         .rev()
         .find(|message| message.role == "user")
     else {
-        return Err("missing message or user messages".to_string());
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err("missing message or user messages".to_string())
+        };
     };
 
     match message.content {
-        IncomingChatContent::Text(text) => Ok(vec![ChatContentPart::text(text)]),
+        IncomingChatContent::Text(text) => {
+            if text.is_empty() && allow_empty {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![ChatContentPart::text(text)])
+            }
+        }
         IncomingChatContent::Parts(parts) if parts.is_empty() => {
-            Err("user message content parts cannot be empty".to_string())
+            if allow_empty {
+                Ok(Vec::new())
+            } else {
+                Err("user message content parts cannot be empty".to_string())
+            }
         }
         IncomingChatContent::Parts(parts) => Ok(parts),
     }
@@ -4422,8 +5173,25 @@ impl ChatServer {
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))
             .route("/v1/setup", post(setup_handler))
+            .route(
+                "/v1/settings",
+                get(settings_get_handler).post(settings_update_handler),
+            )
             .route("/v1/events", get(event_stream_handler))
-            .route("/v1/sessions/{session_id}", get(session_snapshot_handler))
+            .route(
+                "/v1/projects",
+                get(list_projects_handler).post(create_project_handler),
+            )
+            .route(
+                "/v1/projects/{project_id}",
+                patch(update_project_handler).delete(delete_project_handler),
+            )
+            .route(
+                "/v1/sessions/{session_id}",
+                get(session_snapshot_handler)
+                    .patch(update_session_handler)
+                    .delete(delete_session_handler),
+            )
             .route(
                 "/v1/sessions/{session_id}/runs/{run_id}/working-context",
                 get(working_context_handler),
@@ -4443,6 +5211,10 @@ impl ChatServer {
             .route(
                 "/v1/sessions/{session_id}/history",
                 post(session_history_handler),
+            )
+            .route(
+                "/v1/sessions/{session_id}/fork",
+                post(fork_session_handler),
             )
             .route("/v1/tools/execute", post(execute_tool_handler))
             .route("/v1/tools/calls/{tool_call_id}", get(tool_call_handler))
@@ -4759,7 +5531,7 @@ mod tests {
             1
         );
         assert!(
-            matches!(&turns[0].items[0].content,crate::runtime::conversation::ConversationItemContent::UserMessage{text} if text==&submission.canonical_message)
+            matches!(&turns[0].items[0].content,crate::runtime::conversation::ConversationItemContent::UserMessage{text, ..} if text==&submission.canonical_message)
         );
         let fresh = ChatSubmission::new(
             submission.canonical_message.clone(),
@@ -4801,6 +5573,7 @@ mod tests {
                 &ModelRouteRequest {
                     provider: "openai".into(),
                     model: "transport-openai".into(),
+                    reasoning_effort: None,
                 },
             )
             .await;
@@ -4844,11 +5617,17 @@ mod tests {
                 &ModelRouteRequest {
                     provider: "openrouter".into(),
                     model: "transport-supported".into(),
+                    reasoning_effort: Some(crate::llm::types::ReasoningEffort::High),
                 },
             )
             .await
             .unwrap();
         assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["route"]["reasoningEffort"], "high");
+        assert_eq!(
+            server.client.bootstrap().await.unwrap().chat_route.and_then(|r| r.reasoning_effort),
+            Some(crate::llm::types::ReasoningEffort::High)
+        );
         assert_eq!(
             runtime
                 .llm_registry
@@ -5290,10 +6069,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&native[0].items[0].content, ConversationItemContent::UserMessage { text } if text.len() > 256*1024)
+            matches!(&native[0].items[0].content, ConversationItemContent::UserMessage { text, .. } if text.len() > 256*1024)
         );
         assert!(
-            matches!(&merged.conversations[0].items[0].content, ConversationItemContent::UserMessage { text } if text.contains("Preview of") && text.contains("page-turn-0"))
+            matches!(&merged.conversations[0].items[0].content, ConversationItemContent::UserMessage { text, .. } if text.contains("Preview of") && text.contains("page-turn-0"))
         );
         server.client.clear_session("default").await.unwrap();
         let stale: anyhow::Result<SessionSnapshot> = server
@@ -6573,5 +7352,574 @@ mod tests {
             graph_error_status("dynamic graph planner is not configured"),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn project_routes_session_metadata_and_workspace_scoping() {
+        let (_temp, runtime) = transport_test_runtime().await;
+        let project_ws = tempfile::tempdir().unwrap();
+        std::fs::write(project_ws.path().join("project-note.md"), "paris map").unwrap();
+
+        let resp = create_project_handler(
+            State(runtime.clone()),
+            Json(CreateProjectRequest {
+                name: "Paris trip".to_string(),
+                workspace_root: Some(project_ws.path().to_string_lossy().into_owned()),
+                instructions: Some("Suggest walkable cafes".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let project: crate::runtime::store::ProjectRecord = serde_json::from_slice(&body).unwrap();
+
+        // Empty-body POST /chat/new remains compatible with legacy callers.
+        let legacy_resp = chat_new_handler(State(runtime.clone()), axum::body::Bytes::new()).await;
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+
+        // JSON POST /chat/new attaches session to the Project and preserves custom title.
+        let scoped_body = axum::body::Bytes::from(
+            serde_json::to_vec(&ChatNewRequest {
+                project_id: Some(project.id.clone()),
+                title: Some("Build a Paris itinerary".to_string()),
+            })
+            .unwrap(),
+        );
+        let scoped_resp = chat_new_handler(State(runtime.clone()), scoped_body).await;
+        assert_eq!(scoped_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(scoped_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let created_json: Value = serde_json::from_slice(&body).unwrap();
+        let scoped_session_id = created_json["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(
+            created_json["session"]["project_id"].as_str(),
+            Some(project.id.as_str())
+        );
+
+        // Workspace files query resolves Project's workspaceRoot.
+        let files_resp = workspace_files_handler(
+            State(runtime.clone()),
+            Query(WorkspaceFilesQuery {
+                project_id: None,
+                session_id: Some(scoped_session_id.clone()),
+                query: None,
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(files_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(files_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let wf: WorkspaceFiles = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wf.files, vec!["project-note.md".to_string()]);
+
+        // Direct tool execution honors session's scoped project workspaceRoot.
+        let read_resp = execute_tool_handler(
+            State(runtime.clone()),
+            Json(ToolExecuteRequest {
+                operation_id: "proj-read-1".to_string(),
+                session_id: scoped_session_id.clone(),
+                tool: "read".to_string(),
+                input: json!({ "path": "project-note.md" }),
+            }),
+        )
+        .await;
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(read_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let exec: ToolExecuteResponse = serde_json::from_slice(&body).unwrap();
+        assert!(exec.result.success, "expected read in project workspace to succeed: {:?}", exec.result);
+        assert_eq!(exec.result.output["content"], "paris map");
+
+        // Prompt contribution includes project workspace & instructions for that session.
+        let session = runtime.get_session(&scoped_session_id).await.unwrap();
+        let rendered = runtime.prompts().render(
+            session.feature_scope(),
+            session.feature_snapshot(),
+            &miumiu_contracts::prompt::PromptRequest {
+                session_id: scoped_session_id.clone(),
+            },
+        );
+        assert!(
+            rendered.system.contains("Suggest walkable cafes")
+                || rendered
+                    .ephemeral
+                    .iter()
+                    .any(|part| part.contains("Suggest walkable cafes"))
+        );
+
+        // PATCH & DELETE session + project clean up cleanly.
+        let patch_resp = update_session_handler(
+            State(runtime.clone()),
+            Path(scoped_session_id.clone()),
+            Json(UpdateSessionRequest {
+                title: Some(Some("Renamed Paris".to_string())),
+                project_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_body: crate::runtime::store::ChatSessionSummary = serde_json::from_slice(
+            &axum::body::to_bytes(patch_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patch_body.title, "Renamed Paris");
+        assert_eq!(patch_body.project_id.as_deref(), Some(project.id.as_str()));
+
+        let del_proj =
+            delete_project_handler(State(runtime.clone()), Path(project.id.clone())).await;
+        assert_eq!(del_proj.status(), StatusCode::OK);
+
+        let del_sess =
+            delete_session_handler(State(runtime.clone()), Path(scoped_session_id.clone())).await;
+        assert_eq!(del_sess.status(), StatusCode::OK);
+        let del_sess_again =
+            delete_session_handler(State(runtime), Path(scoped_session_id)).await;
+        assert_eq!(del_sess_again.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn truncate_from_and_fork_preserve_durable_mmdb_state_across_reload() {
+        use mmdb::context::{HistoryKind, MessageStatus};
+        let (_temp, runtime) = transport_test_runtime().await;
+        let project_resp = create_project_handler(
+            State(runtime.clone()),
+            Json(CreateProjectRequest {
+                name: "Research".to_string(),
+                workspace_root: None,
+                instructions: None,
+            }),
+        )
+        .await;
+        assert_eq!(project_resp.status(), StatusCode::CREATED);
+        let proj: crate::runtime::store::ProjectRecord = serde_json::from_slice(
+            &axum::body::to_bytes(project_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let new_resp = chat_new_handler(
+            State(runtime.clone()),
+            axum::body::Bytes::from(
+                serde_json::to_vec(&ChatNewRequest {
+                    project_id: Some(proj.id.clone()),
+                    title: Some("Paris Plan".to_string()),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(new_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let src_id = created["sessionId"].as_str().unwrap().to_string();
+
+        // Seed 2 completed durable MMDB turns in `src_id` (turn 1 also records a tool call).
+        for (idx, (prompt, reply)) in [
+            ("Day 1 museums", "Visit the Louvre."),
+            ("Day 2 food", "Try Rue Cler cafes."),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let run = crate::runtime::run::RunContext::chat(&src_id, runtime.feature_snapshot());
+            let run_id = run.run_id.clone();
+            let mut turn = crate::runtime::conversation::ConversationTurnRecord::new(
+                &src_id,
+                &run_id,
+                crate::runtime::run::RunKind::Chat,
+                *prompt,
+            );
+            let turn_ctx = runtime
+                .context
+                .clone()
+                .begin_turn(
+                    run.clone(),
+                    vec![ChatContentPart::text(*prompt)],
+                    turn.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let msg_id = format!("{run_id}:step:0");
+            runtime
+                .context
+                .append(
+                    &run,
+                    format!("{msg_id}:start"),
+                    HistoryKind::AssistantStarted {
+                        message_id: msg_id.clone(),
+                    },
+                    json!({ "turn": 0 }),
+                )
+                .await
+                .unwrap();
+            let mut receipt_ids = Vec::new();
+            if idx == 0 {
+                let call_id = format!("{run_id}:0:call-read-1");
+                runtime
+                    .context
+                    .append(
+                        &run,
+                        format!("{call_id}:call"),
+                        HistoryKind::ToolCall {
+                            call_id: call_id.clone(),
+                            tool_name: "read".to_string(),
+                            message_id: Some(msg_id.clone()),
+                        },
+                        serde_json::to_value(crate::agent::types::AgentEvent::ToolStart {
+                            tool_name: "read".to_string(),
+                            tool_call_id: call_id.clone(),
+                            arguments: json!({"path":"notes.txt"}),
+                            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+                            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                runtime
+                    .context
+                    .append(
+                        &run,
+                        format!("{call_id}:result"),
+                        HistoryKind::ToolResult {
+                            call_id: call_id.clone(),
+                            outcome: mmdb::context::ToolOutcome::Succeeded,
+                        },
+                        serde_json::to_value(crate::agent::types::AgentEvent::ToolEnd {
+                            tool_name: "read".to_string(),
+                            tool_call_id: call_id.clone(),
+                            result: "saved places".to_string(),
+                            success: true,
+                            outcome: crate::tools::types::ToolOutcome::Succeeded,
+                            error: None,
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                receipt_ids.push(call_id);
+            }
+            let assistant_msg = if idx == 0 {
+                rig_core::completion::Message::Assistant {
+                    id: None,
+                    content: rig_core::OneOrMany::many(vec![
+                        rig_core::completion::AssistantContent::tool_call(
+                            "call-read-1",
+                            "read",
+                            json!({"path":"notes.txt"}),
+                        ),
+                        rig_core::completion::AssistantContent::text(*reply),
+                    ])
+                    .unwrap(),
+                }
+            } else {
+                rig_core::completion::Message::assistant(*reply)
+            };
+            runtime
+                .context
+                .append(
+                    &run,
+                    format!("{msg_id}:terminal"),
+                    HistoryKind::AssistantTerminal {
+                        message_id: msg_id,
+                        status: MessageStatus::Completed,
+                    },
+                    json!({ "message": assistant_msg, "tool_receipt_ids": receipt_ids }),
+                )
+                .await
+                .unwrap();
+            turn.status = crate::runtime::conversation::ConversationStatus::Completed;
+            turn.completed_at_ts = Some(100 + idx as u64);
+            turn.items.push(crate::runtime::conversation::ConversationItemRecord {
+                source: None,
+                item_id: format!("{run_id}:assistant"),
+                sequence: 1,
+                revision: 1,
+                status: crate::runtime::conversation::ConversationStatus::Completed,
+                started_at_ts: 99,
+                completed_at_ts: Some(100 + idx as u64),
+                content: crate::runtime::conversation::ConversationItemContent::AssistantMessage {
+                    text: (*reply).to_string(),
+                },
+            });
+            runtime.context.present_receipt(&turn, Vec::new()).await.unwrap();
+            drop(turn_ctx);
+        }
+
+        let turns_before = runtime.context.conversation(&src_id).await.unwrap();
+        assert_eq!(turns_before.len(), 2);
+        let run1_id = turns_before[0].run_id.clone();
+        let run2_id = turns_before[1].run_id.clone();
+
+        // Fork at turn 1 only.
+        let fork_resp = fork_session_handler(
+            State(runtime.clone()),
+            Path(src_id.clone()),
+            axum::body::Bytes::from(
+                serde_json::to_vec(&ForkSessionRequest {
+                    up_to_run_id: Some(run1_id.clone()),
+                    title: Some("Branch Louvre".to_string()),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(fork_resp.status(), StatusCode::CREATED);
+        let forked: crate::runtime::store::ChatSessionSummary = serde_json::from_slice(
+            &axum::body::to_bytes(fork_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(forked.title, "Branch Louvre");
+        assert_eq!(forked.project_id.as_deref(), Some(proj.id.as_str()));
+
+        // Reload forked session from MMDB: 1 visible turn, tool call restored intact!
+        let fork_window = runtime
+            .context
+            .restore_window(&forked.session_id)
+            .await
+            .unwrap();
+        let fork_json = serde_json::to_string(&fork_window).unwrap();
+        assert!(fork_json.contains("Day 1 museums"));
+        assert!(fork_json.contains("saved places"));
+        assert!(fork_json.contains("Visit the Louvre."));
+        assert!(!fork_json.contains("Day 2 food"));
+
+        // Truncate source from turn 2 (simulating Edit & Resubmit on turn 2).
+        let trunc_resp = session_history_handler(
+            State(runtime.clone()),
+            Path(src_id.clone()),
+            Json(SessionHistoryRequest::TruncateFrom { run_id: run2_id }),
+        )
+        .await;
+        assert_eq!(trunc_resp.status(), StatusCode::OK);
+        let trunc_body: SessionHistoryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(trunc_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trunc_body.removed_messages, 1);
+
+        // Verify source snapshot and durable MMDB restore_window omit turn 2 while keeping turn 1!
+        let snap_resp = session_snapshot_handler(
+            State(runtime.clone()),
+            Path(src_id.clone()),
+            Query(SessionPageQuery::default()),
+        )
+        .await;
+        let snap: SessionSnapshot = serde_json::from_slice(
+            &axum::body::to_bytes(snap_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let visible_turns: Vec<_> = snap
+            .conversations
+            .iter()
+            .filter(|t| {
+                t.disposition == crate::runtime::conversation::ConversationDisposition::Visible
+            })
+            .collect();
+        assert_eq!(visible_turns.len(), 1);
+        assert_eq!(visible_turns[0].run_id, run1_id);
+
+        let src_window = runtime.context.restore_window(&src_id).await.unwrap();
+        let src_json = serde_json::to_string(&src_window).unwrap();
+        assert!(src_json.contains("Day 1 museums"));
+        assert!(!src_json.contains("Day 2 food"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_attachments_validate_and_persist_user_message_metadata() {
+        use crate::daemon::client::{ChatResponse, ChatSubmission};
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let ws = runtime.workspace_root().to_path_buf();
+        let pdf_path = ws.join("itinerary.pdf");
+        let img_path = ws.join("map.png");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+        std::fs::write(
+            &img_path,
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let created = server
+            .client
+            .create_session_in_project(None, Some("Attachments Test".to_string()))
+            .await
+            .unwrap();
+
+        // Missing path should be rejected with 400.
+        let mut bad_sub = ChatSubmission::new("check".into(), "check".into());
+        bad_sub.attachments.push(crate::runtime::conversation::AttachmentRef {
+            path: ws.join("does-not-exist.pdf").to_string_lossy().into_owned(),
+            name: String::new(),
+            mime_type: None,
+            size_bytes: None,
+            is_image: false,
+        });
+        let err = match server.client.submit_chat(&created.session_id, &bad_sub).await {
+            Ok(_) => panic!("expected 400 error for missing attachment"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("400"));
+
+        // Valid PDF + PNG attachments succeed even with empty text.
+        let mut sub = ChatSubmission::new(String::new(), String::new());
+        sub.attachments.push(crate::runtime::conversation::AttachmentRef {
+            path: pdf_path.to_string_lossy().into_owned(),
+            name: String::new(),
+            mime_type: None,
+            size_bytes: None,
+            is_image: false,
+        });
+        sub.attachments.push(crate::runtime::conversation::AttachmentRef {
+            path: img_path.to_string_lossy().into_owned(),
+            name: String::new(),
+            mime_type: None,
+            size_bytes: None,
+            is_image: true,
+        });
+        match server
+            .client
+            .submit_chat(&created.session_id, &sub)
+            .await
+            .unwrap()
+        {
+            ChatResponse::Stream { mut events, .. } => {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while events.recv().await.is_some() {}
+                })
+                .await
+                .unwrap();
+                events.shutdown().await;
+            }
+            ChatResponse::Existing(_) => panic!("expected live stream"),
+        }
+
+        let snap = server.client.session(&created.session_id).await.unwrap();
+        let turn = &snap.conversations[0];
+        assert!(turn.elapsed_ms.is_some());
+        match &turn.items[0].content {
+            crate::runtime::conversation::ConversationItemContent::UserMessage {
+                text,
+                attachments,
+            } => {
+                assert_eq!(text, "");
+                assert_eq!(attachments.len(), 2);
+                assert_eq!(attachments[0].name, "itinerary.pdf");
+                assert_eq!(attachments[0].mime_type.as_deref(), Some("application/pdf"));
+                assert!(!attachments[0].is_image);
+                assert_eq!(attachments[1].name, "map.png");
+                assert_eq!(attachments[1].mime_type.as_deref(), Some("image/png"));
+                assert!(attachments[1].is_image);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_get_and_post_mask_keys_validate_and_preserve_existing_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let config_path = std::path::PathBuf::from(&runtime.paths().config);
+        let mut disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        disk["llm"]["providers"]["openai"]["apiKey"] = serde_json::json!("sk-secret-key-9876");
+        std::fs::write(&config_path, serde_json::to_string_pretty(&disk).unwrap()).unwrap();
+
+        let initial = server.client.get_settings().await.unwrap();
+        assert_eq!(initial.appearance, "system");
+        let openai = initial
+            .providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .expect("openai provider view");
+        assert!(openai.has_api_key);
+        assert_eq!(openai.api_key_masked.as_deref(), Some("••••9876"));
+        let serialized_initial = serde_json::to_string(&initial).unwrap();
+        assert!(!serialized_initial.contains("sk-secret-key-9876"));
+
+        // Updating only appearance requires no restart and preserves apiKey + 0600 permissions.
+        let res = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                appearance: Some("dark".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(res.saved);
+        assert!(!res.restart_required);
+        assert_eq!(res.settings.appearance, "dark");
+        let raw_after = std::fs::read_to_string(&config_path).unwrap();
+        assert!(raw_after.contains("sk-secret-key-9876"));
+        let mode = std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Invalid appearance returns 400 and leaves file intact.
+        let err = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                appearance: Some("neon".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("400"));
+        let refreshed = server.client.get_settings().await.unwrap();
+        assert_eq!(refreshed.appearance, "dark");
+
+        // Updating baseUrl marks restartRequired and omits plaintext secret from response.
+        let mut patches = std::collections::HashMap::new();
+        patches.insert(
+            "openai".to_string(),
+            crate::daemon::protocol::ProviderSettingsPatch {
+                base_url: Some(Some("https://example.invalid/v1".to_string())),
+                ..Default::default()
+            },
+        );
+        let res2 = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                providers: patches,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(res2.restart_required);
+        let openai2 = res2
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .unwrap();
+        assert_eq!(
+            openai2.base_url.as_deref(),
+            Some("https://example.invalid/v1")
+        );
+        assert_eq!(openai2.api_key_masked.as_deref(), Some("••••9876"));
     }
 }

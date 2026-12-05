@@ -208,6 +208,7 @@ pub(crate) fn notice_turn(
         disposition: ConversationDisposition::Visible,
         started_at_ts: now,
         completed_at_ts: Some(now),
+        elapsed_ms: Some(0),
         error: None,
         items: vec![ConversationItemRecord {
             source: None,
@@ -248,7 +249,7 @@ fn item_block(
     item: &ConversationItemRecord,
 ) -> Option<TimelineBlock> {
     let kind = match &item.content {
-        ConversationItemContent::UserMessage { text } => TimelineBlockKind::Message {
+        ConversationItemContent::UserMessage { text, .. } => TimelineBlockKind::Message {
             role: MessageRole::User,
             text: text.clone(),
         },

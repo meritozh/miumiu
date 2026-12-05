@@ -83,6 +83,7 @@ impl ConversationProjection {
                 }
                 self.turn.status = *status;
                 self.turn.completed_at_ts = Some(*completed_at_ts);
+                self.turn.elapsed_ms = Some(completed_at_ts.saturating_sub(self.turn.started_at_ts));
                 self.turn.error = error.clone();
                 true
             }
@@ -168,7 +169,13 @@ impl ConversationProjector {
         }
         self.source = Some(source);
         self.event_at_ms = at;
-        let mut item = self.new_item(id, ConversationItemContent::UserMessage { text });
+        let mut item = self.new_item(
+            id,
+            ConversationItemContent::UserMessage {
+                text,
+                attachments: Vec::new(),
+            },
+        );
         item.status = ConversationStatus::Completed;
         item.completed_at_ts = Some(at);
         let event = ConversationEvent::ItemCompleted {

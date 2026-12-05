@@ -205,6 +205,7 @@ fn params(
         model_context_limit: budget,
         model_input_limit: None,
         explicit_context_budget: None,
+        additional_params: None,
     }
 }
 
@@ -2224,6 +2225,7 @@ async fn presentation_previews_reference_the_readable_original_after_later_sourc
         .pin;
     record.items[0].content = ConversationItemContent::UserMessage {
         text: "later unavailable original".into(),
+        attachments: Vec::new(),
     };
     coordinator
         .runtime
@@ -2247,7 +2249,7 @@ async fn presentation_previews_reference_the_readable_original_after_later_sourc
     assert_eq!(view.len(), 1);
     assert_eq!(view[0].items[0].source.as_ref(), Some(&first));
     assert!(
-        matches!(&view[0].items[0].content, ConversationItemContent::UserMessage { text } if text == "earlier original")
+        matches!(&view[0].items[0].content, ConversationItemContent::UserMessage { text, .. } if text == "earlier original")
     );
     assert!(coordinator.read_payload(later, 0, 8192).await.is_err());
     let bytes = coordinator

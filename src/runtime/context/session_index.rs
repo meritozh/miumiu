@@ -387,6 +387,9 @@ impl SessionReader<'_> {
             turn.status = cache.status;
             turn.disposition = cache.disposition;
             turn.completed_at_ts = cache.completed_at_ts;
+            if cache.elapsed_ms.is_some() {
+                turn.elapsed_ms = cache.elapsed_ms;
+            }
             turn.error = cache.error;
             for item in &mut turn.items {
                 if item.status == ConversationStatus::Running
@@ -396,6 +399,11 @@ impl SessionReader<'_> {
                     item.completed_at_ts = turn.completed_at_ts;
                 }
             }
+        }
+        if turn.elapsed_ms.is_none() {
+            turn.elapsed_ms = turn
+                .completed_at_ts
+                .map(|c| c.saturating_sub(turn.started_at_ts));
         }
         if let Some(d) = row.disposition {
             turn.disposition = d;

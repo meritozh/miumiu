@@ -3801,7 +3801,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &stored.items[0].content,
-            ConversationItemContent::UserMessage { text } if text == &exact
+            ConversationItemContent::UserMessage { text, .. } if text == &exact
         ));
 
         let recalled = system
@@ -3839,6 +3839,7 @@ mod tests {
             .unwrap();
         tampered.items[0].content = ConversationItemContent::UserMessage {
             text: "tampered".to_string(),
+            attachments: Vec::new(),
         };
         reopened_store
             .upsert_conversation_turn(&tampered)

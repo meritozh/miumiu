@@ -150,22 +150,9 @@ The binary supports:
 `GET /health` reports Bundle name and the active feature profile identity,
 digest, and feature list. Endpoints for unavailable optional capabilities
 return `feature_unavailable` rather than constructing hidden fallback services.
-`POST /chat/{session_id}/cancel` explicitly cancels the matching active request;
-SSE disconnect alone does not. `/chat` accepts a stable `messageId` with separate
-canonical and model inputs. First admission streams SSE; an identical retry returns
-the original Run and durable receipt as JSON, and a changed payload conflicts.
-The desktop persists unresolved submissions before sending, restores them for
-explicit receipt retrieval, and never restarts an interrupted model automatically.
+`POST /chat/{session_id}/cancel` explicitly cancels the matching active request; SSE disconnect alone does not. `/chat` accepts a stable `messageId` with separate canonical and model inputs plus validated local `attachments` (`<= 32 MiB`). First admission streams SSE; an identical retry returns the original Run and durable receipt as JSON, and a changed payload conflicts. Clients can also edit and resubmit (`POST /v1/sessions/{session_id}/history` with `TruncateFrom`) or durably fork (`POST /v1/sessions/{session_id}/fork`).
 
-The versioned client control plane starts with `GET /v1/bootstrap`, which
-returns the daemon identity, data root, active Feature Profile, routes, tools,
-sessions, tasks, extensions, and metrics. `GET /v1/events` multiplexes
-conversation, task, and sub-agent updates with sequence numbers. A lagging or
-reconnected client receives a resync signal and reloads its session snapshot
-from `GET /v1/sessions/{session_id}`. Every non-health daemon request requires
-the per-install 0600 local capability. Client-control, chat, graph, and
-workflow routes also require the matching API-version header; the optional
-bearer token remains an additional policy layer.
+The versioned client control plane starts with `GET /v1/bootstrap`, which returns the daemon identity, data root, active Feature Profile, routes (`chatRoute` including optional `reasoningEffort`), tools, `projects`, `sessions`, tasks, extensions, and metrics. Project management (`GET/POST /v1/projects`, `PATCH/DELETE /v1/projects/{project_id}`), session metadata (`PATCH /v1/sessions/{session_id}`), model routing (`POST /v1/models/chat-route`), workspace browsing (`GET /v1/workspace/files`), and desktop/provider settings (`GET/POST /v1/settings` returning masked API keys and `appearance`) expose state consistently across clients. `GET /v1/events` multiplexes conversation, project/session updates, task, and sub-agent updates with sequence numbers. A lagging or reconnected client receives a resync signal and reloads its session snapshot from `GET /v1/sessions/{session_id}`. Every non-health daemon request requires the per-install 0600 local capability. Client-control, chat, graph, and workflow routes also require the matching API-version header; the optional bearer token remains an additional policy layer.
 
 Session snapshots return bounded pages of turns and items through `nextCursor`.
 Clients merge those pages before presenting the transcript and retain the current

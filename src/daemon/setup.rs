@@ -71,19 +71,14 @@ pub(crate) fn persist_valid_choices(
     persist_choices_impl(paths, request, true)
 }
 
-fn persist_choices_impl(
+pub(crate) fn update_config_json<F>(
     paths: &RuntimePaths,
-    request: &SetupRequest,
     validate: bool,
-) -> anyhow::Result<()> {
-    if validate {
-        anyhow::ensure!(
-            setup_providers().contains(&request.provider),
-            "LLM provider `{}` is not compiled into bundle `{}`",
-            request.provider,
-            DefaultBundle::name()
-        );
-    }
+    mutate: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(&mut serde_json::Map<String, Value>, bool) -> anyhow::Result<()>,
+{
     let _guard = CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -107,56 +102,7 @@ fn persist_choices_impl(
         };
         root.insert("agents".into(), serde_json::to_value(agents)?);
     }
-    let llm = root.entry("llm").or_insert_with(|| json!({}));
-    let llm = llm
-        .as_object_mut()
-        .context("llm configuration must be an object")?;
-    let providers = llm.entry("providers").or_insert_with(|| json!({}));
-    let providers = providers
-        .as_object_mut()
-        .context("providers must be an object")?;
-    let provider = providers
-        .entry(request.provider.as_route_name())
-        .or_insert_with(|| json!({}));
-    let provider = provider
-        .as_object_mut()
-        .context("provider must be an object")?;
-    if !request.provider.uses_subscription() {
-        if !request.api_key.is_empty() {
-            provider.insert("apiKey".into(), json!(request.api_key));
-        }
-        if !request.base_url.is_empty() {
-            provider.insert("baseUrl".into(), json!(request.base_url));
-        }
-    }
-    anyhow::ensure!(!request.model.trim().is_empty(), "model must not be empty");
-    let routing = llm.entry("routing").or_insert_with(|| json!({}));
-    let routing = routing
-        .as_object_mut()
-        .context("routing must be an object")?;
-    for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
-        let route = routing.entry(task).or_insert_with(|| json!({}));
-        let route = route.as_object_mut().context("route must be an object")?;
-        route.insert("provider".into(), json!(request.provider.as_route_name()));
-        route.insert("model".into(), json!(request.model));
-    }
-    if request.add_cua_mcp {
-        if let Some(path) = &request.cua_path {
-            let mcp = root.entry("mcp").or_insert_with(|| json!({}));
-            let mcp = mcp.as_object_mut().context("mcp must be an object")?;
-            let servers = mcp.entry("servers").or_insert_with(|| json!({}));
-            let servers = servers
-                .as_object_mut()
-                .context("MCP servers must be an object")?;
-            servers.insert("cua-driver".into(), json!({
-                "command": path.to_string_lossy(), "args": ["mcp"],
-                "env": {
-                    "HOME": std::env::var("HOME").unwrap_or_default(),
-                    "PATH": std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into())
-                }
-            }));
-        }
-    }
+    mutate(root, existing)?;
     let target = std::path::Path::new(&paths.config);
     let parent = target
         .parent()
@@ -198,6 +144,74 @@ fn persist_choices_impl(
         let _ = std::fs::remove_file(&staging);
     }
     result
+}
+
+fn persist_choices_impl(
+    paths: &RuntimePaths,
+    request: &SetupRequest,
+    validate: bool,
+) -> anyhow::Result<()> {
+    if validate {
+        anyhow::ensure!(
+            setup_providers().contains(&request.provider),
+            "LLM provider `{}` is not compiled into bundle `{}`",
+            request.provider,
+            DefaultBundle::name()
+        );
+    }
+    update_config_json(paths, validate, |root, _| {
+        let llm = root.entry("llm").or_insert_with(|| json!({}));
+        let llm = llm
+            .as_object_mut()
+            .context("llm configuration must be an object")?;
+        let providers = llm.entry("providers").or_insert_with(|| json!({}));
+        let providers = providers
+            .as_object_mut()
+            .context("providers must be an object")?;
+        let provider = providers
+            .entry(request.provider.as_route_name())
+            .or_insert_with(|| json!({}));
+        let provider = provider
+            .as_object_mut()
+            .context("provider must be an object")?;
+        if !request.provider.uses_subscription() {
+            if !request.api_key.is_empty() {
+                provider.insert("apiKey".into(), json!(request.api_key));
+            }
+            if !request.base_url.is_empty() {
+                provider.insert("baseUrl".into(), json!(request.base_url));
+            }
+        }
+        anyhow::ensure!(!request.model.trim().is_empty(), "model must not be empty");
+        let routing = llm.entry("routing").or_insert_with(|| json!({}));
+        let routing = routing
+            .as_object_mut()
+            .context("routing must be an object")?;
+        for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
+            let route = routing.entry(task).or_insert_with(|| json!({}));
+            let route = route.as_object_mut().context("route must be an object")?;
+            route.insert("provider".into(), json!(request.provider.as_route_name()));
+            route.insert("model".into(), json!(request.model));
+        }
+        if request.add_cua_mcp {
+            if let Some(path) = &request.cua_path {
+                let mcp = root.entry("mcp").or_insert_with(|| json!({}));
+                let mcp = mcp.as_object_mut().context("mcp must be an object")?;
+                let servers = mcp.entry("servers").or_insert_with(|| json!({}));
+                let servers = servers
+                    .as_object_mut()
+                    .context("MCP servers must be an object")?;
+                servers.insert("cua-driver".into(), json!({
+                    "command": path.to_string_lossy(), "args": ["mcp"],
+                    "env": {
+                        "HOME": std::env::var("HOME").unwrap_or_default(),
+                        "PATH": std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into())
+                    }
+                }));
+            }
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone)]

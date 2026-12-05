@@ -159,6 +159,10 @@ impl Agent {
     pub fn feature_scope(&self) -> crate::features::FeatureScopeId {
         self.config.feature_scope
     }
+
+    pub fn registry(&self) -> Arc<ToolRegistry> {
+        self.registry.clone()
+    }
     pub(crate) fn run_budget(&self) -> &crate::agent::types::AgentRunBudget {
         &self.config.run_budget
     }
@@ -475,6 +479,7 @@ impl Agent {
             model_context_limit: 0,
             model_input_limit: None,
             explicit_context_budget: self.config.max_context_tokens,
+            additional_params: None,
         };
 
         match self.router.run_agent(params).await {
@@ -1069,6 +1074,7 @@ async fn summarize_dropped_messages(
         max_tokens: Some(500),
         temperature: Some(0.3),
         tools: Vec::new(),
+        reasoning_effort: None,
     };
 
     let response = router.chat(request).await?;

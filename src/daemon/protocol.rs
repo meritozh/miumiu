@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::features::FeatureSnapshot;
 use crate::llm::registry::{KeySource, ModelSource};
-use crate::llm::types::{ModelInfo, ProviderId, RouteConfig};
+use crate::llm::types::{ModelInfo, ProviderId, ReasoningEffort, RouteConfig};
 use crate::mcp::client::McpConnectionStatus;
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::metrics::MetricsSnapshot;
-use crate::runtime::store::ChatSessionSummary;
+use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::skills::SkillPackage;
 
@@ -38,6 +39,73 @@ pub struct SetupResponse {
     pub saved: bool,
     #[serde(default)]
     pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSettingsView {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_masked: Option<String>,
+    pub enabled: bool,
+    pub authenticated: bool,
+    pub key_source: KeySource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    pub appearance: String,
+    pub workspace_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_route: Option<RouteConfig>,
+    pub providers: Vec<ProviderSettingsView>,
+    pub data_root: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_api_key: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub base_url: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateSettingsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub workspace_root: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_route: Option<ModelRouteRequest>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub providers: HashMap<String, ProviderSettingsPatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettingsResponse {
+    pub saved: bool,
+    pub restart_required: bool,
+    pub settings: SettingsSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +161,8 @@ pub struct DaemonBootstrap {
     pub default_session_id: String,
     pub feature_snapshot: FeatureSnapshot,
     pub tools: Vec<crate::agent::types::AgentTool>,
+    #[serde(default)]
+    pub projects: Vec<ProjectRecord>,
     pub sessions: Vec<ChatSessionSummary>,
     pub tasks: Vec<TaskInfo>,
     pub sub_agents: Vec<SubAgentInfo>,
@@ -123,11 +193,89 @@ pub struct SessionPageQuery {
     pub cursor: Option<String>,
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProjectRequest {
+    pub name: String,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateProjectRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub workspace_root: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub instructions: Option<Option<String>>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatNewRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateSessionRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub title: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub project_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceFilesQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRouteRequest {
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,7 +320,22 @@ pub struct SessionNoticeRequest {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SessionHistoryRequest {
     Undo,
-    Compact { keep_recent: usize },
+    Compact {
+        keep_recent: usize,
+    },
+    TruncateFrom {
+        #[serde(rename = "runId")]
+        run_id: String,
+    },
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkSessionRequest {
+    #[serde(default)]
+    pub up_to_run_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +402,8 @@ pub enum DaemonEventPayload {
     SubAgent(SubAgentEvent),
     WorkChanged(crate::work::WorkSync),
     HarnessChanged(crate::daemon::harness::SessionHarnessView),
+    ProjectsChanged(Vec<ProjectRecord>),
+    SessionsChanged(Vec<ChatSessionSummary>),
     ResyncRequired,
 }
 
@@ -300,6 +465,7 @@ pub(crate) async fn bootstrap_for_test(
         default_session_id: runtime.default_session().session_id().to_string(),
         feature_snapshot: runtime.feature_snapshot().clone(),
         tools: runtime.default_session().agent.tool_definitions(),
+        projects: runtime.store.list_projects().await.unwrap_or_default(),
         sessions: runtime
             .store
             .list_chat_sessions(100)

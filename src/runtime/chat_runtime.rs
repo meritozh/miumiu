@@ -19,7 +19,8 @@ use crate::memory::system::{
 use crate::plugins::AgentPlugin;
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{
-    ConversationEvent, ConversationProjector, ConversationStatus, ConversationTurnRecord,
+    AttachmentRef, ConversationEvent, ConversationItemContent, ConversationProjector,
+    ConversationStatus, ConversationTurnRecord,
 };
 use crate::runtime::graph::{EffectResolution, GraphEngine, GraphRun, GraphRunStatus};
 use crate::runtime::run::{
@@ -74,6 +75,8 @@ pub struct SessionAgent {
     prompt_lock: Mutex<()>,
     inbox_change: tokio::sync::watch::Sender<u64>,
     active_turn: std::sync::Mutex<Option<ActiveTurn>>,
+    scoped_workspace_tools:
+        std::sync::Mutex<(Option<String>, Vec<crate::tools::registry::ToolRegistration>)>,
     /// Timestamp of last activity (turn start). Used for LRU eviction.
     last_active: std::sync::atomic::AtomicU64,
 }
@@ -153,6 +156,7 @@ impl SessionRuntime {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
         });
         Self {
@@ -180,7 +184,6 @@ impl SessionRuntime {
         self.store.ensure_chat_session("default", "chat").await
     }
 
-    #[cfg(test)]
     pub(crate) fn prompts(&self) -> &Arc<dyn Prompts> {
         &self.prompts
     }
@@ -210,6 +213,7 @@ impl SessionRuntime {
                     prompt_lock: Mutex::new(()),
                     inbox_change: tokio::sync::watch::channel(0).0,
                     active_turn: std::sync::Mutex::new(None),
+                    scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
                     last_active: std::sync::atomic::AtomicU64::new(now),
                 });
                 let messages = self.store.load_chat_messages(id).await?;
@@ -260,6 +264,7 @@ impl SessionRuntime {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(now_u64()),
         };
         let initial_turn = ConversationTurnRecord::for_execution(&input)?;
@@ -419,6 +424,56 @@ impl SessionAgent {
         self.agent.feature_scope()
     }
 
+    pub(crate) fn sync_project_workspace_tools(&self) -> anyhow::Result<()> {
+        if self.feature_scope() == FeatureScopeId::GLOBAL {
+            return Ok(());
+        }
+        let desired_root = self
+            .store
+            .session_project_sync(&self.session_id)?
+            .and_then(|project| project.workspace_root);
+        let mut guard = self
+            .scoped_workspace_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard.0 == desired_root {
+            return Ok(());
+        }
+        guard.1.clear();
+        guard.0 = None;
+        if let Some(ref root) = desired_root {
+            let sandbox = plugin_sandbox::Sandbox::new(
+                PathBuf::from(root),
+                plugin_sandbox::SandboxLimits::default(),
+            )?;
+            let mut registrations = Vec::new();
+            let registry = self.agent.registry();
+            let scope = self.feature_scope();
+            for tool in plugin_workspace::file_tools(sandbox.clone()) {
+                let feature = tool.feature.as_str();
+                let include = (feature == crate::features::WORKSPACE_READ
+                    && cfg!(feature = "feature-workspace-read"))
+                    || (feature == crate::features::WORKSPACE_WRITE
+                        && cfg!(feature = "feature-workspace-write"));
+                if include {
+                    registrations.push(
+                        registry.replace_scoped(scope, crate::tools::native::bind(tool)),
+                    );
+                }
+            }
+            #[cfg(feature = "feature-shell")]
+            {
+                registrations.push(registry.replace_scoped(
+                    scope,
+                    crate::tools::native::bind(plugin_shell::shell_tool(sandbox)),
+                ));
+            }
+            guard.0 = desired_root;
+            guard.1 = registrations;
+        }
+        Ok(())
+    }
+
     pub async fn restore_messages(
         &self,
         messages: &[crate::llm::types::ChatMessage],
@@ -462,6 +517,43 @@ impl SessionAgent {
         let mut prepared = self.prepare_turn(content_parts_text(&parts));
         prepared.canonical_user_parts = parts;
         prepared
+    }
+
+    pub fn prepare_turn_with_attachments(
+        &self,
+        display_text: impl Into<String>,
+        canonical_parts: Vec<ChatContentPart>,
+        attachments: Vec<AttachmentRef>,
+    ) -> PreparedChatTurn {
+        let display_text = display_text.into();
+        let context = RunContext::chat(&self.session_id, &self.feature_snapshot);
+        let mut initial_turn = ConversationTurnRecord::new(
+            &self.session_id,
+            &context.run_id,
+            RunKind::Chat,
+            &display_text,
+        );
+        if let Some(ConversationItemContent::UserMessage {
+            attachments: slot, ..
+        }) = initial_turn.items.first_mut().map(|item| &mut item.content)
+        {
+            *slot = attachments;
+        }
+        let canonical_user_text = if display_text.is_empty() {
+            content_parts_text(&canonical_parts)
+        } else {
+            display_text
+        };
+        PreparedChatTurn {
+            selection: Default::default(),
+            human_input: None,
+            context,
+            initial_turn,
+            agent_turn: self.agent.new_turn(),
+            request_id: None,
+            canonical_user_parts: canonical_parts,
+            canonical_user_text,
+        }
     }
 
     pub fn cancel_active_turn(&self) -> bool {
@@ -559,12 +651,56 @@ impl SessionAgent {
     ) -> PreparedChatTurn {
         let mut prepared = self.prepare_turn_parts(input.canonical.clone());
         prepared.context = input.admission.run.clone();
+        let attachments: Vec<AttachmentRef> = input
+            .canonical
+            .iter()
+            .filter_map(|part| match part {
+                ChatContentPart::Image {
+                    source: crate::llm::types::ImageSource::LocalPath { path },
+                    alt,
+                } => {
+                    let file_path = std::path::Path::new(path);
+                    let (mime_type, _) = crate::runtime::conversation::mime_type_for_path(file_path);
+                    let name = alt
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            file_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| path.clone());
+                    let size_bytes = std::fs::metadata(file_path).ok().map(|m| m.len());
+                    Some(AttachmentRef {
+                        path: path.clone(),
+                        name,
+                        mime_type,
+                        size_bytes,
+                        is_image: true,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
         prepared.initial_turn = ConversationTurnRecord::new(
             self.session_id(),
             prepared.run_id(),
             RunKind::Chat,
             &prepared.canonical_user_text,
         );
+        if !attachments.is_empty() {
+            if let Some(ConversationItemContent::UserMessage {
+                attachments: slot, ..
+            }) = prepared
+                .initial_turn
+                .items
+                .first_mut()
+                .map(|item| &mut item.content)
+            {
+                *slot = attachments;
+            }
+        }
         prepared.bind_request_id(input.receipt.request_id.clone());
         prepared.bind_harness(input.selection.clone());
         prepared
@@ -679,8 +815,11 @@ impl SessionAgent {
         let run = match self.run_engine.begin(context).await {
             Ok(run) => run,
             Err(error) => {
+                let completed_at_ts = now_u64();
                 initial_turn.status = ConversationStatus::Failed;
-                initial_turn.completed_at_ts = Some(now_u64());
+                initial_turn.completed_at_ts = Some(completed_at_ts);
+                initial_turn.elapsed_ms =
+                    Some(completed_at_ts.saturating_sub(initial_turn.started_at_ts));
                 initial_turn.error = Some(error.to_string());
                 let _ = self.store.upsert_conversation_turn(&initial_turn).await;
                 let _ = self.conversation_tx.send(ConversationEvent::TurnCompleted {
@@ -895,6 +1034,9 @@ impl SessionAgent {
         agent_turn: &AgentTurn,
         execution_state: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
+        if input.work.is_none() {
+            self.sync_project_workspace_tools()?;
+        }
         if let Some(coordinator) = &self.context {
             return self
                 .execute_durable_turn(coordinator, run, input, agent_turn, execution_state)
@@ -1053,6 +1195,7 @@ impl SessionAgent {
                     let mut running_turn = terminal_turn.clone();
                     running_turn.status = ConversationStatus::Running;
                     running_turn.completed_at_ts = None;
+                    running_turn.elapsed_ms = None;
                     running_turn.error = None;
                     store.upsert_conversation_turn(&running_turn).await?;
                     return anyhow::Ok(RecordedConversation {
@@ -1255,6 +1398,7 @@ fn finalize_conversation_projection(
 ) {
     turn.status = status;
     turn.completed_at_ts = Some(completed_at_ts);
+    turn.elapsed_ms = Some(completed_at_ts.saturating_sub(turn.started_at_ts));
     turn.error = error;
     for item in &mut turn.items {
         let should_finalize = item.status == ConversationStatus::Running
@@ -1561,6 +1705,7 @@ pub struct Runtime {
     /// Limits concurrent SSE connections to prevent resource exhaustion.
     /// Each chat_handler acquires a permit before spawning the turn task.
     pub(crate) sse_permits: Arc<tokio::sync::Semaphore>,
+    control_events: broadcast::Sender<crate::daemon::protocol::DaemonEventPayload>,
 }
 
 impl Runtime {
@@ -1594,6 +1739,20 @@ impl Runtime {
 
     pub fn store(&self) -> &Arc<RuntimeStore> {
         &self.store
+    }
+
+    pub fn prompts(&self) -> &Arc<dyn miumiu_contracts::prompt::Prompts> {
+        self.session_runtime.prompts()
+    }
+
+    pub fn subscribe_control_events(
+        &self,
+    ) -> broadcast::Receiver<crate::daemon::protocol::DaemonEventPayload> {
+        self.control_events.subscribe()
+    }
+
+    pub fn emit_control_event(&self, payload: crate::daemon::protocol::DaemonEventPayload) {
+        let _ = self.control_events.send(payload);
     }
 
     pub async fn tool_contracts(&self) -> anyhow::Result<Vec<crate::runtime::graph::ToolContract>> {
@@ -1798,6 +1957,7 @@ impl Runtime {
             queue_stop: tokio_util::sync::CancellationToken::new(),
             memory_wakeup_tx,
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
+            control_events: broadcast::channel(64).0,
         };
 
         runtime
@@ -3691,6 +3851,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let mut conversation_rx = session.subscribe_conversation();
@@ -3776,6 +3937,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
 
@@ -3863,6 +4025,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let prepared = session.prepare_turn("What time is it?");
@@ -3952,6 +4115,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
 
@@ -3993,6 +4157,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let prepared = session.prepare_turn("Create lunch");
@@ -4078,6 +4243,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let prepared = session.prepare_turn("remember the durable ordering");
@@ -4169,6 +4335,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         });
         let prepared = session.prepare_turn("cancel this turn");
@@ -4294,6 +4461,7 @@ mod tests {
                 prompt_lock: Mutex::new(()),
                 inbox_change: tokio::sync::watch::channel(0).0,
                 active_turn: std::sync::Mutex::new(None),
+                scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
                 last_active: std::sync::atomic::AtomicU64::new(0),
             };
             let prepared = session.prepare_turn("still needs a final answer");

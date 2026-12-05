@@ -486,7 +486,13 @@ impl LlmRouter {
         let catalog = self.registry.clone();
         let adapters = self.adapters.clone();
         let provider = route.provider.id;
-        let expected = primary.map(|primary| (primary.provider.clone(), primary.model.clone()));
+        let expected = primary.map(|primary| {
+            (
+                primary.provider.clone(),
+                primary.model.clone(),
+                primary.reasoning_effort,
+            )
+        });
         let subscription = provider.uses_subscription();
         let auth_generation = if subscription {
             subscription_generation()
@@ -495,7 +501,7 @@ impl LlmRouter {
         };
         let snapshot = serde_json::json!({
             "auth_source":if subscription {"codex_subscription"} else {"provider_config"},
-            "provider_id":provider.as_route_name(),"model":route.route.model,"adapter_generation":generation,
+            "provider_id":provider.as_route_name(),"model":route.route.model,"reasoning_effort":route.route.reasoning_effort,"adapter_generation":generation,
             "capabilities":route.model.info.capabilities,"model_limits":route.model.info.limit,
             "credential_generation": auth_generation,
         });
@@ -505,7 +511,8 @@ impl LlmRouter {
                 (subscription && subscription_generation() != auth_generation)
                     || expected.as_ref().is_some_and(|expected| {
                         catalog.resolve_route(task).map_or(true, |r| {
-                            (&r.route.provider, &r.route.model) != (&expected.0, &expected.1)
+                            (&r.route.provider, &r.route.model, &r.route.reasoning_effort)
+                                != (&expected.0, &expected.1, &expected.2)
                         })
                     })
                     || adapters
@@ -751,6 +758,7 @@ fn clone_agent_params(p: &AgentRunParams) -> AgentRunParams {
         model_context_limit: p.model_context_limit,
         model_input_limit: p.model_input_limit,
         explicit_context_budget: p.explicit_context_budget,
+        additional_params: p.additional_params.clone(),
     }
 }
 

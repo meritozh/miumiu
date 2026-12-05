@@ -30,6 +30,9 @@ pub use plugin_store::runtime_store_format;
 
 pub use miumiu_contracts::log::ChatTurnEntry;
 
+const NS_PROJECTS: &str = "runtime.projects";
+pub use miumiu_contracts::session::ProjectRecord;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSessionSummary {
     pub session_id: String,
@@ -40,6 +43,8 @@ pub struct ChatSessionSummary {
     pub turn_count: usize,
     pub created_at_ts: u64,
     pub updated_at_ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 pub use plugin_runs::ToolCallEntry;
@@ -133,6 +138,8 @@ pub(crate) enum RecoverBeginSource {
 struct ChatSessionRecord {
     session_id: String,
     title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     source: String,
     first_user: String,
     last_assistant: String,
@@ -388,7 +395,7 @@ impl RuntimeStore {
         else {
             return Ok(RecoverBeginSource::MissingCanonicalUserMessage);
         };
-        let ConversationItemContent::UserMessage { text } = &item.content else {
+        let ConversationItemContent::UserMessage { text, .. } = &item.content else {
             unreachable!("the canonical user item was matched above")
         };
         Ok(RecoverBeginSource::Ready {
@@ -443,7 +450,7 @@ impl RuntimeStore {
         let Some(item) = turn.items.iter().find(|item| {
             matches!(
                 &item.content,
-                ConversationItemContent::UserMessage { text } if text == expected_text
+                ConversationItemContent::UserMessage { text, .. } if text == expected_text
             )
         }) else {
             return Ok(None);
@@ -722,6 +729,7 @@ impl RuntimeStore {
             .unwrap_or(ChatSessionRecord {
                 session_id: session_id.to_string(),
                 title: None,
+                project_id: None,
                 source: source.to_string(),
                 first_user: String::new(),
                 last_assistant: String::new(),
@@ -1193,11 +1201,19 @@ impl RuntimeStore {
         &self,
         limit: usize,
     ) -> anyhow::Result<Vec<ChatSessionSummary>> {
+        let mut explicit_titles = std::collections::HashSet::new();
         let mut sessions = self
             .scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?
             .into_iter()
             .map(|session| {
                 let session_id = session.session_id.clone();
+                if session
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| !title.trim().is_empty())
+                {
+                    explicit_titles.insert(session_id.clone());
+                }
                 (
                     session_id,
                     ChatSessionSummary {
@@ -1222,6 +1238,7 @@ impl RuntimeStore {
                         turn_count: session.turn_count,
                         created_at_ts: session.created_at_ts,
                         updated_at_ts: session.updated_at_ts,
+                        project_id: session.project_id,
                     },
                 )
             })
@@ -1244,6 +1261,7 @@ impl RuntimeStore {
                         turn_count: 0,
                         created_at_ts: turn.started_at_ts,
                         updated_at_ts: turn.started_at_ts,
+                        project_id: None,
                     });
             summary.created_at_ts = summary.created_at_ts.min(turn.started_at_ts);
             summary.updated_at_ts = summary
@@ -1287,10 +1305,14 @@ impl RuntimeStore {
                     .iter()
                     .filter(|turn| turn.disposition == ConversationDisposition::Visible)
                     .collect::<Vec<_>>();
-                session.title = visible
-                    .iter()
-                    .find_map(|turn| conversation_user_text(turn))
-                    .map_or_else(|| session.session_id.clone(), str::to_owned);
+                if !explicit_titles.contains(&session.session_id)
+                    || session.title.trim().is_empty()
+                {
+                    session.title = visible
+                        .iter()
+                        .find_map(|turn| conversation_user_text(turn))
+                        .map_or_else(|| session.session_id.clone(), str::to_owned);
+                }
                 session.preview = visible
                     .iter()
                     .rev()
@@ -1497,10 +1519,472 @@ impl RuntimeStore {
 
     /// Delete chat sources after the runtime-memory capability has proved that
     /// no nonterminal outbox job still references this session.
-    pub(crate) async fn clear_chat_session_data_unchecked(
+    pub async fn list_projects(&self) -> anyhow::Result<Vec<ProjectRecord>> {
+        let mut projects = self.scan_state::<ProjectRecord>(NS_PROJECTS)?;
+        projects.sort_by(|a, b| {
+            b.updated_at_ts
+                .cmp(&a.updated_at_ts)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(projects)
+    }
+
+    pub async fn get_project(&self, project_id: &str) -> anyhow::Result<Option<ProjectRecord>> {
+        self.get_state(NS_PROJECTS, project_id.as_bytes())
+    }
+
+    pub async fn create_project(
+        &self,
+        name: &str,
+        workspace_root: Option<String>,
+        instructions: Option<String>,
+    ) -> anyhow::Result<ProjectRecord> {
+        let trimmed_name = normalize_single_line_text(name);
+        anyhow::ensure!(!trimmed_name.is_empty(), "project name must not be empty");
+        let workspace_root = normalize_project_workspace_root(workspace_root)?;
+        let instructions = normalize_optional_block_text(instructions);
+        let now = now_u64();
+        let project = ProjectRecord {
+            id: format!("proj-{}", ulid::Ulid::new()),
+            name: trimmed_name,
+            workspace_root,
+            instructions,
+            created_at_ts: now,
+            updated_at_ts: now,
+        };
+        self.put_state(NS_PROJECTS, project.id.as_bytes(), &project)?;
+        Ok(project)
+    }
+
+    pub async fn update_project(
+        &self,
+        project_id: &str,
+        name: Option<String>,
+        workspace_root: Option<Option<String>>,
+        instructions: Option<Option<String>>,
+    ) -> anyhow::Result<Option<ProjectRecord>> {
+        let Some(mut project) = self.get_project(project_id).await? else {
+            return Ok(None);
+        };
+        if let Some(name) = name {
+            let trimmed = normalize_single_line_text(&name);
+            anyhow::ensure!(!trimmed.is_empty(), "project name must not be empty");
+            project.name = trimmed;
+        }
+        if let Some(root) = workspace_root {
+            project.workspace_root = normalize_project_workspace_root(root)?;
+        }
+        if let Some(instr) = instructions {
+            project.instructions = normalize_optional_block_text(instr);
+        }
+        project.updated_at_ts = now_u64();
+        self.put_state(NS_PROJECTS, project.id.as_bytes(), &project)?;
+        Ok(Some(project))
+    }
+
+    pub async fn delete_project(&self, project_id: &str) -> anyhow::Result<bool> {
+        if self.get_project(project_id).await?.is_none() {
+            return Ok(false);
+        }
+        self.state.apply(
+            NS_PROJECTS,
+            vec![StateMutation::Delete {
+                key: project_id.as_bytes().to_vec(),
+                expected_revision: None,
+            }],
+        )?;
+        let now = now_u64();
+        let sessions = self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?;
+        for mut session in sessions {
+            if session.project_id.as_deref() == Some(project_id) {
+                session.project_id = None;
+                session.updated_at_ts = now;
+                self.put_state(NS_CHAT_SESSIONS, session.session_id.as_bytes(), &session)?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn session_project_sync(&self, session_id: &str) -> anyhow::Result<Option<ProjectRecord>> {
+        let Some(session) =
+            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+        else {
+            return Ok(None);
+        };
+        match session.project_id {
+            Some(project_id) => self.get_state(NS_PROJECTS, project_id.as_bytes()),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn session_project(
         &self,
         session_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ProjectRecord>> {
+        self.session_project_sync(session_id)
+    }
+
+    pub async fn get_chat_session_summary(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ChatSessionSummary>> {
+        let sessions = self.list_chat_sessions(usize::MAX).await?;
+        Ok(sessions
+            .into_iter()
+            .find(|session| session.session_id == session_id))
+    }
+
+    pub async fn create_session_metadata(
+        &self,
+        session_id: &str,
+        source: &str,
+        title: Option<String>,
+        project_id: Option<String>,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        let project_id = normalize_optional_block_text(project_id);
+        if let Some(ref pid) = project_id {
+            anyhow::ensure!(
+                self.get_project(pid).await?.is_some(),
+                "project '{pid}' does not exist"
+            );
+        }
+        self.ensure_chat_session(session_id, source).await?;
+        let mut session: ChatSessionRecord = self
+            .get_state(NS_CHAT_SESSIONS, session_id.as_bytes())?
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' missing after ensure"))?;
+        if let Some(title) = title.map(|raw| normalize_single_line_text(&raw)) {
+            session.title = (!title.is_empty()).then_some(title);
+        }
+        session.project_id = project_id;
+        session.updated_at_ts = now_u64();
+        self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &session)?;
+        self.get_chat_session_summary(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' missing after metadata write"))
+    }
+
+    pub async fn update_session_metadata(
+        &self,
+        session_id: &str,
+        title: Option<Option<String>>,
+        project_id: Option<Option<String>>,
+    ) -> anyhow::Result<Option<ChatSessionSummary>> {
+        if !self.is_chat_session(session_id)? {
+            anyhow::bail!("session is owned by persistent work");
+        }
+        let mut session = match self
+            .get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+        {
+            Some(record) => record,
+            None => {
+                let exists_in_turns = self
+                    .get_chat_session_summary(session_id)
+                    .await?
+                    .is_some();
+                if !exists_in_turns {
+                    return Ok(None);
+                }
+                self.ensure_chat_session(session_id, "chat").await?;
+                self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+                    .ok_or_else(|| anyhow::anyhow!("session '{session_id}' not found"))?
+            }
+        };
+        if let Some(next_project_id) = project_id {
+            let normalized = normalize_optional_block_text(next_project_id);
+            if let Some(ref pid) = normalized {
+                anyhow::ensure!(
+                    self.get_project(pid).await?.is_some(),
+                    "project '{pid}' does not exist"
+                );
+            }
+            session.project_id = normalized;
+        }
+        if let Some(next_title) = title {
+            session.title = next_title.and_then(|raw| {
+                let clean = normalize_single_line_text(&raw);
+                (!clean.is_empty()).then_some(clean)
+            });
+        }
+        session.updated_at_ts = now_u64();
+        self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &session)?;
+        self.get_chat_session_summary(session_id).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        self.assert_chat_session(session_id)?;
+        let record_exists = self
+            .get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+            .is_some();
+        let summary_exists = if record_exists {
+            true
+        } else {
+            self.get_chat_session_summary(session_id).await?.is_some()
+        };
+        if !summary_exists {
+            return Ok(false);
+        }
+        self.clear_session_entries_only(session_id).await?;
+        self.state.apply(
+            NS_CHAT_SESSIONS,
+            vec![StateMutation::Delete {
+                key: session_id.as_bytes().to_vec(),
+                expected_revision: None,
+            }],
+        )?;
+        Ok(true)
+    }
+
+    pub async fn truncate_conversation_from(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<usize> {
+        self.claim_chat_session(session_id)?;
+        let turns = if let Some(context) = self.context() {
+            context.conversation(session_id).await?
+        } else {
+            self.load_conversation_turns(session_id).await?
+        };
+        let visible_indices: Vec<usize> = turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| turn.disposition == ConversationDisposition::Visible)
+            .map(|(index, _)| index)
+            .collect();
+        let Some(pos) = visible_indices
+            .iter()
+            .position(|&idx| turns[idx].run_id == run_id)
+        else {
+            anyhow::bail!("turn '{run_id}' not found in session '{session_id}'");
+        };
+        let truncated_indices = &visible_indices[pos..];
+        let kept_turns: Vec<&ConversationTurnRecord> = visible_indices[..pos]
+            .iter()
+            .map(|&idx| &turns[idx])
+            .collect();
+
+        // Persist native disposition notices before updating cache projections.
+        if let Some(context) = self.context() {
+            for &idx in truncated_indices {
+                context
+                    .set_disposition(session_id, &turns[idx].run_id, ConversationDisposition::Undone)
+                    .await?;
+            }
+        }
+
+        let mut mutations = Vec::new();
+        for &idx in truncated_indices {
+            let mut undone = turns[idx].clone();
+            undone.disposition = ConversationDisposition::Undone;
+            let turn_key = conversation_turn_key_from_ids(session_id, &undone.run_id);
+            let expected_revision = self
+                .state
+                .get(NS_CONVERSATION_TURNS, &turn_key)?
+                .map(|entry| entry.revision);
+            mutations.push(NamespacedStateMutation::new(
+                NS_CONVERSATION_TURNS,
+                StateMutation::Put {
+                    key: turn_key,
+                    value: serde_json::to_value(undone)?,
+                    expected_revision,
+                },
+            ));
+        }
+
+        let prefix = scoped_prefix(session_id);
+        let mut existing_messages = self
+            .state
+            .scan_prefix(NS_CHAT_MESSAGES, &prefix, usize::MAX)?
+            .into_iter()
+            .map(|entry| (entry.key, entry.revision))
+            .collect::<BTreeMap<_, _>>();
+        let kept_messages = turns_to_chat_messages(&kept_turns);
+        let last_kept_run = kept_turns
+            .last()
+            .map(|t| t.run_id.as_str())
+            .unwrap_or("truncated-empty");
+        for (index, message) in kept_messages.iter().enumerate() {
+            let mut key = prefix.clone();
+            key.extend_from_slice(&(index as u64).to_be_bytes());
+            let expected_revision = existing_messages.remove(&key).unwrap_or(0);
+            mutations.push(NamespacedStateMutation::new(
+                NS_CHAT_MESSAGES,
+                StateMutation::Put {
+                    key,
+                    value: serde_json::to_value(StoredMessage {
+                        turn_id: last_kept_run.to_owned(),
+                        message: message.clone(),
+                    })?,
+                    expected_revision: Some(expected_revision),
+                },
+            ));
+        }
+        mutations.extend(existing_messages.into_iter().map(|(key, revision)| {
+            NamespacedStateMutation::new(
+                NS_CHAT_MESSAGES,
+                StateMutation::Delete {
+                    key,
+                    expected_revision: Some(revision),
+                },
+            )
+        }));
+        mutations.push(turn_view_changed(session_id));
+
+        self.state.apply_namespaced(mutations)?;
+
+        let existing =
+            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?;
+        let now = now_u64();
+        let first_user = kept_turns
+            .iter()
+            .find_map(|turn| conversation_user_text(turn))
+            .map(|text| strip_dynamic_context(text).to_owned())
+            .unwrap_or_default();
+        let last_assistant = kept_turns
+            .iter()
+            .rev()
+            .find_map(|turn| conversation_preview(turn))
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let last_status = kept_turns
+            .last()
+            .map(|turn| conversation_status_label(turn.status).to_owned())
+            .unwrap_or_else(|| "idle".to_owned());
+        self.put_state(
+            NS_CHAT_SESSIONS,
+            session_id.as_bytes(),
+            &ChatSessionRecord {
+                session_id: session_id.to_owned(),
+                title: existing.as_ref().and_then(|s| s.title.clone()),
+                project_id: existing.as_ref().and_then(|s| s.project_id.clone()),
+                source: existing
+                    .as_ref()
+                    .map_or_else(|| "chat".to_owned(), |s| s.source.clone()),
+                first_user,
+                last_assistant,
+                last_status,
+                turn_count: kept_turns.len(),
+                created_at_ts: existing.map_or(now, |s| s.created_at_ts),
+                updated_at_ts: now,
+            },
+        )?;
+        Ok(truncated_indices.len())
+    }
+
+    pub async fn fork_session(
+        &self,
+        source_session: &str,
+        up_to_run_id: Option<&str>,
+        title: Option<String>,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        let Some(source_summary) = self.get_chat_session_summary(source_session).await? else {
+            anyhow::bail!("unknown session '{source_session}'");
+        };
+        let derived_title = title
+            .map(|raw| normalize_single_line_text(&raw))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("{} (Fork)", source_summary.title));
+        let new_session_id = uuid::Uuid::new_v4().to_string();
+
+        let copied_turns = if let Some(context) = self.context() {
+            let turns = context
+                .fork_session_history(source_session, &new_session_id, up_to_run_id)
+                .await?;
+            for turn in &turns {
+                self.cache_conversation_turn(turn)?;
+            }
+            turns
+        } else {
+            self.claim_chat_session(&new_session_id)?;
+            let source_turns = self.load_conversation_turns(source_session).await?;
+            let visible: Vec<&ConversationTurnRecord> = source_turns
+                .iter()
+                .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+                .collect();
+            anyhow::ensure!(
+                !visible.is_empty(),
+                "source session has no visible turns to fork"
+            );
+            let slice = match up_to_run_id {
+                Some(target) => {
+                    let idx = visible
+                        .iter()
+                        .position(|turn| turn.run_id == target)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("turn '{target}' not found in visible history")
+                        })?;
+                    &visible[..=idx]
+                }
+                None => &visible[..],
+            };
+            anyhow::ensure!(
+                !slice
+                    .iter()
+                    .any(|turn| turn.status == ConversationStatus::Running),
+                "cannot fork while a selected turn is still running"
+            );
+            let mut out = Vec::with_capacity(slice.len());
+            for (index, orig) in slice.iter().enumerate() {
+                let mut cloned = (*orig).clone();
+                cloned.session_id = new_session_id.clone();
+                cloned.run_id = format!("fork-{}-{}", &new_session_id[..8], index);
+                self.upsert_conversation_turn(&cloned).await?;
+                out.push(cloned);
+            }
+            out
+        };
+
+        let refs: Vec<&ConversationTurnRecord> = copied_turns
+            .iter()
+            .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+            .collect();
+        let messages = turns_to_chat_messages(&refs);
+        let last_run_id = refs
+            .last()
+            .map(|t| t.run_id.as_str())
+            .unwrap_or("fork-empty");
+        self.persist_session_messages(&new_session_id, last_run_id, &messages)
+            .await?;
+
+        let now = now_u64();
+        let first_user = refs
+            .iter()
+            .find_map(|turn| conversation_user_text(turn))
+            .map(|text| strip_dynamic_context(text).to_owned())
+            .unwrap_or_default();
+        let last_assistant = refs
+            .iter()
+            .rev()
+            .find_map(|turn| conversation_preview(turn))
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let last_status = refs
+            .last()
+            .map(|turn| conversation_status_label(turn.status).to_owned())
+            .unwrap_or_else(|| "idle".to_owned());
+        self.put_state(
+            NS_CHAT_SESSIONS,
+            new_session_id.as_bytes(),
+            &ChatSessionRecord {
+                session_id: new_session_id.clone(),
+                title: Some(derived_title),
+                project_id: source_summary.project_id,
+                source: "chat".to_owned(),
+                first_user,
+                last_assistant,
+                last_status,
+                turn_count: refs.len(),
+                created_at_ts: now,
+                updated_at_ts: now,
+            },
+        )?;
+        self.get_chat_session_summary(&new_session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("forked session missing from store"))
+    }
+
+    async fn clear_session_entries_only(&self, session_id: &str) -> anyhow::Result<()> {
         self.claim_chat_session(session_id)?;
         if let Some(context) = self.context() {
             context.clear_session_view(session_id).await?;
@@ -1547,20 +2031,33 @@ impl RuntimeStore {
             })
             .collect();
         self.state.apply_namespaced(tool_calls)?;
+        Ok(())
+    }
 
+    pub(crate) async fn clear_chat_session_data_unchecked(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        let existing =
+            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?;
+        self.clear_session_entries_only(session_id).await?;
+        let now = now_u64();
         self.put_state(
             NS_CHAT_SESSIONS,
             session_id.as_bytes(),
             &ChatSessionRecord {
                 session_id: session_id.to_string(),
-                title: None,
-                source: "chat".to_string(),
+                title: existing.as_ref().and_then(|s| s.title.clone()),
+                project_id: existing.as_ref().and_then(|s| s.project_id.clone()),
+                source: existing
+                    .as_ref()
+                    .map_or_else(|| "chat".to_string(), |s| s.source.clone()),
                 first_user: String::new(),
                 last_assistant: String::new(),
                 last_status: "idle".to_string(),
                 turn_count: 0,
-                created_at_ts: now_u64(),
-                updated_at_ts: now_u64(),
+                created_at_ts: existing.map_or(now, |s| s.created_at_ts),
+                updated_at_ts: now,
             },
         )
     }
@@ -1769,7 +2266,7 @@ fn conversation_entry(
 
 fn conversation_text_bytes(content: &ConversationItemContent) -> anyhow::Result<Vec<u8>> {
     match content {
-        ConversationItemContent::UserMessage { text }
+        ConversationItemContent::UserMessage { text, .. }
         | ConversationItemContent::AssistantMessage { text } => Ok(text.as_bytes().to_vec()),
         _ => anyhow::bail!("only user or assistant messages can back text evidence"),
     }
@@ -1804,6 +2301,7 @@ fn finalize_recovered_conversation(
         .unwrap_or_else(now_u64);
     turn.status = status;
     turn.completed_at_ts = Some(completed_at_ts);
+    turn.elapsed_ms = Some(completed_at_ts.saturating_sub(turn.started_at_ts));
     turn.error = match status {
         ConversationStatus::Completed => None,
         ConversationStatus::Failed
@@ -1833,7 +2331,7 @@ fn conversation_turn_key_from_ids(session_id: &str, run_id: &str) -> Vec<u8> {
 
 fn conversation_user_text(turn: &ConversationTurnRecord) -> Option<&str> {
     turn.items.iter().find_map(|item| match &item.content {
-        ConversationItemContent::UserMessage { text } => Some(text.as_str()),
+        ConversationItemContent::UserMessage { text, .. } => Some(text.as_str()),
         _ => None,
     })
 }
@@ -1873,6 +2371,46 @@ fn conversation_status_label(status: ConversationStatus) -> &'static str {
 
 fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+fn normalize_single_line_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_optional_block_text(text: Option<String>) -> Option<String> {
+    text.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn normalize_project_workspace_root(root: Option<String>) -> anyhow::Result<Option<String>> {
+    match normalize_optional_block_text(root) {
+        Some(raw) => {
+            let canonical = plugin_config::validate_workspace_root(&raw)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok(Some(canonical.to_string_lossy().into_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn turns_to_chat_messages(turns: &[&ConversationTurnRecord]) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    for turn in turns {
+        for item in &turn.items {
+            match &item.content {
+                ConversationItemContent::UserMessage { text, .. } if !text.is_empty() => {
+                    messages.push(ChatMessage::User(text.clone()));
+                }
+                ConversationItemContent::AssistantMessage { text } if !text.is_empty() => {
+                    messages.push(ChatMessage::Assistant(text.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    messages
 }
 
 fn strip_dynamic_context(text: &str) -> &str {
@@ -2168,6 +2706,190 @@ mod tests {
         assert_eq!(recovered.committed_assistant_message_id, None);
         assert!(recovered.model_started);
         assert_eq!(recovered.tool_outcome_ids, ["call-1"]);
+    }
+
+    #[tokio::test]
+    async fn project_crud_and_session_metadata_preserve_title_and_unassign_on_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        assert!(store.create_project("   ", None, None).await.is_err());
+        assert!(store
+            .create_project("Bad Root", Some("/".to_string()), None)
+            .await
+            .is_err());
+
+        let created = store
+            .create_project(
+                "  Paris   Trip  ",
+                Some(ws.path().to_string_lossy().into_owned()),
+                Some("  Prefer trains and walkable neighborhoods  ".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.name, "Paris Trip");
+        assert!(created.workspace_root.is_some());
+        assert_eq!(
+            created.instructions.as_deref(),
+            Some("Prefer trains and walkable neighborhoods")
+        );
+
+        let updated = store
+            .update_project(
+                &created.id,
+                Some("France 2026".to_string()),
+                None,
+                Some(Some("Updated notes".to_string())),
+            )
+            .await
+            .unwrap()
+            .expect("project exists");
+        assert_eq!(updated.name, "France 2026");
+        assert_eq!(updated.instructions.as_deref(), Some("Updated notes"));
+
+        let summary = store
+            .create_session_metadata(
+                "sess-proj-1",
+                "chat",
+                Some("Custom Itinerary Title".to_string()),
+                Some(created.id.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.title, "Custom Itinerary Title");
+        assert_eq!(summary.project_id.as_deref(), Some(created.id.as_str()));
+
+        let turn = ConversationTurnRecord::new(
+            "sess-proj-1",
+            "run-1",
+            RunKind::Chat,
+            "Build a three day plan",
+        );
+        store.upsert_conversation_turn(&turn).await.unwrap();
+        let listed = store.list_chat_sessions(10).await.unwrap();
+        let found = listed
+            .iter()
+            .find(|s| s.session_id == "sess-proj-1")
+            .expect("session listed");
+        assert_eq!(found.title, "Custom Itinerary Title");
+        assert_eq!(found.project_id.as_deref(), Some(created.id.as_str()));
+
+        store
+            .clear_chat_session_data_unchecked("sess-proj-1")
+            .await
+            .unwrap();
+        let after_clear = store
+            .get_chat_session_summary("sess-proj-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_clear.title, "Custom Itinerary Title");
+        assert_eq!(after_clear.project_id.as_deref(), Some(created.id.as_str()));
+
+        assert!(store.delete_project(&created.id).await.unwrap());
+        assert!(store.list_projects().await.unwrap().is_empty());
+        let unassigned = store
+            .get_chat_session_summary("sess-proj-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unassigned.project_id, None);
+
+        assert!(store.delete_session("sess-proj-1").await.unwrap());
+        assert!(!store.delete_session("sess-proj-1").await.unwrap());
+        assert!(store
+            .get_chat_session_summary("sess-proj-1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn truncate_from_and_fork_session_isolate_histories() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let proj = store
+            .create_project("Notebook", None, None)
+            .await
+            .unwrap();
+        store
+            .create_session_metadata(
+                "sess-src",
+                "chat",
+                Some("Original Thread".to_string()),
+                Some(proj.id.clone()),
+            )
+            .await
+            .unwrap();
+
+        let mut t1 = ConversationTurnRecord::new("sess-src", "run-1", RunKind::Chat, "First question");
+        t1.status = ConversationStatus::Completed;
+        t1.completed_at_ts = Some(10);
+        t1.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "run-1:1".into(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 9,
+            completed_at_ts: Some(10),
+            content: ConversationItemContent::AssistantMessage {
+                text: "First answer".into(),
+            },
+        });
+        let mut t2 = ConversationTurnRecord::new("sess-src", "run-2", RunKind::Chat, "Second question");
+        t2.status = ConversationStatus::Completed;
+        t2.completed_at_ts = Some(20);
+        t2.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "run-2:1".into(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 19,
+            completed_at_ts: Some(20),
+            content: ConversationItemContent::AssistantMessage {
+                text: "Second answer".into(),
+            },
+        });
+        store.upsert_conversation_turn(&t1).await.unwrap();
+        store.upsert_conversation_turn(&t2).await.unwrap();
+
+        let forked = store
+            .fork_session("sess-src", Some("run-1"), None)
+            .await
+            .unwrap();
+        assert_eq!(forked.title, "Original Thread (Fork)");
+        assert_eq!(forked.project_id.as_deref(), Some(proj.id.as_str()));
+        let forked_turns = store.load_conversation_turns(&forked.session_id).await.unwrap();
+        assert_eq!(forked_turns.len(), 1);
+        assert_eq!(forked_turns[0].items.len(), 2);
+
+        let removed = store
+            .truncate_conversation_from("sess-src", "run-2")
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        let src_visible: Vec<_> = store
+            .load_conversation_turns("sess-src")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| {
+                t.disposition == crate::runtime::conversation::ConversationDisposition::Visible
+            })
+            .collect();
+        assert_eq!(src_visible.len(), 1);
+        assert_eq!(src_visible[0].run_id, "run-1");
+        assert_eq!(
+            store
+                .load_conversation_turns(&forked.session_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 

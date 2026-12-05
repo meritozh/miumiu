@@ -70,7 +70,7 @@ impl HarnessRouter {
         let fact = match self.state.apply(NS, vec![pending]) {
             Ok(()) => {
                 let request=ChatRequest{task_type:TaskType::General,messages:vec![ChatMessage::User(summary.to_string())],
-                    system_prompt:Some("Choose one eligible harness. Return only a JSON object with candidate_id and a short reason.".into()),max_tokens:Some(128),temperature:Some(0.),tools:vec![]};
+                    system_prompt:Some("Choose one eligible harness. Return only a JSON object with candidate_id and a short reason.".into()),max_tokens:Some(128),temperature:Some(0.),tools:vec![],reasoning_effort:None};
                 let response = tokio::time::timeout(Duration::from_secs(8), async {
                     if let Some(lease) = lease {
                         c.model

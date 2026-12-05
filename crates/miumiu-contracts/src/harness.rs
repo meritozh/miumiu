@@ -24,6 +24,7 @@ impl ModelBinding {
             provider: self.provider.clone(),
             model: self.model.clone(),
             fallback: None,
+            reasoning_effort: None,
         }
     }
 }
