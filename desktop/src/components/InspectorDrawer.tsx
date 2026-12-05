@@ -15,6 +15,12 @@ import {
 } from "../store";
 import { FileDocIcon } from "./Icons";
 
+function resolveWorkspacePath(file: string): string {
+  if (file.startsWith("/")) return file;
+  const root = activeWorkspaceRoot().replace(/\/+$/, "");
+  return root && root !== "." ? `${root}/${file}` : file;
+}
+
 export function InspectorDrawer() {
   return (
     <If when={inspectorOpen()}>
@@ -113,7 +119,7 @@ export function InspectorDrawer() {
                         role="button"
                         accessibilityLabel={file()}
                         class="rounded-md px-2 py-1 hover:bg-sidebar-accent"
-                        onPress={() => void openArtifact(file(), true)}
+                        onPress={() => void openArtifact(resolveWorkspacePath(file()), true)}
                       >
                         <Text
                           numberOfLines={1}

@@ -823,11 +823,18 @@ export async function setModelAndEffort(
   });
 
   try {
-    const res = await bridge.setChatRoute({
+    const payload: {
+      provider: string;
+      model: string;
+      reasoningEffort?: ReasoningEffort | null;
+    } = {
       provider,
       model: modelId,
-      reasoningEffort: nextEffort,
-    });
+    };
+    if (supportsReasoning && nextEffort) {
+      payload.reasoningEffort = nextEffort;
+    }
+    const res = await bridge.setChatRoute(payload);
     if (res.route) {
       chatRoute.set(res.route);
     }
