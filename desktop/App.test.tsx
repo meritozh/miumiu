@@ -1,6 +1,10 @@
 import { expect, open, test } from "nsh/test";
 
-function createNativeStubs(opts: { needsSetup: boolean }) {
+function createNativeStubs(opts: {
+  needsSetup: boolean;
+  bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null };
+  settingsChatRoute?: { provider: string; model: string; reasoningEffort?: string | null };
+}) {
   let needsSetup = opts.needsSetup;
   let submittedSetup: Record<string, unknown> | null = null;
 
@@ -56,8 +60,24 @@ function createNativeStubs(opts: { needsSetup: boolean }) {
         source: "catalog",
         selectable: true,
       },
+      {
+        info: {
+          id: "gpt-4.1",
+          provider: "openai",
+          name: "GPT-4.1",
+          limit: { context: 128000, output: 16384 },
+          capabilities: {
+            tools: true,
+            reasoning: true,
+            attachment: true,
+            modalities: { input: ["text", "image"], output: ["text"] },
+          },
+        },
+        source: "catalog",
+        selectable: true,
+      },
     ],
-    chatRoute: { provider: "openai", model: "gpt-4o" },
+    chatRoute: opts.bootstrapChatRoute ?? { provider: "openai", model: "gpt-4o" },
     metrics: { totalTurns: 0, totalToolCalls: 0, totalTokens: 0 },
     mcp: [],
     skills: [],
@@ -68,7 +88,7 @@ function createNativeStubs(opts: { needsSetup: boolean }) {
   const settings = {
     appearance: "system",
     workspaceRoot: "/tmp/miumiu-ws",
-    chatRoute: { provider: "openai", model: "gpt-4o" },
+    chatRoute: opts.settingsChatRoute ?? { provider: "openai", model: "gpt-4o" },
     providers: [
       {
         id: "openai",
@@ -118,6 +138,12 @@ function createNativeStubs(opts: { needsSetup: boolean }) {
         JSON.stringify({ files: ["README.md"] }),
       "MiuMiuNative.subscribeEvents": () => null,
       "MiuMiuNative.readImageDataUrl": () => null,
+      "MiuMiuNative.updateSettings": () =>
+        JSON.stringify({
+          saved: true,
+          restartRequired: false,
+          settings,
+        }),
     },
   };
 
@@ -175,4 +201,32 @@ test("ready workspace renders sidebar, toggles inspector, and opens settings", a
   await app.press("id:settings-btn");
   await app.waitFor("Appearance");
   expect(app.shows("id:settings-back-btn")).toBe(true);
+});
+
+test("initializes model selector from live bootstrap chatRoute and preserves it across settings saves", async () => {
+  const stubs = createNativeStubs({
+    needsSetup: false,
+    bootstrapChatRoute: { provider: "openai", model: "gpt-4.1", reasoningEffort: "high" },
+    settingsChatRoute: { provider: "openai", model: "gpt-4o" },
+  });
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    modules: stubs.modules,
+  });
+
+  await app.waitFor("id:model-picker-btn");
+  expect(app.texts()).toContain("GPT-4.1");
+  expect(app.texts()).not.toContain("GPT-4o");
+
+  await app.press("id:settings-btn");
+  await app.waitFor("id:save-settings-btn");
+  await app.press("id:save-settings-btn");
+  await app.waitFor("Settings saved.");
+
+  await app.press("id:settings-back-btn");
+  await app.waitFor("id:model-picker-btn");
+  expect(app.texts()).toContain("GPT-4.1");
+  expect(app.texts()).not.toContain("GPT-4o");
 });

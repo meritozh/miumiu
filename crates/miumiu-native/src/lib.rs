@@ -754,9 +754,9 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let mut seen_truncate = false;
             let mut seen_cancel = false;
-            let mut seen_chat_message = None;
+            let mut seen_chat_payloads: Vec<Value> = Vec::new();
             let mut seen_headers_ok = true;
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await;
                 if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER) != Some("cap")
@@ -812,10 +812,7 @@ mod tests {
                     json_http_response(&json!({ "input": "Plan Paris", "removedMessages": 1 }))
                 } else if req.method == "POST" && req.path == "/chat" {
                     let parsed: Value = serde_json::from_str(&req.body).unwrap();
-                    seen_chat_message = parsed
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    seen_chat_payloads.push(parsed);
                     let sse = concat!(
                         "event: reasoning\ndata: Thinking...\n\n",
                         "event: text_delta\ndata: Updated reply\n\n",
@@ -835,7 +832,7 @@ mod tests {
                 };
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
-            (seen_truncate, seen_cancel, seen_chat_message, seen_headers_ok)
+            (seen_truncate, seen_cancel, seen_chat_payloads, seen_headers_ok)
         });
 
         let client = DaemonHttpClient::new(DaemonConnection {
@@ -855,6 +852,25 @@ mod tests {
             "p1"
         );
 
+        let (tx_send, _rx_send) = mpsc::unbounded_channel();
+        client
+            .stream_chat(
+                "s1",
+                json!({
+                    "text": "Attach this",
+                    "attachments": [{
+                        "path": pdf.to_string_lossy(),
+                        "name": "A week in Paris.pdf",
+                        "mimeType": "application/pdf",
+                        "sizeBytes": 8,
+                        "isImage": false,
+                    }]
+                }),
+                tx_send,
+            )
+            .await
+            .unwrap();
+
         let (tx, mut rx) = mpsc::unbounded_channel();
         let res = client
             .edit_and_resubmit("s1", "r1", json!({ "text": "Edited Paris" }), tx)
@@ -870,41 +886,42 @@ mod tests {
 
         client.cancel_turn("s1", Some("req-xyz")).await.unwrap();
 
-        let (seen_truncate, seen_cancel, seen_chat_message, seen_headers_ok) =
+        let (seen_truncate, seen_cancel, seen_chat_payloads, seen_headers_ok) =
             server_task.await.unwrap();
         assert!(seen_truncate);
         assert!(seen_cancel);
         assert!(seen_headers_ok);
-        assert_eq!(seen_chat_message.as_deref(), Some("Edited Paris"));
+        assert_eq!(seen_chat_payloads.len(), 2);
+        assert!(seen_chat_payloads[0].get("text").is_none());
+        assert_eq!(seen_chat_payloads[0]["message"], "Attach this");
+        assert_eq!(seen_chat_payloads[0]["canonicalMessage"], "Attach this");
+        assert_eq!(seen_chat_payloads[0]["modelMessage"], "Attach this");
+        assert_eq!(seen_chat_payloads[0]["attachments"].as_array().unwrap().len(), 1);
+        assert!(seen_chat_payloads[1].get("text").is_none());
+        assert_eq!(seen_chat_payloads[1]["message"], "Edited Paris");
+        assert_eq!(seen_chat_payloads[1]["canonicalMessage"], "Edited Paris");
+        assert_eq!(seen_chat_payloads[1]["modelMessage"], "Edited Paris");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn local_daemon_host_reads_setup_status_and_submits_setup() {
-        let dir = std::env::temp_dir().join(format!("miumiu-native-local-host-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
+    struct MockSetupServerHandle {
+        port: u16,
+        seen_setup_req: Arc<Mutex<Option<Value>>>,
+        shutdown_tx: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
 
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
-
+    fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> MockSetupServerHandle {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let expected_root = paths.root.clone();
+        let cap_owned = cap.to_string();
         let configured = Arc::new(AtomicBool::new(false));
         let configured_srv = configured.clone();
         let seen_setup_req = Arc::new(Mutex::new(None::<Value>));
         let seen_setup_req_srv = seen_setup_req.clone();
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let server_handle = tokio_rt().spawn(async move {
+        let task = tokio_rt().spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             addr_tx.send(addr).unwrap();
@@ -926,7 +943,7 @@ mod tests {
                         .header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER)
                         .map(|nonce| {
                             let proof = miumiu_contracts::daemon::daemon_identity_proof(
-                                cap,
+                                &cap_owned,
                                 daemon::DAEMON_API_VERSION,
                                 &expected_root,
                                 nonce,
@@ -945,7 +962,7 @@ mod tests {
                 } else if req.method == "GET" && req.path == "/v1/setup/status" {
                     assert_eq!(
                         req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER),
-                        Some(cap)
+                        Some(cap_owned.as_str())
                     );
                     assert_eq!(req.header(daemon::DAEMON_API_VERSION_HEADER), Some("2"));
                     json_http_response(&json!({
@@ -978,11 +995,36 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
-
         let addr = addr_rx.recv().unwrap();
+        MockSetupServerHandle {
+            port: addr.port(),
+            seen_setup_req,
+            shutdown_tx,
+            task,
+        }
+    }
+
+    #[test]
+    fn local_daemon_host_reads_setup_status_and_submits_setup() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-local-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let server = start_mock_setup_server(&paths, cap);
         std::fs::write(
             &paths.config,
-            json!({ "daemon": { "port": addr.port() } }).to_string(),
+            json!({ "daemon": { "port": server.port } }).to_string(),
         )
         .unwrap();
 
@@ -1003,7 +1045,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
 
-        let setup_body = seen_setup_req.lock().unwrap().clone().unwrap();
+        let setup_body = server.seen_setup_req.lock().unwrap().clone().unwrap();
         assert_eq!(setup_body["provider"], "openai");
         assert_eq!(setup_body["apiKey"], "sk-local-test");
         assert_eq!(setup_body["model"], "gpt-4o");
@@ -1013,8 +1055,70 @@ mod tests {
         let conn = host.ensure_daemon().unwrap();
         assert_eq!(conn.memory_operator_capability, cap);
 
-        let _ = shutdown_tx.send(());
-        tokio_rt().block_on(server_handle).unwrap();
+        let _ = server.shutdown_tx.send(());
+        tokio_rt().block_on(server.task).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_daemon_host_setup_works_inside_spawn_blocking_on_tokio_runtime() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "miumiu-native-spawn-blocking-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let server = start_mock_setup_server(&paths, cap);
+        std::fs::write(
+            &paths.config,
+            json!({ "daemon": { "port": server.port } }).to_string(),
+        )
+        .unwrap();
+
+        install_host(Arc::new(LocalDaemonHost::with_paths(paths)));
+        let outcome = tokio_rt().block_on(async {
+            tokio_rt()
+                .spawn(async move {
+                    let launch = tokio::task::spawn_blocking(|| current_host().launch_state())
+                        .await
+                        .unwrap()?;
+                    assert!(launch.needs_setup);
+                    let resp = tokio::task::spawn_blocking(|| {
+                        current_host().submit_setup(json!({
+                            "provider": "openai",
+                            "apiKey": "sk-tokio-worker",
+                            "baseUrl": "",
+                            "model": ""
+                        }))
+                    })
+                    .await
+                    .unwrap()?;
+                    assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
+                    reset_cached_client();
+                    let _client = ensure_client_async().await?;
+                    anyhow::Ok(())
+                })
+                .await
+                .unwrap()
+        });
+        reset_host();
+        outcome.unwrap();
+
+        let _ = server.shutdown_tx.send(());
+        tokio_rt().block_on(server.task).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

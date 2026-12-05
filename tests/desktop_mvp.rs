@@ -481,12 +481,11 @@ async fn chat_handler(
     Json(req): Json<Value>,
 ) -> Response {
     let session_id = req["sessionId"].as_str().unwrap_or("sess-default").to_string();
-    let prompt = req["message"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| req["text"].as_str())
-        .unwrap_or("")
-        .to_string();
+    assert!(
+        req.get("text").is_none(),
+        "POST /chat payload must translate text to message without keeping text: {req}"
+    );
+    let prompt = req["message"].as_str().unwrap_or("").to_string();
     assert!(!prompt.is_empty(), "POST /chat missing message text: {req}");
     let attachments = req
         .get("attachments")

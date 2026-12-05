@@ -396,7 +396,7 @@ export async function connectAndLoadWorkspace(): Promise<void> {
     sessions.set(sortedSessions);
     providers.set(bootstrap.providers ?? []);
     models.set(bootstrap.models ?? []);
-    chatRoute.set(settings?.chatRoute ?? bootstrap.chatRoute ?? null);
+    chatRoute.set(bootstrap.chatRoute ?? settings?.chatRoute ?? null);
     settingsSnapshot.set(settings ?? null);
     activeSessionId.set(initialSessionId);
     settingsOpen.set(false);
@@ -941,9 +941,6 @@ export async function saveSettingsPatch(input: {
     }
     if (res.settings.workspaceRoot) {
       workspaceRoot.set(res.settings.workspaceRoot);
-    }
-    if (res.settings.chatRoute) {
-      chatRoute.set(res.settings.chatRoute);
     }
     return { restartRequired: res.restartRequired };
   } catch (err) {

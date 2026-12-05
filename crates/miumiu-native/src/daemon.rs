@@ -215,8 +215,11 @@ impl DaemonHttpClient {
             .get("message")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
-        if !has_non_empty_message {
-            if let Some(text) = map.get("text").and_then(Value::as_str).map(str::to_owned) {
+        if let Some(text) = map
+            .remove("text")
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            if !has_non_empty_message {
                 map.insert("message".into(), Value::String(text));
             }
         }
