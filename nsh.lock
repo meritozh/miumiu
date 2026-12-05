@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "miumiu-native",
+      "version": "0.1.0",
+      "path": "crates/miumiu-native",
+      "module": "miumiu/native"
+    }
+  ]
+}
