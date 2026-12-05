@@ -1,34 +1,16 @@
-# Native desktop client
+# Native macOS desktop client
 
 Status: shipped
 
-Chat and Work share a native desktop window. The daemon owns active turns and accepted work, so switching sessions or closing the window preserves their durable state.
+MiuMiu Desktop targets **macOS** using **NSH (`0.8.1`)**: a TSX user interface under [desktop/](../../desktop/) paired with a Rust native bridge in [miumiu-native](../../crates/miumiu-native/) and [the desktop host entry](../../src/transport/desktop/mod.rs). All conversation history, Projects, runs, model routing, and settings live in the authenticated local daemon (`HTTP + SSE`).
 
-Build with `cargo run --locked --features desktop --bin miumiu-desktop`, or
-start the same window from `miumiu desktop` in a desktop-enabled build.
-The Rust root mounts in the NSH native backend for the target OS. The
-`desktop` feature selects the backend and UI dependencies.
+Build and launch on macOS with `cargo run --locked --features desktop --bin miumiu-desktop`, or start it via `miumiu desktop` in a desktop-enabled build. Headless UI and daemon-contract tests run on macOS via `cargo test --locked --offline --features desktop --test desktop_mvp`.
 
-The [desktop client](../../src/transport/desktop/) owns navigation, form state and
-subscriptions to the daemon. Its connection actor submits versioned commands,
-persists unresolved requests and publishes snapshots. The window can switch
-between chat and work while a draft or a reviewed delivery stays bound to its
-original session or version. Quitting joins the local connection actor. The
-daemon owns the lifetime of accepted work.
+## Interface and capabilities
 
-Styled elements live in [miumiu-ui](../../crates/miumiu-ui/). Use the Rust
-`nsh-base` element for its input, keyboard and accessibility behavior and
-apply the product's styles in that crate. Consult Noop's implementation for
-a missing or unsuitable element. The UI crate takes values and callbacks
-from the desktop client. [NSH Rust guide](https://nsh.dev/docs/rust/) ·
-[Noop controls](https://github.com/huacnlee/noop/tree/7b24e7e6d3c35be7455025c0c7d9c0a35619f9b4/app/ui)
-
-The desktop inspector reads the selected run through the authenticated daemon.
-Its context, memory, tools and model-route panels refresh independently.
-Changing a session invalidates outstanding results belonging to the earlier
-selection. The route displayed for a run describes that run. A newly selected
-model applies to the next request.
-
-## Reviewing work
-
-The desktop preserves the draft and the exact work, question or delivery version under review. It records a pending mutation locally before sending it. Reopening looks up the original receipt; only an explicit retry resubmits the same request. Replacing the underlying store or rolling its cursor back quarantines unresolved operations. Read acknowledgements update the inbox independently of work execution.
+- **Window & dual theme:** Hidden macOS titlebar with draggable top region and traffic-light inset (`titleBar()`), supporting `System` (follows macOS), `Light`, and `Dark` appearances configured in `nsh.json`, `theme.json`, and `Settings`.
+- **Projects & Chats sidebar:** Collapsible sidebar listing `Projects` (`+ New Project`, collapsible folders, per-project `workspaceRoot` and shared `instructions`) and ungrouped `Chats` (`New Chat`), with a pinned bottom `Settings` button and an active-project caption beneath the composer.
+- **Conversation & message actions:** Right-aligned user bubbles (supporting image/file attachments) with `Edit` (`TruncateFrom` + resubmit) and `Copy`; left-aligned assistant turns with a collapsible `Worked for Xs >` thinking/tool summary, streaming Markdown (`TextView`), clickable file artifact chips (`openPath`), rounded image preview cards, `Copy`, and `Fork`.
+- **Composer & routing:** Floating composer with file attachment picker (`+`), live **Model + `ReasoningEffort`** (`Low | Medium | High | Max`, shown for reasoning-capable models) selector persisted via `/v1/models/chat-route`, and Send/Stop control (no voice/microphone input).
+- **Right Inspector drawer:** Collapsed by default and toggled from the top-right bar button to inspect session artifacts, searchable workspace files (`/v1/workspace/files`), and recent tool/run activity.
+- **Onboarding & Settings:** First-run provider setup when credentials are not yet configured, plus Settings view for appearance, default workspace root, and masked provider credentials/endpoints (`/v1/settings`).
