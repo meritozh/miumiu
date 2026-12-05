@@ -3,6 +3,8 @@
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
+use std::process::{Child, ExitStatus};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -112,6 +114,74 @@ pub fn read_capability(path: &Path) -> anyhow::Result<String> {
         "memory operator capability has an invalid format"
     );
     Ok(value.to_string())
+}
+
+static UNREAPED_DAEMON_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+/// Reaps any fallback child handles that could not be handed off to a background reaper thread.
+pub fn reap_spawned_children() {
+    let mut guard = UNREAPED_DAEMON_CHILDREN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+}
+
+/// RAII handle for a detached daemon child process.
+///
+/// Dropping a child that is still running spawns a lightweight background reaper thread
+/// (with a fallback list drained by [`reap_spawned_children`]) so an exited daemon does not
+/// linger as a zombie and keep `kill(pid, 0)` returning alive during restarts.
+pub struct SpawnedDaemonChild(Option<Child>);
+
+impl SpawnedDaemonChild {
+    pub fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.0 = None;
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for SpawnedDaemonChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = child.id();
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let thread_slot = Arc::clone(&slot);
+        if std::thread::Builder::new()
+            .name(format!("miumiu-reap-{pid}"))
+            .spawn(move || {
+                if let Some(mut child) = thread_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = child.wait();
+                }
+            })
+            .is_err()
+        {
+            if let Some(child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                UNREAPED_DAEMON_CHILDREN
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(child);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use miumiu_contracts::daemon::{
-    read_capability, verify_daemon_identity_proof, SetupProviderOption, DAEMON_API_VERSION,
-    DAEMON_API_VERSION_HEADER, DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER,
-    MEMORY_OPERATOR_CAPABILITY_HEADER,
+    read_capability, reap_spawned_children, verify_daemon_identity_proof, SetupProviderOption,
+    SpawnedDaemonChild, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_HEALTH_NONCE_HEADER,
+    DAEMON_IDENTITY_PROOF_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use plugin_config::{load_daemon_config, RuntimePaths};
 use serde::Deserialize;
@@ -96,6 +96,7 @@ impl LocalDaemonHost {
                 return Ok(found);
             }
 
+            reap_spawned_children();
             if let Some(pid) = read_pid_file(&self.paths) {
                 if is_pid_alive(pid) {
                     let wait_deadline = Instant::now() + Duration::from_secs(3);
@@ -107,12 +108,13 @@ impl LocalDaemonHost {
                             return Ok(found);
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
+                        reap_spawned_children();
                     }
                 }
             }
 
             let exe = resolve_daemon_binary()?;
-            let mut child = spawn_daemon_process(&exe, &self.paths)?;
+            let mut child = SpawnedDaemonChild::new(spawn_daemon_process(&exe, &self.paths)?);
             let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
             while Instant::now() < deadline {
                 if let Some(status) = child.try_wait()? {
@@ -156,7 +158,9 @@ impl LocalDaemonHost {
         let Some(pid) = read_pid_file(&self.paths) else {
             return Ok(());
         };
+        reap_spawned_children();
         if !is_pid_alive(pid) {
+            try_remove_pid_file_if_matches(&self.paths, pid);
             return Ok(());
         }
         #[cfg(unix)]
@@ -172,7 +176,9 @@ impl LocalDaemonHost {
             }
             let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
             while Instant::now() < deadline {
+                reap_spawned_children();
                 if !is_pid_alive(pid) {
+                    try_remove_pid_file_if_matches(&self.paths, pid);
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -659,6 +665,14 @@ fn read_pid_file(paths: &RuntimePaths) -> Option<u32> {
         .and_then(|s| s.trim().parse::<u32>().ok())
 }
 
+fn try_remove_pid_file_if_matches(paths: &RuntimePaths, pid: u32) {
+    if let Ok(contents) = std::fs::read_to_string(&paths.pid_file) {
+        if contents.trim().parse::<u32>().ok() == Some(pid) {
+            let _ = std::fs::remove_file(&paths.pid_file);
+        }
+    }
+}
+
 fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -839,4 +853,42 @@ fn newest_executable(candidates: &[PathBuf]) -> Option<PathBuf> {
                 .unwrap_or(SystemTime::UNIX_EPOCH)
         })
         .cloned()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_running_daemon_reaps_spawned_child_instead_of_timing_out_on_zombie() {
+        let dir = std::env::temp_dir().join(format!("miumiu-host-reap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        std::fs::write(&paths.pid_file, format!("{pid}\n")).unwrap();
+
+        // Drop the SpawnedDaemonChild just as ensure_control_connection does once ready.
+        drop(SpawnedDaemonChild::new(child));
+
+        let host = LocalDaemonHost::with_paths(paths.clone());
+        let started = Instant::now();
+        host.stop_running_daemon().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stop_running_daemon took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(!is_pid_alive(pid));
+        assert!(!Path::new(&paths.pid_file).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -72,6 +72,7 @@ pub(super) fn is_pid_alive(pid: u32) -> bool {
 }
 
 pub fn service_status(paths: &RuntimePaths) -> ServiceStatusResult {
+    miumiu_contracts::daemon::reap_spawned_children();
     if let Some(pid) = read_pid_file(paths) {
         if is_pid_alive(pid) {
             return ServiceStatusResult {
@@ -178,13 +179,16 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
         });
     }
 
-    if let Err(e) = cmd.spawn() {
-        return ServiceStartResult {
-            started: false,
-            pid: None,
-            reason: Some(e.to_string()),
-        };
-    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => miumiu_contracts::daemon::SpawnedDaemonChild::new(child),
+        Err(e) => {
+            return ServiceStartResult {
+                started: false,
+                pid: None,
+                reason: Some(e.to_string()),
+            };
+        }
+    };
 
     // The PID file is an ownership claim, not a readiness signal. Wait until
     // the daemon has loaded its private memory capability and its health
@@ -192,6 +196,22 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
     let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
     let mut observed_pid = None;
     while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(pid) = read_pid_file(paths).filter(|p| is_pid_alive(*p)) {
+                if daemon_is_ready(paths, daemon_port, pid) {
+                    return ServiceStartResult {
+                        started: true,
+                        pid: Some(pid),
+                        reason: None,
+                    };
+                }
+            }
+            return ServiceStartResult {
+                started: false,
+                pid: observed_pid,
+                reason: Some(format!("daemon exited before becoming ready ({status})")),
+            };
+        }
         if let Some(pid) = read_pid_file(paths) {
             if is_pid_alive(pid) {
                 observed_pid = Some(pid);
@@ -273,6 +293,7 @@ fn health_response_matches(response: &[u8], expected_pid: u32) -> bool {
 }
 
 pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
+    miumiu_contracts::daemon::reap_spawned_children();
     let pid = match read_pid_file(paths) {
         Some(p) => p,
         None => {
@@ -308,6 +329,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     // Poll for graceful exit.
     let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
     while Instant::now() < deadline {
+        miumiu_contracts::daemon::reap_spawned_children();
         if !is_pid_alive(pid) {
             try_remove_pid_file_if_matches(paths, pid);
             return ServiceStopResult {
