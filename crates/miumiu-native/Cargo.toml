@@ -3,7 +3,7 @@ name = "miumiu-native"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "MiuMiu macOS NSH TSX native module bridge"
+description = "MiuMiu NSH TSX native module bridge and local daemon host"
 
 [dependencies]
 anyhow.workspace = true
@@ -11,9 +11,13 @@ base64 = "0.22"
 futures = "0.3"
 miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-core.workspace = true
+plugin-config = { path = "../plugin-config" }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "macros"] }
 tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

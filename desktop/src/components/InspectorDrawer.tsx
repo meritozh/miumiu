@@ -33,8 +33,7 @@ export function InspectorDrawer() {
             Inspector
           </Text>
           <Text
-            numberOfLines={1}
-            class="text-[11px] text-muted-foreground mt-0.5"
+            class="line-clamp-1 text-[11px] text-muted-foreground mt-0.5"
           >
             {activeProject() ? `Project: ${activeProject()!.name}` : activeWorkspaceRoot()}
           </Text>
@@ -68,8 +67,7 @@ export function InspectorDrawer() {
                         >
                           <FileDocIcon size={14} color="#007AFF" />
                           <Text
-                            numberOfLines={1}
-                            class="text-[12px] text-sidebar-foreground flex-1"
+                            class="line-clamp-1 text-[12px] text-sidebar-foreground flex-1"
                           >
                             {art().name}
                           </Text>
@@ -122,8 +120,7 @@ export function InspectorDrawer() {
                         onPress={() => void openArtifact(resolveWorkspacePath(file()), true)}
                       >
                         <Text
-                          numberOfLines={1}
-                          class="text-[12px] text-sidebar-foreground"
+                          class="line-clamp-1 text-[12px] text-sidebar-foreground"
                         >
                           {file()}
                         </Text>
@@ -164,8 +161,7 @@ export function InspectorDrawer() {
                     {(row) => (
                       <View class="rounded-lg border border-border bg-background/70 px-2.5 py-1.5">
                         <Text
-                          numberOfLines={2}
-                          class="text-[12px] text-foreground"
+                          class="line-clamp-2 text-[12px] text-foreground"
                         >
                           {row().label}
                         </Text>

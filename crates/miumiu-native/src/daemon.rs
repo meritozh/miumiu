@@ -8,14 +8,13 @@ use futures::StreamExt;
 use miumiu_contracts::session::{
     extract_turn_artifacts, mime_type_for_path, ArtifactRef, AttachmentRef, ConversationTurnRecord,
 };
+pub use miumiu_contracts::daemon::{
+    SetupProviderOption, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    MEMORY_OPERATOR_CAPABILITY_HEADER,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
-
-pub const DAEMON_API_VERSION: u32 = 2;
-pub const DAEMON_API_VERSION_HEADER: &str = "x-miumiu-api-version";
-pub const DAEMON_REQUEST_ID_HEADER: &str = "x-miumiu-request-id";
-pub const MEMORY_OPERATOR_CAPABILITY_HEADER: &str = "x-miumiu-memory-operator-capability";
 
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_DATA_URL_BYTES: u64 = 10 * 1024 * 1024;
@@ -28,16 +27,6 @@ pub struct DaemonConnection {
     pub auth_token: Option<String>,
     pub memory_operator_capability: String,
     pub data_root: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetupProviderOption {
-    pub id: String,
-    pub label: String,
-    pub uses_subscription: bool,
-    pub default_base_url: String,
-    pub default_model: String,
 }
 
 #[derive(Clone)]
@@ -217,6 +206,23 @@ impl DaemonHttpClient {
             .as_object_mut()
             .context("chat payload must be a JSON object")?;
         map.insert("sessionId".into(), Value::String(session_id.to_owned()));
+        let has_non_empty_message = map
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_non_empty_message {
+            if let Some(text) = map.get("text").and_then(Value::as_str).map(str::to_owned) {
+                map.insert("message".into(), Value::String(text));
+            }
+        }
+        if let Some(message) = map.get("message").and_then(Value::as_str).map(str::to_owned) {
+            if !map.contains_key("canonicalMessage") {
+                map.insert("canonicalMessage".into(), Value::String(message.clone()));
+            }
+            if !map.contains_key("modelMessage") {
+                map.insert("modelMessage".into(), Value::String(message));
+            }
+        }
         if !map.contains_key("messageId") {
             map.insert(
                 "messageId".into(),

@@ -11,14 +11,79 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 
 use crate::composition::{Bundle, DefaultBundle};
-use crate::daemon::protocol::{ControlStatus, SetupRequest, SetupResponse, DAEMON_API_VERSION};
+use crate::daemon::protocol::{
+    ControlStatus, SetupProviderOption, SetupRequest, SetupResponse, DAEMON_API_VERSION,
+};
+use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
 
 // Both the setup-only server and the live daemon use this writer.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn setup_providers() -> &'static [crate::llm::types::ProviderId] {
+pub(crate) fn setup_providers() -> &'static [ProviderId] {
     DefaultBundle::compiled_providers()
+}
+
+fn provider_display_name(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::Codex => "Codex (ChatGPT)",
+        ProviderId::Anthropic => "Anthropic",
+        ProviderId::OpenAi => "OpenAI",
+        ProviderId::OpenRouter => "OpenRouter",
+        ProviderId::DeepSeek => "DeepSeek",
+        ProviderId::ZAi => "Z.AI",
+        ProviderId::ZAiAnthropic => "Z.AI Anthropic",
+        ProviderId::Custom => "Custom Responses",
+    }
+}
+
+fn default_base_url(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::OpenAi => "https://api.openai.com/v1",
+        ProviderId::Anthropic => "https://api.anthropic.com",
+        ProviderId::OpenRouter => "https://openrouter.ai/api/v1",
+        ProviderId::DeepSeek => "https://api.deepseek.com",
+        ProviderId::ZAi => "https://api.z.ai/api/paas/v4",
+        ProviderId::ZAiAnthropic => "https://api.z.ai/api/anthropic",
+        ProviderId::Codex | ProviderId::Custom => "",
+    }
+}
+
+pub(crate) fn setup_provider_options() -> Vec<SetupProviderOption> {
+    setup_providers()
+        .iter()
+        .map(|&pid| SetupProviderOption {
+            id: pid.as_route_name().to_string(),
+            label: provider_display_name(pid).to_string(),
+            uses_subscription: pid.uses_subscription(),
+            default_base_url: default_base_url(pid).to_string(),
+            default_model: crate::transport::setup::default_model_for(pid).to_string(),
+        })
+        .collect()
+}
+
+pub(crate) fn read_configured_appearance(paths: &RuntimePaths) -> String {
+    std::fs::read_to_string(&paths.config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| {
+            val.get("desktop")
+                .and_then(|d| d.get("appearance"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| matches!(s.as_str(), "system" | "light" | "dark"))
+        .unwrap_or_else(|| "system".to_string())
+}
+
+pub(crate) fn build_control_status(paths: &RuntimePaths, needs_setup: bool) -> ControlStatus {
+    ControlStatus {
+        api_version: DAEMON_API_VERSION,
+        data_root: paths.root.clone(),
+        needs_setup,
+        appearance: read_configured_appearance(paths),
+        setup_providers: setup_provider_options(),
+    }
 }
 
 pub(crate) fn runtime_configuration_ready(paths: &RuntimePaths) -> bool {
@@ -268,10 +333,7 @@ pub(crate) async fn serve_until_configured(
         .route(
             "/v1/setup/status",
             get(|State(state): State<Arc<SetupState>>| async move {
-                Json(ControlStatus {
-                    api_version: DAEMON_API_VERSION,
-                    data_root: state.paths.root.clone(),
-                })
+                Json(build_control_status(&state.paths, true))
             }),
         )
         .route("/v1/setup", post(apply))
@@ -744,6 +806,9 @@ mod tests {
             crate::daemon::client::DaemonClient::connected_for_test(port, capability.clone());
         let status: ControlStatus = client.get_json("/v1/setup/status", &[]).await.unwrap();
         assert_eq!(status.data_root, paths.root);
+        assert!(status.needs_setup);
+        assert_eq!(status.appearance, "system");
+        assert!(!status.setup_providers.is_empty());
         let result: SetupResponse = client.post_json("/v1/setup", &choices()).await.unwrap();
         assert!(result.saved);
         assert!(!result.restart_required);

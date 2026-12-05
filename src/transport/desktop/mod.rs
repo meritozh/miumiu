@@ -12,168 +12,16 @@ mod macos {
     use std::process::ExitCode;
     use std::sync::Arc;
 
-    use anyhow::Context;
-    use miumiu_native::{DaemonConnection, DaemonHost, SetupProviderOption};
     use nsh_bundler::BundleOptions;
     use nsh_core::element::description::SetDescription;
     use nsh_core::element::Registry;
     use nsh_platform_macos::{
         run_app, set_ui_sets, AppOptions, AppSource, Appearance, AssetBase, Bundle, Limits,
     };
-    use serde_json::{json, Value};
 
-    use crate::daemon::client::DaemonClient;
-    use crate::daemon::protocol::SetupRequest;
-    use crate::llm::types::ProviderId;
     use crate::memory::paths::RuntimePaths;
 
     const APP_ID: &str = "com.miumiu.desktop";
-
-    struct RealDaemonHost {
-        paths: RuntimePaths,
-    }
-
-    impl RealDaemonHost {
-        fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("failed to build host runtime")
-        }
-    }
-
-    fn provider_display_name(provider: ProviderId) -> &'static str {
-        match provider {
-            ProviderId::Codex => "Codex (ChatGPT)",
-            ProviderId::Anthropic => "Anthropic",
-            ProviderId::OpenAi => "OpenAI",
-            ProviderId::OpenRouter => "OpenRouter",
-            ProviderId::DeepSeek => "DeepSeek",
-            ProviderId::ZAi => "Z.AI",
-            ProviderId::ZAiAnthropic => "Z.AI Anthropic",
-            ProviderId::Custom => "Custom Responses",
-        }
-    }
-
-    fn default_base_url(provider: ProviderId) -> &'static str {
-        match provider {
-            ProviderId::OpenAi => "https://api.openai.com/v1",
-            ProviderId::Anthropic => "https://api.anthropic.com",
-            ProviderId::OpenRouter => "https://openrouter.ai/api/v1",
-            ProviderId::DeepSeek => "https://api.deepseek.com",
-            ProviderId::ZAi => "https://api.z.ai/api/paas/v4",
-            ProviderId::ZAiAnthropic => "https://api.z.ai/api/anthropic",
-            ProviderId::Codex | ProviderId::Custom => "",
-        }
-    }
-
-    impl DaemonHost for RealDaemonHost {
-        fn data_root(&self) -> String {
-            self.paths.root.clone()
-        }
-
-        fn config_needs_setup(&self) -> bool {
-            crate::transport::setup::config_needs_setup(&self.paths)
-        }
-
-        fn setup_providers(&self) -> Vec<SetupProviderOption> {
-            crate::daemon::setup::setup_providers()
-                .iter()
-                .map(|&pid| SetupProviderOption {
-                    id: pid.as_route_name().to_string(),
-                    label: provider_display_name(pid).to_string(),
-                    uses_subscription: pid.uses_subscription(),
-                    default_base_url: default_base_url(pid).to_string(),
-                    default_model: crate::transport::setup::default_model_for(pid).to_string(),
-                })
-                .collect()
-        }
-
-        fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> {
-            let paths = self.paths.clone();
-            let rt = Self::runtime()?;
-            let client = rt.block_on(DaemonClient::connect_or_start(&paths))?;
-            Ok(DaemonConnection {
-                base_url: client.base_url().to_string(),
-                auth_token: client.auth_token().map(str::to_string),
-                memory_operator_capability: client.memory_operator_capability().to_string(),
-                data_root: paths.root,
-            })
-        }
-
-        fn submit_setup(&self, payload: Value) -> anyhow::Result<Value> {
-            let provider_str = payload
-                .get("provider")
-                .and_then(Value::as_str)
-                .context("missing provider")?;
-            let provider = ProviderId::from_route_name(provider_str)
-                .with_context(|| format!("unknown provider `{provider_str}`"))?;
-            let api_key = payload
-                .get("apiKey")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let base_url = payload
-                .get("baseUrl")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let model = payload
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| crate::transport::setup::default_model_for(provider).to_string());
-            let add_cua_mcp = payload
-                .get("addCuaMcp")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let cua_path = payload
-                .get("cuaPath")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .or_else(|| add_cua_mcp.then(crate::transport::setup::detect_cua_driver).flatten());
-
-            let request = SetupRequest {
-                provider,
-                api_key,
-                base_url,
-                model,
-                add_cua_mcp,
-                cua_path,
-            };
-            if crate::daemon::service::service_status(&self.paths).running {
-                let paths = self.paths.clone();
-                let rt = Self::runtime()?;
-                if let Ok(client) = rt.block_on(DaemonClient::connect_for_setup(&paths)) {
-                    let resp = rt.block_on(client.apply_setup(&request))?;
-                    return Ok(serde_json::to_value(resp)?);
-                }
-            }
-            crate::daemon::setup::persist_valid_choices(&self.paths, &request)?;
-            Ok(json!({ "saved": true, "restartRequired": false }))
-        }
-
-        fn initial_appearance(&self) -> String {
-            read_configured_appearance(&self.paths)
-        }
-    }
-
-    fn read_configured_appearance(paths: &RuntimePaths) -> String {
-        std::fs::read_to_string(&paths.config)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|val| {
-                val.get("desktop")
-                    .and_then(|d| d.get("appearance"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .filter(|s| matches!(s.as_str(), "system" | "light" | "dark"))
-            .unwrap_or_else(|| "system".to_string())
-    }
 
     fn map_appearance(name: &str) -> Appearance {
         match name {
@@ -274,10 +122,7 @@ mod macos {
         }
         init_logging(&paths);
 
-        let appearance = map_appearance(&read_configured_appearance(&paths));
-        miumiu_native::install_host(Arc::new(RealDaemonHost {
-            paths: paths.clone(),
-        }));
+        let appearance = map_appearance(&crate::daemon::setup::read_configured_appearance(&paths));
 
         let entry = match resolve_desktop_entry() {
             Ok(path) => path,

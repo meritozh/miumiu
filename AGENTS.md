@@ -14,20 +14,22 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。用户可以编写 
 | 提交前检查（以修改 `miumiu-core` 为例） | `cargo test --locked --offline -p miumiu-core` |
 | 全量测试（含 macOS 桌面端，按需运行） | `cargo test --locked --offline --workspace --features desktop` |
 | 运行一个测试（示例） | `cargo test --locked --offline -p miumiu --lib composition::bundle::tests::default_bundle_profile_contains_only_compiled_features -- --exact` |
-| 启动 macOS 桌面端 | `cargo run --locked --features desktop --bin miumiu-desktop` |
+| 启动 NSH 桌面端（标准 NSH CLI，推荐先构建 `miumiu` 二进制） | `nsh run`（或 `nsh dev`） |
+| 校验 / 构建 / 测试 NSH 桌面端（Rust + TSX） | `nsh check` / `nsh build` / `nsh test` |
+| 通过 Cargo 启动 macOS 桌面端 | `cargo run --locked --features desktop --bin miumiu-desktop` |
 
 ### Layout
 
 - `crates/miumiu-contracts/` 定义插件与宿主共享的接口和服务键。`src/composition/` 与 `crates/miumiu-bundle/` 在编译期静态装配插件，无 WASM 或运行时动态加载。
 - `crates/mmdb*` 与 `crates/nucleus-core/` 为工作区内嵌的多模态记忆与插件生命周期内核。
-- `desktop/` 为基于 NSH (`0.8.1`) 的 macOS TSX 桌面端前端，`crates/miumiu-native/` 与 `src/transport/desktop/mod.rs` 提供原生桥接。
+- `nsh.json` 与 `nsh.lock` 位于仓库根目录，定义以 `desktop/App.tsx` 为入口、以 `desktop/theme.json` 为主题的标准 NSH (`0.8.1`) 应用；`desktop/` 存放 TSX 前端与 `desktop/tsconfig.json`；`crates/miumiu-native/` 提供原生模块 `"miumiu/native"` 及其默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）；`src/transport/desktop/mod.rs` 为 Cargo/CLI 的 macOS 桌面宿主入口。
 - `src/workflow/rhai_runtime.rs` 实现工作流脚本可调用的宿主函数。`crates/plugin-workflow/src/compile.rs` 负责工作流定义的编译。
 - [个人智能体](docs/polaris/personal-agent.md)列出产品目标和现行功能契约。[术语表](docs/GLOSSARY.md)统一会话、运行、工作与插件术语。
 
 ### Gotchas
 
 - `bundle-standard` 默认启用，且在多个 bundle 同时启用时优先。验证 Minimal 或 Research 时使用 `--no-default-features --features bundle-minimal` 或 `--no-default-features --features bundle-research`。
-- 桌面端依赖 `nsh-platform-macos`，仅支持 macOS 目标平台；日常验证使用上表的 Cargo 命令。
+- 桌面端依赖 `nsh-platform-macos`，仅支持 macOS 目标平台；`nsh check` / `nsh build` / `nsh test` / `nsh run` 在根目录与 `desktop/` 下生成已忽略的 `.nsh/` 目录；通过 `nsh` CLI 启动时，`crates/miumiu-native` 按 `MIUMIU_BIN` 或当前可执行的 `miumiu` / `target/{debug,release}/miumiu` 拉起本地 daemon（不依赖 Cargo 宿主进程）。
 
 ## Principles
 

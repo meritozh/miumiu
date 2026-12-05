@@ -3,6 +3,7 @@
 pub mod agent_event;
 pub mod agent_loop;
 pub mod context;
+pub mod daemon;
 pub mod execution;
 pub mod extensions;
 pub mod graph;

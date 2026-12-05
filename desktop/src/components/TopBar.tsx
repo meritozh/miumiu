@@ -56,8 +56,7 @@ export function TopBar() {
       >
         <BotIcon size={16} />
         <Text
-          numberOfLines={1}
-          class="text-[13px] font-medium text-foreground"
+          class="line-clamp-1 text-[13px] font-medium text-foreground"
         >
           {titleText()}
         </Text>

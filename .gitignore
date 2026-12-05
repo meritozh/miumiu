@@ -17,3 +17,6 @@ miumiu-*
 !src/bin/miumiu-desktop.rs
 dist/
 .miumiu/
+# NSH generated files
+.nsh/
+

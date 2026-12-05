@@ -117,8 +117,7 @@ function ImageArtifactCard(props: { artifact: ArtifactRef; testID: string }) {
         {(src) => (
           <Image
             src={src()}
-            resizeMode="cover"
-            style={{ width: 320, height: 210 }}
+            style={{ width: 320, height: 210, objectFit: "cover" }}
           />
         )}
       </If>
@@ -285,7 +284,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                               {c.tool_name}
                             </Text>
                             <If when={c.summary.length > 0}>
-                              <Text numberOfLines={1} class="text-[12px] text-muted-foreground flex-1">
+                              <Text class="line-clamp-1 text-[12px] text-muted-foreground flex-1">
                                 {c.summary}
                               </Text>
                             </If>

@@ -213,13 +213,14 @@ export const bridge = {
     sessionId: string,
     onEvent: (event: RuntimeBridgeEvent) => void,
   ): () => void {
-    return MiuMiuNative.subscribeEvents(sessionId, (evJson: string) => {
+    const stop = MiuMiuNative.subscribeEvents(sessionId, (evJson: string) => {
       try {
         onEvent(parseJson<RuntimeBridgeEvent>(evJson));
       } catch {
         // ignore malformed runtime event
       }
     });
+    return typeof stop === "function" ? stop : () => {};
   },
 
   async pickFiles(multiple = true): Promise<AttachmentRef[]> {

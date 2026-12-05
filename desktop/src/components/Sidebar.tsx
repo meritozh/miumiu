@@ -43,8 +43,7 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
       onPress={() => void selectSession(props.session.session_id)}
     >
       <Text
-        numberOfLines={1}
-        class={`text-[13px] flex-1 ${
+        class={`line-clamp-1 text-[13px] flex-1 ${
           isSelected() ? "text-white font-medium" : "text-sidebar-foreground"
         }`}
       >
@@ -70,8 +69,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
         >
           <FolderIcon size={15} />
           <Text
-            numberOfLines={1}
-            class="text-[13px] font-medium text-sidebar-foreground flex-1"
+            class="line-clamp-1 text-[13px] font-medium text-sidebar-foreground flex-1"
           >
             {props.project.name}
           </Text>

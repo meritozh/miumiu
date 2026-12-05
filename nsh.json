@@ -1,11 +1,17 @@
 {
   "id": "com.miumiu.desktop",
   "name": "MiuMiu",
-  "entry": "App.tsx",
-  "theme": "./theme.json",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "desktop/App.tsx",
+  "theme": "desktop/theme.json",
   "appearance": "system",
   "capabilities": {
+    "application": true,
     "clipboard": true
+  },
+  "application": {
+    "quitMode": "platform"
   },
   "window": {
     "title": "MiuMiu",
@@ -22,5 +28,10 @@
       "height": 600
     },
     "resizable": true
+  },
+  "dependencies": {
+    "miumiu-native": {
+      "path": "crates/miumiu-native"
+    }
   }
 }

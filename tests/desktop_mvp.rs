@@ -5,13 +5,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream;
+use miumiu_contracts::daemon::{DAEMON_API_VERSION_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
 use miumiu_native::{DaemonConnection, DaemonHost, SetupProviderOption};
 use nsh_core::geometry::{Edges, Points, size};
 use nsh_core::platform::{Environment, Idiom, Os};
@@ -214,8 +216,23 @@ async fn update_settings_handler(
     }))
 }
 
+async fn verify_daemon_headers(req: Request, next: Next) -> Result<Response, StatusCode> {
+    let cap = req
+        .headers()
+        .get(MEMORY_OPERATOR_CAPABILITY_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let ver = req
+        .headers()
+        .get(DAEMON_API_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if cap != Some("test-cap") || ver != Some("2") {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
+}
+
 async fn list_projects_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Json<Value> {
-    Json(Value::Array(state.lock().unwrap().projects.clone()))
+    Json(json!({ "projects": state.lock().unwrap().projects.clone() }))
 }
 
 async fn create_project_handler(
@@ -464,7 +481,13 @@ async fn chat_handler(
     Json(req): Json<Value>,
 ) -> Response {
     let session_id = req["sessionId"].as_str().unwrap_or("sess-default").to_string();
-    let prompt = req["text"].as_str().unwrap_or("").to_string();
+    let prompt = req["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| req["text"].as_str())
+        .unwrap_or("")
+        .to_string();
+    assert!(!prompt.is_empty(), "POST /chat missing message text: {req}");
     let attachments = req
         .get("attachments")
         .cloned()
@@ -670,6 +693,7 @@ fn spawn_test_app(needs_setup: bool) -> TestHarness {
         .route("/v1/models/chat-route", post(set_chat_route_handler))
         .route("/v1/workspace/files", get(workspace_files_handler))
         .route("/v1/events", get(events_handler))
+        .layer(middleware::from_fn(verify_daemon_headers))
         .with_state(state.clone());
 
     let addr = rt.block_on(async {
