@@ -1,0 +1,84 @@
+import { Text, View } from "nsh";
+import { titleBar } from "nsh/desktop";
+import {
+  activeSession,
+  createNewChat,
+  inspectorOpen,
+  settingsOpen,
+  sidebarOpen,
+  toggleInspector,
+} from "../store";
+import { BotIcon, ComposeIcon, InspectorIcon, SidebarIcon } from "./Icons";
+
+export function TopBar() {
+  const barHeight = () => Math.max(44, titleBar().height);
+  const collapsedLeftInset = () => Math.max(76, titleBar().left + 10);
+  const titleText = () => {
+    if (settingsOpen()) return "Settings";
+    return activeSession()?.title || "New Chat";
+  };
+
+  return (
+    <View
+      class="flex-row items-center justify-between pr-3 bg-background"
+      style={{ height: barHeight() }}
+    >
+      <If when={!sidebarOpen()}>
+        <View
+          class="flex-row items-center gap-1 pr-2"
+          style={{ paddingLeft: collapsedLeftInset() }}
+        >
+          <View
+            testID="sidebar-expand-btn"
+            role="button"
+            accessibilityLabel="Show sidebar"
+            class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
+            onPress={() => sidebarOpen.set(true)}
+          >
+            <SidebarIcon size={16} />
+          </View>
+          <View
+            testID="topbar-compose-btn"
+            role="button"
+            accessibilityLabel="New chat"
+            class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
+            onPress={() => void createNewChat(null)}
+          >
+            <ComposeIcon size={16} />
+          </View>
+        </View>
+      </If>
+
+      {/* Window drag region + current agent/session title */}
+      <View
+        desktop={{ windowDrag: true }}
+        class={`flex-1 flex-row items-center gap-2 h-full ${sidebarOpen() ? "pl-5" : "pl-2"}`}
+      >
+        <BotIcon size={16} />
+        <Text
+          numberOfLines={1}
+          class="text-[13px] font-medium text-foreground"
+        >
+          {titleText()}
+        </Text>
+      </View>
+
+      {/* Right inspector drawer toggle */}
+      <View class="flex-row items-center gap-1">
+        <View
+          testID="inspector-toggle-btn"
+          role="button"
+          accessibilityLabel="Toggle inspector"
+          class={`p-1.5 rounded-md ${
+            inspectorOpen()
+              ? "bg-secondary"
+              : "hover:bg-secondary active:bg-secondary"
+          }`}
+          onPress={() => void toggleInspector()}
+        >
+          <InspectorIcon size={16} />
+        </View>
+      </View>
+    </View>
+  );
+}

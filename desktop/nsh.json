@@ -1,0 +1,26 @@
+{
+  "id": "com.miumiu.desktop",
+  "name": "MiuMiu",
+  "entry": "App.tsx",
+  "theme": "./theme.json",
+  "appearance": "system",
+  "capabilities": {
+    "clipboard": true
+  },
+  "window": {
+    "title": "MiuMiu",
+    "titleBar": {
+      "style": "hidden",
+      "height": 44
+    },
+    "defaultSize": {
+      "width": 1280,
+      "height": 800
+    },
+    "minSize": {
+      "width": 900,
+      "height": 600
+    },
+    "resizable": true
+  }
+}
