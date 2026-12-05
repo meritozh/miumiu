@@ -266,7 +266,10 @@ fn decode_file_target(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let without_scheme = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let without_scheme = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
         &trimmed[7..]
     } else if has_uri_scheme(trimmed) {
         return None;
@@ -813,5 +816,78 @@ mod tests {
             }
             other => panic!("unexpected content: {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_file_target_and_extract_artifacts_handle_multibyte_utf8_boundaries() {
+        assert_eq!(
+            decode_file_target("中文图片.png").as_deref(),
+            Some("中文图片.png")
+        );
+        assert_eq!(
+            decode_file_target("ab中文图片.png").as_deref(),
+            Some("ab中文图片.png")
+        );
+        assert_eq!(
+            decode_file_target("file://中文图片.png").as_deref(),
+            Some("中文图片.png")
+        );
+        assert_eq!(
+            decode_file_target("FILE://中文图片.png").as_deref(),
+            Some("中文图片.png")
+        );
+
+        let base = std::env::temp_dir().join(format!("miumiu-utf8-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let zh_img = ws.join("中文图片.png");
+        let ab_zh_img = ws.join("ab中文图片.png");
+        let zh_doc = ws.join("行程说明.md");
+        let outside_zh = outside.join("中文外部.png");
+        std::fs::write(&zh_img, b"png").unwrap();
+        std::fs::write(&ab_zh_img, b"png").unwrap();
+        std::fs::write(&zh_doc, b"# notes").unwrap();
+        std::fs::write(&outside_zh, b"secret").unwrap();
+
+        let mut turn = ConversationTurnRecord::new("s1", "r1", RunKind::Chat, "查看中文文件");
+        turn.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "r1:1".into(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 10,
+            completed_at_ts: Some(12),
+            content: ConversationItemContent::ToolCall {
+                tool_call_id: "c1".into(),
+                tool_name: "write".into(),
+                category: ToolCategory::Change,
+                summary: "Wrote 行程说明.md (7 chars)".into(),
+            },
+        });
+        turn.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "r1:2".into(),
+            sequence: 2,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 12,
+            completed_at_ts: Some(15),
+            content: ConversationItemContent::AssistantMessage {
+                text: format!(
+                    "![图](中文图片.png) [连接](FILE://中文图片.png) `ab中文图片.png` ![外部](../outside/中文外部.png) {}",
+                    outside_zh.display()
+                ),
+            },
+        });
+
+        let artifacts = extract_turn_artifacts(&turn, &ws);
+        let names: Vec<&str> = artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["行程说明.md", "中文图片.png", "ab中文图片.png"]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
