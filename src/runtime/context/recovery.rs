@@ -845,4 +845,230 @@ impl ContextCoordinator {
         });
         Ok(receipt)
     }
+
+    pub(crate) async fn fork_session_history(
+        &self,
+        source_session: &str,
+        target_session: &str,
+        up_to_run_id: Option<&str>,
+    ) -> anyhow::Result<Vec<ConversationTurnRecord>> {
+        fn remap_call_id(old_run: &str, new_run: &str, call_id: &str) -> String {
+            if let Some(rest) = call_id.strip_prefix(&format!("{old_run}:")) {
+                format!("{new_run}:{rest}")
+            } else {
+                call_id.to_owned()
+            }
+        }
+
+        self.runtime.claim_chat_session(target_session)?;
+        let source_turns = self.conversation(source_session).await?;
+        let visible_turns: Vec<&ConversationTurnRecord> = source_turns
+            .iter()
+            .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+            .collect();
+        anyhow::ensure!(
+            !visible_turns.is_empty(),
+            "source session has no visible turns to fork"
+        );
+        let slice = match up_to_run_id {
+            Some(target) => {
+                let idx = visible_turns
+                    .iter()
+                    .position(|turn| turn.run_id == target)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("turn '{target}' not found in visible history")
+                    })?;
+                &visible_turns[..=idx]
+            }
+            None => &visible_turns[..],
+        };
+        anyhow::ensure!(
+            !slice.iter().any(|turn| {
+                turn.status == crate::runtime::conversation::ConversationStatus::Running
+            }),
+            "cannot fork while a selected turn is still running"
+        );
+
+        let fork_tag = &ulid::Ulid::new().to_string()[..12];
+        let mut run_map = HashMap::<String, String>::new();
+        for (index, turn) in slice.iter().enumerate() {
+            run_map.insert(turn.run_id.clone(), format!("fork-{fork_tag}-{index}"));
+        }
+
+        let view = self.session_view(source_session).await?;
+        let mut msg_map = HashMap::<String, String>::new();
+        let mut msg_counter = 0usize;
+        let mut cursor = view.after;
+        loop {
+            let page = self.history(source_session, cursor, 100).await?;
+            for header in page.entries {
+                let Some(history) = &header.history else {
+                    continue;
+                };
+                if matches!(history.kind, HistoryKind::AssistantFragment { .. }) {
+                    continue;
+                }
+                let Some(old_run) = header.provenance.run.as_deref() else {
+                    continue;
+                };
+                let Some(new_run) = run_map.get(old_run).cloned() else {
+                    continue;
+                };
+
+                let mut payload = match self.event_value(&header).await {
+                    Ok(Some(value)) => value,
+                    Ok(None) => match &history.kind {
+                        HistoryKind::ToolResult { call_id, outcome } => serde_json::json!({
+                            "tool_name": "tool",
+                            "tool_call_id": remap_call_id(old_run, &new_run, call_id),
+                            "result": "[large output omitted on fork]",
+                            "success": *outcome == ToolOutcome::Succeeded,
+                            "outcome": runtime_outcome(*outcome),
+                            "error": null,
+                        }),
+                        _ => Value::Null,
+                    },
+                    Err(error) if unavailable(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+
+                if history.kind == HistoryKind::Notice
+                    && (payload.get("session_clear").and_then(Value::as_bool) == Some(true)
+                        || payload.get("disposition").is_some())
+                {
+                    continue;
+                }
+
+                let new_kind = match &history.kind {
+                    HistoryKind::UserMessage => {
+                        if let Ok(mut user) = serde_json::from_value::<UserHistory>(payload.clone())
+                        {
+                            user.turn.session_id = target_session.to_owned();
+                            user.turn.run_id = new_run.clone();
+                            payload = serde_json::to_value(user)?;
+                        }
+                        HistoryKind::UserMessage
+                    }
+                    HistoryKind::Notice => {
+                        if let Some(presentation) = payload.get("presentation").cloned() {
+                            if let Ok(mut turn) =
+                                serde_json::from_value::<ConversationTurnRecord>(presentation)
+                            {
+                                turn.session_id = target_session.to_owned();
+                                turn.run_id = new_run.clone();
+                                for item in &mut turn.items {
+                                    item.source = None;
+                                }
+                                payload = serde_json::json!({ "presentation": turn });
+                            }
+                        } else if payload.get("execution_input").is_some()
+                            || payload.get("delegated_input").is_some()
+                        {
+                            if let Ok(mut user) =
+                                serde_json::from_value::<UserHistory>(payload.clone())
+                            {
+                                user.turn.session_id = target_session.to_owned();
+                                user.turn.run_id = new_run.clone();
+                                if let Some(obj) = payload.as_object_mut() {
+                                    obj.insert("turn".to_owned(), serde_json::to_value(user.turn)?);
+                                }
+                            }
+                        }
+                        HistoryKind::Notice
+                    }
+                    HistoryKind::AssistantStarted { message_id } => {
+                        let new_mid = msg_map
+                            .entry(message_id.clone())
+                            .or_insert_with(|| {
+                                msg_counter += 1;
+                                format!("{new_run}:msg:{msg_counter}")
+                            })
+                            .clone();
+                        HistoryKind::AssistantStarted {
+                            message_id: new_mid,
+                        }
+                    }
+                    HistoryKind::AssistantTerminal { message_id, status } => {
+                        let new_mid = msg_map
+                            .entry(message_id.clone())
+                            .or_insert_with(|| {
+                                msg_counter += 1;
+                                format!("{new_run}:msg:{msg_counter}")
+                            })
+                            .clone();
+                        if let Some(ids) = payload
+                            .get_mut("tool_receipt_ids")
+                            .and_then(Value::as_array_mut)
+                        {
+                            for entry in ids {
+                                if let Some(raw) = entry.as_str() {
+                                    *entry = Value::String(remap_call_id(old_run, &new_run, raw));
+                                }
+                            }
+                        }
+                        HistoryKind::AssistantTerminal {
+                            message_id: new_mid,
+                            status: *status,
+                        }
+                    }
+                    HistoryKind::ToolCall {
+                        call_id,
+                        tool_name,
+                        message_id,
+                    } => {
+                        let new_call_id = remap_call_id(old_run, &new_run, call_id);
+                        if let Some(obj) = payload.as_object_mut() {
+                            if obj.contains_key("tool_call_id") {
+                                obj.insert(
+                                    "tool_call_id".to_owned(),
+                                    Value::String(new_call_id.clone()),
+                                );
+                            }
+                        }
+                        HistoryKind::ToolCall {
+                            call_id: new_call_id,
+                            tool_name: tool_name.clone(),
+                            message_id: message_id
+                                .as_ref()
+                                .map(|mid| msg_map.get(mid).cloned().unwrap_or_else(|| mid.clone())),
+                        }
+                    }
+                    HistoryKind::ToolResult { call_id, outcome } => {
+                        let new_call_id = remap_call_id(old_run, &new_run, call_id);
+                        if let Some(obj) = payload.as_object_mut() {
+                            if obj.contains_key("tool_call_id") {
+                                obj.insert(
+                                    "tool_call_id".to_owned(),
+                                    Value::String(new_call_id.clone()),
+                                );
+                            }
+                        }
+                        HistoryKind::ToolResult {
+                            call_id: new_call_id,
+                            outcome: *outcome,
+                        }
+                    }
+                    HistoryKind::AssistantMessage => HistoryKind::AssistantMessage,
+                    HistoryKind::AssistantFragment { .. } => continue,
+                };
+
+                let mut run_ctx =
+                    RunContext::chat(target_session, &crate::features::FeatureSnapshot::default());
+                run_ctx.run_id = new_run;
+                run_ctx.parent_run_id = header
+                    .provenance
+                    .parent_run
+                    .as_ref()
+                    .and_then(|parent| run_map.get(parent))
+                    .cloned();
+                let event_id = format!("fork:{fork_tag}:{target_session}:{}", history.sequence);
+                self.append(&run_ctx, event_id, new_kind, payload).await?;
+            }
+            match page.next_sequence {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        self.conversation(target_session).await
+    }
 }

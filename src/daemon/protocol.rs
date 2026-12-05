@@ -234,7 +234,22 @@ pub struct SessionNoticeRequest {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SessionHistoryRequest {
     Undo,
-    Compact { keep_recent: usize },
+    Compact {
+        keep_recent: usize,
+    },
+    TruncateFrom {
+        #[serde(rename = "runId")]
+        run_id: String,
+    },
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkSessionRequest {
+    #[serde(default)]
+    pub up_to_run_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

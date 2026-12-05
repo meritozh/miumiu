@@ -1735,6 +1735,255 @@ impl RuntimeStore {
         Ok(true)
     }
 
+    pub async fn truncate_conversation_from(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<usize> {
+        self.claim_chat_session(session_id)?;
+        let turns = if let Some(context) = self.context() {
+            context.conversation(session_id).await?
+        } else {
+            self.load_conversation_turns(session_id).await?
+        };
+        let visible_indices: Vec<usize> = turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| turn.disposition == ConversationDisposition::Visible)
+            .map(|(index, _)| index)
+            .collect();
+        let Some(pos) = visible_indices
+            .iter()
+            .position(|&idx| turns[idx].run_id == run_id)
+        else {
+            anyhow::bail!("turn '{run_id}' not found in session '{session_id}'");
+        };
+        let truncated_indices = &visible_indices[pos..];
+        let kept_turns: Vec<&ConversationTurnRecord> = visible_indices[..pos]
+            .iter()
+            .map(|&idx| &turns[idx])
+            .collect();
+
+        // Persist native disposition notices before updating cache projections.
+        if let Some(context) = self.context() {
+            for &idx in truncated_indices {
+                context
+                    .set_disposition(session_id, &turns[idx].run_id, ConversationDisposition::Undone)
+                    .await?;
+            }
+        }
+
+        let mut mutations = Vec::new();
+        for &idx in truncated_indices {
+            let mut undone = turns[idx].clone();
+            undone.disposition = ConversationDisposition::Undone;
+            let turn_key = conversation_turn_key_from_ids(session_id, &undone.run_id);
+            let expected_revision = self
+                .state
+                .get(NS_CONVERSATION_TURNS, &turn_key)?
+                .map(|entry| entry.revision);
+            mutations.push(NamespacedStateMutation::new(
+                NS_CONVERSATION_TURNS,
+                StateMutation::Put {
+                    key: turn_key,
+                    value: serde_json::to_value(undone)?,
+                    expected_revision,
+                },
+            ));
+        }
+
+        let prefix = scoped_prefix(session_id);
+        let mut existing_messages = self
+            .state
+            .scan_prefix(NS_CHAT_MESSAGES, &prefix, usize::MAX)?
+            .into_iter()
+            .map(|entry| (entry.key, entry.revision))
+            .collect::<BTreeMap<_, _>>();
+        let kept_messages = turns_to_chat_messages(&kept_turns);
+        let last_kept_run = kept_turns
+            .last()
+            .map(|t| t.run_id.as_str())
+            .unwrap_or("truncated-empty");
+        for (index, message) in kept_messages.iter().enumerate() {
+            let mut key = prefix.clone();
+            key.extend_from_slice(&(index as u64).to_be_bytes());
+            let expected_revision = existing_messages.remove(&key).unwrap_or(0);
+            mutations.push(NamespacedStateMutation::new(
+                NS_CHAT_MESSAGES,
+                StateMutation::Put {
+                    key,
+                    value: serde_json::to_value(StoredMessage {
+                        turn_id: last_kept_run.to_owned(),
+                        message: message.clone(),
+                    })?,
+                    expected_revision: Some(expected_revision),
+                },
+            ));
+        }
+        mutations.extend(existing_messages.into_iter().map(|(key, revision)| {
+            NamespacedStateMutation::new(
+                NS_CHAT_MESSAGES,
+                StateMutation::Delete {
+                    key,
+                    expected_revision: Some(revision),
+                },
+            )
+        }));
+        mutations.push(turn_view_changed(session_id));
+
+        self.state.apply_namespaced(mutations)?;
+
+        let existing =
+            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?;
+        let now = now_u64();
+        let first_user = kept_turns
+            .iter()
+            .find_map(|turn| conversation_user_text(turn))
+            .map(|text| strip_dynamic_context(text).to_owned())
+            .unwrap_or_default();
+        let last_assistant = kept_turns
+            .iter()
+            .rev()
+            .find_map(|turn| conversation_preview(turn))
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let last_status = kept_turns
+            .last()
+            .map(|turn| conversation_status_label(turn.status).to_owned())
+            .unwrap_or_else(|| "idle".to_owned());
+        self.put_state(
+            NS_CHAT_SESSIONS,
+            session_id.as_bytes(),
+            &ChatSessionRecord {
+                session_id: session_id.to_owned(),
+                title: existing.as_ref().and_then(|s| s.title.clone()),
+                project_id: existing.as_ref().and_then(|s| s.project_id.clone()),
+                source: existing
+                    .as_ref()
+                    .map_or_else(|| "chat".to_owned(), |s| s.source.clone()),
+                first_user,
+                last_assistant,
+                last_status,
+                turn_count: kept_turns.len(),
+                created_at_ts: existing.map_or(now, |s| s.created_at_ts),
+                updated_at_ts: now,
+            },
+        )?;
+        Ok(truncated_indices.len())
+    }
+
+    pub async fn fork_session(
+        &self,
+        source_session: &str,
+        up_to_run_id: Option<&str>,
+        title: Option<String>,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        let Some(source_summary) = self.get_chat_session_summary(source_session).await? else {
+            anyhow::bail!("unknown session '{source_session}'");
+        };
+        let derived_title = title
+            .map(|raw| normalize_single_line_text(&raw))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("{} (Fork)", source_summary.title));
+        let new_session_id = uuid::Uuid::new_v4().to_string();
+
+        let copied_turns = if let Some(context) = self.context() {
+            let turns = context
+                .fork_session_history(source_session, &new_session_id, up_to_run_id)
+                .await?;
+            for turn in &turns {
+                self.cache_conversation_turn(turn)?;
+            }
+            turns
+        } else {
+            self.claim_chat_session(&new_session_id)?;
+            let source_turns = self.load_conversation_turns(source_session).await?;
+            let visible: Vec<&ConversationTurnRecord> = source_turns
+                .iter()
+                .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+                .collect();
+            anyhow::ensure!(
+                !visible.is_empty(),
+                "source session has no visible turns to fork"
+            );
+            let slice = match up_to_run_id {
+                Some(target) => {
+                    let idx = visible
+                        .iter()
+                        .position(|turn| turn.run_id == target)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("turn '{target}' not found in visible history")
+                        })?;
+                    &visible[..=idx]
+                }
+                None => &visible[..],
+            };
+            anyhow::ensure!(
+                !slice
+                    .iter()
+                    .any(|turn| turn.status == ConversationStatus::Running),
+                "cannot fork while a selected turn is still running"
+            );
+            let mut out = Vec::with_capacity(slice.len());
+            for (index, orig) in slice.iter().enumerate() {
+                let mut cloned = (*orig).clone();
+                cloned.session_id = new_session_id.clone();
+                cloned.run_id = format!("fork-{}-{}", &new_session_id[..8], index);
+                self.upsert_conversation_turn(&cloned).await?;
+                out.push(cloned);
+            }
+            out
+        };
+
+        let refs: Vec<&ConversationTurnRecord> = copied_turns
+            .iter()
+            .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+            .collect();
+        let messages = turns_to_chat_messages(&refs);
+        let last_run_id = refs
+            .last()
+            .map(|t| t.run_id.as_str())
+            .unwrap_or("fork-empty");
+        self.persist_session_messages(&new_session_id, last_run_id, &messages)
+            .await?;
+
+        let now = now_u64();
+        let first_user = refs
+            .iter()
+            .find_map(|turn| conversation_user_text(turn))
+            .map(|text| strip_dynamic_context(text).to_owned())
+            .unwrap_or_default();
+        let last_assistant = refs
+            .iter()
+            .rev()
+            .find_map(|turn| conversation_preview(turn))
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let last_status = refs
+            .last()
+            .map(|turn| conversation_status_label(turn.status).to_owned())
+            .unwrap_or_else(|| "idle".to_owned());
+        self.put_state(
+            NS_CHAT_SESSIONS,
+            new_session_id.as_bytes(),
+            &ChatSessionRecord {
+                session_id: new_session_id.clone(),
+                title: Some(derived_title),
+                project_id: source_summary.project_id,
+                source: "chat".to_owned(),
+                first_user,
+                last_assistant,
+                last_status,
+                turn_count: refs.len(),
+                created_at_ts: now,
+                updated_at_ts: now,
+            },
+        )?;
+        self.get_chat_session_summary(&new_session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("forked session missing from store"))
+    }
+
     async fn clear_session_entries_only(&self, session_id: &str) -> anyhow::Result<()> {
         self.claim_chat_session(session_id)?;
         if let Some(context) = self.context() {
@@ -2145,6 +2394,24 @@ fn normalize_project_workspace_root(root: Option<String>) -> anyhow::Result<Opti
     }
 }
 
+fn turns_to_chat_messages(turns: &[&ConversationTurnRecord]) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    for turn in turns {
+        for item in &turn.items {
+            match &item.content {
+                ConversationItemContent::UserMessage { text } if !text.is_empty() => {
+                    messages.push(ChatMessage::User(text.clone()));
+                }
+                ConversationItemContent::AssistantMessage { text } if !text.is_empty() => {
+                    messages.push(ChatMessage::Assistant(text.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    messages
+}
+
 fn strip_dynamic_context(text: &str) -> &str {
     if text.starts_with("Context:\n") {
         text.split_once("\n\n")
@@ -2535,6 +2802,93 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn truncate_from_and_fork_session_isolate_histories() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let proj = store
+            .create_project("Notebook", None, None)
+            .await
+            .unwrap();
+        store
+            .create_session_metadata(
+                "sess-src",
+                "chat",
+                Some("Original Thread".to_string()),
+                Some(proj.id.clone()),
+            )
+            .await
+            .unwrap();
+
+        let mut t1 = ConversationTurnRecord::new("sess-src", "run-1", RunKind::Chat, "First question");
+        t1.status = ConversationStatus::Completed;
+        t1.completed_at_ts = Some(10);
+        t1.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "run-1:1".into(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 9,
+            completed_at_ts: Some(10),
+            content: ConversationItemContent::AssistantMessage {
+                text: "First answer".into(),
+            },
+        });
+        let mut t2 = ConversationTurnRecord::new("sess-src", "run-2", RunKind::Chat, "Second question");
+        t2.status = ConversationStatus::Completed;
+        t2.completed_at_ts = Some(20);
+        t2.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "run-2:1".into(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 19,
+            completed_at_ts: Some(20),
+            content: ConversationItemContent::AssistantMessage {
+                text: "Second answer".into(),
+            },
+        });
+        store.upsert_conversation_turn(&t1).await.unwrap();
+        store.upsert_conversation_turn(&t2).await.unwrap();
+
+        let forked = store
+            .fork_session("sess-src", Some("run-1"), None)
+            .await
+            .unwrap();
+        assert_eq!(forked.title, "Original Thread (Fork)");
+        assert_eq!(forked.project_id.as_deref(), Some(proj.id.as_str()));
+        let forked_turns = store.load_conversation_turns(&forked.session_id).await.unwrap();
+        assert_eq!(forked_turns.len(), 1);
+        assert_eq!(forked_turns[0].items.len(), 2);
+
+        let removed = store
+            .truncate_conversation_from("sess-src", "run-2")
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        let src_visible: Vec<_> = store
+            .load_conversation_turns("sess-src")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| {
+                t.disposition == crate::runtime::conversation::ConversationDisposition::Visible
+            })
+            .collect();
+        assert_eq!(src_visible.len(), 1);
+        assert_eq!(src_visible[0].run_id, "run-1");
+        assert_eq!(
+            store
+                .load_conversation_turns(&forked.session_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 

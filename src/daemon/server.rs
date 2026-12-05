@@ -9,10 +9,10 @@ use crate::daemon::memory_wire::{
 };
 use crate::daemon::protocol::{
     ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, DaemonEventPayload,
-    LimitQuery, ModelRouteRequest, ModelSummary, ProviderSummary, RhaiWorkflowSummary,
-    SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery, SessionSnapshot,
-    ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest, UpdateSessionRequest,
-    WorkflowSummary, WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
+    ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary, ProviderSummary,
+    RhaiWorkflowSummary, SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery,
+    SessionSnapshot, ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest,
+    UpdateSessionRequest, WorkflowSummary, WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
     DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
 };
 use crate::llm::types::ChatContentPart;
@@ -1235,12 +1235,26 @@ async fn session_history_handler(
     Path(session_id): Path<String>,
     Json(request): Json<SessionHistoryRequest>,
 ) -> Response {
-    let Some(session) = runtime.get_session(&session_id).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": "unknown session" })),
-        )
-            .into_response();
+    let session = match runtime.get_session(&session_id).await {
+        Some(session) => session,
+        None => {
+            let exists = match runtime.store.get_chat_session_summary(&session_id).await {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(error) => return internal_error("loadSession", &error),
+            };
+            if !exists {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "unknown session" })),
+                )
+                    .into_response();
+            }
+            match runtime.try_create_session(&session_id).await {
+                Ok(session) => session,
+                Err(error) => return internal_error("openSession", &error),
+            }
+        }
     };
     let Some(_history_guard) = session.try_lock_history() else {
         return (
@@ -1380,6 +1394,89 @@ async fn session_history_handler(
                 })
                 .into_response(),
                 Err(error) => internal_error("requestCompaction", &error),
+            }
+        }
+        SessionHistoryRequest::TruncateFrom { run_id } => {
+            let removed = match runtime
+                .store
+                .truncate_conversation_from(&session_id, &run_id)
+                .await
+            {
+                Ok(removed) => removed,
+                Err(error) => {
+                    let msg = error.to_string();
+                    if msg.contains("not found") {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "ok": false, "error": msg })),
+                        )
+                            .into_response();
+                    }
+                    return internal_error("truncateSession", &error);
+                }
+            };
+            match runtime.context.restore_window(&session_id).await {
+                Ok(window) => session.agent.restore_model_window(window).await,
+                Err(error) => return internal_error("restoreTruncatedWindow", &error),
+            }
+            broadcast_sessions(&runtime).await;
+            Json(SessionHistoryResponse {
+                input: None,
+                removed_messages: removed,
+                compaction_requested: false,
+            })
+            .into_response()
+        }
+    }
+}
+
+async fn fork_session_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request: ForkSessionRequest = if body.is_empty() {
+        ForkSessionRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(error) => return bad_graph_request(format!("invalid fork request: {error}")),
+        }
+    };
+    if let Some(session) = runtime.get_session(&session_id).await {
+        if session.try_lock_history().is_none() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": "session has an active turn" })),
+            )
+                .into_response();
+        }
+    }
+    match runtime
+        .store
+        .fork_session(&session_id, request.up_to_run_id.as_deref(), request.title)
+        .await
+    {
+        Ok(summary) => {
+            broadcast_sessions(&runtime).await;
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
+        Err(error) => {
+            let msg = error.to_string();
+            if msg.contains("unknown session") || msg.contains("not found") {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": msg })),
+                )
+                    .into_response()
+            } else if msg.contains("running") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": msg })),
+                )
+                    .into_response()
+            } else {
+                bad_graph_request(msg)
             }
         }
     }
@@ -4714,6 +4811,10 @@ impl ChatServer {
                 "/v1/sessions/{session_id}/history",
                 post(session_history_handler),
             )
+            .route(
+                "/v1/sessions/{session_id}/fork",
+                post(fork_session_handler),
+            )
             .route("/v1/tools/execute", post(execute_tool_handler))
             .route("/v1/tools/calls/{tool_call_id}", get(tool_call_handler))
             .route("/v1/logs", get(recent_logs_handler))
@@ -6974,5 +7075,264 @@ mod tests {
         let del_sess_again =
             delete_session_handler(State(runtime), Path(scoped_session_id)).await;
         assert_eq!(del_sess_again.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn truncate_from_and_fork_preserve_durable_mmdb_state_across_reload() {
+        use mmdb::context::{HistoryKind, MessageStatus};
+        let (_temp, runtime) = transport_test_runtime().await;
+        let project_resp = create_project_handler(
+            State(runtime.clone()),
+            Json(CreateProjectRequest {
+                name: "Research".to_string(),
+                workspace_root: None,
+                instructions: None,
+            }),
+        )
+        .await;
+        assert_eq!(project_resp.status(), StatusCode::CREATED);
+        let proj: crate::runtime::store::ProjectRecord = serde_json::from_slice(
+            &axum::body::to_bytes(project_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let new_resp = chat_new_handler(
+            State(runtime.clone()),
+            axum::body::Bytes::from(
+                serde_json::to_vec(&ChatNewRequest {
+                    project_id: Some(proj.id.clone()),
+                    title: Some("Paris Plan".to_string()),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(new_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let src_id = created["sessionId"].as_str().unwrap().to_string();
+
+        // Seed 2 completed durable MMDB turns in `src_id` (turn 1 also records a tool call).
+        for (idx, (prompt, reply)) in [
+            ("Day 1 museums", "Visit the Louvre."),
+            ("Day 2 food", "Try Rue Cler cafes."),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let run = crate::runtime::run::RunContext::chat(&src_id, runtime.feature_snapshot());
+            let run_id = run.run_id.clone();
+            let mut turn = crate::runtime::conversation::ConversationTurnRecord::new(
+                &src_id,
+                &run_id,
+                crate::runtime::run::RunKind::Chat,
+                *prompt,
+            );
+            let turn_ctx = runtime
+                .context
+                .clone()
+                .begin_turn(
+                    run.clone(),
+                    vec![ChatContentPart::text(*prompt)],
+                    turn.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let msg_id = format!("{run_id}:step:0");
+            runtime
+                .context
+                .append(
+                    &run,
+                    format!("{msg_id}:start"),
+                    HistoryKind::AssistantStarted {
+                        message_id: msg_id.clone(),
+                    },
+                    json!({ "turn": 0 }),
+                )
+                .await
+                .unwrap();
+            let mut receipt_ids = Vec::new();
+            if idx == 0 {
+                let call_id = format!("{run_id}:0:call-read-1");
+                runtime
+                    .context
+                    .append(
+                        &run,
+                        format!("{call_id}:call"),
+                        HistoryKind::ToolCall {
+                            call_id: call_id.clone(),
+                            tool_name: "read".to_string(),
+                            message_id: Some(msg_id.clone()),
+                        },
+                        serde_json::to_value(crate::agent::types::AgentEvent::ToolStart {
+                            tool_name: "read".to_string(),
+                            tool_call_id: call_id.clone(),
+                            arguments: json!({"path":"notes.txt"}),
+                            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+                            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                runtime
+                    .context
+                    .append(
+                        &run,
+                        format!("{call_id}:result"),
+                        HistoryKind::ToolResult {
+                            call_id: call_id.clone(),
+                            outcome: mmdb::context::ToolOutcome::Succeeded,
+                        },
+                        serde_json::to_value(crate::agent::types::AgentEvent::ToolEnd {
+                            tool_name: "read".to_string(),
+                            tool_call_id: call_id.clone(),
+                            result: "saved places".to_string(),
+                            success: true,
+                            outcome: crate::tools::types::ToolOutcome::Succeeded,
+                            error: None,
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                receipt_ids.push(call_id);
+            }
+            let assistant_msg = if idx == 0 {
+                rig_core::completion::Message::Assistant {
+                    id: None,
+                    content: rig_core::OneOrMany::many(vec![
+                        rig_core::completion::AssistantContent::tool_call(
+                            "call-read-1",
+                            "read",
+                            json!({"path":"notes.txt"}),
+                        ),
+                        rig_core::completion::AssistantContent::text(*reply),
+                    ])
+                    .unwrap(),
+                }
+            } else {
+                rig_core::completion::Message::assistant(*reply)
+            };
+            runtime
+                .context
+                .append(
+                    &run,
+                    format!("{msg_id}:terminal"),
+                    HistoryKind::AssistantTerminal {
+                        message_id: msg_id,
+                        status: MessageStatus::Completed,
+                    },
+                    json!({ "message": assistant_msg, "tool_receipt_ids": receipt_ids }),
+                )
+                .await
+                .unwrap();
+            turn.status = crate::runtime::conversation::ConversationStatus::Completed;
+            turn.completed_at_ts = Some(100 + idx as u64);
+            turn.items.push(crate::runtime::conversation::ConversationItemRecord {
+                source: None,
+                item_id: format!("{run_id}:assistant"),
+                sequence: 1,
+                revision: 1,
+                status: crate::runtime::conversation::ConversationStatus::Completed,
+                started_at_ts: 99,
+                completed_at_ts: Some(100 + idx as u64),
+                content: crate::runtime::conversation::ConversationItemContent::AssistantMessage {
+                    text: (*reply).to_string(),
+                },
+            });
+            runtime.context.present_receipt(&turn, Vec::new()).await.unwrap();
+            drop(turn_ctx);
+        }
+
+        let turns_before = runtime.context.conversation(&src_id).await.unwrap();
+        assert_eq!(turns_before.len(), 2);
+        let run1_id = turns_before[0].run_id.clone();
+        let run2_id = turns_before[1].run_id.clone();
+
+        // Fork at turn 1 only.
+        let fork_resp = fork_session_handler(
+            State(runtime.clone()),
+            Path(src_id.clone()),
+            axum::body::Bytes::from(
+                serde_json::to_vec(&ForkSessionRequest {
+                    up_to_run_id: Some(run1_id.clone()),
+                    title: Some("Branch Louvre".to_string()),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(fork_resp.status(), StatusCode::CREATED);
+        let forked: crate::runtime::store::ChatSessionSummary = serde_json::from_slice(
+            &axum::body::to_bytes(fork_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(forked.title, "Branch Louvre");
+        assert_eq!(forked.project_id.as_deref(), Some(proj.id.as_str()));
+
+        // Reload forked session from MMDB: 1 visible turn, tool call restored intact!
+        let fork_window = runtime
+            .context
+            .restore_window(&forked.session_id)
+            .await
+            .unwrap();
+        let fork_json = serde_json::to_string(&fork_window).unwrap();
+        assert!(fork_json.contains("Day 1 museums"));
+        assert!(fork_json.contains("saved places"));
+        assert!(fork_json.contains("Visit the Louvre."));
+        assert!(!fork_json.contains("Day 2 food"));
+
+        // Truncate source from turn 2 (simulating Edit & Resubmit on turn 2).
+        let trunc_resp = session_history_handler(
+            State(runtime.clone()),
+            Path(src_id.clone()),
+            Json(SessionHistoryRequest::TruncateFrom { run_id: run2_id }),
+        )
+        .await;
+        assert_eq!(trunc_resp.status(), StatusCode::OK);
+        let trunc_body: SessionHistoryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(trunc_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trunc_body.removed_messages, 1);
+
+        // Verify source snapshot and durable MMDB restore_window omit turn 2 while keeping turn 1!
+        let snap_resp = session_snapshot_handler(
+            State(runtime.clone()),
+            Path(src_id.clone()),
+            Query(SessionPageQuery::default()),
+        )
+        .await;
+        let snap: SessionSnapshot = serde_json::from_slice(
+            &axum::body::to_bytes(snap_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let visible_turns: Vec<_> = snap
+            .conversations
+            .iter()
+            .filter(|t| {
+                t.disposition == crate::runtime::conversation::ConversationDisposition::Visible
+            })
+            .collect();
+        assert_eq!(visible_turns.len(), 1);
+        assert_eq!(visible_turns[0].run_id, run1_id);
+
+        let src_window = runtime.context.restore_window(&src_id).await.unwrap();
+        let src_json = serde_json::to_string(&src_window).unwrap();
+        assert!(src_json.contains("Day 1 museums"));
+        assert!(!src_json.contains("Day 2 food"));
     }
 }

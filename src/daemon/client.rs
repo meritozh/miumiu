@@ -7,10 +7,11 @@ use crate::daemon::memory_wire::{
     MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
 use crate::daemon::protocol::{
-    ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, ModelRouteRequest,
-    RecentLogs, SessionHistoryRequest, SessionHistoryResponse, SessionSnapshot, ToolExecuteRequest,
-    ToolExecuteResponse, UpdateProjectRequest, UpdateSessionRequest, DAEMON_API_VERSION,
-    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MAX_SESSION_PAGE_BYTES,
+    ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, ForkSessionRequest,
+    ModelRouteRequest, RecentLogs, SessionHistoryRequest, SessionHistoryResponse, SessionSnapshot,
+    ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest, UpdateSessionRequest,
+    DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    MAX_SESSION_PAGE_BYTES,
 };
 use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::memory::paths::RuntimePaths;
@@ -602,6 +603,36 @@ impl DaemonClient {
             .delete_json(&format!("/v1/sessions/{session_id}"))
             .await?;
         Ok(())
+    }
+
+    pub async fn truncate_session_from(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<SessionHistoryResponse> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/history"),
+            &SessionHistoryRequest::TruncateFrom {
+                run_id: run_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn fork_session(
+        &self,
+        session_id: &str,
+        up_to_run_id: Option<String>,
+        title: Option<String>,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/fork"),
+            &ForkSessionRequest {
+                up_to_run_id,
+                title,
+            },
+        )
+        .await
     }
 
     pub async fn create_session(&self) -> anyhow::Result<String> {
