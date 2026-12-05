@@ -2984,6 +2984,7 @@ dependencies = [
 name = "mmdb"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "base64 0.21.7",
  "blake3",
  "fjall",
@@ -2998,6 +2999,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "ulid",
 ]
 
@@ -3044,6 +3046,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "ulid",
 ]
 
@@ -3081,6 +3084,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
  "ulid",

@@ -1,0 +1,17 @@
+[package]
+name = "mmdb-blob"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["mmdb contributors"]
+
+[dependencies]
+mmdb-core = { path = "../mmdb-core" }
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fjall.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+
+tempfile = "3"
