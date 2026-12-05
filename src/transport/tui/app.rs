@@ -204,7 +204,9 @@ impl ChatTuiApp {
                             DaemonEventPayload::HarnessChanged(view) => {
                                 AppEvent::Harness(session_id.clone(), view)
                             }
-                            DaemonEventPayload::WorkChanged(_) => continue,
+                            DaemonEventPayload::WorkChanged(_)
+                            | DaemonEventPayload::ProjectsChanged(_)
+                            | DaemonEventPayload::SessionsChanged(_) => continue,
                             DaemonEventPayload::ResyncRequired => {
                                 let (session, bootstrap) =
                                     tokio::join!(daemon.session(&session_id), daemon.bootstrap());

@@ -7,11 +7,12 @@ use crate::daemon::memory_wire::{
     MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
 use crate::daemon::protocol::{
-    DaemonBootstrap, DaemonEvent, ModelRouteRequest, RecentLogs, SessionHistoryRequest,
-    SessionHistoryResponse, SessionSnapshot, ToolExecuteRequest, ToolExecuteResponse,
-    DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
-    MAX_SESSION_PAGE_BYTES,
+    ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, ModelRouteRequest,
+    RecentLogs, SessionHistoryRequest, SessionHistoryResponse, SessionSnapshot, ToolExecuteRequest,
+    ToolExecuteResponse, UpdateProjectRequest, UpdateSessionRequest, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MAX_SESSION_PAGE_BYTES,
 };
+use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 #[cfg(test)]
@@ -510,9 +511,97 @@ impl DaemonClient {
     }
 
     pub async fn workspace_files(&self) -> anyhow::Result<Vec<String>> {
+        self.workspace_files_for(None, None).await
+    }
+
+    pub async fn workspace_files_for(
+        &self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut query = Vec::new();
+        if let Some(pid) = project_id {
+            query.push(("projectId", pid.to_string()));
+        }
+        if let Some(sid) = session_id {
+            query.push(("sessionId", sid.to_string()));
+        }
         let response: crate::daemon::protocol::WorkspaceFiles =
-            self.get_json("/v1/workspace/files", &[]).await?;
+            self.get_json("/v1/workspace/files", &query).await?;
         Ok(response.files)
+    }
+
+    pub async fn list_projects(&self) -> anyhow::Result<Vec<ProjectRecord>> {
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            projects: Vec<ProjectRecord>,
+        }
+        let resp: Resp = self.get_json("/v1/projects", &[]).await?;
+        Ok(resp.projects)
+    }
+
+    pub async fn create_project(
+        &self,
+        name: &str,
+        workspace_root: Option<String>,
+        instructions: Option<String>,
+    ) -> anyhow::Result<ProjectRecord> {
+        self.post_json(
+            "/v1/projects",
+            &CreateProjectRequest {
+                name: name.to_string(),
+                workspace_root,
+                instructions,
+            },
+        )
+        .await
+    }
+
+    pub async fn update_project(
+        &self,
+        project_id: &str,
+        request: &UpdateProjectRequest,
+    ) -> anyhow::Result<ProjectRecord> {
+        self.patch_json(&format!("/v1/projects/{project_id}"), request)
+            .await
+    }
+
+    pub async fn delete_project(&self, project_id: &str) -> anyhow::Result<()> {
+        let _: serde_json::Value = self
+            .delete_json(&format!("/v1/projects/{project_id}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_session_in_project(
+        &self,
+        project_id: Option<String>,
+        title: Option<String>,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            session: ChatSessionSummary,
+        }
+        let resp: Resp = self
+            .post_json("/chat/new", &ChatNewRequest { project_id, title })
+            .await?;
+        Ok(resp.session)
+    }
+
+    pub async fn update_session(
+        &self,
+        session_id: &str,
+        request: &UpdateSessionRequest,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        self.patch_json(&format!("/v1/sessions/{session_id}"), request)
+            .await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let _: serde_json::Value = self
+            .delete_json(&format!("/v1/sessions/{session_id}"))
+            .await?;
+        Ok(())
     }
 
     pub async fn create_session(&self) -> anyhow::Result<String> {
@@ -1099,6 +1188,33 @@ impl DaemonClient {
                     .post(format!("{}{}", self.base_url, path))
                     .json(body),
             )
+            .send()
+            .await?;
+        self.decode_json(response).await
+    }
+
+    pub async fn patch_json<T, B>(&self, path: &str, body: &B) -> anyhow::Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+        B: serde::Serialize + ?Sized,
+    {
+        let response = self
+            .request(
+                self.client
+                    .patch(format!("{}{}", self.base_url, path))
+                    .json(body),
+            )
+            .send()
+            .await?;
+        self.decode_json(response).await
+    }
+
+    pub async fn delete_json<T>(&self, path: &str) -> anyhow::Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let response = self
+            .request(self.client.delete(format!("{}{}", self.base_url, path)))
             .send()
             .await?;
         self.decode_json(response).await

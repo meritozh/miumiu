@@ -575,6 +575,7 @@ impl Plugin for PromptRuntimePlugin {
             vec![
                 services::CONFIG.name().to_string(),
                 services::SANDBOX.name().to_string(),
+                services::STORE.name().to_string(),
             ]
         })
     }
@@ -582,6 +583,7 @@ impl Plugin for PromptRuntimePlugin {
     async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
         let config = ctx.service_key(services::CONFIG)?;
         let sandbox = ctx.service_key(services::SANDBOX)?;
+        let store = ctx.try_service_key(services::STORE);
         let prompts = Arc::new(PromptRuntime::new());
         let mut registrations = Vec::new();
         registrations.push(
@@ -655,7 +657,8 @@ impl Plugin for PromptRuntimePlugin {
                 )
                 .map_err(|error| apply_error(self.name(), error))?,
         );
-        let workspace = sandbox.root().to_string_lossy().to_string();
+        let default_workspace = sandbox.root().to_string_lossy().to_string();
+        let workspace_store = store.clone();
         registrations.push(
             prompts
                 .register(
@@ -664,7 +667,41 @@ impl Plugin for PromptRuntimePlugin {
                     10,
                     PromptTarget::Ephemeral,
                     None,
-                    move |_| format!("Context:\n- Workspace: {workspace}"),
+                    move |request| {
+                        let effective = workspace_store
+                            .as_ref()
+                            .and_then(|s| s.session_project_sync(&request.session_id).ok().flatten())
+                            .and_then(|project| project.workspace_root)
+                            .unwrap_or_else(|| default_workspace.clone());
+                        format!("Context:\n- Workspace: {effective}")
+                    },
+                )
+                .map_err(|error| apply_error(self.name(), error))?,
+        );
+        let project_store = store;
+        registrations.push(
+            prompts
+                .register(
+                    FeatureScopeId::GLOBAL,
+                    "context/project",
+                    15,
+                    PromptTarget::Ephemeral,
+                    None,
+                    move |request| {
+                        let Some(project) = project_store
+                            .as_ref()
+                            .and_then(|s| s.session_project_sync(&request.session_id).ok().flatten())
+                        else {
+                            return String::new();
+                        };
+                        match project.instructions.as_deref().map(str::trim) {
+                            Some(instructions) if !instructions.is_empty() => format!(
+                                "Project: {}\nInstructions:\n{instructions}",
+                                project.name
+                            ),
+                            _ => String::new(),
+                        }
+                    },
                 )
                 .map_err(|error| apply_error(self.name(), error))?,
         );

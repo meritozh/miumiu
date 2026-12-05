@@ -7,7 +7,7 @@ use crate::llm::types::{ModelInfo, ProviderId, RouteConfig};
 use crate::mcp::client::McpConnectionStatus;
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::metrics::MetricsSnapshot;
-use crate::runtime::store::ChatSessionSummary;
+use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::skills::SkillPackage;
 
@@ -93,6 +93,8 @@ pub struct DaemonBootstrap {
     pub default_session_id: String,
     pub feature_snapshot: FeatureSnapshot,
     pub tools: Vec<crate::agent::types::AgentTool>,
+    #[serde(default)]
+    pub projects: Vec<ProjectRecord>,
     pub sessions: Vec<ChatSessionSummary>,
     pub tasks: Vec<TaskInfo>,
     pub sub_agents: Vec<SubAgentInfo>,
@@ -121,6 +123,66 @@ pub struct SessionSnapshot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionPageQuery {
     pub cursor: Option<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProjectRequest {
+    pub name: String,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateProjectRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub workspace_root: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub instructions: Option<Option<String>>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatNewRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateSessionRequest {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub project_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceFilesQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +301,8 @@ pub enum DaemonEventPayload {
     SubAgent(SubAgentEvent),
     WorkChanged(crate::work::WorkSync),
     HarnessChanged(crate::daemon::harness::SessionHarnessView),
+    ProjectsChanged(Vec<ProjectRecord>),
+    SessionsChanged(Vec<ChatSessionSummary>),
     ResyncRequired,
 }
 
@@ -300,6 +364,7 @@ pub(crate) async fn bootstrap_for_test(
         default_session_id: runtime.default_session().session_id().to_string(),
         feature_snapshot: runtime.feature_snapshot().clone(),
         tools: runtime.default_session().agent.tool_definitions(),
+        projects: runtime.store.list_projects().await.unwrap_or_default(),
         sessions: runtime
             .store
             .list_chat_sessions(100)

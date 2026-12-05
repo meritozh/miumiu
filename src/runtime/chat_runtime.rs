@@ -74,6 +74,8 @@ pub struct SessionAgent {
     prompt_lock: Mutex<()>,
     inbox_change: tokio::sync::watch::Sender<u64>,
     active_turn: std::sync::Mutex<Option<ActiveTurn>>,
+    scoped_workspace_tools:
+        std::sync::Mutex<(Option<String>, Vec<crate::tools::registry::ToolRegistration>)>,
     /// Timestamp of last activity (turn start). Used for LRU eviction.
     last_active: std::sync::atomic::AtomicU64,
 }
@@ -153,6 +155,7 @@ impl SessionRuntime {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
         });
         Self {
@@ -210,6 +213,7 @@ impl SessionRuntime {
                     prompt_lock: Mutex::new(()),
                     inbox_change: tokio::sync::watch::channel(0).0,
                     active_turn: std::sync::Mutex::new(None),
+                    scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
                     last_active: std::sync::atomic::AtomicU64::new(now),
                 });
                 let messages = self.store.load_chat_messages(id).await?;
@@ -260,6 +264,7 @@ impl SessionRuntime {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(now_u64()),
         };
         let initial_turn = ConversationTurnRecord::for_execution(&input)?;
@@ -417,6 +422,56 @@ impl SessionAgent {
 
     pub fn feature_scope(&self) -> FeatureScopeId {
         self.agent.feature_scope()
+    }
+
+    pub(crate) fn sync_project_workspace_tools(&self) -> anyhow::Result<()> {
+        if self.feature_scope() == FeatureScopeId::GLOBAL {
+            return Ok(());
+        }
+        let desired_root = self
+            .store
+            .session_project_sync(&self.session_id)?
+            .and_then(|project| project.workspace_root);
+        let mut guard = self
+            .scoped_workspace_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard.0 == desired_root {
+            return Ok(());
+        }
+        guard.1.clear();
+        guard.0 = None;
+        if let Some(ref root) = desired_root {
+            let sandbox = plugin_sandbox::Sandbox::new(
+                PathBuf::from(root),
+                plugin_sandbox::SandboxLimits::default(),
+            )?;
+            let mut registrations = Vec::new();
+            let registry = self.agent.registry();
+            let scope = self.feature_scope();
+            for tool in plugin_workspace::file_tools(sandbox.clone()) {
+                let feature = tool.feature.as_str();
+                let include = (feature == crate::features::WORKSPACE_READ
+                    && cfg!(feature = "feature-workspace-read"))
+                    || (feature == crate::features::WORKSPACE_WRITE
+                        && cfg!(feature = "feature-workspace-write"));
+                if include {
+                    registrations.push(
+                        registry.replace_scoped(scope, crate::tools::native::bind(tool)),
+                    );
+                }
+            }
+            #[cfg(feature = "feature-shell")]
+            {
+                registrations.push(registry.replace_scoped(
+                    scope,
+                    crate::tools::native::bind(plugin_shell::shell_tool(sandbox)),
+                ));
+            }
+            guard.0 = desired_root;
+            guard.1 = registrations;
+        }
+        Ok(())
     }
 
     pub async fn restore_messages(
@@ -895,6 +950,9 @@ impl SessionAgent {
         agent_turn: &AgentTurn,
         execution_state: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
+        if input.work.is_none() {
+            self.sync_project_workspace_tools()?;
+        }
         if let Some(coordinator) = &self.context {
             return self
                 .execute_durable_turn(coordinator, run, input, agent_turn, execution_state)
@@ -1561,6 +1619,7 @@ pub struct Runtime {
     /// Limits concurrent SSE connections to prevent resource exhaustion.
     /// Each chat_handler acquires a permit before spawning the turn task.
     pub(crate) sse_permits: Arc<tokio::sync::Semaphore>,
+    control_events: broadcast::Sender<crate::daemon::protocol::DaemonEventPayload>,
 }
 
 impl Runtime {
@@ -1594,6 +1653,20 @@ impl Runtime {
 
     pub fn store(&self) -> &Arc<RuntimeStore> {
         &self.store
+    }
+
+    pub fn prompts(&self) -> &Arc<dyn miumiu_contracts::prompt::Prompts> {
+        self.session_runtime.prompts()
+    }
+
+    pub fn subscribe_control_events(
+        &self,
+    ) -> broadcast::Receiver<crate::daemon::protocol::DaemonEventPayload> {
+        self.control_events.subscribe()
+    }
+
+    pub fn emit_control_event(&self, payload: crate::daemon::protocol::DaemonEventPayload) {
+        let _ = self.control_events.send(payload);
     }
 
     pub async fn tool_contracts(&self) -> anyhow::Result<Vec<crate::runtime::graph::ToolContract>> {
@@ -1798,6 +1871,7 @@ impl Runtime {
             queue_stop: tokio_util::sync::CancellationToken::new(),
             memory_wakeup_tx,
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
+            control_events: broadcast::channel(64).0,
         };
 
         runtime
@@ -3691,6 +3765,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let mut conversation_rx = session.subscribe_conversation();
@@ -3776,6 +3851,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
 
@@ -3863,6 +3939,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let prepared = session.prepare_turn("What time is it?");
@@ -3952,6 +4029,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
 
@@ -3993,6 +4071,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let prepared = session.prepare_turn("Create lunch");
@@ -4078,6 +4157,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         };
         let prepared = session.prepare_turn("remember the durable ordering");
@@ -4169,6 +4249,7 @@ mod tests {
             prompt_lock: Mutex::new(()),
             inbox_change: tokio::sync::watch::channel(0).0,
             active_turn: std::sync::Mutex::new(None),
+            scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
             last_active: std::sync::atomic::AtomicU64::new(0),
         });
         let prepared = session.prepare_turn("cancel this turn");
@@ -4294,6 +4375,7 @@ mod tests {
                 prompt_lock: Mutex::new(()),
                 inbox_change: tokio::sync::watch::channel(0).0,
                 active_turn: std::sync::Mutex::new(None),
+                scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
                 last_active: std::sync::atomic::AtomicU64::new(0),
             };
             let prepared = session.prepare_turn("still needs a final answer");

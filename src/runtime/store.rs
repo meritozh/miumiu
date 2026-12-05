@@ -30,6 +30,9 @@ pub use plugin_store::runtime_store_format;
 
 pub use miumiu_contracts::log::ChatTurnEntry;
 
+const NS_PROJECTS: &str = "runtime.projects";
+pub use miumiu_contracts::session::ProjectRecord;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSessionSummary {
     pub session_id: String,
@@ -40,6 +43,8 @@ pub struct ChatSessionSummary {
     pub turn_count: usize,
     pub created_at_ts: u64,
     pub updated_at_ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 pub use plugin_runs::ToolCallEntry;
@@ -133,6 +138,8 @@ pub(crate) enum RecoverBeginSource {
 struct ChatSessionRecord {
     session_id: String,
     title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     source: String,
     first_user: String,
     last_assistant: String,
@@ -722,6 +729,7 @@ impl RuntimeStore {
             .unwrap_or(ChatSessionRecord {
                 session_id: session_id.to_string(),
                 title: None,
+                project_id: None,
                 source: source.to_string(),
                 first_user: String::new(),
                 last_assistant: String::new(),
@@ -1193,11 +1201,19 @@ impl RuntimeStore {
         &self,
         limit: usize,
     ) -> anyhow::Result<Vec<ChatSessionSummary>> {
+        let mut explicit_titles = std::collections::HashSet::new();
         let mut sessions = self
             .scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?
             .into_iter()
             .map(|session| {
                 let session_id = session.session_id.clone();
+                if session
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| !title.trim().is_empty())
+                {
+                    explicit_titles.insert(session_id.clone());
+                }
                 (
                     session_id,
                     ChatSessionSummary {
@@ -1222,6 +1238,7 @@ impl RuntimeStore {
                         turn_count: session.turn_count,
                         created_at_ts: session.created_at_ts,
                         updated_at_ts: session.updated_at_ts,
+                        project_id: session.project_id,
                     },
                 )
             })
@@ -1244,6 +1261,7 @@ impl RuntimeStore {
                         turn_count: 0,
                         created_at_ts: turn.started_at_ts,
                         updated_at_ts: turn.started_at_ts,
+                        project_id: None,
                     });
             summary.created_at_ts = summary.created_at_ts.min(turn.started_at_ts);
             summary.updated_at_ts = summary
@@ -1287,10 +1305,14 @@ impl RuntimeStore {
                     .iter()
                     .filter(|turn| turn.disposition == ConversationDisposition::Visible)
                     .collect::<Vec<_>>();
-                session.title = visible
-                    .iter()
-                    .find_map(|turn| conversation_user_text(turn))
-                    .map_or_else(|| session.session_id.clone(), str::to_owned);
+                if !explicit_titles.contains(&session.session_id)
+                    || session.title.trim().is_empty()
+                {
+                    session.title = visible
+                        .iter()
+                        .find_map(|turn| conversation_user_text(turn))
+                        .map_or_else(|| session.session_id.clone(), str::to_owned);
+                }
                 session.preview = visible
                     .iter()
                     .rev()
@@ -1497,10 +1519,223 @@ impl RuntimeStore {
 
     /// Delete chat sources after the runtime-memory capability has proved that
     /// no nonterminal outbox job still references this session.
-    pub(crate) async fn clear_chat_session_data_unchecked(
+    pub async fn list_projects(&self) -> anyhow::Result<Vec<ProjectRecord>> {
+        let mut projects = self.scan_state::<ProjectRecord>(NS_PROJECTS)?;
+        projects.sort_by(|a, b| {
+            b.updated_at_ts
+                .cmp(&a.updated_at_ts)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(projects)
+    }
+
+    pub async fn get_project(&self, project_id: &str) -> anyhow::Result<Option<ProjectRecord>> {
+        self.get_state(NS_PROJECTS, project_id.as_bytes())
+    }
+
+    pub async fn create_project(
+        &self,
+        name: &str,
+        workspace_root: Option<String>,
+        instructions: Option<String>,
+    ) -> anyhow::Result<ProjectRecord> {
+        let trimmed_name = normalize_single_line_text(name);
+        anyhow::ensure!(!trimmed_name.is_empty(), "project name must not be empty");
+        let workspace_root = normalize_project_workspace_root(workspace_root)?;
+        let instructions = normalize_optional_block_text(instructions);
+        let now = now_u64();
+        let project = ProjectRecord {
+            id: format!("proj-{}", ulid::Ulid::new()),
+            name: trimmed_name,
+            workspace_root,
+            instructions,
+            created_at_ts: now,
+            updated_at_ts: now,
+        };
+        self.put_state(NS_PROJECTS, project.id.as_bytes(), &project)?;
+        Ok(project)
+    }
+
+    pub async fn update_project(
+        &self,
+        project_id: &str,
+        name: Option<String>,
+        workspace_root: Option<Option<String>>,
+        instructions: Option<Option<String>>,
+    ) -> anyhow::Result<Option<ProjectRecord>> {
+        let Some(mut project) = self.get_project(project_id).await? else {
+            return Ok(None);
+        };
+        if let Some(name) = name {
+            let trimmed = normalize_single_line_text(&name);
+            anyhow::ensure!(!trimmed.is_empty(), "project name must not be empty");
+            project.name = trimmed;
+        }
+        if let Some(root) = workspace_root {
+            project.workspace_root = normalize_project_workspace_root(root)?;
+        }
+        if let Some(instr) = instructions {
+            project.instructions = normalize_optional_block_text(instr);
+        }
+        project.updated_at_ts = now_u64();
+        self.put_state(NS_PROJECTS, project.id.as_bytes(), &project)?;
+        Ok(Some(project))
+    }
+
+    pub async fn delete_project(&self, project_id: &str) -> anyhow::Result<bool> {
+        if self.get_project(project_id).await?.is_none() {
+            return Ok(false);
+        }
+        self.state.apply(
+            NS_PROJECTS,
+            vec![StateMutation::Delete {
+                key: project_id.as_bytes().to_vec(),
+                expected_revision: None,
+            }],
+        )?;
+        let now = now_u64();
+        let sessions = self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?;
+        for mut session in sessions {
+            if session.project_id.as_deref() == Some(project_id) {
+                session.project_id = None;
+                session.updated_at_ts = now;
+                self.put_state(NS_CHAT_SESSIONS, session.session_id.as_bytes(), &session)?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn session_project_sync(&self, session_id: &str) -> anyhow::Result<Option<ProjectRecord>> {
+        let Some(session) =
+            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+        else {
+            return Ok(None);
+        };
+        match session.project_id {
+            Some(project_id) => self.get_state(NS_PROJECTS, project_id.as_bytes()),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn session_project(
         &self,
         session_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ProjectRecord>> {
+        self.session_project_sync(session_id)
+    }
+
+    pub async fn get_chat_session_summary(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ChatSessionSummary>> {
+        let sessions = self.list_chat_sessions(usize::MAX).await?;
+        Ok(sessions
+            .into_iter()
+            .find(|session| session.session_id == session_id))
+    }
+
+    pub async fn create_session_metadata(
+        &self,
+        session_id: &str,
+        source: &str,
+        title: Option<String>,
+        project_id: Option<String>,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        let project_id = normalize_optional_block_text(project_id);
+        if let Some(ref pid) = project_id {
+            anyhow::ensure!(
+                self.get_project(pid).await?.is_some(),
+                "project '{pid}' does not exist"
+            );
+        }
+        self.ensure_chat_session(session_id, source).await?;
+        let mut session: ChatSessionRecord = self
+            .get_state(NS_CHAT_SESSIONS, session_id.as_bytes())?
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' missing after ensure"))?;
+        if let Some(title) = title.map(|raw| normalize_single_line_text(&raw)) {
+            session.title = (!title.is_empty()).then_some(title);
+        }
+        session.project_id = project_id;
+        session.updated_at_ts = now_u64();
+        self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &session)?;
+        self.get_chat_session_summary(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' missing after metadata write"))
+    }
+
+    pub async fn update_session_metadata(
+        &self,
+        session_id: &str,
+        title: Option<Option<String>>,
+        project_id: Option<Option<String>>,
+    ) -> anyhow::Result<Option<ChatSessionSummary>> {
+        if !self.is_chat_session(session_id)? {
+            anyhow::bail!("session is owned by persistent work");
+        }
+        let mut session = match self
+            .get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+        {
+            Some(record) => record,
+            None => {
+                let exists_in_turns = self
+                    .get_chat_session_summary(session_id)
+                    .await?
+                    .is_some();
+                if !exists_in_turns {
+                    return Ok(None);
+                }
+                self.ensure_chat_session(session_id, "chat").await?;
+                self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+                    .ok_or_else(|| anyhow::anyhow!("session '{session_id}' not found"))?
+            }
+        };
+        if let Some(next_project_id) = project_id {
+            let normalized = normalize_optional_block_text(next_project_id);
+            if let Some(ref pid) = normalized {
+                anyhow::ensure!(
+                    self.get_project(pid).await?.is_some(),
+                    "project '{pid}' does not exist"
+                );
+            }
+            session.project_id = normalized;
+        }
+        if let Some(next_title) = title {
+            session.title = next_title.and_then(|raw| {
+                let clean = normalize_single_line_text(&raw);
+                (!clean.is_empty()).then_some(clean)
+            });
+        }
+        session.updated_at_ts = now_u64();
+        self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &session)?;
+        self.get_chat_session_summary(session_id).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        self.assert_chat_session(session_id)?;
+        let record_exists = self
+            .get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
+            .is_some();
+        let summary_exists = if record_exists {
+            true
+        } else {
+            self.get_chat_session_summary(session_id).await?.is_some()
+        };
+        if !summary_exists {
+            return Ok(false);
+        }
+        self.clear_session_entries_only(session_id).await?;
+        self.state.apply(
+            NS_CHAT_SESSIONS,
+            vec![StateMutation::Delete {
+                key: session_id.as_bytes().to_vec(),
+                expected_revision: None,
+            }],
+        )?;
+        Ok(true)
+    }
+
+    async fn clear_session_entries_only(&self, session_id: &str) -> anyhow::Result<()> {
         self.claim_chat_session(session_id)?;
         if let Some(context) = self.context() {
             context.clear_session_view(session_id).await?;
@@ -1547,20 +1782,33 @@ impl RuntimeStore {
             })
             .collect();
         self.state.apply_namespaced(tool_calls)?;
+        Ok(())
+    }
 
+    pub(crate) async fn clear_chat_session_data_unchecked(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        let existing =
+            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?;
+        self.clear_session_entries_only(session_id).await?;
+        let now = now_u64();
         self.put_state(
             NS_CHAT_SESSIONS,
             session_id.as_bytes(),
             &ChatSessionRecord {
                 session_id: session_id.to_string(),
-                title: None,
-                source: "chat".to_string(),
+                title: existing.as_ref().and_then(|s| s.title.clone()),
+                project_id: existing.as_ref().and_then(|s| s.project_id.clone()),
+                source: existing
+                    .as_ref()
+                    .map_or_else(|| "chat".to_string(), |s| s.source.clone()),
                 first_user: String::new(),
                 last_assistant: String::new(),
                 last_status: "idle".to_string(),
                 turn_count: 0,
-                created_at_ts: now_u64(),
-                updated_at_ts: now_u64(),
+                created_at_ts: existing.map_or(now, |s| s.created_at_ts),
+                updated_at_ts: now,
             },
         )
     }
@@ -1875,6 +2123,28 @@ fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
+fn normalize_single_line_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_optional_block_text(text: Option<String>) -> Option<String> {
+    text.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn normalize_project_workspace_root(root: Option<String>) -> anyhow::Result<Option<String>> {
+    match normalize_optional_block_text(root) {
+        Some(raw) => {
+            let canonical = plugin_config::validate_workspace_root(&raw)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok(Some(canonical.to_string_lossy().into_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
 fn strip_dynamic_context(text: &str) -> &str {
     if text.starts_with("Context:\n") {
         text.split_once("\n\n")
@@ -2168,6 +2438,103 @@ mod tests {
         assert_eq!(recovered.committed_assistant_message_id, None);
         assert!(recovered.model_started);
         assert_eq!(recovered.tool_outcome_ids, ["call-1"]);
+    }
+
+    #[tokio::test]
+    async fn project_crud_and_session_metadata_preserve_title_and_unassign_on_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        assert!(store.create_project("   ", None, None).await.is_err());
+        assert!(store
+            .create_project("Bad Root", Some("/".to_string()), None)
+            .await
+            .is_err());
+
+        let created = store
+            .create_project(
+                "  Paris   Trip  ",
+                Some(ws.path().to_string_lossy().into_owned()),
+                Some("  Prefer trains and walkable neighborhoods  ".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.name, "Paris Trip");
+        assert!(created.workspace_root.is_some());
+        assert_eq!(
+            created.instructions.as_deref(),
+            Some("Prefer trains and walkable neighborhoods")
+        );
+
+        let updated = store
+            .update_project(
+                &created.id,
+                Some("France 2026".to_string()),
+                None,
+                Some(Some("Updated notes".to_string())),
+            )
+            .await
+            .unwrap()
+            .expect("project exists");
+        assert_eq!(updated.name, "France 2026");
+        assert_eq!(updated.instructions.as_deref(), Some("Updated notes"));
+
+        let summary = store
+            .create_session_metadata(
+                "sess-proj-1",
+                "chat",
+                Some("Custom Itinerary Title".to_string()),
+                Some(created.id.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.title, "Custom Itinerary Title");
+        assert_eq!(summary.project_id.as_deref(), Some(created.id.as_str()));
+
+        let turn = ConversationTurnRecord::new(
+            "sess-proj-1",
+            "run-1",
+            RunKind::Chat,
+            "Build a three day plan",
+        );
+        store.upsert_conversation_turn(&turn).await.unwrap();
+        let listed = store.list_chat_sessions(10).await.unwrap();
+        let found = listed
+            .iter()
+            .find(|s| s.session_id == "sess-proj-1")
+            .expect("session listed");
+        assert_eq!(found.title, "Custom Itinerary Title");
+        assert_eq!(found.project_id.as_deref(), Some(created.id.as_str()));
+
+        store
+            .clear_chat_session_data_unchecked("sess-proj-1")
+            .await
+            .unwrap();
+        let after_clear = store
+            .get_chat_session_summary("sess-proj-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_clear.title, "Custom Itinerary Title");
+        assert_eq!(after_clear.project_id.as_deref(), Some(created.id.as_str()));
+
+        assert!(store.delete_project(&created.id).await.unwrap());
+        assert!(store.list_projects().await.unwrap().is_empty());
+        let unassigned = store
+            .get_chat_session_summary("sess-proj-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unassigned.project_id, None);
+
+        assert!(store.delete_session("sess-proj-1").await.unwrap());
+        assert!(!store.delete_session("sess-proj-1").await.unwrap());
+        assert!(store
+            .get_chat_session_summary("sess-proj-1")
+            .await
+            .unwrap()
+            .is_none());
     }
 }
 

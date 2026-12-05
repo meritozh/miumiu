@@ -605,18 +605,7 @@ fn load_config_impl(
 
     // Validate workspace_root is safe (not "/").
     if let Some(ref root) = workspace_root {
-        let canonical = std::fs::canonicalize(root).map_err(|e| {
-            ConfigError::Validation(format!(
-                "workspaceRoot '{}' cannot be canonicalized: {e}",
-                root
-            ))
-        })?;
-        if canonical == std::path::Path::new("/") {
-            return Err(ConfigError::Validation(
-                "workspaceRoot cannot be '/' — refusing to grant access to entire filesystem"
-                    .into(),
-            ));
-        }
+        validate_workspace_root(root)?;
     }
 
     let codex_status = llm
@@ -718,6 +707,34 @@ fn load_config_impl(
         standing_orders,
         daemon,
     })))
+}
+
+pub fn validate_workspace_root(root: &str) -> Result<std::path::PathBuf, ConfigError> {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Validation(
+            "workspaceRoot must not be empty".into(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(trimmed).map_err(|e| {
+        ConfigError::Validation(format!(
+            "workspaceRoot '{}' cannot be canonicalized: {e}",
+            root
+        ))
+    })?;
+    if canonical.parent().is_none() || canonical == std::path::Path::new("/") {
+        return Err(ConfigError::Validation(
+            "workspaceRoot cannot be '/' — refusing to grant access to entire filesystem"
+                .into(),
+        ));
+    }
+    if !canonical.is_dir() {
+        return Err(ConfigError::Validation(format!(
+            "workspaceRoot '{}' must be a directory",
+            root
+        )));
+    }
+    Ok(canonical)
 }
 
 #[cfg(test)]
@@ -903,5 +920,16 @@ mod tests {
         let config = load_plugins_config(&paths).unwrap();
 
         assert_eq!(config.paths, vec!["./plugins/demo"]);
+    }
+
+    #[test]
+    fn validate_workspace_root_checks_path_safety() {
+        assert!(validate_workspace_root("").is_err());
+        assert!(validate_workspace_root("/").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hi").unwrap();
+        assert!(validate_workspace_root(file.to_str().unwrap()).is_err());
+        assert!(validate_workspace_root(dir.path().to_str().unwrap()).is_ok());
     }
 }

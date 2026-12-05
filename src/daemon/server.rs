@@ -8,10 +8,12 @@ use crate::daemon::memory_wire::{
     MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
 use crate::daemon::protocol::{
-    DaemonBootstrap, DaemonEvent, DaemonEventPayload, LimitQuery, ModelRouteRequest, ModelSummary,
-    ProviderSummary, RhaiWorkflowSummary, SessionHistoryRequest, SessionHistoryResponse,
-    SessionPageQuery, SessionSnapshot, ToolExecuteRequest, ToolExecuteResponse, WorkflowSummary,
-    WorkspaceFiles, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, DaemonEventPayload,
+    LimitQuery, ModelRouteRequest, ModelSummary, ProviderSummary, RhaiWorkflowSummary,
+    SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery, SessionSnapshot,
+    ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest, UpdateSessionRequest,
+    WorkflowSummary, WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
 };
 use crate::llm::types::ChatContentPart;
 use crate::memory::system::{
@@ -35,7 +37,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
 use futures::StreamExt;
@@ -1088,6 +1090,10 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
             }
         })
         .collect();
+    let projects = match runtime.store.list_projects().await {
+        Ok(projects) => projects,
+        Err(error) => return internal_error("bootstrapProjects", &error),
+    };
     let sessions = match runtime.store.list_chat_sessions(100).await {
         Ok(sessions) => sessions,
         Err(error) => return internal_error("bootstrapSessions", &error),
@@ -1133,6 +1139,7 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
         default_session_id: runtime.default_session().session_id().to_string(),
         feature_snapshot: runtime.feature_snapshot().clone(),
         tools: runtime.default_session().agent.tool_definitions(),
+        projects,
         sessions,
         tasks: runtime.task_broker.snapshot(),
         sub_agents: runtime.sub_agents.snapshot(),
@@ -1393,6 +1400,9 @@ async fn execute_tool_handler(
             .into_response();
     };
     let _operation_guard = session.lock_operation().await;
+    if let Err(error) = session.sync_project_workspace_tools() {
+        return internal_error("syncWorkspaceTools", &error);
+    }
     execute_tool_request(&runtime, &session, request).await
 }
 
@@ -2075,7 +2085,171 @@ async fn plugins_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     .into_response()
 }
 
-async fn workspace_files_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+async fn broadcast_projects(runtime: &Runtime) {
+    if let Ok(projects) = runtime.store.list_projects().await {
+        runtime.emit_control_event(DaemonEventPayload::ProjectsChanged(projects));
+    }
+}
+
+async fn broadcast_sessions(runtime: &Runtime) {
+    if let Ok(sessions) = runtime.store.list_chat_sessions(100).await {
+        runtime.emit_control_event(DaemonEventPayload::SessionsChanged(sessions));
+    }
+}
+
+async fn list_projects_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    match runtime.store.list_projects().await {
+        Ok(projects) => Json(json!({ "projects": projects })).into_response(),
+        Err(error) => internal_error("listProjects", &error),
+    }
+}
+
+async fn create_project_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Json(request): Json<CreateProjectRequest>,
+) -> Response {
+    match runtime
+        .store
+        .create_project(&request.name, request.workspace_root, request.instructions)
+        .await
+    {
+        Ok(project) => {
+            broadcast_projects(&runtime).await;
+            (StatusCode::CREATED, Json(project)).into_response()
+        }
+        Err(error) => bad_graph_request(error.to_string()),
+    }
+}
+
+async fn update_project_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(project_id): Path<String>,
+    Json(request): Json<UpdateProjectRequest>,
+) -> Response {
+    match runtime
+        .store
+        .update_project(
+            &project_id,
+            request.name,
+            request.workspace_root,
+            request.instructions,
+        )
+        .await
+    {
+        Ok(Some(project)) => {
+            broadcast_projects(&runtime).await;
+            Json(project).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown project" })),
+        )
+            .into_response(),
+        Err(error) => bad_graph_request(error.to_string()),
+    }
+}
+
+async fn delete_project_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(project_id): Path<String>,
+) -> Response {
+    match runtime.store.delete_project(&project_id).await {
+        Ok(true) => {
+            broadcast_projects(&runtime).await;
+            broadcast_sessions(&runtime).await;
+            Json(json!({ "ok": true, "deleted": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown project" })),
+        )
+            .into_response(),
+        Err(error) => internal_error("deleteProject", &error),
+    }
+}
+
+async fn update_session_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+    Json(request): Json<UpdateSessionRequest>,
+) -> Response {
+    match runtime
+        .store
+        .update_session_metadata(&session_id, request.title, request.project_id)
+        .await
+    {
+        Ok(Some(summary)) => {
+            broadcast_sessions(&runtime).await;
+            Json(summary).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session" })),
+        )
+            .into_response(),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("persistent work") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": message })),
+                )
+                    .into_response()
+            } else {
+                bad_graph_request(message)
+            }
+        }
+    }
+}
+
+async fn delete_session_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let live = runtime.get_session(&session_id).await;
+    let _history_guard = match live.as_ref() {
+        Some(session) => match session.try_lock_history() {
+            Some(guard) => Some(guard),
+            None => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": "session has an active turn" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    match runtime.store.delete_session(&session_id).await {
+        Ok(true) => {
+            runtime.drop_session(&session_id).await;
+            broadcast_sessions(&runtime).await;
+            Json(json!({ "ok": true, "deleted": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session" })),
+        )
+            .into_response(),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("persistent work") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": message })),
+                )
+                    .into_response()
+            } else {
+                internal_error("deleteSession", &error)
+            }
+        }
+    }
+}
+
+async fn workspace_files_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Query(query): Query<WorkspaceFilesQuery>,
+) -> Response {
     fn collect(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
         if depth > 16 || out.len() >= 5_000 {
             return;
@@ -2112,15 +2286,60 @@ async fn workspace_files_handler(State(runtime): State<Arc<Runtime>>) -> Respons
         }
     }
 
+    let root: std::path::PathBuf = if let Some(project_id) = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match runtime.store.get_project(project_id).await {
+            Ok(Some(project)) => project
+                .workspace_root
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| runtime.workspace_root().to_path_buf()),
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "unknown project" })),
+                )
+                    .into_response();
+            }
+            Err(error) => return internal_error("loadProjectWorkspace", &error),
+        }
+    } else if let Some(session_id) = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match runtime.store.session_project(session_id).await {
+            Ok(Some(project)) => project
+                .workspace_root
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| runtime.workspace_root().to_path_buf()),
+            Ok(None) => runtime.workspace_root().to_path_buf(),
+            Err(error) => return internal_error("loadSessionWorkspace", &error),
+        }
+    } else {
+        runtime.workspace_root().to_path_buf()
+    };
+
     let mut files = Vec::new();
-    collect(
-        runtime.workspace_root(),
-        runtime.workspace_root(),
-        0,
-        &mut files,
-    );
+    collect(&root, &root, 0, &mut files);
     files.sort();
     files.dedup();
+    if let Some(filter) = query
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let needle = filter.to_lowercase();
+        files.retain(|file| file.to_lowercase().contains(&needle));
+    }
+    if let Some(limit) = query.limit {
+        files.truncate(limit.min(5_000));
+    }
     Json(WorkspaceFiles { files }).into_response()
 }
 
@@ -2176,6 +2395,7 @@ async fn event_stream_handler(
     let mut presentations = runtime.context.subscribe_presentations();
     let mut tasks = runtime.task_broker.subscribe();
     let mut sub_agents = runtime.sub_agents.subscribe();
+    let mut control = runtime.subscribe_control_events();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let session_guard = session;
     let owner = runtime.clone();
@@ -2229,6 +2449,11 @@ async fn event_stream_handler(
                     },
                     event = sub_agents.recv() => match event {
                         Ok(event) => DaemonEventPayload::SubAgent(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    event = control.recv() => match event {
+                        Ok(payload) => payload,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
@@ -2383,11 +2608,33 @@ async fn reload_handler(State(runtime): State<Arc<Runtime>>) -> axum::response::
     }
 }
 
-async fn chat_new_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+async fn chat_new_handler(
+    State(runtime): State<Arc<Runtime>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request: ChatNewRequest = if body.is_empty() {
+        ChatNewRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(error) => return bad_graph_request(format!("invalid session request: {error}")),
+        }
+    };
+    if let Some(pid) = request
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match runtime.store.get_project(pid).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return bad_graph_request(format!("unknown project `{pid}`")),
+            Err(error) => return internal_error("loadProjectForSession", &error),
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
-    match runtime.try_create_session(&id).await {
-        Ok(_) => Json(json!({ "ok": true, "sessionId": id })).into_response(),
-        Err(error) => (
+    if let Err(error) = runtime.try_create_session(&id).await {
+        return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "ok": false,
@@ -2395,8 +2642,18 @@ async fn chat_new_handler(State(runtime): State<Arc<Runtime>>) -> Response {
                 "error": sanitize_error(&error),
             })),
         )
-            .into_response(),
+            .into_response();
     }
+    let summary = match runtime
+        .store
+        .create_session_metadata(&id, "chat", request.title, request.project_id)
+        .await
+    {
+        Ok(summary) => summary,
+        Err(error) => return bad_graph_request(error.to_string()),
+    };
+    broadcast_sessions(&runtime).await;
+    Json(json!({ "ok": true, "sessionId": id, "session": summary })).into_response()
 }
 
 async fn memory_search_handler(
@@ -4423,7 +4680,20 @@ impl ChatServer {
             .route("/v1/setup/status", get(setup_status_handler))
             .route("/v1/setup", post(setup_handler))
             .route("/v1/events", get(event_stream_handler))
-            .route("/v1/sessions/{session_id}", get(session_snapshot_handler))
+            .route(
+                "/v1/projects",
+                get(list_projects_handler).post(create_project_handler),
+            )
+            .route(
+                "/v1/projects/{project_id}",
+                patch(update_project_handler).delete(delete_project_handler),
+            )
+            .route(
+                "/v1/sessions/{session_id}",
+                get(session_snapshot_handler)
+                    .patch(update_session_handler)
+                    .delete(delete_session_handler),
+            )
             .route(
                 "/v1/sessions/{session_id}/runs/{run_id}/working-context",
                 get(working_context_handler),
@@ -6573,5 +6843,136 @@ mod tests {
             graph_error_status("dynamic graph planner is not configured"),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn project_routes_session_metadata_and_workspace_scoping() {
+        let (_temp, runtime) = transport_test_runtime().await;
+        let project_ws = tempfile::tempdir().unwrap();
+        std::fs::write(project_ws.path().join("project-note.md"), "paris map").unwrap();
+
+        let resp = create_project_handler(
+            State(runtime.clone()),
+            Json(CreateProjectRequest {
+                name: "Paris trip".to_string(),
+                workspace_root: Some(project_ws.path().to_string_lossy().into_owned()),
+                instructions: Some("Suggest walkable cafes".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let project: crate::runtime::store::ProjectRecord = serde_json::from_slice(&body).unwrap();
+
+        // Empty-body POST /chat/new remains compatible with legacy callers.
+        let legacy_resp = chat_new_handler(State(runtime.clone()), axum::body::Bytes::new()).await;
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+
+        // JSON POST /chat/new attaches session to the Project and preserves custom title.
+        let scoped_body = axum::body::Bytes::from(
+            serde_json::to_vec(&ChatNewRequest {
+                project_id: Some(project.id.clone()),
+                title: Some("Build a Paris itinerary".to_string()),
+            })
+            .unwrap(),
+        );
+        let scoped_resp = chat_new_handler(State(runtime.clone()), scoped_body).await;
+        assert_eq!(scoped_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(scoped_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let created_json: Value = serde_json::from_slice(&body).unwrap();
+        let scoped_session_id = created_json["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(
+            created_json["session"]["project_id"].as_str(),
+            Some(project.id.as_str())
+        );
+
+        // Workspace files query resolves Project's workspaceRoot.
+        let files_resp = workspace_files_handler(
+            State(runtime.clone()),
+            Query(WorkspaceFilesQuery {
+                project_id: None,
+                session_id: Some(scoped_session_id.clone()),
+                query: None,
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(files_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(files_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let wf: WorkspaceFiles = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wf.files, vec!["project-note.md".to_string()]);
+
+        // Direct tool execution honors session's scoped project workspaceRoot.
+        let read_resp = execute_tool_handler(
+            State(runtime.clone()),
+            Json(ToolExecuteRequest {
+                operation_id: "proj-read-1".to_string(),
+                session_id: scoped_session_id.clone(),
+                tool: "read".to_string(),
+                input: json!({ "path": "project-note.md" }),
+            }),
+        )
+        .await;
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(read_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let exec: ToolExecuteResponse = serde_json::from_slice(&body).unwrap();
+        assert!(exec.result.success, "expected read in project workspace to succeed: {:?}", exec.result);
+        assert_eq!(exec.result.output["content"], "paris map");
+
+        // Prompt contribution includes project workspace & instructions for that session.
+        let session = runtime.get_session(&scoped_session_id).await.unwrap();
+        let rendered = runtime.prompts().render(
+            session.feature_scope(),
+            session.feature_snapshot(),
+            &miumiu_contracts::prompt::PromptRequest {
+                session_id: scoped_session_id.clone(),
+            },
+        );
+        assert!(
+            rendered.system.contains("Suggest walkable cafes")
+                || rendered
+                    .ephemeral
+                    .iter()
+                    .any(|part| part.contains("Suggest walkable cafes"))
+        );
+
+        // PATCH & DELETE session + project clean up cleanly.
+        let patch_resp = update_session_handler(
+            State(runtime.clone()),
+            Path(scoped_session_id.clone()),
+            Json(UpdateSessionRequest {
+                title: Some(Some("Renamed Paris".to_string())),
+                project_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_body: crate::runtime::store::ChatSessionSummary = serde_json::from_slice(
+            &axum::body::to_bytes(patch_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patch_body.title, "Renamed Paris");
+        assert_eq!(patch_body.project_id.as_deref(), Some(project.id.as_str()));
+
+        let del_proj =
+            delete_project_handler(State(runtime.clone()), Path(project.id.clone())).await;
+        assert_eq!(del_proj.status(), StatusCode::OK);
+
+        let del_sess =
+            delete_session_handler(State(runtime.clone()), Path(scoped_session_id.clone())).await;
+        assert_eq!(del_sess.status(), StatusCode::OK);
+        let del_sess_again =
+            delete_session_handler(State(runtime), Path(scoped_session_id)).await;
+        assert_eq!(del_sess_again.status(), StatusCode::NOT_FOUND);
     }
 }

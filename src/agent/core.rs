@@ -159,6 +159,10 @@ impl Agent {
     pub fn feature_scope(&self) -> crate::features::FeatureScopeId {
         self.config.feature_scope
     }
+
+    pub fn registry(&self) -> Arc<ToolRegistry> {
+        self.registry.clone()
+    }
     pub(crate) fn run_budget(&self) -> &crate::agent::types::AgentRunBudget {
         &self.config.run_budget
     }

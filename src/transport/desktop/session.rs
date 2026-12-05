@@ -228,7 +228,10 @@ impl ChatSnapshot {
                 }
             }
             SessionUpdate::Event(
-                DaemonEventPayload::ResyncRequired | DaemonEventPayload::WorkChanged(_),
+                DaemonEventPayload::ResyncRequired
+                | DaemonEventPayload::WorkChanged(_)
+                | DaemonEventPayload::ProjectsChanged(_)
+                | DaemonEventPayload::SessionsChanged(_),
             ) => {}
             SessionUpdate::Disconnected(error) => {
                 self.connected = false;
