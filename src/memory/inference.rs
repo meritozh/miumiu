@@ -78,6 +78,7 @@ impl LlmMemoryInference {
                 max_tokens: Some(8_192),
                 temperature: Some(0.0),
                 tools: Vec::new(),
+                reasoning_effort: None,
             })
             .await?;
         anyhow::ensure!(
@@ -240,8 +241,10 @@ mod tests {
                     provider: provider.into(),
                     model: "fallback-model".into(),
                     fallback: None,
+                    reasoning_effort: None,
                 })
             }),
+            reasoning_effort: None,
         };
         LlmConfig {
             providers: HashMap::new(),

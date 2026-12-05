@@ -110,6 +110,7 @@ impl LlmGraphPlanner {
             max_tokens: Some(self.policy.max_output_tokens),
             temperature: Some(0.0),
             tools: Vec::new(),
+            reasoning_effort: None,
         };
         let result = match &self.execution {
             Some(lease) => {

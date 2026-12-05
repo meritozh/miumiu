@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::features::FeatureSnapshot;
 use crate::llm::registry::{KeySource, ModelSource};
-use crate::llm::types::{ModelInfo, ProviderId, RouteConfig};
+use crate::llm::types::{ModelInfo, ProviderId, ReasoningEffort, RouteConfig};
 use crate::mcp::client::McpConnectionStatus;
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::metrics::MetricsSnapshot;
@@ -190,6 +190,8 @@ pub struct WorkspaceFilesQuery {
 pub struct ModelRouteRequest {
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

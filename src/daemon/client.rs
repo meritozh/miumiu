@@ -962,7 +962,12 @@ impl DaemonClient {
         self.decode_json(response).await
     }
 
-    pub async fn set_chat_route(&self, provider: &str, model: &str) -> anyhow::Result<()> {
+    pub async fn set_chat_route(
+        &self,
+        provider: &str,
+        model: &str,
+        reasoning_effort: Option<crate::llm::types::ReasoningEffort>,
+    ) -> anyhow::Result<()> {
         let response = self
             .request(
                 self.client
@@ -970,6 +975,7 @@ impl DaemonClient {
                     .json(&ModelRouteRequest {
                         provider: provider.to_string(),
                         model: model.to_string(),
+                        reasoning_effort,
                     }),
             )
             .send()

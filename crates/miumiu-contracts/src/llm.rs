@@ -20,6 +20,80 @@ pub const REQUIRED_TASK_TYPES: [TaskType; 4] = [
     TaskType::General,
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+pub fn reasoning_additional_params(
+    provider: ProviderId,
+    model: &ModelInfo,
+    effort: Option<ReasoningEffort>,
+) -> Option<serde_json::Value> {
+    let effort = effort?;
+    if !model.capabilities.reasoning {
+        return None;
+    }
+    match provider {
+        ProviderId::OpenAi => {
+            let wire = match effort {
+                ReasoningEffort::Low => "low",
+                ReasoningEffort::Medium => "medium",
+                ReasoningEffort::High | ReasoningEffort::Max => "high",
+            };
+            Some(serde_json::json!({ "reasoning_effort": wire }))
+        }
+        ProviderId::Codex | ProviderId::Custom => {
+            let wire = match effort {
+                ReasoningEffort::Low => "low",
+                ReasoningEffort::Medium => "medium",
+                ReasoningEffort::High | ReasoningEffort::Max => "high",
+            };
+            Some(serde_json::json!({ "reasoning": { "effort": wire } }))
+        }
+        ProviderId::Anthropic | ProviderId::ZAiAnthropic => {
+            let requested = match effort {
+                ReasoningEffort::Low => 2_048_u32,
+                ReasoningEffort::Medium => 8_192_u32,
+                ReasoningEffort::High => 16_384_u32,
+                ReasoningEffort::Max => 32_768_u32,
+            };
+            let budget = if model.limit.output > 2_048 {
+                requested.min(model.limit.output.saturating_sub(1_024)).max(1_024)
+            } else if model.limit.output > 1_024 {
+                1_024
+            } else {
+                requested
+            };
+            Some(serde_json::json!({
+                "thinking": {
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }
+            }))
+        }
+        ProviderId::OpenRouter => Some(serde_json::json!({
+            "reasoning": { "effort": effort.as_str() }
+        })),
+        ProviderId::DeepSeek | ProviderId::ZAi => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
     pub provider: String,
@@ -28,6 +102,13 @@ pub struct RouteConfig {
     /// after retries. Useful for resilience when a provider is down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Box<RouteConfig>>,
+    #[serde(
+        default,
+        rename = "reasoningEffort",
+        alias = "reasoning_effort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -375,6 +456,8 @@ pub struct ChatRequest {
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<AgentTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,4 +806,73 @@ pub struct AgentRunBudget {
     pub max_model_iterations: Option<std::num::NonZeroUsize>,
     pub max_total_tokens: Option<std::num::NonZeroU64>,
     pub max_duration: Option<std::time::Duration>,
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    fn test_model(provider: ProviderId, reasoning: bool, output: u32) -> ModelInfo {
+        ModelInfo {
+            id: "m1".to_string(),
+            provider,
+            name: "Model 1".to_string(),
+            family: Some("test".to_string()),
+            limit: ModelLimit {
+                context: 128_000,
+                output,
+                input: None,
+            },
+            capabilities: Capabilities {
+                tools: true,
+                reasoning,
+                attachment: true,
+                modalities: Modalities {
+                    input: vec![Modality::Text],
+                    output: vec![Modality::Text],
+                },
+            },
+            cost: None,
+            status: ModelStatus::Active,
+        }
+    }
+
+    #[test]
+    fn reasoning_params_map_per_provider_and_skip_non_reasoning() {
+        let non_reasoning = test_model(ProviderId::OpenAi, false, 16_384);
+        assert_eq!(
+            reasoning_additional_params(ProviderId::OpenAi, &non_reasoning, Some(ReasoningEffort::High)),
+            None
+        );
+
+        let openai_r = test_model(ProviderId::OpenAi, true, 16_384);
+        assert_eq!(
+            reasoning_additional_params(ProviderId::OpenAi, &openai_r, Some(ReasoningEffort::Max)),
+            Some(serde_json::json!({ "reasoning_effort": "high" }))
+        );
+
+        let codex_r = test_model(ProviderId::Codex, true, 16_384);
+        assert_eq!(
+            reasoning_additional_params(ProviderId::Codex, &codex_r, Some(ReasoningEffort::Medium)),
+            Some(serde_json::json!({ "reasoning": { "effort": "medium" } }))
+        );
+
+        let anthropic_small = test_model(ProviderId::Anthropic, true, 8_192);
+        assert_eq!(
+            reasoning_additional_params(ProviderId::Anthropic, &anthropic_small, Some(ReasoningEffort::Max)),
+            Some(serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 7_168 } }))
+        );
+
+        let openrouter_r = test_model(ProviderId::OpenRouter, true, 16_384);
+        assert_eq!(
+            reasoning_additional_params(ProviderId::OpenRouter, &openrouter_r, Some(ReasoningEffort::Max)),
+            Some(serde_json::json!({ "reasoning": { "effort": "max" } }))
+        );
+
+        let deepseek_r = test_model(ProviderId::DeepSeek, true, 16_384);
+        assert_eq!(
+            reasoning_additional_params(ProviderId::DeepSeek, &deepseek_r, Some(ReasoningEffort::High)),
+            None
+        );
+    }
 }

@@ -53,21 +53,31 @@ where
         request: ChatRequest,
     ) -> Result<AssistantMessage> {
         let model = self.model(routed, key)?;
-        helpers::run_chat(
-            model,
-            convert::chat_request_to_rig(&request, &routed.route.model)?,
-            routed.model.info.limit.output,
-        )
-        .await
+        let mut rig_request = convert::chat_request_to_rig(&request, &routed.route.model)?;
+        if rig_request.additional_params.is_none() {
+            rig_request.additional_params = miumiu_contracts::llm::reasoning_additional_params(
+                routed.provider.id,
+                &routed.model.info,
+                request.reasoning_effort.or(routed.route.reasoning_effort),
+            );
+        }
+        helpers::run_chat(model, rig_request, routed.model.info.limit.output).await
     }
     async fn run_agent(
         &self,
         routed: &RoutedModel<'_>,
         key: &str,
-        params: AgentRunParams,
+        mut params: AgentRunParams,
         driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
     ) -> Result<AgentRunOutput> {
         use tracing::Instrument;
+        if params.additional_params.is_none() {
+            params.additional_params = miumiu_contracts::llm::reasoning_additional_params(
+                routed.provider.id,
+                &routed.model.info,
+                routed.route.reasoning_effort,
+            );
+        }
         let span = plugin_trace::model_run_span(
             P::ID.as_route_name(),
             &routed.route.model,

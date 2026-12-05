@@ -205,6 +205,7 @@ fn params(
         model_context_limit: budget,
         model_input_limit: None,
         explicit_context_budget: None,
+        additional_params: None,
     }
 }
 

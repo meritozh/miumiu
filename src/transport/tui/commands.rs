@@ -1631,12 +1631,13 @@ impl ChatTuiApp {
                     );
                     return;
                 };
-                match self.daemon.set_chat_route(provider, model).await {
+                match self.daemon.set_chat_route(provider, model, None).await {
                     Ok(()) => {
                         self.chat_route = Some(crate::llm::types::RouteConfig {
                             provider: provider.to_string(),
                             model: model.to_string(),
                             fallback: None,
+                            reasoning_effort: None,
                         });
                         self.push_system_message(&format!(
                             "Chat route switched to {provider}/{model}. Next turn uses it."

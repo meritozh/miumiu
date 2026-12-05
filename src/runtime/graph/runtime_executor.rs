@@ -274,6 +274,7 @@ impl RuntimeGraphExecutor {
                 max_tokens: None,
                 temperature: Some(0.0),
                 tools: Vec::new(),
+                reasoning_effort: None,
             })
             .await;
         if let Some(context) = &self.context {

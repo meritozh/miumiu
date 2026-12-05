@@ -537,7 +537,7 @@ impl Actor {
                 let generation = self.snapshot.generation;
                 self.requests.spawn(async move {
                     let result = client
-                        .set_chat_route(&provider, &model)
+                        .set_chat_route(&provider, &model, None)
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx

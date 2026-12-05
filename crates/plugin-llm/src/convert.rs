@@ -360,6 +360,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            reasoning_effort: None,
         }
     }
 

@@ -2452,11 +2452,17 @@ async fn set_chat_route_handler(
             "provider `{provider}` has no adapter in this runtime"
         ));
     }
-    match runtime
-        .llm_registry
-        .set_chat_route(&request.provider, &request.model)
-    {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+    match runtime.llm_registry.set_chat_route(
+        &request.provider,
+        &request.model,
+        request.reasoning_effort,
+    ) {
+        Ok(()) => {
+            let route = runtime
+                .llm_registry
+                .route_for(crate::llm::types::TaskType::Chat);
+            Json(json!({ "ok": true, "route": route })).into_response()
+        }
         Err(error) => bad_graph_request(error.to_string()),
     }
 }
@@ -5172,6 +5178,7 @@ mod tests {
                 &ModelRouteRequest {
                     provider: "openai".into(),
                     model: "transport-openai".into(),
+                    reasoning_effort: None,
                 },
             )
             .await;
@@ -5215,11 +5222,17 @@ mod tests {
                 &ModelRouteRequest {
                     provider: "openrouter".into(),
                     model: "transport-supported".into(),
+                    reasoning_effort: Some(crate::llm::types::ReasoningEffort::High),
                 },
             )
             .await
             .unwrap();
         assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["route"]["reasoningEffort"], "high");
+        assert_eq!(
+            server.client.bootstrap().await.unwrap().chat_route.and_then(|r| r.reasoning_effort),
+            Some(crate::llm::types::ReasoningEffort::High)
+        );
         assert_eq!(
             runtime
                 .llm_registry

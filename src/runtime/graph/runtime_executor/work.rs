@@ -80,7 +80,7 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                     messages: vec![ChatMessage::User(format!("{prompt}\nInput: {}",req.input))],
                     task_type: TaskType::General,
                     system_prompt: Some(format!("Answer this bounded node. Output must conform to the following JSON schema when supplied: {}",json!(output_schema))),
-                    max_tokens:Some(2048),temperature:Some(0.0),tools:Vec::new(),
+                    max_tokens:Some(2048),temperature:Some(0.0),tools:Vec::new(),reasoning_effort:None,
                 };
                 let response = self
                     .router
