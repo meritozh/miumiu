@@ -174,7 +174,7 @@ fn default_proposal_status() -> ChangeProposalStatus {
     ChangeProposalStatus::Pending
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProposedChange {
     SetValidity {
@@ -193,6 +193,99 @@ pub enum ProposedChange {
         expected_src_revision: u64,
         expected_dst_revision: u64,
     },
+}
+
+/// Extracts a string tag field from a JSON object so internally-tagged enums
+/// with float fields deserialize cleanly even when `serde_json/arbitrary_precision`
+/// is unified across workspace dependencies.
+pub(crate) fn deserialize_tagged_object<'de, D>(
+    deserializer: D,
+    tag_field: &'static str,
+) -> std::result::Result<(String, serde_json::Map<String, Value>), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+    let tag = match map.remove(tag_field) {
+        Some(Value::String(kind)) => kind,
+        Some(_) => {
+            return Err(serde::de::Error::custom(format!(
+                "`{tag_field}` must be a string"
+            )));
+        }
+        None => return Err(serde::de::Error::missing_field(tag_field)),
+    };
+    Ok((tag, map))
+}
+
+pub(crate) fn from_tagged_map<T, E>(
+    map: serde_json::Map<String, Value>,
+) -> std::result::Result<T, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    serde_json::from_value(Value::Object(map)).map_err(E::custom)
+}
+
+impl<'de> Deserialize<'de> for ProposedChange {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct SetValidityFields {
+            node_id: Ulid,
+            expected_revision: u64,
+            valid_from_ms: Option<i64>,
+            valid_to_ms: Option<i64>,
+        }
+        #[derive(Deserialize)]
+        struct SetStateFields {
+            node_id: Ulid,
+            expected_revision: u64,
+            state: MemoryState,
+        }
+        #[derive(Deserialize)]
+        struct AddEdgeFields {
+            edge: Edge,
+            expected_src_revision: u64,
+            expected_dst_revision: u64,
+        }
+
+        let (kind, map) = deserialize_tagged_object(deserializer, "type")?;
+        match kind.as_str() {
+            "set_validity" => {
+                let fields: SetValidityFields = from_tagged_map(map)?;
+                Ok(Self::SetValidity {
+                    node_id: fields.node_id,
+                    expected_revision: fields.expected_revision,
+                    valid_from_ms: fields.valid_from_ms,
+                    valid_to_ms: fields.valid_to_ms,
+                })
+            }
+            "set_state" => {
+                let fields: SetStateFields = from_tagged_map(map)?;
+                Ok(Self::SetState {
+                    node_id: fields.node_id,
+                    expected_revision: fields.expected_revision,
+                    state: fields.state,
+                })
+            }
+            "add_edge" => {
+                let fields: AddEdgeFields = from_tagged_map(map)?;
+                Ok(Self::AddEdge {
+                    edge: fields.edge,
+                    expected_src_revision: fields.expected_src_revision,
+                    expected_dst_revision: fields.expected_dst_revision,
+                })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["set_validity", "set_state", "add_edge"],
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

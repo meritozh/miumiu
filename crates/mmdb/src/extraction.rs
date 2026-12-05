@@ -15,7 +15,7 @@ use ulid::Ulid;
 pub const MAX_BATCH_SIZE: usize = 256;
 
 /// One unit of work inside an extraction transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ExtractionOp {
     /// Full single-write inputs, including information identity, validity and exact source pins.
@@ -51,6 +51,117 @@ pub enum ExtractionOp {
         evidence: Option<Vec<Ulid>>,
         sources: Vec<RecordPin>,
     },
+}
+
+impl<'de> Deserialize<'de> for ExtractionOp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct SaveObjectFields {
+            expected: Option<RecordPin>,
+            input: ObjectInput,
+        }
+        #[derive(Deserialize)]
+        struct SaveRelationFields {
+            expected: Option<RecordPin>,
+            input: RelationInput,
+        }
+        #[derive(Deserialize)]
+        struct CreateObjectFields {
+            type_ref: RecordPin,
+            properties: Properties,
+            sources: Vec<RecordPin>,
+        }
+        #[derive(Deserialize)]
+        struct ReviseObjectFields {
+            expected: RecordPin,
+            properties: Properties,
+            sources: Vec<RecordPin>,
+        }
+        #[derive(Deserialize)]
+        struct CreateRelationFields {
+            relation_type: String,
+            from: ContextRef,
+            to: ContextRef,
+            weight: f32,
+            evidence: Vec<Ulid>,
+            sources: Vec<RecordPin>,
+        }
+        #[derive(Deserialize)]
+        struct ReviseRelationFields {
+            expected: RecordPin,
+            weight: Option<f32>,
+            evidence: Option<Vec<Ulid>>,
+            sources: Vec<RecordPin>,
+        }
+
+        let (op, map) = crate::recall::deserialize_tagged_object(deserializer, "op")?;
+        match op.as_str() {
+            "save_object" => {
+                let fields: SaveObjectFields = crate::recall::from_tagged_map(map)?;
+                Ok(Self::SaveObject {
+                    expected: fields.expected,
+                    input: fields.input,
+                })
+            }
+            "save_relation" => {
+                let fields: SaveRelationFields = crate::recall::from_tagged_map(map)?;
+                Ok(Self::SaveRelation {
+                    expected: fields.expected,
+                    input: fields.input,
+                })
+            }
+            "create_object" => {
+                let fields: CreateObjectFields = crate::recall::from_tagged_map(map)?;
+                Ok(Self::CreateObject {
+                    type_ref: fields.type_ref,
+                    properties: fields.properties,
+                    sources: fields.sources,
+                })
+            }
+            "revise_object" => {
+                let fields: ReviseObjectFields = crate::recall::from_tagged_map(map)?;
+                Ok(Self::ReviseObject {
+                    expected: fields.expected,
+                    properties: fields.properties,
+                    sources: fields.sources,
+                })
+            }
+            "create_relation" => {
+                let fields: CreateRelationFields = crate::recall::from_tagged_map(map)?;
+                Ok(Self::CreateRelation {
+                    relation_type: fields.relation_type,
+                    from: fields.from,
+                    to: fields.to,
+                    weight: fields.weight,
+                    evidence: fields.evidence,
+                    sources: fields.sources,
+                })
+            }
+            "revise_relation" => {
+                let fields: ReviseRelationFields = crate::recall::from_tagged_map(map)?;
+                Ok(Self::ReviseRelation {
+                    expected: fields.expected,
+                    weight: fields.weight,
+                    evidence: fields.evidence,
+                    sources: fields.sources,
+                })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "save_object",
+                    "save_relation",
+                    "create_object",
+                    "revise_object",
+                    "create_relation",
+                    "revise_relation",
+                ],
+            )),
+        }
+    }
 }
 
 /// Outcome of an extraction transaction.
@@ -345,4 +456,60 @@ fn check_evidence(evidence: &[Ulid], sources: &[RecordPin]) -> ContextResult<()>
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_memory::EraId;
+
+    fn sample_ref(kind: RecordKind) -> ContextRef {
+        ContextRef {
+            era: EraId(Ulid::new()),
+            owner: "owner".into(),
+            kind,
+            id: Ulid::new(),
+        }
+    }
+
+    #[test]
+    fn extraction_op_json_roundtrip_with_floats() {
+        let create = ExtractionOp::CreateRelation {
+            relation_type: "supports".into(),
+            from: sample_ref(RecordKind::Object),
+            to: sample_ref(RecordKind::Object),
+            weight: 0.75,
+            evidence: vec![Ulid::new()],
+            sources: vec![],
+        };
+        let revise = ExtractionOp::ReviseRelation {
+            expected: RecordPin {
+                record: sample_ref(RecordKind::Relation),
+                revision: 3,
+            },
+            weight: Some(0.25),
+            evidence: None,
+            sources: vec![],
+        };
+
+        let create_bytes = serde_json::to_vec(&create).unwrap();
+        let revise_bytes = serde_json::to_vec(&revise).unwrap();
+        match serde_json::from_slice::<ExtractionOp>(&create_bytes).unwrap() {
+            ExtractionOp::CreateRelation {
+                relation_type,
+                weight,
+                ..
+            } => {
+                assert_eq!(relation_type, "supports");
+                assert!((weight - 0.75).abs() < 1e-6);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_slice::<ExtractionOp>(&revise_bytes).unwrap() {
+            ExtractionOp::ReviseRelation { weight, .. } => {
+                assert!((weight.unwrap() - 0.25).abs() < 1e-6);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
 }
