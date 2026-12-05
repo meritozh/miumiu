@@ -169,6 +169,21 @@ impl DaemonClient {
         }
     }
 
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    pub(crate) fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
+    }
+
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    pub(crate) fn memory_operator_capability(&self) -> &str {
+        &self.memory_operator_capability
+    }
+
     pub async fn connect_for_setup(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let client = Self::connect_control(paths).await?;
         let status: crate::daemon::protocol::ControlStatus =

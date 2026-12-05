@@ -1,0 +1,758 @@
+//! NSH TSX native module bridge (`"miumiu/native"`) and host abstractions for MiuMiu desktop.
+
+mod daemon;
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use anyhow::Context;
+pub use daemon::{DaemonConnection, SetupProviderOption};
+use daemon::{attachments_from_paths, encode_segment, read_image_data_url, DaemonHttpClient};
+use nsh_core::element::{open_path as nsh_open_path, pick_paths, reveal_path, set_clipboard};
+use nsh_core::file_dialog::OpenDialog;
+use nsh_core::prelude::*;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+
+/// Platform and daemon operations injected by the host binary (`miumiu`).
+/// Kept as a trait so `crates/miumiu-native` stays decoupled from root `miumiu`
+/// and remains independently testable with mock or embedded daemons.
+pub trait DaemonHost: Send + Sync + 'static {
+    fn data_root(&self) -> String;
+    fn config_needs_setup(&self) -> bool;
+    fn setup_providers(&self) -> Vec<SetupProviderOption>;
+    fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection>;
+    fn submit_setup(&self, payload: Value) -> anyhow::Result<Value>;
+    fn initial_appearance(&self) -> String;
+}
+
+static HOST: RwLock<Option<Arc<dyn DaemonHost>>> = RwLock::new(None);
+static CLIENT: RwLock<Option<DaemonHttpClient>> = RwLock::new(None);
+static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn tokio_rt() -> &'static tokio::runtime::Runtime {
+    TOKIO_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("miumiu-native-io")
+            .build()
+            .expect("tokio runtime for miumiu-native")
+    })
+}
+
+/// Install or replace the active `DaemonHost` implementation.
+pub fn install_host(host: Arc<dyn DaemonHost>) {
+    *HOST.write().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    *CLIENT.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn current_host() -> anyhow::Result<Arc<dyn DaemonHost>> {
+    HOST.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .context("miumiu-native host is not installed")
+}
+
+fn cached_client() -> Option<DaemonHttpClient> {
+    CLIENT.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn ensure_client() -> anyhow::Result<DaemonHttpClient> {
+    if let Some(client) = cached_client() {
+        return Ok(client);
+    }
+    let host = current_host()?;
+    let conn = host.ensure_daemon()?;
+    let client = DaemonHttpClient::new(conn);
+    *CLIENT.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
+    Ok(client)
+}
+
+fn reset_cached_client() {
+    *CLIENT.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn spawn_later<T, F>(fut: F) -> Later<T>
+where
+    T: nsh_core::element::Ret + Send + 'static,
+    F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    tokio_rt().spawn(async move {
+        let res = fut.await.map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    Later::new(async move {
+        match rx.await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("background task cancelled".to_string()),
+        }
+    })
+}
+
+fn spawn_json_later<F>(fut: F) -> Later<String>
+where
+    F: std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
+{
+    spawn_later(async move {
+        let val = fut.await?;
+        Ok(val.to_string())
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchStatePayload {
+    needs_setup: bool,
+    appearance: String,
+    data_root: String,
+    setup_providers: Vec<SetupProviderOption>,
+}
+
+/// Registers MiuMiu's native bridge (`"miumiu/native"`) for NSH TSX components.
+#[native_module("miumiu/native")]
+pub fn native(registry: &mut Registry) {
+    registry.module::<MiuMiuNative>();
+}
+
+/// Native daemon & desktop helpers exposed to MiuMiu TSX (`import { MiuMiuNative } from "miumiu/native"`).
+#[module]
+pub struct MiuMiuNative;
+
+#[module]
+impl MiuMiuNative {
+    /// Returns `{ needsSetup, appearance, dataRoot, setupProviders }` for startup routing.
+    pub fn get_launch_state() -> Later<String> {
+        spawn_json_later(async {
+            let host = current_host()?;
+            let payload = LaunchStatePayload {
+                needs_setup: host.config_needs_setup(),
+                appearance: host.initial_appearance(),
+                data_root: host.data_root(),
+                setup_providers: host.setup_providers(),
+            };
+            serde_json::to_value(payload).map_err(Into::into)
+        })
+    }
+
+    /// Saves first-run setup configuration and resets any stale daemon client cache.
+    pub fn submit_setup(payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let host = current_host()?;
+            let payload: Value =
+                serde_json::from_str(&payload_json).context("invalid setup JSON")?;
+            reset_cached_client();
+            host.submit_setup(payload)
+        })
+    }
+
+    /// Starts or connects to the local MiuMiu daemon and returns `{ bootstrap, settings }`.
+    pub fn connect_bootstrap() -> Later<String> {
+        spawn_json_later(async {
+            let client = tokio::task::spawn_blocking(ensure_client)
+                .await
+                .map_err(|e| anyhow::anyhow!("join error: {e}"))??;
+            let (bootstrap, settings) =
+                tokio::try_join!(client.get_json("/v1/bootstrap"), client.get_json("/v1/settings"))?;
+            Ok(json!({
+                "bootstrap": bootstrap,
+                "settings": settings,
+            }))
+        })
+    }
+
+    /// Lists all durable projects (`GET /v1/projects`).
+    pub fn list_projects() -> Later<String> {
+        spawn_json_later(async {
+            let client = ensure_client()?;
+            client.get_json("/v1/projects").await
+        })
+    }
+
+    /// Creates a new project (`POST /v1/projects`).
+    pub fn create_project(payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let body: Value =
+                serde_json::from_str(&payload_json).context("invalid createProject payload")?;
+            client
+                .send_json(reqwest::Method::POST, "/v1/projects", &body)
+                .await
+        })
+    }
+
+    /// Updates a project (`PATCH /v1/projects/{project_id}`).
+    pub fn update_project(project_id: String, payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let encoded = encode_segment(&project_id)?;
+            let body: Value =
+                serde_json::from_str(&payload_json).context("invalid updateProject payload")?;
+            client
+                .send_json(reqwest::Method::PATCH, &format!("/v1/projects/{encoded}"), &body)
+                .await
+        })
+    }
+
+    /// Deletes a project (`DELETE /v1/projects/{project_id}`).
+    pub fn delete_project(project_id: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let encoded = encode_segment(&project_id)?;
+            client
+                .send_json(
+                    reqwest::Method::DELETE,
+                    &format!("/v1/projects/{encoded}"),
+                    &json!({}),
+                )
+                .await
+        })
+    }
+
+    /// Loads a paginated session snapshot and computes per-turn file/image artifacts.
+    pub fn load_session(session_id: String, workspace_root: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            client.load_session(&session_id, &workspace_root).await
+        })
+    }
+
+    /// Creates a new chat session (`POST /chat/new`), optionally scoped to a project.
+    pub fn create_session(payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let body: Value =
+                serde_json::from_str(&payload_json).context("invalid createSession payload")?;
+            client
+                .send_json(reqwest::Method::POST, "/chat/new", &body)
+                .await
+        })
+    }
+
+    /// Updates session title or project assignment (`PATCH /v1/sessions/{session_id}`).
+    pub fn update_session(session_id: String, payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let encoded = encode_segment(&session_id)?;
+            let body: Value =
+                serde_json::from_str(&payload_json).context("invalid updateSession payload")?;
+            client
+                .send_json(reqwest::Method::PATCH, &format!("/v1/sessions/{encoded}"), &body)
+                .await
+        })
+    }
+
+    /// Deletes a chat session (`DELETE /v1/sessions/{session_id}`).
+    pub fn delete_session(session_id: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let encoded = encode_segment(&session_id)?;
+            client
+                .send_json(
+                    reqwest::Method::DELETE,
+                    &format!("/v1/sessions/{encoded}"),
+                    &json!({}),
+                )
+                .await
+        })
+    }
+
+    /// Clears a session's history (`POST /v1/sessions/{session_id}/clear`).
+    pub fn clear_session(session_id: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let encoded = encode_segment(&session_id)?;
+            client
+                .send_json(
+                    reqwest::Method::POST,
+                    &format!("/v1/sessions/{encoded}/clear"),
+                    &json!({}),
+                )
+                .await
+        })
+    }
+
+    /// Forks a session up to an optional `upToRunId` (`POST /v1/sessions/{session_id}/fork`).
+    pub fn fork_session(session_id: String, payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let encoded = encode_segment(&session_id)?;
+            let body: Value =
+                serde_json::from_str(&payload_json).context("invalid forkSession payload")?;
+            client
+                .send_json(
+                    reqwest::Method::POST,
+                    &format!("/v1/sessions/{encoded}/fork"),
+                    &body,
+                )
+                .await
+        })
+    }
+
+    /// Sends a chat turn (`POST /chat`) and streams SSE events through `onEvent`.
+    pub fn send_message(
+        session_id: String,
+        payload_json: String,
+        on_event: Callback<String>,
+    ) -> Later<String> {
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
+        let (res_tx, res_rx) = oneshot::channel::<Result<String, String>>();
+        tokio_rt().spawn(async move {
+            let outcome = async {
+                let client = ensure_client()?;
+                let payload: Value =
+                    serde_json::from_str(&payload_json).context("invalid sendMessage payload")?;
+                let res = client.stream_chat(&session_id, payload, ev_tx).await?;
+                Ok::<_, anyhow::Error>(res.to_string())
+            }
+            .await
+            .map_err(|e| e.to_string());
+            let _ = res_tx.send(outcome);
+        });
+        Later::new(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                on_event.post(ev);
+            }
+            match res_rx.await {
+                Ok(res) => res,
+                Err(_) => Err("chat stream ended unexpectedly".to_string()),
+            }
+        })
+    }
+
+    /// Cancels the active turn on `session_id`.
+    pub fn cancel_turn(session_id: String, request_id: Option<String>) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            client.cancel_turn(&session_id, request_id.as_deref()).await
+        })
+    }
+
+    /// Truncates the session from `run_id` (`TruncateFrom`) and immediately streams the edited prompt.
+    pub fn edit_and_resubmit(
+        session_id: String,
+        run_id: String,
+        payload_json: String,
+        on_event: Callback<String>,
+    ) -> Later<String> {
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
+        let (res_tx, res_rx) = oneshot::channel::<Result<String, String>>();
+        tokio_rt().spawn(async move {
+            let outcome = async {
+                let client = ensure_client()?;
+                let payload: Value =
+                    serde_json::from_str(&payload_json).context("invalid editAndResubmit payload")?;
+                let res = client
+                    .edit_and_resubmit(&session_id, &run_id, payload, ev_tx)
+                    .await?;
+                Ok::<_, anyhow::Error>(res.to_string())
+            }
+            .await
+            .map_err(|e| e.to_string());
+            let _ = res_tx.send(outcome);
+        });
+        Later::new(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                on_event.post(ev);
+            }
+            match res_rx.await {
+                Ok(res) => res,
+                Err(_) => Err("editAndResubmit stream ended unexpectedly".to_string()),
+            }
+        })
+    }
+
+    /// Updates the live chat route (`provider`, `model`, optional `reasoningEffort`).
+    pub fn set_chat_route(payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let body: Value =
+                serde_json::from_str(&payload_json).context("invalid setChatRoute payload")?;
+            client
+                .send_json(reqwest::Method::POST, "/v1/models/chat-route", &body)
+                .await
+        })
+    }
+
+    /// Lists workspace files scoped to `projectId` / `sessionId` (`GET /v1/workspace/files`).
+    pub fn list_workspace_files(
+        project_id: Option<String>,
+        session_id: Option<String>,
+        query: Option<String>,
+    ) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let mut params = Vec::new();
+            if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
+                params.push(("projectId", pid));
+            }
+            if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+                params.push(("sessionId", sid));
+            }
+            if let Some(q) = query.filter(|s| !s.is_empty()) {
+                params.push(("query", q));
+            }
+            client.get_json_query("/v1/workspace/files", &params).await
+        })
+    }
+
+    /// Reads the current persisted settings snapshot (`GET /v1/settings`, secrets masked).
+    pub fn get_settings() -> Later<String> {
+        spawn_json_later(async {
+            let client = ensure_client()?;
+            client.get_json("/v1/settings").await
+        })
+    }
+
+    /// Persists settings (`POST /v1/settings`) and returns `{ saved, restartRequired, settings }`.
+    pub fn update_settings(payload_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let client = ensure_client()?;
+            let body: Value =
+                serde_json::from_str(&payload_json).context("invalid updateSettings payload")?;
+            client
+                .send_json(reqwest::Method::POST, "/v1/settings", &body)
+                .await
+        })
+    }
+
+    /// Subscribes to daemon runtime SSE events (`GET /v1/events?scope=chat&sessionId=...`) until stopped.
+    pub fn subscribe_events(
+        session_id: String,
+        on_event: Callback<String>,
+        cx: CallCx<'_>,
+    ) -> Stop {
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        tokio_rt().spawn(async move {
+            match ensure_client() {
+                Ok(client) => client.stream_events(&session_id, ev_tx, cancel_rx).await,
+                Err(error) => {
+                    let _ = ev_tx.send(
+                        json!({
+                            "type": "stream_error",
+                            "message": error.to_string(),
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        });
+        cx.start(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                on_event.post(ev);
+            }
+        });
+        Stop::new(move || {
+            let _ = cancel_tx.send(());
+        })
+    }
+
+    /// Opens the native file picker and returns JSON-encoded `AttachmentRef[]`.
+    pub fn pick_files(multiple: bool) -> Later<String> {
+        Later::new(async move {
+            let picked = pick_paths(OpenDialog::files().multiple(multiple)).await?;
+            let refs = match picked {
+                Some(paths) => attachments_from_paths(paths),
+                None => Vec::new(),
+            };
+            serde_json::to_string(&refs).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Opens the native folder picker and resolves to the chosen path (or `null` when cancelled).
+    pub fn pick_folder() -> Later<Option<String>> {
+        Later::new(async move {
+            let picked = pick_paths(OpenDialog::folders()).await?;
+            Ok::<_, String>(
+                picked
+                    .and_then(|mut paths| paths.drain(..).next())
+                    .map(|p| p.to_string_lossy().into_owned()),
+            )
+        })
+    }
+
+    /// Opens or reveals a local file or folder in Finder / default macOS handler.
+    pub fn open_path(path: String, reveal: bool) -> Later<()> {
+        Later::new(async move {
+            let pb = PathBuf::from(path);
+            if reveal {
+                reveal_path(pb).await
+            } else {
+                nsh_open_path(pb).await
+            }
+        })
+    }
+
+    /// Copies text to the system clipboard (respecting active test clipboard backends).
+    pub fn copy_text(text: String) -> Later<()> {
+        Later::new(async move {
+            let _ = set_clipboard(text).await;
+            Ok::<_, String>(())
+        })
+    }
+
+    /// Reads a local image (<= 10 MiB) into a `data:<mime>;base64,...` URI for safe thumbnail preview.
+    pub fn read_image_data_url(path: String) -> Later<Option<String>> {
+        spawn_later(async move { read_image_data_url(&path) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MockHost {
+        conn: DaemonConnection,
+        needs_setup: AtomicBool,
+    }
+
+    impl DaemonHost for MockHost {
+        fn data_root(&self) -> String {
+            self.conn.data_root.clone()
+        }
+        fn config_needs_setup(&self) -> bool {
+            self.needs_setup.load(Ordering::SeqCst)
+        }
+        fn setup_providers(&self) -> Vec<SetupProviderOption> {
+            vec![SetupProviderOption {
+                id: "openai".into(),
+                label: "OpenAI".into(),
+                uses_subscription: false,
+                default_base_url: "https://api.openai.com/v1".into(),
+                default_model: "gpt-4o".into(),
+            }]
+        }
+        fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> {
+            Ok(self.conn.clone())
+        }
+        fn submit_setup(&self, _payload: Value) -> anyhow::Result<Value> {
+            self.needs_setup.store(false, Ordering::SeqCst);
+            Ok(json!({ "saved": true, "restartRequired": false }))
+        }
+        fn initial_appearance(&self) -> String {
+            "system".into()
+        }
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = socket.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                return (String::new(), String::new(), String::new());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = socket.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let first_line = head.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+        (method, path, body)
+    }
+
+    #[test]
+    fn host_setup_and_attachments_helpers_work() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("map.png");
+        let pdf = dir.join("A week in Paris.pdf");
+        std::fs::write(&img, [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+
+        let refs = attachments_from_paths(vec![img.clone(), pdf.clone()]);
+        assert_eq!(refs.len(), 2);
+        assert!(refs[0].is_image);
+        assert_eq!(refs[0].mime_type.as_deref(), Some("image/png"));
+        assert!(!refs[1].is_image);
+        assert_eq!(refs[1].mime_type.as_deref(), Some("application/pdf"));
+
+        let data_url = read_image_data_url(img.to_str().unwrap()).unwrap().unwrap();
+        assert!(data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(read_image_data_url(pdf.to_str().unwrap()).unwrap(), None);
+
+        let host = Arc::new(MockHost {
+            conn: DaemonConnection {
+                base_url: "http://127.0.0.1:1".into(),
+                auth_token: None,
+                memory_operator_capability: "cap-test".into(),
+                data_root: dir.to_string_lossy().into_owned(),
+            },
+            needs_setup: AtomicBool::new(true),
+        });
+        install_host(host.clone());
+        assert!(host.config_needs_setup());
+        let saved = host.submit_setup(json!({})).unwrap();
+        assert_eq!(saved["saved"], true);
+        assert!(!host.config_needs_setup());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn daemon_http_client_loads_artifacts_streams_sse_and_truncates_on_edit() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("A week in Paris.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        let ws = dir.to_string_lossy().into_owned();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut seen_truncate = false;
+            let mut seen_cancel = false;
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (method, path, body) = read_http_request(&mut socket).await;
+                let response = if method == "GET" && path.starts_with("/v1/sessions/s1") {
+                    let body = json!({
+                        "sessionId": "s1",
+                        "tools": [],
+                        "conversations": [{
+                            "schemaVersion": 1,
+                            "sessionId": "s1",
+                            "runId": "r1",
+                            "runKind": "chat",
+                            "status": "completed",
+                            "disposition": "visible",
+                            "startedAtTs": 1000,
+                            "completedAtTs": 10000,
+                            "elapsedMs": 9000,
+                            "error": null,
+                            "items": [
+                                {
+                                    "itemId": "r1:0",
+                                    "sequence": 0,
+                                    "revision": 1,
+                                    "status": "completed",
+                                    "startedAtTs": 1000,
+                                    "completedAtTs": 1000,
+                                    "content": { "type": "user_message", "text": "Plan Paris" }
+                                },
+                                {
+                                    "itemId": "r1:1",
+                                    "sequence": 1,
+                                    "revision": 1,
+                                    "status": "completed",
+                                    "startedAtTs": 1000,
+                                    "completedAtTs": 10000,
+                                    "content": {
+                                        "type": "assistant_message",
+                                        "text": "Open [A week in Paris.pdf](A%20week%20in%20Paris.pdf) now."
+                                    }
+                                }
+                            ]
+                        }]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if method == "POST" && path == "/v1/sessions/s1/history" {
+                    seen_truncate = body.contains("truncate_from") && body.contains("r1");
+                    let resp_body = json!({ "input": "Plan Paris", "removedMessages": 1 }).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    )
+                } else if method == "POST" && path == "/chat" {
+                    let sse = concat!(
+                        "event: reasoning\ndata: Thinking...\n\n",
+                        "event: text_delta\ndata: Updated reply\n\n",
+                        "event: done\ndata: stop\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nx-miumiu-request-id: req-xyz\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else if method == "POST" && path == "/chat/s1/cancel" {
+                    seen_cancel = true;
+                    let resp_body = json!({ "ok": true }).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            (seen_truncate, seen_cancel)
+        });
+
+        let client = DaemonHttpClient::new(DaemonConnection {
+            base_url: format!("http://{addr}"),
+            auth_token: Some("tok".into()),
+            memory_operator_capability: "cap".into(),
+            data_root: ws.clone(),
+        });
+
+        let session = client.load_session("s1", &ws).await.unwrap();
+        assert_eq!(session["turns"][0]["artifacts"][0]["name"], "A week in Paris.pdf");
+        assert_eq!(session["turns"][0]["elapsedMs"], 9000);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let res = client
+            .edit_and_resubmit("s1", "r1", json!({ "message": "Edited Paris" }), tx)
+            .await
+            .unwrap();
+        assert_eq!(res["requestId"], "req-xyz");
+        let mut types = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&ev).unwrap();
+            types.push(v["type"].as_str().unwrap().to_string());
+        }
+        assert_eq!(types, vec!["request_started", "reasoning", "text_delta", "done"]);
+
+        client.cancel_turn("s1", Some("req-xyz")).await.unwrap();
+
+        let (seen_truncate, seen_cancel) = server_task.await.unwrap();
+        assert!(seen_truncate);
+        assert!(seen_cancel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_exposes_miumiu_native_specifier() {
+        let reg = registry();
+        assert_eq!(reg.specifier(), Some("miumiu/native"));
+    }
+}
