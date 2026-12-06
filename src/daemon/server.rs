@@ -1090,13 +1090,20 @@ async fn setup_handler(
 }
 
 async fn setup_skip_handler(State(runtime): State<Arc<Runtime>>) -> Response {
-    if let Err(error) = super::setup::persist_skip_setup(runtime.paths()) {
-        return setup_error(&error);
+    if !super::setup::runtime_configuration_ready(runtime.paths()) {
+        if let Err(error) = super::setup::persist_skip_setup(runtime.paths()) {
+            return setup_error(&error);
+        }
+        let reload_err = runtime.reload_llm_config(false).is_err();
+        return Json(crate::daemon::protocol::SetupResponse {
+            saved: true,
+            restart_required: reload_err,
+        })
+        .into_response();
     }
-    let reload_err = runtime.reload_llm_config(false).is_err();
     Json(crate::daemon::protocol::SetupResponse {
         saved: true,
-        restart_required: reload_err,
+        restart_required: false,
     })
     .into_response()
 }
@@ -8195,6 +8202,18 @@ mod tests {
             .models
             .iter()
             .any(|m| m.info.provider == crate::llm::types::ProviderId::OpenRouter && m.selectable));
+
+        // Re-posting /v1/setup/skip on an already-configured running daemon must be an idempotent no-op.
+        let skip_again: crate::daemon::protocol::SetupResponse =
+            server.client.post_json("/v1/setup/skip", &json!({})).await.unwrap();
+        assert!(skip_again.saved);
+        assert!(!skip_again.restart_required);
+        let bootstrap_still_configured = server.client.bootstrap().await.unwrap();
+        let kept_route = bootstrap_still_configured
+            .chat_route
+            .expect("route must remain intact after skip on configured daemon");
+        assert_eq!(kept_route.provider, "openrouter");
+        assert_eq!(kept_route.model, expected_model);
 
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
