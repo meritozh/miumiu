@@ -155,7 +155,11 @@ The binary supports:
 digest, and feature list. Before sending any control-plane credentials, local
 clients challenge `GET /health` with a fresh `x-miumiu-health-nonce` and verify
 the daemon's keyed `x-miumiu-identity-proof` against the per-install `0600`
-capability, API version, and data root, with HTTP redirects disabled. Endpoints
+capability, API version, and data root, with HTTP redirects disabled. Unverified
+listeners never receive credentials; local clients stop and replace an
+unverified listener at most once only when `miumiu.pid`, `/health`, and OS
+process inspection confirm it is an outdated same-user `miumiu` or
+`miumiu-desktop service start --foreground` daemon for the same data root. Endpoints
 for unavailable optional capabilities
 return `feature_unavailable` rather than constructing hidden fallback services.
 `POST /chat/{session_id}/cancel` explicitly cancels the matching active request; SSE disconnect alone does not. `/chat` accepts a stable `messageId` with separate canonical and model inputs plus validated local `attachments` (`<= 32 MiB`). First admission streams SSE; an identical retry returns the original Run and durable receipt as JSON, and a changed payload conflicts. Clients can also edit and resubmit (`POST /v1/sessions/{session_id}/history` with `TruncateFrom`) or durably fork (`POST /v1/sessions/{session_id}/fork`).
