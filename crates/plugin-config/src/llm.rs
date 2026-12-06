@@ -25,13 +25,15 @@ pub fn load_llm_config(raw: &serde_json::Value) -> anyhow::Result<LlmConfig> {
             config.providers.insert(canonical.to_owned(), value);
         }
     }
-    for task_type in REQUIRED_TASK_TYPES {
-        if !config.routing.contains_key(&task_type) {
-            let name = serde_json::to_value(task_type)?
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string();
-            anyhow::bail!("Config llm.routing missing required task type: '{}'", name);
+    if !config.routing.is_empty() {
+        for task_type in REQUIRED_TASK_TYPES {
+            if !config.routing.contains_key(&task_type) {
+                let name = serde_json::to_value(task_type)?
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string();
+                anyhow::bail!("Config llm.routing missing required task type: '{}'", name);
+            }
         }
     }
 
@@ -81,6 +83,26 @@ mod tests {
             .remove("chat");
         let err = load_llm_config(&raw).unwrap_err();
         assert!(err.to_string().contains("chat"));
+    }
+
+    #[test]
+    fn load_llm_config_allows_empty_routing() {
+        let empty = serde_json::json!({
+            "llm": {
+                "providers": {},
+                "routing": {}
+            }
+        });
+        let cfg = load_llm_config(&empty).unwrap();
+        assert!(cfg.routing.is_empty());
+
+        let omitted = serde_json::json!({
+            "llm": {
+                "providers": {}
+            }
+        });
+        let cfg2 = load_llm_config(&omitted).unwrap();
+        assert!(cfg2.routing.is_empty());
     }
 
     #[test]

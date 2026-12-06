@@ -2546,7 +2546,7 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
             let live = runtime.llm_registry.provider(*pid);
             let base_url = disk_provider
                 .and_then(|p| p.base_url.clone())
-                .or_else(|| live.and_then(|l| l.base_url.clone()));
+                .or_else(|| live.as_ref().and_then(|l| l.base_url.clone()));
             let config_key = disk_provider
                 .and_then(|p| p.api_key.as_ref().map(|s| s.expose().to_string()))
                 .filter(|s| !s.trim().is_empty());
@@ -2558,9 +2558,10 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
                 let denied = cfg.disabled_providers.contains(pid);
                 allowed && !denied
             } else {
-                live.is_some_and(|l| l.enabled)
+                live.as_ref().is_some_and(|l| l.enabled)
             };
-            let has_api_key = config_key.is_some() || live.is_some_and(|l| l.is_authenticated());
+            let has_api_key =
+                config_key.is_some() || live.as_ref().is_some_and(|l| l.is_authenticated());
             let api_key_masked = config_key.as_deref().map(mask_api_key);
             let key_source = if config_key.is_some() {
                 crate::llm::registry::KeySource::Config

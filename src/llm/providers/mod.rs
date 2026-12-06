@@ -14,14 +14,14 @@ pub trait LlmAdapter: Send + Sync {
 
     async fn chat(
         &self,
-        routed: &RoutedModel<'_>,
+        routed: &RoutedModel,
         api_key: &str,
         request: ChatRequest,
     ) -> Result<AssistantMessage>;
 
     async fn run_agent(
         &self,
-        routed: &RoutedModel<'_>,
+        routed: &RoutedModel,
         api_key: &str,
         params: AgentRunParams,
         driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
@@ -48,7 +48,7 @@ where
     }
     async fn chat(
         &self,
-        routed: &RoutedModel<'_>,
+        routed: &RoutedModel,
         key: &str,
         request: ChatRequest,
     ) -> Result<AssistantMessage> {
@@ -65,7 +65,7 @@ where
     }
     async fn run_agent(
         &self,
-        routed: &RoutedModel<'_>,
+        routed: &RoutedModel,
         key: &str,
         mut params: AgentRunParams,
         driver: &dyn miumiu_contracts::agent_loop::AgentLoop,

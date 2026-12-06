@@ -4,7 +4,7 @@ use anyhow::Result;
 use rig_core::client::CompletionClient;
 use rig_core::providers::anthropic;
 
-fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<anthropic::Client> {
+fn build_client(routed: &RoutedModel, api_key: &str) -> Result<anthropic::Client> {
     let mut builder = anthropic::Client::builder().api_key(api_key);
     if let Some(base) = routed.provider.base_url.as_deref() {
         builder = builder.base_url(base);
@@ -23,7 +23,7 @@ pub struct AnthropicAdapter;
 impl ProviderModel for AnthropicAdapter {
     type Model = <anthropic::Client as CompletionClient>::CompletionModel;
     const ID: ProviderId = ProviderId::Anthropic;
-    fn model(&self, route: &RoutedModel<'_>, key: &str) -> Result<Self::Model> {
+    fn model(&self, route: &RoutedModel, key: &str) -> Result<Self::Model> {
         Ok(build_client(route, key)?.completion_model(&route.route.model))
     }
 }

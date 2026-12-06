@@ -325,20 +325,20 @@ pub trait LlmRouterTrait: Send + Sync {
 
 // ── Route resolution helpers ──────────────────────────────────────────
 
-fn require_keyed_route<'a>(
-    registry: &'a Registry,
+fn require_keyed_route(
+    registry: &Registry,
     task: TaskType,
-) -> anyhow::Result<(RoutedModel<'a>, String)> {
+) -> anyhow::Result<(RoutedModel, String)> {
     let routed = registry.resolve_route(task)?;
     let key = extract_api_key(&routed, task)?;
     Ok((routed, key))
 }
 
-fn resolve_fallback_route<'a>(
-    registry: &'a Registry,
+fn resolve_fallback_route(
+    registry: &Registry,
     route: &RouteConfig,
     task: TaskType,
-) -> anyhow::Result<(RoutedModel<'a>, String)> {
+) -> anyhow::Result<(RoutedModel, String)> {
     let pid = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
         anyhow::anyhow!(
             "fallback route for {task:?} references unknown provider '{}'",
@@ -350,7 +350,7 @@ fn resolve_fallback_route<'a>(
     Ok((routed, key))
 }
 
-fn extract_api_key(routed: &RoutedModel<'_>, task: TaskType) -> anyhow::Result<String> {
+fn extract_api_key(routed: &RoutedModel, task: TaskType) -> anyhow::Result<String> {
     if routed.provider.id.uses_subscription() {
         if routed.provider.is_authenticated() {
             return Ok(String::new());
@@ -480,7 +480,7 @@ impl LlmRouter {
         &self,
         task: TaskType,
         primary: Option<&RouteConfig>,
-        route: &RoutedModel<'_>,
+        route: &RoutedModel,
         generation: u64,
     ) -> crate::llm::providers::agent_loop::ModelBinding {
         let catalog = self.registry.clone();
@@ -494,10 +494,11 @@ impl LlmRouter {
             )
         });
         let subscription = provider.uses_subscription();
+        let registry_generation = self.registry.generation();
         let auth_generation = if subscription {
             subscription_generation()
         } else {
-            Some(self.auth_configuration_id.to_string())
+            Some(format!("{}:{registry_generation}", self.auth_configuration_id))
         };
         let snapshot = serde_json::json!({
             "auth_source":if subscription {"codex_subscription"} else {"provider_config"},
@@ -509,6 +510,7 @@ impl LlmRouter {
             snapshot,
             changed: Arc::new(move || {
                 (subscription && subscription_generation() != auth_generation)
+                    || (!subscription && catalog.generation() != registry_generation)
                     || expected.as_ref().is_some_and(|expected| {
                         catalog.resolve_route(task).map_or(true, |r| {
                             (&r.route.provider, &r.route.model, &r.route.reasoning_effort)

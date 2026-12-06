@@ -4,7 +4,7 @@ use anyhow::Result;
 use rig_core::client::CompletionClient;
 use rig_core::providers::zai;
 
-fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<zai::AnthropicClient> {
+fn build_client(routed: &RoutedModel, api_key: &str) -> Result<zai::AnthropicClient> {
     let mut builder = zai::AnthropicClient::builder().api_key(api_key);
     if let Some(base) = routed.provider.base_url.as_deref() {
         builder = builder.base_url(base);
@@ -21,7 +21,7 @@ pub struct ZAiAnthropicAdapter;
 impl ProviderModel for ZAiAnthropicAdapter {
     type Model = <zai::AnthropicClient as CompletionClient>::CompletionModel;
     const ID: ProviderId = ProviderId::ZAiAnthropic;
-    fn model(&self, route: &RoutedModel<'_>, key: &str) -> Result<Self::Model> {
+    fn model(&self, route: &RoutedModel, key: &str) -> Result<Self::Model> {
         Ok(build_client(route, key)?.completion_model(&route.route.model))
     }
 }

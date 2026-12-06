@@ -28,7 +28,7 @@ const SESSION_ID_ENV: &str = "MIUMIU_CUSTOM_SESSION_ID";
 /// Resolve the `x-session-id` header value: explicit provider config wins,
 /// then the environment fallback. Empty/None means the header is omitted —
 /// there is deliberately no production default test value.
-fn resolve_session_id(routed: &RoutedModel<'_>) -> Option<String> {
+fn resolve_session_id(routed: &RoutedModel) -> Option<String> {
     let from_config = routed
         .provider
         .session_id
@@ -45,7 +45,7 @@ fn resolve_session_id(routed: &RoutedModel<'_>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn build_model(routed: &RoutedModel<'_>, api_key: &str) -> Result<ResponsesCompletionModel> {
+fn build_model(routed: &RoutedModel, api_key: &str) -> Result<ResponsesCompletionModel> {
     let base = routed
         .provider
         .base_url
@@ -83,7 +83,7 @@ pub struct CustomAdapter;
 impl ProviderModel for CustomAdapter {
     type Model = ResponsesCompletionModel;
     const ID: ProviderId = ProviderId::Custom;
-    fn model(&self, route: &RoutedModel<'_>, key: &str) -> Result<Self::Model> {
+    fn model(&self, route: &RoutedModel, key: &str) -> Result<Self::Model> {
         build_model(route, key)
     }
 }
