@@ -54,7 +54,12 @@ struct MockDaemonState {
 }
 
 impl MockDaemonState {
-    fn new(workspace_root: String, data_root: String, needs_setup: bool) -> Self {
+    fn new_with_mode(
+        workspace_root: String,
+        data_root: String,
+        needs_setup: bool,
+        unconfigured: bool,
+    ) -> Self {
         let mut turns_by_session = HashMap::new();
         turns_by_session.insert("sess-default".to_string(), vec![]);
         Self {
@@ -75,11 +80,15 @@ impl MockDaemonState {
                 "project_id": null,
             })],
             turns_by_session,
-            chat_route: json!({
-                "provider": "moonshot",
-                "model": "kimi-k3",
-                "reasoningEffort": "high",
-            }),
+            chat_route: if unconfigured {
+                Value::Null
+            } else {
+                json!({
+                    "provider": "moonshot",
+                    "model": "kimi-k3",
+                    "reasoningEffort": "high",
+                })
+            },
             models: vec![
                 json!({
                     "info": {
@@ -95,7 +104,7 @@ impl MockDaemonState {
                         }
                     },
                     "source": "catalog",
-                    "selectable": true,
+                    "selectable": !unconfigured,
                 }),
                 json!({
                     "info": {
@@ -111,27 +120,35 @@ impl MockDaemonState {
                         }
                     },
                     "source": "catalog",
-                    "selectable": true,
+                    "selectable": !unconfigured,
                 }),
             ],
             providers_settings: vec![
                 json!({
                     "id": "moonshot",
-                    "baseUrl": "https://api.moonshot.cn/v1",
-                    "hasApiKey": true,
-                    "apiKeyMasked": "sk-****k3",
+                    "label": "Moonshot",
+                    "usesSubscription": false,
+                    "defaultBaseUrl": "https://api.moonshot.cn/v1",
+                    "defaultModel": "kimi-k3",
+                    "baseUrl": if unconfigured { Value::Null } else { json!("https://api.moonshot.cn/v1") },
+                    "hasApiKey": !unconfigured,
+                    "apiKeyMasked": if unconfigured { Value::Null } else { json!("sk-****k3") },
                     "enabled": true,
-                    "authenticated": true,
-                    "keySource": "Config",
+                    "authenticated": !unconfigured,
+                    "keySource": if unconfigured { "None" } else { "Config" },
                 }),
                 json!({
                     "id": "openai",
-                    "baseUrl": "https://api.openai.com/v1",
-                    "hasApiKey": true,
-                    "apiKeyMasked": "sk-****oai",
+                    "label": "OpenAI",
+                    "usesSubscription": false,
+                    "defaultBaseUrl": "https://api.openai.com/v1",
+                    "defaultModel": "gpt-4o-mini",
+                    "baseUrl": if unconfigured { Value::Null } else { json!("https://api.openai.com/v1") },
+                    "hasApiKey": !unconfigured,
+                    "apiKeyMasked": if unconfigured { Value::Null } else { json!("sk-****oai") },
                     "enabled": true,
-                    "authenticated": true,
-                    "keySource": "Config",
+                    "authenticated": !unconfigured,
+                    "keySource": if unconfigured { "None" } else { "Config" },
                 }),
             ],
             route_updates: vec![],
@@ -157,6 +174,25 @@ impl MockDaemonState {
 
 async fn bootstrap_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Json<Value> {
     let s = state.lock().unwrap();
+    let providers: Vec<Value> = s
+        .providers_settings
+        .iter()
+        .map(|p| {
+            let pid = p["id"].as_str().unwrap_or("");
+            let model_count = s
+                .models
+                .iter()
+                .filter(|m| m["info"]["provider"] == pid)
+                .count();
+            json!({
+                "id": pid,
+                "keySource": p["keySource"],
+                "enabled": p["enabled"],
+                "authenticated": p["authenticated"],
+                "modelCount": model_count,
+            })
+        })
+        .collect();
     Json(json!({
         "apiVersion": 2,
         "processId": std::process::id(),
@@ -174,10 +210,7 @@ async fn bootstrap_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> 
         "sessions": s.sessions,
         "tasks": [],
         "subAgents": [],
-        "providers": [
-            { "id": "openai", "keySource": "Config", "enabled": true, "authenticated": true, "modelCount": 1 },
-            { "id": "custom", "keySource": "None", "enabled": false, "authenticated": false, "modelCount": 0 },
-        ],
+        "providers": providers,
         "models": s.models,
         "chatRoute": s.chat_route,
         "metrics": { "totalTurns": 0, "totalToolCalls": 0, "totalTokens": 0 },
@@ -201,17 +234,65 @@ async fn update_settings_handler(
     if let Some(app) = req.get("appearance").and_then(Value::as_str) {
         s.appearance = app.to_string();
     }
+    let workspace_changed = req
+        .get("workspaceRoot")
+        .and_then(Value::as_str)
+        .is_some_and(|ws| ws != s.workspace_root);
     if let Some(ws) = req.get("workspaceRoot").and_then(Value::as_str) {
         s.workspace_root = ws.to_string();
     }
-    let restart_required = req
-        .get("providers")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty());
+    let mut first_authenticated: Option<(String, String)> = None;
+    if let Some(patches) = req.get("providers").and_then(Value::as_object) {
+        for (pid, patch) in patches {
+            if let Some(entry) = s.providers_settings.iter_mut().find(|p| p["id"] == pid.as_str()) {
+                let default_model = entry["defaultModel"].as_str().unwrap_or("").to_string();
+                if let Some(key) = patch
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                {
+                    let suffix: String = key
+                        .chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    entry["hasApiKey"] = json!(true);
+                    entry["authenticated"] = json!(true);
+                    entry["apiKeyMasked"] = json!(format!("••••{suffix}"));
+                    entry["keySource"] = json!("Config");
+                }
+                if let Some(url) = patch.get("baseUrl") {
+                    entry["baseUrl"] = url.clone();
+                }
+                if entry["authenticated"] == json!(true) && first_authenticated.is_none() {
+                    first_authenticated = Some((pid.clone(), default_model));
+                }
+            }
+            for model in &mut s.models {
+                if model["info"]["provider"] == pid.as_str() {
+                    model["selectable"] = json!(true);
+                }
+            }
+        }
+    }
+    if let Some(route) = req.get("chatRoute").filter(|v| v.is_object()) {
+        s.chat_route = route.clone();
+    } else if s.chat_route.is_null() {
+        if let Some((provider, model)) = first_authenticated {
+            s.chat_route = json!({
+                "provider": provider,
+                "model": model,
+            });
+        }
+    }
     let snap = s.settings_snapshot();
     Json(json!({
         "saved": true,
-        "restartRequired": restart_required,
+        "restartRequired": workspace_changed,
         "settings": snap,
     }))
 }
@@ -630,6 +711,10 @@ impl DaemonHost for TestHost {
         self.state.lock().unwrap().needs_setup = false;
         Ok(json!({ "saved": true, "restartRequired": false }))
     }
+    fn skip_setup(&self) -> anyhow::Result<Value> {
+        self.state.lock().unwrap().needs_setup = false;
+        Ok(json!({ "saved": true, "restartRequired": false }))
+    }
     fn initial_appearance(&self) -> String {
         self.state.lock().unwrap().appearance.clone()
     }
@@ -652,6 +737,10 @@ fn compiled_desktop_bundle() -> &'static Bundle {
 }
 
 fn spawn_test_app(needs_setup: bool) -> TestHarness {
+    spawn_test_app_with(needs_setup, false)
+}
+
+fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
     let temp = tempfile::tempdir().expect("tempdir");
     let ws = temp.path().join("workspace");
     let outside = temp.path().join("outside");
@@ -663,10 +752,11 @@ fn spawn_test_app(needs_setup: bool) -> TestHarness {
     std::fs::write(outside.join("secret_leak.png"), TINY_PNG).unwrap();
     std::fs::write(outside.join("secret_note.txt"), b"top secret\n").unwrap();
 
-    let state = Arc::new(Mutex::new(MockDaemonState::new(
+    let state = Arc::new(Mutex::new(MockDaemonState::new_with_mode(
         ws.to_string_lossy().into_owned(),
         temp.path().to_string_lossy().into_owned(),
         needs_setup,
+        unconfigured,
     )));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -952,4 +1042,30 @@ fn inspector_drawer_collapsed_by_default_and_dual_theme_settings_persist() {
                 && updates.iter().any(|u| u["appearance"] == "system")
         })
         .unwrap();
+}
+
+#[test]
+fn onboarding_skip_enters_workspace_and_configures_provider_in_settings() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(true, true);
+
+    h.app.wait_for("Welcome to MiuMiu").unwrap();
+    h.app.press("id:onboarding-skip-btn").unwrap();
+
+    h.app.wait_for("id:open-settings-cta").unwrap();
+    assert!(!h.state.lock().unwrap().needs_setup);
+    assert!(h.app.screen().shows("Configure model"));
+    assert!(h.app.screen().shows("Open Settings"));
+
+    h.app.press("id:open-settings-cta").unwrap();
+    h.app.wait_for("id:provider-key-openai").unwrap();
+    h.app
+        .type_text("id:provider-key-openai", "sk-later-1234")
+        .unwrap();
+    h.app.press("id:save-settings-btn").unwrap();
+    h.app.wait_for("Settings saved.").unwrap();
+
+    h.app.press("id:settings-back-btn").unwrap();
+    h.app.wait_for("GPT-4o mini").unwrap();
+    assert!(!h.app.screen().matches("id:open-settings-cta").unwrap());
 }

@@ -52,10 +52,10 @@ pub struct ResolvedModel {
     pub source: ModelSource,
 }
 
-#[derive(Debug)]
-pub struct RoutedModel<'a> {
-    pub provider: &'a ProviderEntry,
-    pub model: &'a ResolvedModel,
+#[derive(Debug, Clone)]
+pub struct RoutedModel {
+    pub provider: ProviderEntry,
+    pub model: ResolvedModel,
     /// Owned (not borrowed) so it can outlive the routing read-lock guard.
     /// `RouteConfig` is two `String`s — cheap to clone.
     pub route: RouteConfig,
@@ -65,7 +65,7 @@ pub struct RoutedModel<'a> {
 pub trait ProviderModel: Send + Sync + 'static {
     type Model: Send + Sync + 'static;
     const ID: ProviderId;
-    fn model(&self, route: &RoutedModel<'_>, key: &str) -> anyhow::Result<Self::Model>;
+    fn model(&self, route: &RoutedModel, key: &str) -> anyhow::Result<Self::Model>;
 }
 
 /// Single model completion, including configured route and fallback policy.

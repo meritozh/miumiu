@@ -1471,7 +1471,7 @@ mod integration_boundaries {
 
         async fn chat(
             &self,
-            _routed: &RoutedModel<'_>,
+            _routed: &RoutedModel,
             _key: &str,
             request: ChatRequest,
         ) -> anyhow::Result<AssistantMessage> {
@@ -1489,7 +1489,7 @@ mod integration_boundaries {
 
         async fn run_agent(
             &self,
-            _routed: &RoutedModel<'_>,
+            _routed: &RoutedModel,
             _key: &str,
             params: AgentRunParams,
             _driver: &dyn miumiu_contracts::agent_loop::AgentLoop,

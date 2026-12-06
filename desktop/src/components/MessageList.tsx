@@ -4,6 +4,7 @@ import {
   activeSessionId,
   activeWorkspaceRoot,
   cancelEditTurn,
+  chatRoute,
   copiedId,
   copyMessageText,
   editingRunId,
@@ -11,9 +12,11 @@ import {
   expandedWorkedRuns,
   forkFromTurn,
   formatElapsedSeconds,
+  hasConfiguredProvider,
   imageDataUrls,
   isStreamingActive,
   openArtifact,
+  settingsOpen,
   startEditTurn,
   streamingAttachments,
   streamingElapsedSec,
@@ -509,14 +512,41 @@ export function MessageList() {
     >
       <View class="w-full max-w-[760px] self-center gap-6">
         <If when={turns().length === 0 && !isStreamingActive()}>
-          <View class="py-20 items-center justify-center gap-2">
-            <Text class="text-[18px] font-semibold text-foreground">
-              How can MiuMiu help?
-            </Text>
-            <Text class="text-[13px] text-muted-foreground">
-              {activeSessionId() ? "Send a message below to begin." : "Create or select a chat."}
-            </Text>
-          </View>
+          <If
+            when={Boolean(chatRoute())}
+            else={
+              <View class="py-20 items-center justify-center gap-3">
+                <Text class="text-[18px] font-semibold text-foreground">
+                  How can MiuMiu help?
+                </Text>
+                <Text class="text-[13px] text-muted-foreground">
+                  {hasConfiguredProvider()
+                    ? "No chat model selected yet. Pick a model below or set a default in Settings."
+                    : "No model provider configured yet. Set one up in Settings to start chatting."}
+                </Text>
+                <View
+                  testID="open-settings-cta"
+                  role="button"
+                  accessibilityLabel="Open Settings"
+                  class="rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] px-4 py-2 mt-1"
+                  onPress={() => settingsOpen.set(true)}
+                >
+                  <Text class="text-[13px] font-semibold text-white">
+                    Open Settings
+                  </Text>
+                </View>
+              </View>
+            }
+          >
+            <View class="py-20 items-center justify-center gap-2">
+              <Text class="text-[18px] font-semibold text-foreground">
+                How can MiuMiu help?
+              </Text>
+              <Text class="text-[13px] text-muted-foreground">
+                {activeSessionId() ? "Send a message below to begin." : "Create or select a chat."}
+              </Text>
+            </View>
+          </If>
         </If>
 
         <Each of={turns()} key={(t) => t.runId}>

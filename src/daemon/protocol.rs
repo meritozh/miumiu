@@ -45,6 +45,14 @@ pub struct SetupResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSettingsView {
     pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub uses_subscription: bool,
+    #[serde(default)]
+    pub default_base_url: String,
+    #[serde(default)]
+    pub default_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     pub has_api_key: bool,

@@ -142,6 +142,7 @@ pub struct LlmProviderConfig {
 pub struct LlmConfig {
     #[serde(default)]
     pub providers: HashMap<String, LlmProviderConfig>,
+    #[serde(default)]
     pub routing: HashMap<TaskType, RouteConfig>,
     /// If set, only these providers are exposed regardless of catalog content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +195,53 @@ impl LlmConfig {
         }
         Ok(())
     }
+
+    /// Enforce that background memory inference routes stay within the trusted
+    /// provider boundary established by the chat route and `memoryInference.trustedProviders`.
+    pub fn validate_memory_route_trust(&self) -> Result<(), String> {
+        if !self.routing.contains_key(&TaskType::MemoryDream)
+            && !self.routing.contains_key(&TaskType::MemoryLawyer)
+        {
+            return Ok(());
+        }
+        let chat = self
+            .routing
+            .get(&TaskType::Chat)
+            .ok_or_else(|| "memory inference trust requires a chat route".to_string())?;
+        let mut allowed = self
+            .memory_inference
+            .trusted_providers
+            .iter()
+            .map(|provider| provider.as_route_name().to_string())
+            .collect::<std::collections::BTreeSet<_>>();
+        allowed.insert(chat.provider.clone());
+
+        for task in [TaskType::MemoryDream, TaskType::MemoryLawyer] {
+            let route = self
+                .routing
+                .get(&task)
+                .ok_or_else(|| format!("memory inference trust requires a {task:?} route"))?;
+            validate_trusted_route_chain(task, route, &allowed)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_trusted_route_chain(
+    task: TaskType,
+    route: &RouteConfig,
+    allowed: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    if !allowed.contains(&route.provider) {
+        return Err(format!(
+            "{task:?} provider '{}' is outside the trusted memory inference boundary",
+            route.provider
+        ));
+    }
+    if let Some(fallback) = &route.fallback {
+        validate_trusted_route_chain(task, fallback, allowed)?;
+    }
+    Ok(())
 }
 
 impl MemoryInferenceConfig {

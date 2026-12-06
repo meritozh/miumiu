@@ -2,11 +2,18 @@ import { expect, open, test } from "nsh/test";
 
 function createNativeStubs(opts: {
   needsSetup: boolean;
+  unconfigured?: boolean;
+  authenticatedWithoutRoute?: boolean;
   bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null };
   settingsChatRoute?: { provider: string; model: string; reasoningEffort?: string | null };
 }) {
   let needsSetup = opts.needsSetup;
   let submittedSetup: Record<string, unknown> | null = null;
+  let skippedSetup = false;
+  const sentMessages: { sessionId: string; text: string; attachments?: unknown[] }[] = [];
+  const unconfigured = Boolean(opts.unconfigured);
+  const authenticated = !unconfigured;
+  const hasInitialRoute = authenticated && !opts.authenticatedWithoutRoute;
 
   const bootstrap = {
     apiVersion: 2,
@@ -37,10 +44,10 @@ function createNativeStubs(opts: {
     providers: [
       {
         id: "openai",
-        keySource: "Config",
+        keySource: authenticated ? "Config" : "None",
         enabled: true,
-        authenticated: true,
-        modelCount: 1,
+        authenticated,
+        modelCount: 2,
       },
     ],
     models: [
@@ -58,7 +65,7 @@ function createNativeStubs(opts: {
           },
         },
         source: "catalog",
-        selectable: true,
+        selectable: authenticated,
       },
       {
         info: {
@@ -74,10 +81,12 @@ function createNativeStubs(opts: {
           },
         },
         source: "catalog",
-        selectable: true,
+        selectable: authenticated,
       },
     ],
-    chatRoute: opts.bootstrapChatRoute ?? { provider: "openai", model: "gpt-4o" },
+    chatRoute: hasInitialRoute
+      ? (opts.bootstrapChatRoute ?? { provider: "openai", model: "gpt-4o" })
+      : null,
     metrics: { totalTurns: 0, totalToolCalls: 0, totalTokens: 0 },
     mcp: [],
     skills: [],
@@ -88,16 +97,22 @@ function createNativeStubs(opts: {
   const settings = {
     appearance: "system",
     workspaceRoot: "/tmp/miumiu-ws",
-    chatRoute: opts.settingsChatRoute ?? { provider: "openai", model: "gpt-4o" },
+    chatRoute: hasInitialRoute
+      ? (opts.settingsChatRoute ?? { provider: "openai", model: "gpt-4o" })
+      : null,
     providers: [
       {
         id: "openai",
-        baseUrl: "https://api.openai.com/v1",
-        hasApiKey: true,
-        apiKeyMasked: "sk-****",
+        label: "OpenAI",
+        usesSubscription: false,
+        defaultBaseUrl: "https://api.openai.com/v1",
+        defaultModel: "gpt-4o",
+        baseUrl: unconfigured ? null : "https://api.openai.com/v1",
+        hasApiKey: authenticated,
+        apiKeyMasked: authenticated ? "sk-****" : null,
         enabled: true,
-        authenticated: true,
-        keySource: "Config",
+        authenticated,
+        keySource: authenticated ? "Config" : "None",
       },
     ],
     dataRoot: "/tmp/miumiu-test",
@@ -125,6 +140,11 @@ function createNativeStubs(opts: {
         needsSetup = false;
         return JSON.stringify({ saved: true, restartRequired: false });
       },
+      "MiuMiuNative.skipSetup": () => {
+        skippedSetup = true;
+        needsSetup = false;
+        return JSON.stringify({ saved: true, restartRequired: false });
+      },
       "MiuMiuNative.connectBootstrap": () =>
         JSON.stringify({ bootstrap, settings }),
       "MiuMiuNative.loadSession": (sessionId: string) =>
@@ -138,18 +158,74 @@ function createNativeStubs(opts: {
         JSON.stringify({ files: ["README.md"] }),
       "MiuMiuNative.subscribeEvents": () => null,
       "MiuMiuNative.readImageDataUrl": () => null,
-      "MiuMiuNative.updateSettings": () =>
-        JSON.stringify({
+      "MiuMiuNative.sendMessage": (
+        sessionId: string,
+        payloadJson: string,
+        onEvent: (evJson: string) => void,
+      ) => {
+        const payload = JSON.parse(payloadJson) as {
+          text: string;
+          attachments?: unknown[];
+        };
+        sentMessages.push({ sessionId, ...payload });
+        onEvent(JSON.stringify({ type: "done", requestId: "req-1" }));
+        return JSON.stringify({ requestId: "req-1", replay: false });
+      },
+      "MiuMiuNative.setChatRoute": (payloadJson: string) => {
+        const nextRoute = JSON.parse(payloadJson) as {
+          provider: string;
+          model: string;
+          reasoningEffort?: string | null;
+        };
+        bootstrap.chatRoute = nextRoute;
+        settings.chatRoute = nextRoute;
+        return JSON.stringify({ ok: true, route: nextRoute });
+      },
+      "MiuMiuNative.updateSettings": (payloadJson: string) => {
+        const req = JSON.parse(payloadJson) as {
+          appearance?: string;
+          workspaceRoot?: string;
+          chatRoute?: { provider: string; model: string; reasoningEffort?: string | null };
+          providers?: Record<string, { apiKey?: string; baseUrl?: string | null }>;
+        };
+        if (req.appearance) {
+          settings.appearance = req.appearance;
+        }
+        const openaiPatch = req.providers?.openai;
+        if (openaiPatch?.apiKey) {
+          settings.providers[0].hasApiKey = true;
+          settings.providers[0].authenticated = true;
+          settings.providers[0].apiKeyMasked = "••••key";
+          settings.providers[0].keySource = "Config";
+          bootstrap.providers[0].authenticated = true;
+          bootstrap.providers[0].keySource = "Config";
+          for (const m of bootstrap.models) {
+            m.selectable = true;
+          }
+          if (!bootstrap.chatRoute && !req.chatRoute) {
+            const autoRoute = { provider: "openai", model: "gpt-4o" };
+            bootstrap.chatRoute = autoRoute;
+            settings.chatRoute = autoRoute;
+          }
+        }
+        if (req.chatRoute) {
+          bootstrap.chatRoute = req.chatRoute;
+          settings.chatRoute = req.chatRoute;
+        }
+        return JSON.stringify({
           saved: true,
-          restartRequired: false,
+          restartRequired: Boolean(req.workspaceRoot && req.workspaceRoot !== settings.workspaceRoot),
           settings,
-        }),
+        });
+      },
     },
   };
 
   return {
     modules,
     getSubmittedSetup: () => submittedSetup,
+    wasSetupSkipped: () => skippedSetup,
+    getSentMessages: () => sentMessages,
   };
 }
 
@@ -229,4 +305,72 @@ test("initializes model selector from live bootstrap chatRoute and preserves it 
   await app.waitFor("id:model-picker-btn");
   expect(app.texts()).toContain("GPT-4.1");
   expect(app.texts()).not.toContain("GPT-4o");
+});
+
+test("onboarding skip enters workspace and lets user configure a provider in settings", async () => {
+  const stubs = createNativeStubs({ needsSetup: true, unconfigured: true });
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    modules: stubs.modules,
+  });
+
+  await app.waitFor("Welcome to MiuMiu");
+  await app.press("id:onboarding-skip-btn");
+  await app.waitFor("id:open-settings-cta");
+
+  expect(stubs.wasSetupSkipped()).toBe(true);
+  expect(app.texts()).toContain("Configure model");
+  expect(app.texts()).toContain("Open Settings");
+
+  await app.press("id:open-settings-cta");
+  await app.waitFor("id:provider-key-openai");
+  await app.type("id:provider-key-openai", "sk-later-key");
+  await app.press("id:save-settings-btn");
+  await app.waitFor("Settings saved.");
+
+  await app.press("id:settings-back-btn");
+  await app.waitFor("id:model-picker-btn");
+  expect(app.texts()).toContain("GPT-4o");
+  expect(app.shows("id:open-settings-cta")).toBe(false);
+});
+
+test("blocks message submission without clearing composer when provider is authenticated but chatRoute is absent", async () => {
+  const stubs = createNativeStubs({
+    needsSetup: true,
+    authenticatedWithoutRoute: true,
+  });
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    modules: stubs.modules,
+  });
+
+  await app.waitFor("Welcome to MiuMiu");
+  await app.press("id:onboarding-skip-btn");
+  await app.waitFor("id:open-settings-cta");
+
+  expect(stubs.wasSetupSkipped()).toBe(true);
+  expect(app.texts()).toContain("Select model");
+  expect(app.texts()).not.toContain("GPT-4o");
+  expect(app.texts()).not.toContain("GPT-4.1");
+
+  await app.type("id:composer-input", "Hello before route");
+  await app.press("id:send-btn");
+  await app.waitFor(
+    "No chat model selected yet. Choose a model below or set a default in Settings.",
+  );
+  expect(stubs.getSentMessages().length).toBe(0);
+
+  await app.press("id:model-picker-btn");
+  await app.waitFor("id:model-option-gpt-4o");
+  await app.press("id:model-option-gpt-4o");
+  await app.waitFor("GPT-4o");
+  expect(app.shows("id:open-settings-cta")).toBe(false);
+
+  await app.press("id:send-btn");
+  expect(stubs.getSentMessages().length).toBe(1);
+  expect(stubs.getSentMessages()[0].text).toBe("Hello before route");
 });

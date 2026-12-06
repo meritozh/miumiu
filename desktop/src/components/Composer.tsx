@@ -6,15 +6,17 @@ import {
   chatRoute,
   composerText,
   formatReasoningEffort,
+  hasConfiguredProvider,
   isStreamingActive,
-  models,
   pendingAttachments,
   pickAttachments,
   removePendingAttachment,
+  selectableModels,
   selectedModelSummary,
   selectedModelSupportsReasoning,
   sendMessage,
   setModelAndEffort,
+  settingsOpen,
 } from "../store";
 import type { ModelSummary, ReasoningEffort } from "../types";
 import {
@@ -38,8 +40,10 @@ export function Composer() {
   const pickerOpen = signal(false);
   let pickerButtonRef: ViewRef | undefined;
 
-  const selectableModels = () => models().filter((m) => m.selectable);
-  const displayModelName = () => selectedModelSummary()?.info.name ?? "Select model";
+  const displayModelName = () =>
+    selectedModelSummary()?.info.name ??
+    chatRoute()?.model ??
+    (hasConfiguredProvider() ? "Select model" : "Configure model");
   const hasPayload = () =>
     composerText().trim().length > 0 || pendingAttachments().length > 0;
 
@@ -240,48 +244,73 @@ export function Composer() {
               <Text class="text-[11px] font-medium text-muted-foreground px-1">
                 Models
               </Text>
-              <Scroll class="max-h-[240px]" scrollbar={true}>
-                <View class="gap-1">
-                  <Each
-                    of={selectableModels()}
-                    key={(m) => `${m.info.provider}:${m.info.id}`}
-                  >
-                    {(m) => {
-                      const isCurrent = () =>
-                        selectedModelSummary()?.info.provider === m().info.provider &&
-                        selectedModelSummary()?.info.id === m().info.id;
-                      return (
-                        <View
-                          testID={`model-option-${m().info.id}`}
-                          role="button"
-                          accessibilityLabel={m().info.name}
-                          class={`flex-row items-center justify-between rounded-lg px-2.5 py-2 ${
-                            isCurrent()
-                              ? "bg-secondary"
-                              : "hover:bg-secondary/70"
-                          }`}
-                          onPress={() => {
-                            handleSelectModel(m());
-                            pickerOpen.set(false);
-                          }}
-                        >
-                          <View class="flex-1 pr-2">
-                            <Text class="text-[13px] font-medium text-foreground">
-                              {m().info.name}
-                            </Text>
-                            <Text class="text-[11px] text-muted-foreground">
-                              {m().info.provider}
-                            </Text>
+              <If
+                when={selectableModels().length > 0}
+                else={
+                  <View class="gap-2.5 p-1">
+                    <Text class="text-[12px] text-muted-foreground">
+                      No model providers configured yet.
+                    </Text>
+                    <View
+                      testID="model-picker-open-settings-btn"
+                      role="button"
+                      accessibilityLabel="Configure in Settings"
+                      class="rounded-lg bg-[#007AFF] dark:bg-[#0A84FF] px-3 py-1.5 items-center"
+                      onPress={() => {
+                        pickerOpen.set(false);
+                        settingsOpen.set(true);
+                      }}
+                    >
+                      <Text class="text-[12px] font-medium text-white">
+                        Configure in Settings
+                      </Text>
+                    </View>
+                  </View>
+                }
+              >
+                <Scroll class="max-h-[240px]" scrollbar={true}>
+                  <View class="gap-1">
+                    <Each
+                      of={selectableModels()}
+                      key={(m) => `${m.info.provider}:${m.info.id}`}
+                    >
+                      {(m) => {
+                        const isCurrent = () =>
+                          selectedModelSummary()?.info.provider === m().info.provider &&
+                          selectedModelSummary()?.info.id === m().info.id;
+                        return (
+                          <View
+                            testID={`model-option-${m().info.id}`}
+                            role="button"
+                            accessibilityLabel={m().info.name}
+                            class={`flex-row items-center justify-between rounded-lg px-2.5 py-2 ${
+                              isCurrent()
+                                ? "bg-secondary"
+                                : "hover:bg-secondary/70"
+                            }`}
+                            onPress={() => {
+                              handleSelectModel(m());
+                              pickerOpen.set(false);
+                            }}
+                          >
+                            <View class="flex-1 pr-2">
+                              <Text class="text-[13px] font-medium text-foreground">
+                                {m().info.name}
+                              </Text>
+                              <Text class="text-[11px] text-muted-foreground">
+                                {m().info.provider}
+                              </Text>
+                            </View>
+                            <If when={isCurrent()}>
+                              <CheckIcon size={14} color="#007AFF" />
+                            </If>
                           </View>
-                          <If when={isCurrent()}>
-                            <CheckIcon size={14} color="#007AFF" />
-                          </If>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </Scroll>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </Scroll>
+              </If>
             </View>
           </View>
         </Overlay>

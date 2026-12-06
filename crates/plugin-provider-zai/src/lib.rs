@@ -5,7 +5,7 @@ use rig_core::client::CompletionClient;
 use rig_core::providers::zai;
 use std::time::Duration;
 
-fn build_client(routed: &RoutedModel<'_>, api_key: &str) -> Result<zai::Client> {
+fn build_client(routed: &RoutedModel, api_key: &str) -> Result<zai::Client> {
     let http_client = rig_core::http_client::ReqwestClient::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
@@ -28,7 +28,7 @@ pub struct ZAiAdapter;
 impl ProviderModel for ZAiAdapter {
     type Model = <zai::Client as CompletionClient>::CompletionModel;
     const ID: ProviderId = ProviderId::ZAi;
-    fn model(&self, route: &RoutedModel<'_>, key: &str) -> Result<Self::Model> {
+    fn model(&self, route: &RoutedModel, key: &str) -> Result<Self::Model> {
         Ok(build_client(route, key)?.completion_model(&route.route.model))
     }
 }

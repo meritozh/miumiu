@@ -18,6 +18,7 @@ import type {
   SettingsSnapshot,
   SetupProviderOption,
   StreamingToolEntry,
+  UpdateSettingsRequest,
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
@@ -145,17 +146,34 @@ export const ungroupedSessions = computed<ChatSessionSummary[]>(() => {
   return sessions().filter((s) => !s.project_id);
 });
 
+export const selectableModels = computed<ModelSummary[]>(() => {
+  return models().filter((m) => m.selectable);
+});
+
+export const hasConfiguredProvider = computed<boolean>(() => {
+  return (
+    providers().some((p) => p.enabled && p.authenticated) ||
+    selectableModels().length > 0
+  );
+});
+
 export const selectedModelSummary = computed<ModelSummary | null>(() => {
   const route = chatRoute();
+  if (!route) return null;
   const list = models();
-  if (route) {
-    const exact = list.find(
+  return (
+    list.find(
       (m) => m.info.provider === route.provider && m.info.id === route.model,
-    );
-    if (exact) return exact;
-  }
-  return list.find((m) => m.selectable) ?? list[0] ?? null;
+    ) ?? null
+  );
 });
+
+export function missingChatRouteError(): string | null {
+  if (chatRoute()) return null;
+  return hasConfiguredProvider()
+    ? "No chat model selected yet. Choose a model below or set a default in Settings."
+    : "No model provider configured yet. Open Settings to configure a provider.";
+}
 
 export const selectedModelSupportsReasoning = computed<boolean>(() => {
   return Boolean(selectedModelSummary()?.info.capabilities.reasoning);
@@ -418,12 +436,26 @@ export async function completeOnboarding(input: {
   try {
     phase.set("loading");
     bootError.set(null);
+    toastError.set(null);
     await bridge.submitSetup({
       provider: input.provider,
       apiKey: input.apiKey,
       baseUrl: input.baseUrl,
       model: input.model,
     });
+    await connectAndLoadWorkspace();
+  } catch (err) {
+    showError(err);
+    phase.set("onboarding");
+  }
+}
+
+export async function skipOnboarding(): Promise<void> {
+  try {
+    phase.set("loading");
+    bootError.set(null);
+    toastError.set(null);
+    await bridge.skipSetup();
     await connectAndLoadWorkspace();
   } catch (err) {
     showError(err);
@@ -661,6 +693,11 @@ export async function sendMessage(): Promise<void> {
   if (!sid || (!text && attachments.length === 0) || streamingSessionId() !== null) {
     return;
   }
+  const routeError = missingChatRouteError();
+  if (routeError) {
+    showError(routeError);
+    return;
+  }
 
   batch(() => {
     composerText.set("");
@@ -741,6 +778,11 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
   const sid = activeSessionId();
   const nextText = editingText().trim();
   if (!sid || !nextText || streamingSessionId() !== null) return;
+  const routeError = missingChatRouteError();
+  if (routeError) {
+    showError(routeError);
+    return;
+  }
 
   const userItem = turn.items.find((it) => it.content.type === "user_message");
   const originalAttachments =
@@ -925,22 +967,53 @@ export async function updateAppearance(mode: AppearanceMode): Promise<void> {
 export async function saveSettingsPatch(input: {
   appearance?: AppearanceMode;
   workspaceRoot?: string;
+  chatRoute?: {
+    provider: string;
+    model: string;
+    reasoningEffort?: ReasoningEffort | null;
+  };
   providers?: Record<string, ProviderSettingsPatch>;
 }): Promise<{ restartRequired: boolean } | null> {
   try {
-    const res = await bridge.updateSettings({
+    const payload: UpdateSettingsRequest = {
       appearance: input.appearance,
-      workspaceRoot: input.workspaceRoot,
       providers: input.providers,
-    });
-    settingsSnapshot.set(res.settings);
-    if (res.settings.appearance) {
-      const mode = normalizeAppearance(res.settings.appearance);
-      appearance.set(mode);
-      setColorScheme(mode);
+    };
+    if (input.workspaceRoot !== undefined) {
+      payload.workspaceRoot = input.workspaceRoot;
     }
-    if (res.settings.workspaceRoot) {
-      workspaceRoot.set(res.settings.workspaceRoot);
+    if (input.chatRoute !== undefined) {
+      payload.chatRoute = input.chatRoute;
+    }
+    const res = await bridge.updateSettings(payload);
+    const hasProviderOrRouteUpdate =
+      Object.keys(input.providers ?? {}).length > 0 || input.chatRoute !== undefined;
+
+    if (hasProviderOrRouteUpdate) {
+      const { bootstrap, settings } = await bridge.connectBootstrap();
+      const confirmedSettings = settings ?? res.settings;
+      const mode = normalizeAppearance(confirmedSettings.appearance);
+      setColorScheme(mode);
+      batch(() => {
+        appearance.set(mode);
+        if (confirmedSettings.workspaceRoot || bootstrap.workspaceRoot) {
+          workspaceRoot.set(confirmedSettings.workspaceRoot || bootstrap.workspaceRoot);
+        }
+        providers.set(bootstrap.providers ?? []);
+        models.set(bootstrap.models ?? []);
+        chatRoute.set(bootstrap.chatRoute ?? confirmedSettings.chatRoute ?? null);
+        settingsSnapshot.set(confirmedSettings);
+      });
+    } else {
+      settingsSnapshot.set(res.settings);
+      if (res.settings.appearance) {
+        const mode = normalizeAppearance(res.settings.appearance);
+        appearance.set(mode);
+        setColorScheme(mode);
+      }
+      if (res.settings.workspaceRoot) {
+        workspaceRoot.set(res.settings.workspaceRoot);
+      }
     }
     return { restartRequired: res.restartRequired };
   } catch (err) {

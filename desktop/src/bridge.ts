@@ -34,6 +34,10 @@ export const bridge = {
     );
   },
 
+  async skipSetup(): Promise<SubmitSetupResponse> {
+    return parseJson<SubmitSetupResponse>(await MiuMiuNative.skipSetup());
+  },
+
   async connectBootstrap(): Promise<ConnectBootstrapResponse> {
     return parseJson<ConnectBootstrapResponse>(
       await MiuMiuNative.connectBootstrap(),

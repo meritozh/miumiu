@@ -513,7 +513,7 @@ where
     }
     async fn chat(
         &self,
-        _: &crate::llm::registry::RoutedModel<'_>,
+        _: &crate::llm::registry::RoutedModel,
         _: &str,
         _: crate::llm::types::ChatRequest,
     ) -> anyhow::Result<crate::llm::types::AssistantMessage> {
@@ -521,7 +521,7 @@ where
     }
     async fn run_agent(
         &self,
-        _: &crate::llm::registry::RoutedModel<'_>,
+        _: &crate::llm::registry::RoutedModel,
         _: &str,
         params: crate::llm::providers::agent_loop::AgentRunParams,
         driver: &dyn miumiu_contracts::agent_loop::AgentLoop,

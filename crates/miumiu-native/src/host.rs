@@ -190,6 +190,42 @@ impl LocalDaemonHost {
             anyhow::bail!("daemon restart after setup requires Unix signal support");
         }
     }
+    fn post_setup_action(
+        &self,
+        conn: &DaemonConnection,
+        path: &str,
+        request_body: &Value,
+    ) -> anyhow::Result<Value> {
+        let http = build_control_http_client()?;
+        let resp_val = run_sync_future(async {
+            let mut builder = http
+                .post(format!("{}{path}", conn.base_url))
+                .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
+                .header(
+                    MEMORY_OPERATOR_CAPABILITY_HEADER,
+                    &conn.memory_operator_capability,
+                )
+                .json(request_body);
+            if let Some(ref token) = conn.auth_token {
+                builder = builder.bearer_auth(token);
+            }
+            let resp = builder.send().await?;
+            decode_json_response(resp).await
+        })?;
+
+        let parsed: SetupResponsePayload = serde_json::from_value(resp_val.clone())
+            .with_context(|| format!("invalid {path} response"))?;
+        if !parsed.saved {
+            return Ok(resp_val);
+        }
+        if parsed.restart_required {
+            self.stop_running_daemon()?;
+            let _ = self.ensure_daemon()?;
+        } else {
+            run_sync_future(wait_for_bootstrap(&http, conn))?;
+        }
+        Ok(json!({ "saved": true, "restartRequired": false }))
+    }
 }
 
 impl DaemonHost for LocalDaemonHost {
@@ -246,7 +282,6 @@ impl DaemonHost for LocalDaemonHost {
 
     fn submit_setup(&self, payload: Value) -> anyhow::Result<Value> {
         let (conn, _, status) = self.ensure_control_connection()?;
-        let http = build_control_http_client()?;
         let providers = if status.setup_providers.is_empty() {
             fallback_setup_providers()
         } else {
@@ -303,34 +338,12 @@ impl DaemonHost for LocalDaemonHost {
             "cuaPath": cua_path,
         });
 
-        let resp_val = run_sync_future(async {
-            let mut builder = http
-                .post(format!("{}/v1/setup", conn.base_url))
-                .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-                .header(
-                    MEMORY_OPERATOR_CAPABILITY_HEADER,
-                    &conn.memory_operator_capability,
-                )
-                .json(&request_body);
-            if let Some(ref token) = conn.auth_token {
-                builder = builder.bearer_auth(token);
-            }
-            let resp = builder.send().await?;
-            decode_json_response(resp).await
-        })?;
+        self.post_setup_action(&conn, "/v1/setup", &request_body)
+    }
 
-        let parsed: SetupResponsePayload =
-            serde_json::from_value(resp_val.clone()).context("invalid /v1/setup response")?;
-        if !parsed.saved {
-            return Ok(resp_val);
-        }
-        if parsed.restart_required {
-            self.stop_running_daemon()?;
-            let _ = self.ensure_daemon()?;
-        } else {
-            run_sync_future(wait_for_bootstrap(&http, &conn))?;
-        }
-        Ok(json!({ "saved": true, "restartRequired": false }))
+    fn skip_setup(&self) -> anyhow::Result<Value> {
+        let (conn, _, _) = self.ensure_control_connection()?;
+        self.post_setup_action(&conn, "/v1/setup/skip", &json!({}))
     }
 }
 

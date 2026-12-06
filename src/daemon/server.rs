@@ -1069,7 +1069,7 @@ async fn setup_status_handler(
 ) -> Json<crate::daemon::protocol::ControlStatus> {
     Json(super::setup::build_control_status(
         runtime.paths(),
-        crate::transport::setup::config_needs_setup(runtime.paths()),
+        !super::setup::runtime_configuration_ready(runtime.paths()),
     ))
 }
 
@@ -1080,11 +1080,30 @@ async fn setup_handler(
     if let Err(error) = super::setup::persist_valid_choices(runtime.paths(), &request) {
         return setup_error(&error);
     }
-    // Existing provider clients and session profiles are immutable. The setup
-    // response must report the restart needed to adopt the saved configuration.
+    let reload_err = runtime.reload_llm_config(false).is_err();
+    let mcp_added = request.add_cua_mcp && request.cua_path.is_some();
     Json(crate::daemon::protocol::SetupResponse {
         saved: true,
-        restart_required: true,
+        restart_required: mcp_added || reload_err,
+    })
+    .into_response()
+}
+
+async fn setup_skip_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    if !super::setup::runtime_configuration_ready(runtime.paths()) {
+        if let Err(error) = super::setup::persist_skip_setup(runtime.paths()) {
+            return setup_error(&error);
+        }
+        let reload_err = runtime.reload_llm_config(false).is_err();
+        return Json(crate::daemon::protocol::SetupResponse {
+            saved: true,
+            restart_required: reload_err,
+        })
+        .into_response();
+    }
+    Json(crate::daemon::protocol::SetupResponse {
+        saved: true,
+        restart_required: false,
     })
     .into_response()
 }
@@ -2546,7 +2565,7 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
             let live = runtime.llm_registry.provider(*pid);
             let base_url = disk_provider
                 .and_then(|p| p.base_url.clone())
-                .or_else(|| live.and_then(|l| l.base_url.clone()));
+                .or_else(|| live.as_ref().and_then(|l| l.base_url.clone()));
             let config_key = disk_provider
                 .and_then(|p| p.api_key.as_ref().map(|s| s.expose().to_string()))
                 .filter(|s| !s.trim().is_empty());
@@ -2558,9 +2577,10 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
                 let denied = cfg.disabled_providers.contains(pid);
                 allowed && !denied
             } else {
-                live.is_some_and(|l| l.enabled)
+                live.as_ref().is_some_and(|l| l.enabled)
             };
-            let has_api_key = config_key.is_some() || live.is_some_and(|l| l.is_authenticated());
+            let has_api_key =
+                config_key.is_some() || live.as_ref().is_some_and(|l| l.is_authenticated());
             let api_key_masked = config_key.as_deref().map(mask_api_key);
             let key_source = if config_key.is_some() {
                 crate::llm::registry::KeySource::Config
@@ -2571,6 +2591,10 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
             };
             ProviderSettingsView {
                 id: id_str.to_string(),
+                label: super::setup::provider_display_name(*pid).to_string(),
+                uses_subscription: pid.uses_subscription(),
+                default_base_url: super::setup::default_base_url(*pid).to_string(),
+                default_model: crate::transport::setup::default_model_for(*pid).to_string(),
                 base_url,
                 has_api_key,
                 api_key_masked,
@@ -2594,6 +2618,205 @@ async fn settings_get_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     Json(build_settings_snapshot(&runtime)).into_response()
 }
 
+fn first_authenticated_patched_provider(
+    llm: &serde_json::Map<String, Value>,
+    normalized_providers: &[(
+        crate::llm::types::ProviderId,
+        crate::daemon::protocol::ProviderSettingsPatch,
+    )],
+) -> Option<crate::llm::types::ProviderId> {
+    let disabled = llm.get("disabled_providers").and_then(Value::as_array);
+    let enabled_allow = llm.get("enabled_providers").and_then(Value::as_array);
+    let providers = llm.get("providers").and_then(Value::as_object);
+
+    for (pid, _) in normalized_providers {
+        let key = pid.as_route_name();
+        if disabled.is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(key))) {
+            continue;
+        }
+        if enabled_allow.is_some_and(|arr| !arr.iter().any(|v| v.as_str() == Some(key))) {
+            continue;
+        }
+        let provider_entry = providers.and_then(|map| {
+            map.get(key).or_else(|| match pid {
+                crate::llm::types::ProviderId::Custom => map.get("openai-responses"),
+                crate::llm::types::ProviderId::ZAiAnthropic => map.get("zai_anthropic"),
+                _ => None,
+            })
+        });
+        if *pid == crate::llm::types::ProviderId::Custom
+            && !provider_entry
+                .and_then(|v| v.get("baseUrl"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        if pid.uses_subscription() {
+            if crate::llm::codex::status().chatgpt_logged_in {
+                return Some(*pid);
+            }
+            continue;
+        }
+        let has_config_key = provider_entry
+            .and_then(|v| v.get("apiKey"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_env_key = pid
+            .api_key_env_var()
+            .into_iter()
+            .chain(pid.api_key_env_var_aliases().iter().copied())
+            .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
+        if has_config_key || has_env_key {
+            return Some(*pid);
+        }
+    }
+    None
+}
+
+fn normalized_route_provider(route: &Value) -> Option<String> {
+    route
+        .get("provider")
+        .and_then(Value::as_str)
+        .and_then(crate::llm::types::ProviderId::from_route_name)
+        .map(|pid| pid.as_route_name().to_string())
+}
+
+fn route_chain_within_allowed(
+    route: &Value,
+    allowed: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(provider) = normalized_route_provider(route) else {
+        return false;
+    };
+    if !allowed.contains(&provider) {
+        return false;
+    }
+    match route.get("fallback") {
+        Some(fallback) if !fallback.is_null() => route_chain_within_allowed(fallback, allowed),
+        _ => true,
+    }
+}
+
+fn prune_disallowed_fallback(route: &mut Value, allowed: &std::collections::HashSet<String>) {
+    let Some(obj) = route.as_object_mut() else {
+        return;
+    };
+    let should_remove = match obj.get("fallback") {
+        Some(fallback) if !fallback.is_null() => !normalized_route_provider(fallback)
+            .is_some_and(|provider| allowed.contains(&provider)),
+        _ => false,
+    };
+    if should_remove {
+        obj.remove("fallback");
+    } else if let Some(fallback) = obj.get_mut("fallback").filter(|v| !v.is_null()) {
+        prune_disallowed_fallback(fallback, allowed);
+    }
+}
+
+fn apply_chat_route_update(
+    llm: &mut serde_json::Map<String, Value>,
+    has_existing_routes: bool,
+    route: &crate::daemon::protocol::ModelRouteRequest,
+) -> anyhow::Result<()> {
+    let canonical_provider = crate::llm::types::ProviderId::from_route_name(&route.provider)
+        .map(|p| p.as_route_name().to_string())
+        .unwrap_or_else(|| route.provider.clone());
+    let model_id = route.model.trim().to_string();
+    let trusted_providers: std::collections::HashSet<String> = llm
+        .get("memoryInference")
+        .or_else(|| llm.get("memory_inference"))
+        .and_then(|mi| {
+            mi.get("trustedProviders")
+                .or_else(|| mi.get("trusted_providers"))
+        })
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| {
+                    crate::llm::types::ProviderId::from_route_name(s)
+                        .map(|p| p.as_route_name().to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let routing = llm.entry("routing").or_insert_with(|| json!({}));
+    let routing = routing
+        .as_object_mut()
+        .context("llm.routing must be an object")?;
+    let old_chat_provider = routing.get("chat").and_then(normalized_route_provider);
+
+    {
+        let chat = routing.entry("chat").or_insert_with(|| json!({}));
+        let chat = chat
+            .as_object_mut()
+            .context("llm.routing.chat must be an object")?;
+        chat.insert("provider".into(), json!(canonical_provider));
+        chat.insert("model".into(), json!(model_id));
+        match route.reasoning_effort {
+            Some(effort) => {
+                chat.insert("reasoningEffort".into(), json!(effort));
+            }
+            None => {
+                chat.remove("reasoningEffort");
+            }
+        }
+    }
+
+    let mut old_allowed = trusted_providers.clone();
+    if let Some(ref prev) = old_chat_provider {
+        old_allowed.insert(prev.clone());
+    }
+    let mut new_allowed = trusted_providers;
+    new_allowed.insert(canonical_provider.clone());
+
+    if !has_existing_routes || !routing.contains_key("general") {
+        routing.insert(
+            "general".into(),
+            json!({
+                "provider": canonical_provider,
+                "model": model_id,
+            }),
+        );
+    }
+
+    for task in ["memory_dream", "memory_lawyer"] {
+        if !has_existing_routes || !routing.contains_key(task) {
+            routing.insert(
+                task.into(),
+                json!({
+                    "provider": canonical_provider,
+                    "model": model_id,
+                }),
+            );
+            continue;
+        }
+        if old_chat_provider.as_deref() == Some(canonical_provider.as_str()) {
+            continue;
+        }
+        if let Some(existing) = routing.get_mut(task) {
+            let was_valid = route_chain_within_allowed(existing, &old_allowed);
+            let still_valid = route_chain_within_allowed(existing, &new_allowed);
+            if was_valid && !still_valid {
+                if normalized_route_provider(existing)
+                    .is_some_and(|provider| new_allowed.contains(&provider))
+                {
+                    prune_disallowed_fallback(existing, &new_allowed);
+                } else {
+                    *existing = json!({
+                        "provider": canonical_provider,
+                        "model": model_id,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 async fn settings_update_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(request): Json<UpdateSettingsRequest>,
@@ -2605,11 +2828,22 @@ async fn settings_update_handler(
             ));
         }
     }
-    if let Some(Some(ref root)) = request.workspace_root {
-        if let Err(error) = crate::runtime::config::validate_workspace_root(root) {
-            return bad_graph_request(error.to_string());
-        }
-    }
+    let workspace_changed = match &request.workspace_root {
+        Some(Some(root)) => match crate::runtime::config::validate_workspace_root(root) {
+            Ok(canonical) => canonical.as_path() != runtime.workspace_root(),
+            Err(error) => return bad_graph_request(error.to_string()),
+        },
+        Some(None) => std::fs::read_to_string(&runtime.paths().config)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("workspaceRoot")
+                    .and_then(|w| w.as_str())
+                    .map(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false),
+        None => false,
+    };
     let allowed_providers = super::setup::setup_providers();
     let mut normalized_providers = Vec::new();
     for (raw_id, patch) in &request.providers {
@@ -2621,6 +2855,13 @@ async fn settings_update_handler(
         }
         normalized_providers.push((pid, patch.clone()));
     }
+    normalized_providers.sort_by_key(|(pid, patch)| {
+        let supplied_key = patch
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        (!supplied_key, pid.as_route_name())
+    });
     if let Some(ref route) = request.chat_route {
         let Some(pid) = crate::llm::types::ProviderId::from_route_name(&route.provider) else {
             return bad_graph_request(format!("unknown provider `{}`", route.provider));
@@ -2637,7 +2878,6 @@ async fn settings_update_handler(
     }
 
     let providers_changed = !normalized_providers.is_empty();
-    let workspace_changed = request.workspace_root.is_some();
 
     let persist_result = super::setup::update_config_json(runtime.paths(), true, |root, _| {
         if let Some(ref appearance) = request.appearance {
@@ -2721,26 +2961,29 @@ async fn settings_update_handler(
                     }
                 }
             }
+            let has_existing_routes = llm
+                .get("routing")
+                .and_then(Value::as_object)
+                .is_some_and(|r| !r.is_empty());
             if let Some(ref route) = request.chat_route {
-                let canonical_provider = crate::llm::types::ProviderId::from_route_name(&route.provider)
-                    .map(|p| p.as_route_name().to_string())
-                    .unwrap_or_else(|| route.provider.clone());
-                let routing = llm.entry("routing").or_insert_with(|| json!({}));
-                let routing = routing
-                    .as_object_mut()
-                    .context("llm.routing must be an object")?;
-                let chat = routing.entry("chat").or_insert_with(|| json!({}));
-                let chat = chat
-                    .as_object_mut()
-                    .context("llm.routing.chat must be an object")?;
-                chat.insert("provider".into(), json!(canonical_provider));
-                chat.insert("model".into(), json!(route.model.trim()));
-                match route.reasoning_effort {
-                    Some(effort) => {
-                        chat.insert("reasoningEffort".into(), json!(effort));
-                    }
-                    None => {
-                        chat.remove("reasoningEffort");
+                apply_chat_route_update(llm, has_existing_routes, route)?;
+            } else if providers_changed && !has_existing_routes {
+                if let Some(pid) =
+                    first_authenticated_patched_provider(llm, &normalized_providers)
+                {
+                    let model_id = crate::transport::setup::default_model_for(pid);
+                    let routing = llm.entry("routing").or_insert_with(|| json!({}));
+                    let routing = routing
+                        .as_object_mut()
+                        .context("llm.routing must be an object")?;
+                    for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
+                        routing.insert(
+                            task.into(),
+                            json!({
+                                "provider": pid.as_route_name(),
+                                "model": model_id,
+                            }),
+                        );
                     }
                 }
             }
@@ -2752,16 +2995,13 @@ async fn settings_update_handler(
         return setup_error(&error);
     }
 
-    let mut restart_required = providers_changed || workspace_changed;
-    if !restart_required {
-        if let Some(ref route) = request.chat_route {
-            if runtime
-                .llm_registry
-                .set_chat_route(&route.provider, route.model.trim(), route.reasoning_effort)
-                .is_err()
-            {
-                restart_required = true;
-            }
+    let mut restart_required = workspace_changed;
+    if providers_changed || request.chat_route.is_some() {
+        if runtime
+            .reload_llm_config(request.chat_route.is_none())
+            .is_err()
+        {
+            restart_required = true;
         }
     }
 
@@ -5198,6 +5438,7 @@ impl ChatServer {
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))
             .route("/v1/setup", post(setup_handler))
+            .route("/v1/setup/skip", post(setup_skip_handler))
             .route(
                 "/v1/settings",
                 get(settings_get_handler).post(settings_update_handler),
@@ -7918,7 +8159,7 @@ mod tests {
         let refreshed = server.client.get_settings().await.unwrap();
         assert_eq!(refreshed.appearance, "dark");
 
-        // Updating baseUrl marks restartRequired and omits plaintext secret from response.
+        // Updating baseUrl hot-reloads without restart and omits plaintext secret from response.
         let mut patches = std::collections::HashMap::new();
         patches.insert(
             "openai".to_string(),
@@ -7935,7 +8176,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(res2.restart_required);
+        assert!(!res2.restart_required);
+        assert_eq!(
+            runtime
+                .llm_registry
+                .provider(crate::llm::types::ProviderId::OpenAi)
+                .unwrap()
+                .base_url
+                .as_deref(),
+            Some("https://example.invalid/v1")
+        );
         let openai2 = res2
             .settings
             .providers
@@ -7947,5 +8197,260 @@ mod tests {
             Some("https://example.invalid/v1")
         );
         assert_eq!(openai2.api_key_masked.as_deref(), Some("••••9876"));
+
+        // Changing workspaceRoot marks restartRequired.
+        let next_ws = _temp.path().join("other-ws");
+        std::fs::create_dir_all(&next_ws).unwrap();
+        let res3 = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                workspace_root: Some(Some(next_ws.to_string_lossy().into_owned())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(res3.restart_required);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn skipped_setup_runtime_starts_and_configures_provider_live_via_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        crate::daemon::setup::persist_skip_setup(&paths).unwrap();
+        assert!(crate::daemon::setup::runtime_configuration_ready(&paths));
+
+        let runtime = Arc::new(
+            Runtime::start::<crate::composition::DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+
+        let status: crate::daemon::protocol::ControlStatus =
+            server.client.get_json("/v1/setup/status", &[]).await.unwrap();
+        assert!(!status.needs_setup);
+
+        let bootstrap = server.client.bootstrap().await.unwrap();
+        assert!(bootstrap.chat_route.is_none());
+
+        let mut patches = std::collections::HashMap::new();
+        patches.insert(
+            "openrouter".to_string(),
+            crate::daemon::protocol::ProviderSettingsPatch {
+                api_key: Some("sk-live-configured-1234".to_string()),
+                ..Default::default()
+            },
+        );
+        let res = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                providers: patches,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(res.saved);
+        assert!(!res.restart_required);
+        let expected_model =
+            crate::transport::setup::default_model_for(crate::llm::types::ProviderId::OpenRouter);
+        let route = res.settings.chat_route.expect("auto-populated chat route");
+        assert_eq!(route.provider, "openrouter");
+        assert_eq!(route.model, expected_model);
+
+        let bootstrap_after = server.client.bootstrap().await.unwrap();
+        let active_route = bootstrap_after.chat_route.expect("live chatRoute");
+        assert_eq!(active_route.provider, "openrouter");
+        assert_eq!(active_route.model, expected_model);
+        let openrouter_summary = bootstrap_after
+            .providers
+            .iter()
+            .find(|p| p.id == crate::llm::types::ProviderId::OpenRouter)
+            .expect("openrouter summary");
+        assert!(openrouter_summary.authenticated);
+        assert!(bootstrap_after
+            .models
+            .iter()
+            .any(|m| m.info.provider == crate::llm::types::ProviderId::OpenRouter && m.selectable));
+
+        // Re-posting /v1/setup/skip on an already-configured running daemon must be an idempotent no-op.
+        let skip_again: crate::daemon::protocol::SetupResponse =
+            server.client.post_json("/v1/setup/skip", &json!({})).await.unwrap();
+        assert!(skip_again.saved);
+        assert!(!skip_again.restart_required);
+        let bootstrap_still_configured = server.client.bootstrap().await.unwrap();
+        let kept_route = bootstrap_still_configured
+            .chat_route
+            .expect("route must remain intact after skip on configured daemon");
+        assert_eq!(kept_route.provider, "openrouter");
+        assert_eq!(kept_route.model, expected_model);
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[test]
+    fn apply_chat_route_update_preserves_independent_routes_and_only_adjusts_trust_broken_memory_routes(
+    ) {
+        use crate::daemon::protocol::ModelRouteRequest;
+        use crate::llm::types::ReasoningEffort;
+
+        // 1. Empty routing initializes all four required task routes.
+        let mut empty_val = json!({});
+        let empty_llm = empty_val.as_object_mut().unwrap();
+        apply_chat_route_update(
+            empty_llm,
+            false,
+            &ModelRouteRequest {
+                provider: "openai".into(),
+                model: "gpt-4o".into(),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+            },
+        )
+        .unwrap();
+        assert_eq!(empty_llm["routing"]["chat"]["model"], "gpt-4o");
+        assert_eq!(empty_llm["routing"]["chat"]["reasoningEffort"], "medium");
+        assert_eq!(empty_llm["routing"]["general"]["provider"], "openai");
+        assert_eq!(empty_llm["routing"]["general"]["model"], "gpt-4o");
+        assert_eq!(empty_llm["routing"]["memory_dream"]["model"], "gpt-4o");
+        assert_eq!(empty_llm["routing"]["memory_lawyer"]["model"], "gpt-4o");
+
+        // 2. Same-provider chat update preserves independent models, reasoning settings, and fallbacks.
+        let mut same_provider_val = json!({
+            "routing": {
+                "chat": { "provider": "openai", "model": "gpt-4o" },
+                "general": { "provider": "openai", "model": "gpt-4o-mini", "reasoningEffort": "low" },
+                "memory_dream": {
+                    "provider": "openai",
+                    "model": "gpt-4.1-mini",
+                    "reasoningEffort": "high",
+                    "fallback": { "provider": "openai", "model": "gpt-4o-mini" }
+                },
+                "memory_lawyer": { "provider": "openai", "model": "gpt-4.1-mini" }
+            }
+        });
+        let same_llm = same_provider_val.as_object_mut().unwrap();
+        apply_chat_route_update(
+            same_llm,
+            true,
+            &ModelRouteRequest {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                reasoning_effort: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(same_llm["routing"]["chat"]["model"], "gpt-5");
+        assert_eq!(same_llm["routing"]["general"]["model"], "gpt-4o-mini");
+        assert_eq!(same_llm["routing"]["general"]["reasoningEffort"], "low");
+        assert_eq!(same_llm["routing"]["memory_dream"]["model"], "gpt-4.1-mini");
+        assert_eq!(
+            same_llm["routing"]["memory_dream"]["fallback"]["model"],
+            "gpt-4o-mini"
+        );
+        assert_eq!(same_llm["routing"]["memory_lawyer"]["model"], "gpt-4.1-mini");
+
+        // 3. Cross-provider chat update preserves `general` and trusted memory routes,
+        // migrates untrusted memory routes, and prunes untrusted fallbacks while keeping primary.
+        let mut cross_val = json!({
+            "memoryInference": { "trustedProviders": ["openrouter"] },
+            "routing": {
+                "chat": { "provider": "openai", "model": "gpt-4o" },
+                "general": { "provider": "openai", "model": "gpt-4o-mini" },
+                "memory_dream": { "provider": "openai", "model": "gpt-4.1-mini" },
+                "memory_lawyer": {
+                    "provider": "openrouter",
+                    "model": "qwen/qwen-2.5-72b",
+                    "reasoningEffort": "low",
+                    "fallback": { "provider": "openai", "model": "gpt-4o-mini" }
+                }
+            }
+        });
+        let cross_llm = cross_val.as_object_mut().unwrap();
+        apply_chat_route_update(
+            cross_llm,
+            true,
+            &ModelRouteRequest {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                reasoning_effort: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cross_llm["routing"]["chat"]["provider"], "anthropic");
+        assert_eq!(cross_llm["routing"]["general"]["provider"], "openai");
+        assert_eq!(cross_llm["routing"]["general"]["model"], "gpt-4o-mini");
+        assert_eq!(cross_llm["routing"]["memory_dream"]["provider"], "anthropic");
+        assert_eq!(
+            cross_llm["routing"]["memory_dream"]["model"],
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            cross_llm["routing"]["memory_lawyer"]["provider"],
+            "openrouter"
+        );
+        assert_eq!(
+            cross_llm["routing"]["memory_lawyer"]["model"],
+            "qwen/qwen-2.5-72b"
+        );
+        assert_eq!(cross_llm["routing"]["memory_lawyer"]["reasoningEffort"], "low");
+        assert!(cross_llm["routing"]["memory_lawyer"]
+            .get("fallback")
+            .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_chat_route_update_preserves_independent_task_routes() {
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let config_path = std::path::PathBuf::from(&runtime.paths().config);
+
+        let mut disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        disk["llm"]["routing"] = json!({
+            "chat": { "provider": "openrouter", "model": "transport-original" },
+            "general": { "provider": "openrouter", "model": "general-custom", "reasoningEffort": "low" },
+            "memory_dream": {
+                "provider": "openrouter",
+                "model": "dream-custom",
+                "reasoningEffort": "medium",
+                "fallback": { "provider": "openrouter", "model": "dream-fallback" }
+            },
+            "memory_lawyer": { "provider": "openrouter", "model": "lawyer-custom" }
+        });
+        std::fs::write(&config_path, serde_json::to_string_pretty(&disk).unwrap()).unwrap();
+
+        let res = server
+            .client
+            .update_settings(&UpdateSettingsRequest {
+                chat_route: Some(crate::daemon::protocol::ModelRouteRequest {
+                    provider: "openrouter".into(),
+                    model: "chat-updated".into(),
+                    reasoning_effort: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(res.saved);
+        assert!(!res.restart_required);
+        let chat_route = res.settings.chat_route.expect("updated chatRoute");
+        assert_eq!(chat_route.provider, "openrouter");
+        assert_eq!(chat_route.model, "chat-updated");
+
+        let saved_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved_disk["llm"]["routing"]["chat"]["model"], "chat-updated");
+        assert_eq!(saved_disk["llm"]["routing"]["general"]["model"], "general-custom");
+        assert_eq!(saved_disk["llm"]["routing"]["general"]["reasoningEffort"], "low");
+        assert_eq!(saved_disk["llm"]["routing"]["memory_dream"]["model"], "dream-custom");
+        assert_eq!(
+            saved_disk["llm"]["routing"]["memory_dream"]["fallback"]["model"],
+            "dream-fallback"
+        );
+        assert_eq!(saved_disk["llm"]["routing"]["memory_lawyer"]["model"], "lawyer-custom");
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 }

@@ -35,6 +35,7 @@ pub trait DaemonHost: Send + Sync + 'static {
     fn setup_providers(&self) -> Vec<SetupProviderOption>;
     fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection>;
     fn submit_setup(&self, payload: Value) -> anyhow::Result<Value>;
+    fn skip_setup(&self) -> anyhow::Result<Value>;
     fn initial_appearance(&self) -> String;
 
     fn launch_state(&self) -> anyhow::Result<LaunchState> {
@@ -177,6 +178,16 @@ impl MiuMiuNative {
                 serde_json::from_str(&payload_json).context("invalid setup JSON")?;
             reset_cached_client();
             tokio::task::spawn_blocking(move || current_host().submit_setup(payload))
+                .await
+                .map_err(|e| anyhow::anyhow!("join error: {e}"))?
+        })
+    }
+
+    /// Skips initial model provider setup so the desktop can enter the main workspace immediately.
+    pub fn skip_setup() -> Later<String> {
+        spawn_json_later(async move {
+            reset_cached_client();
+            tokio::task::spawn_blocking(|| current_host().skip_setup())
                 .await
                 .map_err(|e| anyhow::anyhow!("join error: {e}"))?
         })
@@ -583,6 +594,10 @@ mod tests {
             self.needs_setup.store(false, Ordering::SeqCst);
             Ok(json!({ "saved": true, "restartRequired": false }))
         }
+        fn skip_setup(&self) -> anyhow::Result<Value> {
+            self.needs_setup.store(false, Ordering::SeqCst);
+            Ok(json!({ "saved": true, "restartRequired": false }))
+        }
         fn initial_appearance(&self) -> String {
             "system".into()
         }
@@ -983,6 +998,11 @@ mod tests {
                     *seen_setup_req_srv.lock().unwrap() = Some(body);
                     configured_srv.store(true, Ordering::SeqCst);
                     json_http_response(&json!({ "saved": true, "restartRequired": false }))
+                } else if req.method == "POST" && req.path == "/v1/setup/skip" {
+                    let body: Value = serde_json::from_str(&req.body).unwrap();
+                    *seen_setup_req_srv.lock().unwrap() = Some(body);
+                    configured_srv.store(true, Ordering::SeqCst);
+                    json_http_response(&json!({ "saved": true, "restartRequired": false }))
                 } else if req.method == "GET" && req.path == "/v1/bootstrap" {
                     json_http_response(&json!({
                         "apiVersion": 2,
@@ -1051,6 +1071,46 @@ mod tests {
         assert_eq!(setup_body["model"], "gpt-4o");
         assert_eq!(setup_body["addCuaMcp"], false);
         assert!(setup_body.get("cuaPath").is_some());
+
+        let conn = host.ensure_daemon().unwrap();
+        assert_eq!(conn.memory_operator_capability, cap);
+
+        let _ = server.shutdown_tx.send(());
+        tokio_rt().block_on(server.task).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_daemon_host_reads_setup_status_and_skips_setup() {
+        let dir = std::env::temp_dir().join(format!("miumiu-native-local-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+
+        let server = start_mock_setup_server(&paths, cap);
+        std::fs::write(
+            &paths.config,
+            json!({ "daemon": { "port": server.port } }).to_string(),
+        )
+        .unwrap();
+
+        let host = LocalDaemonHost::with_paths(paths);
+        let state = host.launch_state().unwrap();
+        assert!(state.needs_setup);
+
+        let resp = host.skip_setup().unwrap();
+        assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
+        assert_eq!(server.seen_setup_req.lock().unwrap().clone(), Some(json!({})));
 
         let conn = host.ensure_daemon().unwrap();
         assert_eq!(conn.memory_operator_capability, cap);

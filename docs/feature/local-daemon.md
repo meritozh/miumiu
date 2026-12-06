@@ -79,8 +79,12 @@ rollback with an old binary.
 
 ## Configuration
 
-`config.json` requires LLM routes and an `agents` section when Runtime starts.
-The first-run stub uses the selected Bundle's built-in profile.
+`config.json` requires an `agents` section and `llm` section when Runtime starts.
+`llm.routing` may be empty (`{}`) when a user skips initial provider setup so
+the workspace can open before credentials are configured; once any route is set,
+all four required task routes (`chat`, `memory_dream`, `memory_lawyer`, `general`)
+and their credentials must validate. The first-run stub uses the selected Bundle's
+built-in profile.
 
 ```json
 {
@@ -165,10 +169,13 @@ previews with original source references; `/history` and `/source` retain access
 to the complete bytes. SSE text preserves blank lines and leading whitespace.
 
 Initial setup is served by the daemon before model credentials or the required
-agent profile exist. Setup validates the selected bundle before saving choices.
+agent profile exist. Setup validates the selected bundle before saving choices,
+or accepts `POST /v1/setup/skip` to persist an unconfigured `llm.routing` (`{}`)
+so the user can enter the workspace immediately and configure providers later.
 The same bound socket stays reserved while the runtime opens its stores, then
 passes directly to the production server. Both executable targets handle the
 foreground service arguments before opening a desktop window.
-Changing provider or model settings while the daemon is running saves the
-validated configuration and reports that `miumiu service stop` followed by
-`miumiu service start` is required to use it.
+Changing provider credentials, endpoints, or model routes via `POST /v1/settings`
+saves the validated configuration and hot-reloads the live model registry without
+restarting the daemon; changing `workspaceRoot` still reports that a daemon
+restart (`miumiu service stop` followed by `miumiu service start`) is required.

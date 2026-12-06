@@ -624,55 +624,57 @@ fn load_config_impl(
         .then(crate::codex::status);
 
     llm.validate_endpoints().map_err(ConfigError::Validation)?;
-    for task_type in REQUIRED_TASK_TYPES {
-        let route = llm.routing.get(&task_type).ok_or_else(|| {
-            ConfigError::Validation(format!(
-                "missing routing for required task type '{task_type:?}'"
-            ))
-        })?;
+    if !llm.routing.is_empty() {
+        for task_type in REQUIRED_TASK_TYPES {
+            let route = llm.routing.get(&task_type).ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "missing routing for required task type '{task_type:?}'"
+                ))
+            })?;
 
-        // Validate the route (model non-empty, fallback valid, etc.).
-        validate_route(route, task_type, &paths.config)?;
-        let provider = &route.provider;
-        if ProviderId::from_route_name(provider) == Some(ProviderId::Codex) {
-            let status = codex_status
-                .as_ref()
-                .expect("Codex status must be loaded for a Codex route");
-            if !status.chatgpt_logged_in {
-                return Err(ConfigError::Validation(format!(
-                    "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; \
-                     run `codex login` or `miumiu setup`",
-                    status.detail
-                )));
+            // Validate the route (model non-empty, fallback valid, etc.).
+            validate_route(route, task_type, &paths.config)?;
+            let provider = &route.provider;
+            if ProviderId::from_route_name(provider) == Some(ProviderId::Codex) {
+                let status = codex_status
+                    .as_ref()
+                    .expect("Codex status must be loaded for a Codex route");
+                if !status.chatgpt_logged_in {
+                    return Err(ConfigError::Validation(format!(
+                        "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; \
+                         run `codex login` or `miumiu setup`",
+                        status.detail
+                    )));
+                }
+                continue;
             }
-            continue;
-        }
-        let api_key = llm
-            .providers
-            .get(
-                ProviderId::from_route_name(provider)
-                    .map(|p| p.as_route_name())
-                    .unwrap_or(provider),
-            )
-            .and_then(|p| p.api_key.as_ref())
-            .map(|s| s.expose())
-            .unwrap_or("");
-
-        if api_key.is_empty() {
-            let env_key = env_key_name(provider);
-            let id = ProviderId::from_route_name(provider);
-            let authenticated = std::iter::once(env_key.as_str())
-                .chain(
-                    id.into_iter()
-                        .flat_map(|p| p.api_key_env_var_aliases().iter().copied()),
+            let api_key = llm
+                .providers
+                .get(
+                    ProviderId::from_route_name(provider)
+                        .map(|p| p.as_route_name())
+                        .unwrap_or(provider),
                 )
-                .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
-            if !authenticated {
-                return Err(ConfigError::Validation(format!(
-                    "missing API key for provider '{}' (used by routing.{:?}), \
-                     set llm.providers.{}.apiKey in {} or export {}",
-                    provider, task_type, provider, paths.config, env_key
-                )));
+                .and_then(|p| p.api_key.as_ref())
+                .map(|s| s.expose())
+                .unwrap_or("");
+
+            if api_key.is_empty() {
+                let env_key = env_key_name(provider);
+                let id = ProviderId::from_route_name(provider);
+                let authenticated = std::iter::once(env_key.as_str())
+                    .chain(
+                        id.into_iter()
+                            .flat_map(|p| p.api_key_env_var_aliases().iter().copied()),
+                    )
+                    .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
+                if !authenticated {
+                    return Err(ConfigError::Validation(format!(
+                        "missing API key for provider '{}' (used by routing.{:?}), \
+                         set llm.providers.{}.apiKey in {} or export {}",
+                        provider, task_type, provider, paths.config, env_key
+                    )));
+                }
             }
         }
     }
@@ -1007,5 +1009,31 @@ mod tests {
         std::fs::write(&config_path, serde_json::to_string(&invalid).unwrap()).unwrap();
         let err = load_config(&paths).unwrap_err();
         assert!(matches!(err, ConfigError::Validation(msg) if msg.contains("desktop.appearance")));
+    }
+
+    #[test]
+    fn load_config_allows_unconfigured_empty_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let paths = RuntimePaths {
+            config: config_path.to_string_lossy().to_string(),
+            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
+        };
+        let json = serde_json::json!({
+            "agents": AgentProfilesConfig::default(),
+            "llm": {
+                "providers": {},
+                "routing": {}
+            }
+        });
+        std::fs::write(&config_path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let result = load_config_for_profile(&paths, &crate::compiled_default_profile()).unwrap();
+        match result {
+            LoadConfigResult::Ok(cfg) => {
+                assert!(cfg.llm.routing.is_empty());
+            }
+            LoadConfigResult::StubWritten { .. } => panic!("expected Ok"),
+        }
     }
 }

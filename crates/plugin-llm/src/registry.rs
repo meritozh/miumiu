@@ -18,17 +18,26 @@ pub use miumiu_contracts::model::{
 };
 
 #[derive(Debug)]
-pub struct Registry {
+struct RegistryState {
+    generation: u64,
     providers: HashMap<ProviderId, ProviderEntry>,
     models: BTreeMap<(ProviderId, String), ResolvedModel>,
-    /// Per-task routing. Behind a lock so `/model` can swap a route at runtime
-    /// without rebuilding the registry. `providers` and `models` stay
-    /// immutable for the registry's lifetime.
-    routing: RwLock<HashMap<TaskType, RouteConfig>>,
+    routing: HashMap<TaskType, RouteConfig>,
+}
+
+#[derive(Debug)]
+pub struct Registry {
+    /// Providers, models, and routing behind a single lock so live settings
+    /// reloads swap credentials and routes atomically.
+    state: RwLock<RegistryState>,
 }
 
 impl Registry {
-    pub fn build(catalog: Vec<ModelInfo>, cfg: &LlmConfig) -> Result<Self> {
+    fn build_state(
+        catalog: Vec<ModelInfo>,
+        cfg: &LlmConfig,
+        generation: u64,
+    ) -> Result<RegistryState> {
         // 1. Seed `models` from the catalog as Source::Catalog.
         let mut models: BTreeMap<(ProviderId, String), ResolvedModel> = BTreeMap::new();
         for m in catalog {
@@ -114,36 +123,62 @@ impl Registry {
             }
         }
 
-        Ok(Self {
+        Ok(RegistryState {
+            generation,
             providers,
             models,
-            routing: RwLock::new(cfg.routing.clone()),
+            routing: cfg.routing.clone(),
         })
     }
 
-    pub fn resolve_route(&self, task: TaskType) -> Result<RoutedModel<'_>> {
-        // Clone the RouteConfig out from under the read lock so it can outlive
-        // the guard; provider/model are borrows from the immutable maps.
-        let route = {
-            let routing = self.routing.read().expect("routing lock poisoned");
-            routing
-                .get(&task)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no route configured for {task:?}"))?
-        };
+    pub fn build(catalog: Vec<ModelInfo>, cfg: &LlmConfig) -> Result<Self> {
+        let state = Self::build_state(catalog, cfg, 1)?;
+        Ok(Self {
+            state: RwLock::new(state),
+        })
+    }
+
+    /// Rebuild providers, models, and routing from fresh config and catalog,
+    /// atomically swapping state and advancing the generation counter if valid.
+    pub fn reload(&self, catalog: Vec<ModelInfo>, cfg: &LlmConfig) -> Result<()> {
+        let mut next = Self::build_state(catalog, cfg, 0)?;
+        let mut guard = self.state.write().expect("registry lock poisoned");
+        next.generation = guard.generation.saturating_add(1);
+        *guard = next;
+        Ok(())
+    }
+
+    /// Monotonic generation incremented on every successful `reload`.
+    pub fn generation(&self) -> u64 {
+        self.state.read().expect("registry lock poisoned").generation
+    }
+
+    pub fn resolve_route(&self, task: TaskType) -> Result<RoutedModel> {
+        let state = self.state.read().expect("registry lock poisoned");
+        let route = state
+            .routing
+            .get(&task)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no route configured for {task:?}; configure a model provider in Settings"
+                )
+            })?;
         let pid = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
             anyhow::anyhow!("route {task:?} provider '{}' unknown", route.provider)
         })?;
-        let provider = self
+        let provider = state
             .providers
             .get(&pid)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
         if !provider.enabled {
             bail!("provider {pid} is disabled by config");
         }
-        let model = self
+        let model = state
             .models
             .get(&(pid, route.model.clone()))
+            .cloned()
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "model {pid}/{} not in registry — add it under providers.{}.models",
@@ -169,7 +204,8 @@ impl Registry {
     ) -> Result<()> {
         let pid = ProviderId::from_route_name(provider)
             .ok_or_else(|| anyhow::anyhow!("unknown provider '{provider}'"))?;
-        let entry = self
+        let mut state = self.state.write().expect("registry lock poisoned");
+        let entry = state
             .providers
             .get(&pid)
             .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
@@ -186,7 +222,7 @@ impl Registry {
                 pid.api_key_env_var().unwrap_or("the provider API key")
             );
         }
-        let catalog_model = self.get_model(pid, model);
+        let catalog_model = state.models.get(&(pid, model.to_string()));
         if catalog_model.is_none() && pid != ProviderId::OpenRouter {
             bail!(
                 "model {pid}/{model} not in registry — add it under providers.{}.models",
@@ -198,58 +234,84 @@ impl Registry {
         } else {
             reasoning_effort
         };
-        let mut routing = self.routing.write().expect("routing lock poisoned");
-        routing.insert(
+        let canonical_provider = pid.as_route_name().to_string();
+        state.routing.insert(
             TaskType::Chat,
             RouteConfig {
-                provider: provider.to_string(),
+                provider: canonical_provider.clone(),
                 model: model.to_string(),
                 fallback: None,
                 reasoning_effort: normalized_effort,
             },
         );
+        for task in [
+            TaskType::MemoryDream,
+            TaskType::MemoryLawyer,
+            TaskType::General,
+        ] {
+            state.routing.entry(task).or_insert_with(|| RouteConfig {
+                provider: canonical_provider.clone(),
+                model: model.to_string(),
+                fallback: None,
+                reasoning_effort: None,
+            });
+        }
         Ok(())
     }
 
-    pub fn provider(&self, id: ProviderId) -> Option<&ProviderEntry> {
-        self.providers.get(&id)
+    pub fn provider(&self, id: ProviderId) -> Option<ProviderEntry> {
+        self.state
+            .read()
+            .expect("registry lock poisoned")
+            .providers
+            .get(&id)
+            .cloned()
     }
 
-    pub fn list_providers(&self) -> Vec<&ProviderEntry> {
-        let mut entries: Vec<_> = self.providers.values().collect();
+    pub fn list_providers(&self) -> Vec<ProviderEntry> {
+        let state = self.state.read().expect("registry lock poisoned");
+        let mut entries: Vec<_> = state.providers.values().cloned().collect();
         entries.sort_by_key(|e| e.id.as_route_name());
         entries
     }
 
-    pub fn list_models(&self, by: Option<ProviderId>) -> Vec<&ResolvedModel> {
-        self.models
+    pub fn list_models(&self, by: Option<ProviderId>) -> Vec<ResolvedModel> {
+        self.state
+            .read()
+            .expect("registry lock poisoned")
+            .models
             .values()
             .filter(|m| by.is_none_or(|p| m.info.provider == p))
+            .cloned()
             .collect()
     }
 
-    pub fn get_model(&self, p: ProviderId, m: &str) -> Option<&ResolvedModel> {
-        self.models.get(&(p, m.to_string()))
+    pub fn get_model(&self, p: ProviderId, m: &str) -> Option<ResolvedModel> {
+        self.state
+            .read()
+            .expect("registry lock poisoned")
+            .models
+            .get(&(p, m.to_string()))
+            .cloned()
     }
 
     /// Resolve an arbitrary (provider, model) pair into a `RoutedModel`,
     /// without looking at the per-task routing table. Used for fallback
     /// routes that aren't the primary configured task route.
-    pub fn resolve_provider_model<'a>(
-        &'a self,
-        pid: ProviderId,
-        model_id: &str,
-    ) -> Result<RoutedModel<'a>> {
-        let provider = self
+    pub fn resolve_provider_model(&self, pid: ProviderId, model_id: &str) -> Result<RoutedModel> {
+        let state = self.state.read().expect("registry lock poisoned");
+        let provider = state
             .providers
             .get(&pid)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
         if !provider.enabled {
             bail!("provider {pid} is disabled by config");
         }
-        let model = self
+        let model = state
             .models
             .get(&(pid, model_id.to_string()))
+            .cloned()
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "model {pid}/{model_id} not in registry — add it under providers.{}.models",
@@ -271,9 +333,10 @@ impl Registry {
     /// Current route for a task, if configured. Clones out from under the
     /// read lock.
     pub fn route_for(&self, task: TaskType) -> Option<RouteConfig> {
-        self.routing
+        self.state
             .read()
-            .expect("routing lock poisoned")
+            .expect("registry lock poisoned")
+            .routing
             .get(&task)
             .cloned()
     }
@@ -657,8 +720,12 @@ mod tests {
         assert!(entry.is_authenticated());
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn config_key_beats_env_key() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("ANTHROPIC_API_KEY");
         let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
         let pcfg = LlmProviderConfig {
             api_key: Some(SecretString::from("from-cfg")),
@@ -673,7 +740,10 @@ mod tests {
         assert_eq!(provider.key_source, KeySource::Config);
         assert_eq!(provider.api_key.as_ref().unwrap().expose(), "from-cfg");
 
-        std::env::remove_var("ANTHROPIC_API_KEY");
+        match prev {
+            Some(v) => std::env::set_var("ANTHROPIC_API_KEY", v),
+            None => std::env::remove_var("ANTHROPIC_API_KEY"),
+        }
     }
 
     #[test]
@@ -776,5 +846,111 @@ mod tests {
         let registry = keyed_registry();
         let err = registry.set_chat_route("nope", "x", None).unwrap_err();
         assert!(err.to_string().contains("unknown provider"));
+    }
+
+    #[test]
+    fn build_allows_empty_routing() {
+        let cfg = LlmConfig {
+            providers: HashMap::new(),
+            routing: HashMap::new(),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
+        };
+        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
+        assert_eq!(registry.generation(), 1);
+        assert!(registry.route_for(TaskType::Chat).is_none());
+        let err = registry.resolve_route(TaskType::Chat).unwrap_err();
+        assert!(err.to_string().contains("configure a model provider"));
+        assert_eq!(registry.list_models(None).len(), 2);
+    }
+
+    #[test]
+    fn set_chat_route_initializes_missing_background_routes_when_routing_was_empty() {
+        let mut cfg = LlmConfig {
+            providers: HashMap::new(),
+            routing: HashMap::new(),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
+        };
+        cfg.providers.insert(
+            "anthropic".into(),
+            LlmProviderConfig {
+                api_key: Some(SecretString::from("k1")),
+                ..Default::default()
+            },
+        );
+        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
+        assert!(registry.route_for(TaskType::Chat).is_none());
+        assert!(registry.route_for(TaskType::General).is_none());
+
+        registry
+            .set_chat_route("anthropic", "claude-sonnet-4-6", Some(ReasoningEffort::High))
+            .unwrap();
+
+        for task in [
+            TaskType::Chat,
+            TaskType::General,
+            TaskType::MemoryDream,
+            TaskType::MemoryLawyer,
+        ] {
+            let routed = registry.resolve_route(task).unwrap();
+            assert_eq!(routed.model.info.provider, ProviderId::Anthropic);
+            assert_eq!(routed.model.info.id, "claude-sonnet-4-6");
+        }
+    }
+
+    #[test]
+    fn reload_updates_credentials_routes_and_generation_atomically() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("ANTHROPIC_API_KEY");
+        std::env::remove_var("ANTHROPIC_API_KEY");
+
+        let empty_cfg = LlmConfig {
+            providers: HashMap::new(),
+            routing: HashMap::new(),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
+        };
+        let registry = Registry::build(catalog_sample(), &empty_cfg).unwrap();
+        assert_eq!(registry.generation(), 1);
+        assert!(!registry
+            .provider(ProviderId::Anthropic)
+            .unwrap()
+            .is_authenticated());
+
+        // Failed reload preserves prior state and generation.
+        let invalid_cfg = cfg_routed_to("anthropic", "nonexistent-model");
+        assert!(registry.reload(catalog_sample(), &invalid_cfg).is_err());
+        assert_eq!(registry.generation(), 1);
+        assert!(registry.route_for(TaskType::Chat).is_none());
+
+        // Valid reload swaps credentials, routes, and bumps generation.
+        let mut next_cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
+        next_cfg.providers.insert(
+            "anthropic".into(),
+            LlmProviderConfig {
+                api_key: Some(SecretString::from("sk-new")),
+                base_url: Some("https://anthropic.example/v1".into()),
+                ..Default::default()
+            },
+        );
+        registry.reload(catalog_sample(), &next_cfg).unwrap();
+        assert_eq!(registry.generation(), 2);
+        let entry = registry.provider(ProviderId::Anthropic).unwrap();
+        assert!(entry.is_authenticated());
+        assert_eq!(entry.key_source, KeySource::Config);
+        assert_eq!(
+            entry.base_url.as_deref(),
+            Some("https://anthropic.example/v1")
+        );
+        let routed = registry.resolve_route(TaskType::Chat).unwrap();
+        assert_eq!(routed.model.info.id, "claude-sonnet-4-6");
+
+        if let Some(v) = prev {
+            std::env::set_var("ANTHROPIC_API_KEY", v);
+        }
     }
 }
