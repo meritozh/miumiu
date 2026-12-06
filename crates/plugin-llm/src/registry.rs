@@ -234,15 +234,28 @@ impl Registry {
         } else {
             reasoning_effort
         };
+        let canonical_provider = pid.as_route_name().to_string();
         state.routing.insert(
             TaskType::Chat,
             RouteConfig {
-                provider: provider.to_string(),
+                provider: canonical_provider.clone(),
                 model: model.to_string(),
                 fallback: None,
                 reasoning_effort: normalized_effort,
             },
         );
+        for task in [
+            TaskType::MemoryDream,
+            TaskType::MemoryLawyer,
+            TaskType::General,
+        ] {
+            state.routing.entry(task).or_insert_with(|| RouteConfig {
+                provider: canonical_provider.clone(),
+                model: model.to_string(),
+                fallback: None,
+                reasoning_effort: None,
+            });
+        }
         Ok(())
     }
 
@@ -850,6 +863,42 @@ mod tests {
         let err = registry.resolve_route(TaskType::Chat).unwrap_err();
         assert!(err.to_string().contains("configure a model provider"));
         assert_eq!(registry.list_models(None).len(), 2);
+    }
+
+    #[test]
+    fn set_chat_route_initializes_missing_background_routes_when_routing_was_empty() {
+        let mut cfg = LlmConfig {
+            providers: HashMap::new(),
+            routing: HashMap::new(),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
+        };
+        cfg.providers.insert(
+            "anthropic".into(),
+            LlmProviderConfig {
+                api_key: Some(SecretString::from("k1")),
+                ..Default::default()
+            },
+        );
+        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
+        assert!(registry.route_for(TaskType::Chat).is_none());
+        assert!(registry.route_for(TaskType::General).is_none());
+
+        registry
+            .set_chat_route("anthropic", "claude-sonnet-4-6", Some(ReasoningEffort::High))
+            .unwrap();
+
+        for task in [
+            TaskType::Chat,
+            TaskType::General,
+            TaskType::MemoryDream,
+            TaskType::MemoryLawyer,
+        ] {
+            let routed = registry.resolve_route(task).unwrap();
+            assert_eq!(routed.model.info.provider, ProviderId::Anthropic);
+            assert_eq!(routed.model.info.id, "claude-sonnet-4-6");
+        }
     }
 
     #[test]

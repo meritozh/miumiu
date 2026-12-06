@@ -4,6 +4,7 @@ import {
   activeSessionId,
   activeWorkspaceRoot,
   cancelEditTurn,
+  chatRoute,
   copiedId,
   copyMessageText,
   editingRunId,
@@ -512,14 +513,16 @@ export function MessageList() {
       <View class="w-full max-w-[760px] self-center gap-6">
         <If when={turns().length === 0 && !isStreamingActive()}>
           <If
-            when={hasConfiguredProvider()}
+            when={Boolean(chatRoute())}
             else={
               <View class="py-20 items-center justify-center gap-3">
                 <Text class="text-[18px] font-semibold text-foreground">
                   How can MiuMiu help?
                 </Text>
                 <Text class="text-[13px] text-muted-foreground">
-                  No model provider configured yet. Set one up in Settings to start chatting.
+                  {hasConfiguredProvider()
+                    ? "No chat model selected yet. Pick a model below or set a default in Settings."
+                    : "No model provider configured yet. Set one up in Settings to start chatting."}
                 </Text>
                 <View
                   testID="open-settings-cta"

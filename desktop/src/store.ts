@@ -159,15 +159,21 @@ export const hasConfiguredProvider = computed<boolean>(() => {
 
 export const selectedModelSummary = computed<ModelSummary | null>(() => {
   const route = chatRoute();
+  if (!route) return null;
   const list = models();
-  if (route) {
-    const exact = list.find(
+  return (
+    list.find(
       (m) => m.info.provider === route.provider && m.info.id === route.model,
-    );
-    if (exact) return exact;
-  }
-  return list.find((m) => m.selectable) ?? null;
+    ) ?? null
+  );
 });
+
+export function missingChatRouteError(): string | null {
+  if (chatRoute()) return null;
+  return hasConfiguredProvider()
+    ? "No chat model selected yet. Choose a model below or set a default in Settings."
+    : "No model provider configured yet. Open Settings to configure a provider.";
+}
 
 export const selectedModelSupportsReasoning = computed<boolean>(() => {
   return Boolean(selectedModelSummary()?.info.capabilities.reasoning);
@@ -687,8 +693,9 @@ export async function sendMessage(): Promise<void> {
   if (!sid || (!text && attachments.length === 0) || streamingSessionId() !== null) {
     return;
   }
-  if (!chatRoute() && !hasConfiguredProvider()) {
-    showError("No model provider configured yet. Open Settings to configure a provider.");
+  const routeError = missingChatRouteError();
+  if (routeError) {
+    showError(routeError);
     return;
   }
 
@@ -771,6 +778,11 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
   const sid = activeSessionId();
   const nextText = editingText().trim();
   if (!sid || !nextText || streamingSessionId() !== null) return;
+  const routeError = missingChatRouteError();
+  if (routeError) {
+    showError(routeError);
+    return;
+  }
 
   const userItem = turn.items.find((it) => it.content.type === "user_message");
   const originalAttachments =
