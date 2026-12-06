@@ -24,14 +24,20 @@ pub struct RuntimePaths {
 
 impl RuntimePaths {
     pub fn resolve(root: &str) -> Self {
-        let root_path = Path::new(root);
+        let trimmed = root.trim_end_matches('/');
+        let normalized = if trimmed.is_empty() && !root.is_empty() {
+            "/"
+        } else {
+            trimmed
+        };
+        let root_path = Path::new(normalized);
         let state_dir = root_path.join("state-v2");
         let data_dir = root_path.join("data");
         let run_dir = root_path.join("run");
         let catalog_dir = root_path.join("catalog");
 
         Self {
-            root: root.to_string(),
+            root: normalized.to_string(),
             config: root_path.join("config.json").to_string_lossy().to_string(),
             state_dir: state_dir.to_string_lossy().to_string(),
             runtime_store_dir: state_dir
@@ -114,6 +120,17 @@ mod tests {
         assert_eq!(paths.hooks_dir, "/tmp/miumiu/hooks");
         assert_eq!(paths.catalog_dir, "/tmp/miumiu/catalog");
         assert_eq!(paths.catalog, "/tmp/miumiu/catalog/catalog.json");
+    }
+
+    #[test]
+    fn resolve_normalizes_trailing_slashes() {
+        let paths = RuntimePaths::resolve("/tmp/miumiu/");
+        assert_eq!(paths.root, "/tmp/miumiu");
+        assert_eq!(paths.config, "/tmp/miumiu/config.json");
+
+        let root_paths = RuntimePaths::resolve("/");
+        assert_eq!(root_paths.root, "/");
+        assert_eq!(root_paths.config, "/config.json");
     }
 
     #[test]
