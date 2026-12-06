@@ -11,7 +11,12 @@ import {
   updateAppearance,
   workspaceRoot,
 } from "../store";
-import type { AppearanceMode, ProviderSettingsPatch } from "../types";
+import type {
+  AppearanceMode,
+  ProviderSettingsPatch,
+  ProviderSettingsView,
+  ReasoningEffort,
+} from "../types";
 
 const APPEARANCE_MODES: { value: AppearanceMode; label: string }[] = [
   { value: "system", label: "System" },
@@ -23,6 +28,9 @@ export function SettingsView() {
   const wsDraft = signal("");
   const apiKeyDrafts = signal<Record<string, string>>({});
   const baseUrlDrafts = signal<Record<string, string>>({});
+  const defaultProviderDraft = signal("");
+  const defaultModelDraft = signal("");
+  const routeDirty = signal(false);
   const saving = signal(false);
   const statusBanner = signal<string | null>(null);
 
@@ -35,11 +43,27 @@ export function SettingsView() {
     }
     baseUrlDrafts.set(urls);
     apiKeyDrafts.set({});
+    defaultProviderDraft.set(snap?.chatRoute?.provider ?? "");
+    defaultModelDraft.set(snap?.chatRoute?.model ?? "");
+    routeDirty.set(false);
   });
 
   const handleBrowseWorkspace = async () => {
     const picked = await bridge.pickFolder();
     if (picked) wsDraft.set(picked);
+  };
+
+  const handleSelectDefaultProvider = (p: ProviderSettingsView) => {
+    const prevProvider = (settingsSnapshot()?.providers ?? []).find(
+      (item) => item.id === defaultProviderDraft(),
+    );
+    const prevDefaultModel = prevProvider?.defaultModel ?? "";
+    const currentModel = defaultModelDraft().trim();
+    defaultProviderDraft.set(p.id);
+    if (!currentModel || currentModel === prevDefaultModel) {
+      defaultModelDraft.set(p.defaultModel ?? "");
+    }
+    routeDirty.set(true);
   };
 
   const handleSave = async () => {
@@ -63,16 +87,39 @@ export function SettingsView() {
         }
       }
 
-      const res = await saveSettingsPatch({
+      const baselineWs = snap?.workspaceRoot ?? workspaceRoot();
+      const nextWs = wsDraft().trim();
+      const savePayload: {
+        appearance: AppearanceMode;
+        workspaceRoot?: string;
+        chatRoute?: {
+          provider: string;
+          model: string;
+          reasoningEffort?: ReasoningEffort | null;
+        };
+        providers: Record<string, ProviderSettingsPatch>;
+      } = {
         appearance: appearance(),
-        workspaceRoot: wsDraft().trim(),
         providers: patchProviders,
-      });
+      };
+      if (nextWs && nextWs !== baselineWs) {
+        savePayload.workspaceRoot = nextWs;
+      }
+      const chosenProvider = defaultProviderDraft().trim();
+      const chosenModel = defaultModelDraft().trim();
+      if (routeDirty() && chosenProvider && chosenModel) {
+        savePayload.chatRoute = {
+          provider: chosenProvider,
+          model: chosenModel,
+        };
+      }
+
+      const res = await saveSettingsPatch(savePayload);
       if (res) {
         apiKeyDrafts.set({});
         statusBanner.set(
           res.restartRequired
-            ? "Settings saved. Restart the daemon to apply provider credential/endpoint updates."
+            ? "Settings saved. Restart the daemon to apply workspace folder updates."
             : "Settings saved.",
         );
       }
@@ -181,7 +228,14 @@ export function SettingsView() {
               </View>
             </View>
           </View>
-          <If when={chatRoute()}>
+          <If
+            when={chatRoute()}
+            else={
+              <Text class="text-[12px] text-muted-foreground">
+                No default model configured yet.
+              </Text>
+            }
+          >
             {(route) => (
               <Text class="text-[12px] text-muted-foreground">
                 Active route: {route().provider} / {route().model}
@@ -191,6 +245,54 @@ export function SettingsView() {
               </Text>
             )}
           </If>
+          <View class="gap-1.5">
+            <Text class="text-[12px] font-medium text-muted-foreground">
+              Default Provider
+            </Text>
+            <View class="flex-row flex-wrap gap-1.5">
+              <Each of={settingsSnapshot()?.providers ?? []} key={(p) => p.id}>
+                {(p) => {
+                  const active = () => defaultProviderDraft() === p().id;
+                  return (
+                    <View
+                      testID={`settings-route-provider-${p().id}`}
+                      role="button"
+                      accessibilityLabel={`Default provider ${p().label || p().id}`}
+                      class={`rounded-lg border px-3 py-1.5 ${
+                        active()
+                          ? "border-[#007AFF] bg-[#007AFF] dark:border-[#0A84FF] dark:bg-[#0A84FF]"
+                          : "border-border bg-background hover:bg-secondary"
+                      }`}
+                      onPress={() => handleSelectDefaultProvider(p())}
+                    >
+                      <Text
+                        class={`text-[12px] font-medium ${
+                          active() ? "text-white" : "text-foreground"
+                        }`}
+                      >
+                        {p().label || p().id}
+                      </Text>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
+          <View class="gap-1.5">
+            <Text class="text-[12px] font-medium text-muted-foreground">
+              Default Model
+            </Text>
+            <Input
+              testID="settings-default-model-input"
+              placeholder="Select a provider or enter model ID..."
+              value={defaultModelDraft()}
+              onChange={(e) => {
+                defaultModelDraft.set(e.value);
+                routeDirty.set(true);
+              }}
+              class="rounded-lg border border-input bg-background px-3 py-2 text-[13px] text-foreground"
+            />
+          </View>
         </View>
 
         {/* Providers Configuration */}
@@ -203,7 +305,7 @@ export function SettingsView() {
               <View class="rounded-xl border border-border bg-background p-3 gap-2">
                 <View class="flex-row items-center justify-between">
                   <Text class="text-[13px] font-semibold text-foreground">
-                    {prov().id}
+                    {prov().label || prov().id}
                   </Text>
                   <Text class="text-[11px] text-muted-foreground">
                     {prov().authenticated
@@ -211,41 +313,52 @@ export function SettingsView() {
                       : "Not configured"}
                   </Text>
                 </View>
-                <View class="gap-1">
-                  <Text class="text-[11px] text-muted-foreground">
-                    API Key (leave blank to keep current)
+                <If
+                  when={prov().usesSubscription}
+                  else={
+                    <View class="gap-2">
+                      <View class="gap-1">
+                        <Text class="text-[11px] text-muted-foreground">
+                          API Key (leave blank to keep current)
+                        </Text>
+                        <Input
+                          testID={`provider-key-${prov().id}`}
+                          masked={true}
+                          placeholder={prov().apiKeyMasked || "Enter API key..."}
+                          value={apiKeyDrafts()[prov().id] ?? ""}
+                          onChange={(e) =>
+                            apiKeyDrafts.update((prev) => ({
+                              ...prev,
+                              [prov().id]: e.value,
+                            }))
+                          }
+                          class="rounded-lg border border-input bg-card px-2.5 py-1.5 text-[12px] text-foreground"
+                        />
+                      </View>
+                      <View class="gap-1">
+                        <Text class="text-[11px] text-muted-foreground">
+                          Base URL
+                        </Text>
+                        <Input
+                          testID={`provider-url-${prov().id}`}
+                          placeholder={prov().defaultBaseUrl || "https://..."}
+                          value={baseUrlDrafts()[prov().id] ?? ""}
+                          onChange={(e) =>
+                            baseUrlDrafts.update((prev) => ({
+                              ...prev,
+                              [prov().id]: e.value,
+                            }))
+                          }
+                          class="rounded-lg border border-input bg-card px-2.5 py-1.5 text-[12px] text-foreground"
+                        />
+                      </View>
+                    </View>
+                  }
+                >
+                  <Text class="text-[12px] text-muted-foreground">
+                    Uses ChatGPT subscription (run `codex login` if not signed in).
                   </Text>
-                  <Input
-                    testID={`provider-key-${prov().id}`}
-                    masked={true}
-                    placeholder={prov().apiKeyMasked || "Enter API key..."}
-                    value={apiKeyDrafts()[prov().id] ?? ""}
-                    onChange={(e) =>
-                      apiKeyDrafts.update((prev) => ({
-                        ...prev,
-                        [prov().id]: e.value,
-                      }))
-                    }
-                    class="rounded-lg border border-input bg-card px-2.5 py-1.5 text-[12px] text-foreground"
-                  />
-                </View>
-                <View class="gap-1">
-                  <Text class="text-[11px] text-muted-foreground">
-                    Base URL
-                  </Text>
-                  <Input
-                    testID={`provider-url-${prov().id}`}
-                    placeholder="https://..."
-                    value={baseUrlDrafts()[prov().id] ?? ""}
-                    onChange={(e) =>
-                      baseUrlDrafts.update((prev) => ({
-                        ...prev,
-                        [prov().id]: e.value,
-                      }))
-                    }
-                    class="rounded-lg border border-input bg-card px-2.5 py-1.5 text-[12px] text-foreground"
-                  />
-                </View>
+                </If>
               </View>
             )}
           </Each>

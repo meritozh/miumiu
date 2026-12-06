@@ -18,6 +18,7 @@ import {
   setupProviders,
   settingsOpen,
   sidebarOpen,
+  skipOnboarding,
   toastError,
 } from "./src/store";
 
@@ -69,9 +70,24 @@ function OnboardingScreen() {
             Welcome to MiuMiu
           </Text>
           <Text class="text-[13px] text-muted-foreground mt-1">
-            Configure a provider to start your personal agent workspace ({dataRoot()}).
+            Configure a model provider now, or skip and set it up later in Settings ({dataRoot()}).
           </Text>
         </View>
+
+        <If when={toastError()}>
+          {(err) => (
+            <View class="flex-row items-center justify-between rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2">
+              <Text class="text-[12px] text-destructive flex-1 pr-3">{err()}</Text>
+              <View
+                role="button"
+                accessibilityLabel="Dismiss error"
+                onPress={() => dismissError()}
+              >
+                <Text class="text-[12px] font-medium text-destructive">Dismiss</Text>
+              </View>
+            </View>
+          )}
+        </If>
 
         <View class="gap-1.5">
           <Text class="text-[12px] font-medium text-muted-foreground">
@@ -149,16 +165,29 @@ function OnboardingScreen() {
           />
         </View>
 
-        <View
-          testID="onboarding-submit-btn"
-          role="button"
-          accessibilityLabel="Save and Continue"
-          class="rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] py-2.5 items-center mt-2"
-          onPress={handleSubmit}
-        >
-          <Text class="text-[14px] font-semibold text-white">
-            Save & Continue
-          </Text>
+        <View class="flex-row items-center gap-2.5 mt-2">
+          <View
+            testID="onboarding-skip-btn"
+            role="button"
+            accessibilityLabel="Skip for now"
+            class="flex-1 rounded-xl border border-border bg-background py-2.5 items-center hover:bg-secondary"
+            onPress={() => void skipOnboarding()}
+          >
+            <Text class="text-[14px] font-medium text-foreground">
+              Skip for now
+            </Text>
+          </View>
+          <View
+            testID="onboarding-submit-btn"
+            role="button"
+            accessibilityLabel="Save and Continue"
+            class="flex-1 rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] py-2.5 items-center"
+            onPress={handleSubmit}
+          >
+            <Text class="text-[14px] font-semibold text-white">
+              Save & Continue
+            </Text>
+          </View>
         </View>
       </View>
     </Scroll>
