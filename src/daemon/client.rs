@@ -399,7 +399,7 @@ impl DaemonClient {
                     miumiu_contracts::daemon::stop_daemon_pid(
                         &pid_file,
                         pid,
-                        std::time::Duration::from_secs(10),
+                        miumiu_contracts::daemon::DAEMON_STOP_TIMEOUT,
                     )
                 })
                 .await

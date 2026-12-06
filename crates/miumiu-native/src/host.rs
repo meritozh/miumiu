@@ -10,7 +10,8 @@ use miumiu_contracts::daemon::{
     read_pid_file, reap_spawned_children, stop_daemon_pid, try_remove_pid_file_if_matches,
     verify_daemon_identity_proof, LocalProcessInfo, SetupProviderOption, SpawnedDaemonChild,
     DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_HEALTH_NONCE_HEADER,
-    DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES, MEMORY_OPERATOR_CAPABILITY_HEADER,
+    DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES, DAEMON_STOP_TIMEOUT,
+    MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use plugin_config::{load_daemon_config, RuntimePaths};
 use serde::Deserialize;
@@ -19,7 +20,6 @@ use serde_json::{json, Value};
 use crate::{DaemonConnection, DaemonHost, LaunchState};
 
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
-const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_LOG_TAIL_BYTES: usize = 1024;
 

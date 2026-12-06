@@ -1,4 +1,5 @@
 use crate::memory::paths::RuntimePaths;
+use miumiu_contracts::daemon::DAEMON_STOP_TIMEOUT;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
@@ -6,7 +7,6 @@ use std::time::{Duration, Instant};
 
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const DAEMON_READY_IO_TIMEOUT: Duration = Duration::from_millis(250);
-const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Foreground service entry shared by both executable targets. A desktop
 /// subprocess must enter this path before creating a desktop application.

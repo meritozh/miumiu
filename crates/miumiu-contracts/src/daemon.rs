@@ -17,6 +17,9 @@ pub const DAEMON_HEALTH_NONCE_HEADER: &str = "x-miumiu-health-nonce";
 pub const DAEMON_IDENTITY_PROOF_HEADER: &str = "x-miumiu-identity-proof";
 pub const MEMORY_OPERATOR_CAPABILITY_HEADER: &str = "x-miumiu-memory-capability";
 pub const DAEMON_MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
+/// Graceful stop budget accommodating the daemon's 10s HTTP server drain,
+/// event-bus teardown, and 10s runtime shutdown with headroom.
+pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
 
 const MAX_CAPABILITY_BYTES: u64 = 256;
 
