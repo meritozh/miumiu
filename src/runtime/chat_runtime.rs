@@ -2180,6 +2180,49 @@ impl Runtime {
         })
     }
 
+    /// Hot-reload LLM provider credentials, endpoints, catalog overrides, and
+    /// routes from disk into the live `LlmRegistry`.
+    pub fn reload_llm_config(&self, preserve_live_chat_route: bool) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let raw = std::fs::read_to_string(&self.paths.config)
+            .with_context(|| format!("failed to read config at {}", self.paths.config))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON in {}", self.paths.config))?;
+        let llm_cfg = crate::runtime::config::load_llm_config(&parsed)?;
+        llm_cfg
+            .validate_memory_route_trust()
+            .map_err(anyhow::Error::msg)?;
+        let catalog = crate::llm::catalog::load_catalog(&self.paths)?;
+        let previous_chat_route = preserve_live_chat_route
+            .then(|| {
+                self.llm_registry
+                    .route_for(crate::llm::types::TaskType::Chat)
+            })
+            .flatten();
+        self.llm_registry.reload(catalog, &llm_cfg)?;
+        if preserve_live_chat_route {
+            if let Some(prev) = previous_chat_route {
+                let reloaded = self
+                    .llm_registry
+                    .route_for(crate::llm::types::TaskType::Chat);
+                let differs = reloaded.as_ref().is_none_or(|cur| {
+                    cur.provider != prev.provider
+                        || cur.model != prev.model
+                        || cur.reasoning_effort != prev.reasoning_effort
+                });
+                if differs {
+                    let _ = self.llm_registry.set_chat_route(
+                        &prev.provider,
+                        &prev.model,
+                        prev.reasoning_effort,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Hot-reload configuration from disk. Re-reads `config.json` and applies
     /// changes that are safe to apply at runtime:
     /// - MCP servers (new ones connected, removed ones disconnected)

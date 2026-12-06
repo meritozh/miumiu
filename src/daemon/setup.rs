@@ -24,7 +24,7 @@ pub(crate) fn setup_providers() -> &'static [ProviderId] {
     DefaultBundle::compiled_providers()
 }
 
-fn provider_display_name(provider: ProviderId) -> &'static str {
+pub(crate) fn provider_display_name(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Codex => "Codex (ChatGPT)",
         ProviderId::Anthropic => "Anthropic",
@@ -37,7 +37,7 @@ fn provider_display_name(provider: ProviderId) -> &'static str {
     }
 }
 
-fn default_base_url(provider: ProviderId) -> &'static str {
+pub(crate) fn default_base_url(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::OpenAi => "https://api.openai.com/v1",
         ProviderId::Anthropic => "https://api.anthropic.com",
@@ -91,6 +91,9 @@ pub(crate) fn runtime_configuration_ready(paths: &RuntimePaths) -> bool {
 }
 
 fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Result<()> {
+    if !std::path::Path::new(&paths.config).exists() {
+        anyhow::bail!("configuration requires setup");
+    }
     let config = match crate::runtime::config::load_config_for_profile(
         paths,
         &DefaultBundle::default_profile(),
@@ -101,6 +104,10 @@ fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Result<()> {
         }
     };
     crate::composition::bundle::validate_bundle_config::<DefaultBundle>(&config)?;
+    config
+        .llm
+        .validate_memory_route_trust()
+        .map_err(anyhow::Error::msg)?;
 
     // Match the runtime catalog and Registry::build rules without seeding a
     // catalog file, opening stores, or starting providers. Both readiness and
@@ -134,6 +141,21 @@ pub(crate) fn persist_valid_choices(
     request: &SetupRequest,
 ) -> anyhow::Result<()> {
     persist_choices_impl(paths, request, true)
+}
+
+/// Persist a minimal validated configuration with empty `llm.routing` so the
+/// user can skip initial onboarding and configure providers later in Settings.
+pub(crate) fn persist_skip_setup(paths: &RuntimePaths) -> anyhow::Result<()> {
+    update_config_json(paths, true, |root, _| {
+        let llm = root.entry("llm").or_insert_with(|| json!({}));
+        let llm = llm
+            .as_object_mut()
+            .context("llm configuration must be an object")?;
+        let providers = llm.entry("providers").or_insert_with(|| json!({}));
+        anyhow::ensure!(providers.is_object(), "llm.providers must be an object");
+        llm.insert("routing".into(), json!({}));
+        Ok(())
+    })
 }
 
 pub(crate) fn update_config_json<F>(
@@ -306,6 +328,23 @@ async fn apply(
     .into_response()
 }
 
+async fn skip(State(state): State<Arc<SetupState>>) -> Response {
+    if let Err(error) = persist_skip_setup(&state.paths) {
+        return super::server::setup_error(&error);
+    }
+    if !runtime_configuration_ready(&state.paths) {
+        return super::server::setup_error(&anyhow::anyhow!(
+            "saved configuration is not ready for the compiled bundle"
+        ));
+    }
+    let _ = state.completed.try_send(());
+    Json(SetupResponse {
+        saved: true,
+        restart_required: false,
+    })
+    .into_response()
+}
+
 /// Own the control socket while configuration is incomplete. On success keep
 /// that same socket reserved while Runtime initializes, then give it to the
 /// production server. No runtime or memory database is opened by setup.
@@ -337,6 +376,7 @@ pub(crate) async fn serve_until_configured(
             }),
         )
         .route("/v1/setup", post(apply))
+        .route("/v1/setup/skip", post(skip))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             super::server::AuthState {
@@ -907,6 +947,138 @@ mod tests {
         let bootstrap = client.bootstrap().await.unwrap();
         assert_eq!(bootstrap.data_root, paths.root);
         assert_eq!(bootstrap.api_version, DAEMON_API_VERSION);
+        production_shutdown.send(true).unwrap();
+        production
+            .wait_for_shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        runtime
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn skip_setup_writes_unconfigured_config_and_preserves_validation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Fresh install: missing config starts not-ready without writing a stub,
+        // and persist_skip_setup writes a valid 0600 unconfigured config.
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_paths = RuntimePaths::resolve(fresh.path().to_str().unwrap());
+        assert!(!runtime_configuration_ready(&fresh_paths));
+        assert!(!std::path::Path::new(&fresh_paths.config).exists());
+        persist_skip_setup(&fresh_paths).unwrap();
+        assert!(runtime_configuration_ready(&fresh_paths));
+        assert_eq!(
+            std::fs::metadata(&fresh_paths.config)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fresh_paths.config).unwrap()).unwrap();
+        assert_eq!(saved["llm"]["routing"], json!({}));
+
+        // Legacy/custom config preserves existing non-routing fields while clearing broken routes.
+        let legacy = tempfile::tempdir().unwrap();
+        let legacy_paths = RuntimePaths::resolve(legacy.path().to_str().unwrap());
+        std::fs::write(
+            &legacy_paths.config,
+            json!({
+                "customSetting": "keep",
+                "llm": {
+                    "providers": { "openrouter": { "apiKey": "" } },
+                    "routing": { "chat": { "provider": "openrouter", "model": "m" } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!runtime_configuration_ready(&legacy_paths));
+        persist_skip_setup(&legacy_paths).unwrap();
+        assert!(runtime_configuration_ready(&legacy_paths));
+        let legacy_saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&legacy_paths.config).unwrap()).unwrap();
+        assert_eq!(legacy_saved["customSetting"], "keep");
+        assert_eq!(legacy_saved["llm"]["routing"], json!({}));
+
+        // Noncanonical feature instance is still rejected without touching config.
+        let bad = tempfile::tempdir().unwrap();
+        let bad_paths = RuntimePaths::resolve(bad.path().to_str().unwrap());
+        let mut profile = DefaultBundle::default_profile();
+        profile
+            .features
+            .iter_mut()
+            .find(|instance| instance.feature.as_str() == crate::features::WORKSPACE_READ)
+            .unwrap()
+            .id = crate::features::FeatureInstanceId::new("skip-custom-read").unwrap();
+        let bad_raw = json!({
+            "agents": crate::runtime::config::AgentProfilesConfig::from_profile(profile)
+        })
+        .to_string();
+        std::fs::write(&bad_paths.config, &bad_raw).unwrap();
+        assert!(persist_skip_setup(&bad_paths).is_err());
+        assert_eq!(std::fs::read_to_string(&bad_paths.config).unwrap(), bad_raw);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setup_skip_hands_off_listener_to_runtime_without_provider_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        std::fs::write(&paths.config, json!({"daemon":{"port":port}}).to_string()).unwrap();
+
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let server_paths = paths.clone();
+        let server =
+            tokio::spawn(
+                async move { serve_until_configured(&server_paths, &mut shutdown_rx).await },
+            );
+        assert!(crate::daemon::client::poll_health(port, 5000).await);
+
+        let capability =
+            super::super::memory_wire::read_capability(&paths.memory_operator_capability())
+                .unwrap();
+        let client =
+            crate::daemon::client::DaemonClient::connected_for_test(port, capability.clone());
+        let result: SetupResponse = client.post_json("/v1/setup/skip", &json!({})).await.unwrap();
+        assert!(result.saved);
+        assert!(!result.restart_required);
+
+        let retained = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .expect("skipping setup must hand off listening socket to Runtime");
+
+        let runtime = Arc::new(
+            crate::runtime::chat_runtime::Runtime::start::<DefaultBundle>(&paths)
+                .await
+                .unwrap(),
+        );
+        let (production_shutdown, production_rx) = watch::channel(false);
+        let production = super::super::server::ChatServer::start_with_listener(
+            runtime.clone(),
+            retained,
+            None,
+            capability,
+            production_rx,
+        )
+        .await
+        .unwrap();
+
+        let bootstrap = client.bootstrap().await.unwrap();
+        assert!(bootstrap.chat_route.is_none());
+        let status: ControlStatus = client.get_json("/v1/setup/status", &[]).await.unwrap();
+        assert!(!status.needs_setup);
+
         production_shutdown.send(true).unwrap();
         production
             .wait_for_shutdown(std::time::Duration::from_secs(5))
