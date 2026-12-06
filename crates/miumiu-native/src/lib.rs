@@ -1371,6 +1371,96 @@ mod tests {
         .unwrap();
         assert_eq!(found, dbg);
 
+        // NSH host chooses target/debug/miumiu-desktop when newer than target/debug/miumiu
+        let dbg_desktop = dir.join("target/debug/miumiu-desktop");
+        std::fs::write(&dbg_desktop, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dbg_desktop, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dbg_desktop)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+        let found_desktop = host::resolve_daemon_binary_with(
+            None,
+            Some(Path::new("/tmp/nsh-app-host")),
+            None,
+            Some(&dir),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found_desktop, dbg_desktop);
+
+        // NSH host picks target/debug/miumiu-desktop when target/debug/miumiu is absent
+        std::fs::remove_file(&dbg).unwrap();
+        let found_desktop_only = host::resolve_daemon_binary_with(
+            None,
+            Some(Path::new("/tmp/nsh-app-host")),
+            None,
+            Some(&dir),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found_desktop_only, dbg_desktop);
+
+        // Self-executable miumiu-desktop or miumiu is chosen over sibling / PATH miumiu
+        let app_dir = dir.join("app-bin");
+        let path_dir = dir.join("path-bin");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let self_desktop = app_dir.join("miumiu-desktop");
+        let sibling_miumiu = app_dir.join("miumiu");
+        let path_miumiu = path_dir.join("miumiu");
+        let explicit_miumiu = dir.join("explicit-miumiu");
+        for bin in [&self_desktop, &sibling_miumiu, &path_miumiu, &explicit_miumiu] {
+            std::fs::write(bin, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let found_self_desktop = host::resolve_daemon_binary_with(
+            None,
+            Some(&self_desktop),
+            None,
+            Some(&dir),
+            Some(path_dir.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(found_self_desktop, self_desktop);
+
+        let found_self_cli = host::resolve_daemon_binary_with(
+            None,
+            Some(&sibling_miumiu),
+            None,
+            Some(&dir),
+            Some(path_dir.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(found_self_cli, sibling_miumiu);
+
+        // MIUMIU_BIN still overrides current_exe
+        let found_explicit = host::resolve_daemon_binary_with(
+            Some(explicit_miumiu.to_str().unwrap()),
+            Some(&self_desktop),
+            None,
+            Some(&dir),
+            Some(path_dir.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(found_explicit, explicit_miumiu);
+
         let missing_err = host::resolve_daemon_binary_with(
             None,
             Some(Path::new("/tmp/nsh-app-host")),
