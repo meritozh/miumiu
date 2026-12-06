@@ -154,12 +154,21 @@ fn build_daemon_http_client() -> reqwest::Client {
         .expect("daemon HTTP client")
 }
 
-async fn verify_daemon_health_identity(
+enum HealthIdentityCheck {
+    Verified(String),
+    OwnedUnverifiedDaemon { pid: u32 },
+}
+
+async fn verify_daemon_health_identity<F>(
     http: &reqwest::Client,
     port: u16,
-    capability: &str,
-    data_root: &str,
-) -> anyhow::Result<()> {
+    paths: &RuntimePaths,
+    allow_owned_replacement: bool,
+    inspect_process: F,
+) -> anyhow::Result<HealthIdentityCheck>
+where
+    F: FnOnce(u32) -> Option<miumiu_contracts::daemon::LocalProcessInfo>,
+{
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let response = http
         .get(format!("http://127.0.0.1:{port}/health"))
@@ -179,18 +188,48 @@ async fn verify_daemon_health_identity(
         .headers()
         .get(miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    anyhow::ensure!(
+        .unwrap_or("")
+        .to_string();
+    let health_body = collect_response_bytes(
+        response,
+        miumiu_contracts::daemon::DAEMON_MAX_HEALTH_BODY_BYTES,
+    )
+    .await
+    .context("failed to read daemon /health payload")?;
+    let capability =
+        crate::daemon::memory_wire::read_capability(&paths.memory_operator_capability()).ok();
+    let proof_valid = capability.as_deref().is_some_and(|cap| {
         miumiu_contracts::daemon::verify_daemon_identity_proof(
-            capability,
+            cap,
             DAEMON_API_VERSION,
-            data_root,
+            &paths.root,
             &nonce,
-            proof,
-        ),
-        "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
-    );
-    Ok(())
+            &proof,
+        )
+    });
+    if !proof_valid {
+        if allow_owned_replacement {
+            if let Ok(health_json) = serde_json::from_slice::<serde_json::Value>(&health_body) {
+                if let Some(pid) =
+                    miumiu_contracts::daemon::identify_owned_unverified_daemon_with(
+                        Path::new(&paths.pid_file),
+                        &paths.root,
+                        Some(&RuntimePaths::default_root()),
+                        &health_json,
+                        inspect_process,
+                    )
+                {
+                    return Ok(HealthIdentityCheck::OwnedUnverifiedDaemon { pid });
+                }
+            }
+        }
+        anyhow::bail!(
+            "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
+        );
+    }
+    Ok(HealthIdentityCheck::Verified(
+        capability.expect("proof_valid implies capability"),
+    ))
 }
 
 impl DaemonClient {
@@ -299,29 +338,92 @@ impl DaemonClient {
     }
 
     async fn connect_control(paths: &RuntimePaths) -> anyhow::Result<Self> {
+        Self::connect_control_with(
+            paths,
+            miumiu_contracts::daemon::inspect_local_process,
+            |p| {
+                let started = crate::daemon::service::service_start(p);
+                anyhow::ensure!(
+                    started.started,
+                    "failed to start required miumiu daemon: {}",
+                    started
+                        .reason
+                        .unwrap_or_else(|| "unknown startup failure".to_string())
+                );
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    async fn connect_control_with<I, S>(
+        paths: &RuntimePaths,
+        inspect_process: I,
+        mut start_daemon: S,
+    ) -> anyhow::Result<Self>
+    where
+        I: Fn(u32) -> Option<miumiu_contracts::daemon::LocalProcessInfo>,
+        S: FnMut(&RuntimePaths) -> anyhow::Result<()>,
+    {
         paths.bootstrap_directories()?;
         let config = crate::runtime::config::load_daemon_config(paths)?;
         let status = crate::daemon::service::service_status(paths);
-        if !status.running {
-            let started = crate::daemon::service::service_start(paths);
-            anyhow::ensure!(
-                started.started,
-                "failed to start required miumiu daemon: {}",
-                started
-                    .reason
-                    .unwrap_or_else(|| "unknown startup failure".to_string())
-            );
+        let was_running = status.running;
+        if !was_running {
+            start_daemon(paths)?;
         }
         anyhow::ensure!(
             poll_health(config.port, 45_000).await,
             "miumiu daemon did not become healthy on port {}",
             config.port
         );
-        let memory_operator_capability =
-            crate::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
         let http = build_daemon_http_client();
-        verify_daemon_health_identity(&http, config.port, &memory_operator_capability, &paths.root)
-            .await?;
+        let memory_operator_capability = match verify_daemon_health_identity(
+            &http,
+            config.port,
+            paths,
+            was_running,
+            &inspect_process,
+        )
+        .await?
+        {
+            HealthIdentityCheck::Verified(capability) => capability,
+            HealthIdentityCheck::OwnedUnverifiedDaemon { pid } => {
+                tracing::warn!(
+                    pid,
+                    port = config.port,
+                    "replacing outdated miumiu daemon that lacks valid identity proof"
+                );
+                let pid_file = std::path::PathBuf::from(&paths.pid_file);
+                tokio::task::spawn_blocking(move || {
+                    miumiu_contracts::daemon::stop_daemon_pid(
+                        &pid_file,
+                        pid,
+                        miumiu_contracts::daemon::DAEMON_STOP_TIMEOUT,
+                    )
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("join error: {e}"))??;
+                start_daemon(paths)?;
+                anyhow::ensure!(
+                    poll_health(config.port, 45_000).await,
+                    "miumiu daemon did not become healthy on port {}",
+                    config.port
+                );
+                match verify_daemon_health_identity(
+                    &http,
+                    config.port,
+                    paths,
+                    false,
+                    &inspect_process,
+                )
+                .await?
+                {
+                    HealthIdentityCheck::Verified(capability) => capability,
+                    HealthIdentityCheck::OwnedUnverifiedDaemon { .. } => unreachable!(),
+                }
+            }
+        };
         let client = Self {
             client: http,
             base_url: format!("http://127.0.0.1:{}", config.port),
@@ -2166,5 +2268,191 @@ mod tests {
         );
         server.await.unwrap();
         assert!(!leaked_secret.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn connect_control_replaces_owned_unverified_daemon_without_sending_secrets() {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let old_child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn old sleep");
+        let old_pid = old_child.id();
+        drop(miumiu_contracts::daemon::SpawnedDaemonChild::new(old_child));
+        std::fs::write(&paths.pid_file, format!("{old_pid}\n")).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "daemon": { "port": port, "authToken": "secret-bearer-token" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let replaced = Arc::new(AtomicBool::new(false));
+        let replaced_srv = Arc::clone(&replaced);
+        let leaked_secret = Arc::new(AtomicBool::new(false));
+        let leaked_secret_srv = Arc::clone(&leaked_secret);
+        let rep_pid = Arc::new(AtomicU32::new(0));
+        let rep_pid_srv = Arc::clone(&rep_pid);
+        let expected_root = paths.root.clone();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let mut socket = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "unexpected EOF reading request");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let lower = raw.to_ascii_lowercase();
+
+                let response = if !replaced_srv.load(Ordering::SeqCst) {
+                    if lower.contains("x-miumiu-memory-capability")
+                        || lower.contains("authorization:")
+                        || path != "/health"
+                    {
+                        leaked_secret_srv.store(true, Ordering::SeqCst);
+                    }
+                    let body = serde_json::json!({
+                        "status": "setup",
+                        "version": "0.1.0",
+                        "pid": old_pid,
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let nonce = raw
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case(
+                                    miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER,
+                                )
+                                .then(|| v.trim().to_string())
+                        });
+                    let proof_header = nonce
+                        .map(|nonce| {
+                            let proof = miumiu_contracts::daemon::daemon_identity_proof(
+                                cap,
+                                DAEMON_API_VERSION,
+                                &expected_root,
+                                &nonce,
+                            );
+                            format!(
+                                "{}: {proof}\r\n",
+                                miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER
+                            )
+                        })
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "status": "ok",
+                        "version": "0.1.0",
+                        "pid": rep_pid_srv.load(Ordering::SeqCst),
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n{proof_header}Content-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let expected_uid = unsafe { libc::geteuid() };
+        let inspect_root = paths.root.clone();
+        let start_calls = AtomicUsize::new(0);
+        let client = DaemonClient::connect_control_with(
+            &paths,
+            |pid| {
+                (pid == old_pid).then(|| miumiu_contracts::daemon::LocalProcessInfo {
+                    pid: old_pid,
+                    uid: expected_uid,
+                    exec_path: Some("/tmp/old/miumiu".to_string()),
+                    args: vec![
+                        "/tmp/old/miumiu".to_string(),
+                        "service".to_string(),
+                        "start".to_string(),
+                        "--foreground".to_string(),
+                    ],
+                    daemon_data_root: Some(inspect_root.clone()),
+                })
+            },
+            |p| {
+                start_calls.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    !miumiu_contracts::daemon::is_pid_alive(old_pid),
+                    "legacy daemon must be stopped before starting replacement"
+                );
+                let rep_child = Command::new("/bin/sleep")
+                    .arg("60")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn replacement sleep");
+                let new_pid = rep_child.id();
+                drop(miumiu_contracts::daemon::SpawnedDaemonChild::new(rep_child));
+                rep_pid.store(new_pid, Ordering::SeqCst);
+                std::fs::write(&p.pid_file, format!("{new_pid}\n")).unwrap();
+                replaced.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+        assert!(!miumiu_contracts::daemon::is_pid_alive(old_pid));
+        assert!(!leaked_secret.load(Ordering::SeqCst));
+        assert_eq!(client.memory_operator_capability, cap);
+        assert_eq!(client.base_url, format!("http://127.0.0.1:{port}"));
+
+        let new_pid = rep_pid.load(Ordering::SeqCst);
+        miumiu_contracts::daemon::stop_daemon_pid(
+            Path::new(&paths.pid_file),
+            new_pid,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let _ = shutdown_tx.send(());
+        server.await.unwrap();
     }
 }

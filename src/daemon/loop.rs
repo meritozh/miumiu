@@ -48,6 +48,8 @@ pub async fn run_daemon_loop(
     } else {
         None
     };
+    let memory_operator_capability =
+        crate::daemon::memory_wire::load_or_create_capability(&paths.memory_operator_capability())?;
     let daemon_config = crate::runtime::config::load_daemon_config(&paths)?;
     let listener = match setup_listener {
         Some(listener) => listener,
@@ -56,9 +58,6 @@ pub async fn run_daemon_loop(
                 .await?
         }
     };
-
-    let memory_operator_capability =
-        crate::daemon::memory_wire::load_or_create_capability(&paths.memory_operator_capability())?;
 
     let runtime = Arc::new(
         crate::runtime::chat_runtime::Runtime::start::<crate::composition::DefaultBundle>(&paths)
