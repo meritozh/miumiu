@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
 #[derive(Clone, Copy)]
-enum EvidenceView<'a> {
+pub(super) enum EvidenceView<'a> {
     Historical,
-    Current { revising: &'a [&'a ContextRef] },
+    Current { revising: Option<&'a ContextRef> },
 }
 
 pub(crate) fn validate_name(value: &str, label: &str) -> ContextResult<()> {
@@ -182,29 +182,14 @@ impl ContextStore<'_> {
         memo: &mut BTreeMap<(RecordPin, usize), usize>,
     ) -> ContextResult<bool> {
         let view = if active {
-            EvidenceView::Current { revising: &[] }
+            EvidenceView::Current { revising: None }
         } else {
             EvidenceView::Historical
         };
         self.available_walk(pin, view, 0, &mut 0, &mut BTreeSet::new(), memo)
     }
 
-    pub(super) fn available_after_revisions(
-        &self,
-        pin: &RecordPin,
-        revising: &[&ContextRef],
-    ) -> ContextResult<bool> {
-        self.available_walk(
-            pin,
-            EvidenceView::Current { revising },
-            0,
-            &mut 0,
-            &mut BTreeSet::new(),
-            &mut BTreeMap::new(),
-        )
-    }
-
-    fn available_walk(
+    pub(super) fn available_walk(
         &self,
         pin: &RecordPin,
         view: EvidenceView<'_>,
@@ -218,7 +203,7 @@ impl ContextStore<'_> {
         if depth > 32 || *count > 4096 {
             return Err(ContextError::BudgetExceeded);
         }
-        if matches!(view, EvidenceView::Current { revising } if revising.contains(&&pin.record))
+        if matches!(view, EvidenceView::Current { revising: Some(r) } if *r == pin.record)
             || !path.insert(pin.clone())
         {
             return Ok(false);
@@ -247,7 +232,7 @@ impl ContextStore<'_> {
             .checkpoint
             .as_ref()
             .map(|checkpoint| {
-                if matches!(view, EvidenceView::Current { revising } if !revising.is_empty()) {
+                if matches!(view, EvidenceView::Current { revising: Some(_) }) {
                     // This transaction advances the epoch that made the checkpoint current.
                     Ok(true)
                 } else if matches!(view, EvidenceView::Current { .. }) {
@@ -300,16 +285,6 @@ impl ContextStore<'_> {
         information: InformationKind,
         revising: Option<&ContextRef>,
     ) -> ContextResult<()> {
-        self.validate_sources_excluding(scope, sources, information, revising.as_slice())
-    }
-
-    pub(crate) fn validate_sources_excluding(
-        &self,
-        scope: &Scope,
-        sources: &[RecordPin],
-        information: InformationKind,
-        revising: &[&ContextRef],
-    ) -> ContextResult<()> {
         self.check_scope(scope)?;
         if sources.is_empty() || sources.len() > MAX_CONTEXT_SOURCES {
             return Err(ContextError::InvalidInput(
@@ -342,7 +317,7 @@ impl ContextStore<'_> {
                 &mut path,
                 &mut memo,
             )? {
-                if !revising.is_empty() {
+                if revising.is_some() {
                     return Err(ContextError::InvalidInput("revision sources must be available and cannot depend on the revised record".into()));
                 }
                 return Err(ContextError::Unavailable(source.record.clone()));
@@ -413,15 +388,7 @@ impl ContextStore<'_> {
         let _guard = self.db.write_lock.lock();
         let stored = self.stored_operation(operation)?;
         if let Some(stored) = &stored {
-            match self.header_locked(&stored.receipt.pin) {
-                // Old entity alias/merge receipts could name a synthetic object.
-                Err(ContextError::NotFound(_)) => {
-                    return Err(ContextError::CommitUnknown(operation))
-                }
-                other => {
-                    other?;
-                }
-            }
+            self.header_locked(&stored.receipt.pin)?;
         }
         Ok(stored.map(|stored| stored.receipt))
     }

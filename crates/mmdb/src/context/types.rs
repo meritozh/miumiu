@@ -1,4 +1,4 @@
-use super::super::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
+use super::super::{Actor, EraId, RecordState, Scope, TemporalFacts};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -323,16 +323,6 @@ pub struct CheckpointInput {
     pub payload: Value,
 }
 
-impl RecordHeader {
-    /// Whether this record is currently "live" for recall at `at_ms`: it must be
-    /// in the [`RecordState::Active`] lifecycle state **and** its
-    /// [`TemporalFacts::is_valid_at`] window must cover `at_ms`. This mirrors
-    /// `MemoryNode::is_valid_at` at the working-context layer.
-    pub fn is_valid_at(&self, at_ms: i64) -> bool {
-        self.state == RecordState::Active && self.temporal.is_valid_at(at_ms)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextRecord {
     pub header: RecordHeader,
@@ -405,25 +395,6 @@ pub struct ContextRecall {
     pub candidates_examined: usize,
     pub edges_examined: usize,
     pub truncated: bool,
-}
-
-/// How the bounded posting scan spent its budget, in actual scan order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecallTerm {
-    pub term: String,
-    pub sampled_postings: usize,
-    pub sample_capped: bool,
-    pub examined: usize,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct RecallTrace {
-    pub terms: Vec<RecallTerm>,
-    pub candidates_examined: usize,
-    pub edges_examined: usize,
-    pub candidate_limit: bool,
-    pub edge_limit: bool,
-    pub result_limit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,24 +470,10 @@ pub struct HistorySearch {
     pub events_examined: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryReport {
-    pub chunks_removed: usize,
-    pub uploads_removed: usize,
-    pub more: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredOperation {
     pub digest: [u8; 32],
     pub receipt: WriteReceipt,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct StagedUpload {
-    pub pin: RecordPin,
-    pub operation: OperationId,
-    pub purge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

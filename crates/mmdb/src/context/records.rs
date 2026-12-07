@@ -1,7 +1,7 @@
 use super::super::{Actor, OperationId, RecordState, Scope};
 use super::storage::*;
 use super::*;
-use ulid::Ulid;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl ContextStore<'_> {
     /// Validate a bounded planning/dispatch snapshot against current heads,
@@ -118,7 +118,7 @@ impl ContextStore<'_> {
             input,
             endpoints,
             &definition,
-            expected.as_ref().map(|p| &p.record).as_slice(),
+            expected.as_ref().map(|p| &p.record),
         )?;
         self.commit_operation(
             batch,
@@ -139,7 +139,7 @@ impl ContextStore<'_> {
         input: ObjectInput,
         endpoints: Option<Endpoints>,
         definition: &TypeDefinition,
-        revising: &[&ContextRef],
+        revising: Option<&ContextRef>,
     ) -> ContextResult<RecordPin> {
         let kind = if endpoints.is_some() {
             RecordKind::Relation
@@ -147,7 +147,7 @@ impl ContextStore<'_> {
             RecordKind::Object
         };
         input.temporal.validate()?;
-        self.validate_sources_excluding(&input.scope, &input.sources, input.information, revising)?;
+        self.validate_sources(&input.scope, &input.sources, input.information, revising)?;
         if definition.scope != input.scope && definition.scope != Scope::Personal {
             return Err(ContextError::AccessDenied);
         }
@@ -228,7 +228,7 @@ impl ContextStore<'_> {
         reference: &ContextRef,
         types: &[ContextRef],
         scope: &Scope,
-        revising: &[&ContextRef],
+        revising: Option<&ContextRef>,
     ) -> ContextResult<()> {
         if reference.kind == RecordKind::Type {
             return Err(ContextError::InvalidInput(
@@ -239,11 +239,15 @@ impl ContextStore<'_> {
         if header.scope != *scope && header.scope != Scope::Personal {
             return Err(ContextError::AccessDenied);
         }
-        // Endpoints are identities: if this batch revises the endpoint itself,
-        // its replacement is validated by stage_data. Otherwise its current
-        // source chain must survive all the revisions in the batch.
-        if !revising.contains(&reference)
-            && !self.available_after_revisions(&header.pin, revising)?
+        if revising.is_none_or(|r| r != reference)
+            && !self.available_walk(
+                &header.pin,
+                EvidenceView::Current { revising },
+                0,
+                &mut 0,
+                &mut BTreeSet::new(),
+                &mut BTreeMap::new(),
+            )?
         {
             return Err(ContextError::Unavailable(reference.clone()));
         }
@@ -260,102 +264,6 @@ impl ContextStore<'_> {
         Ok(())
     }
 
-    /// Return the records that are currently "live" at wall-clock time:
-    /// active at `now`, with current transitive evidence and available relation endpoints.
-    ///
-    /// This is the working-context equivalent of recalling only facts that both
-    /// survived retraction and have not expired. Records filtered by `type_filter`
-    /// (exact type pin) and/or `scope`. At most `limit` records are returned.
-    pub fn query_current_valid(
-        &self,
-        type_filter: Option<&RecordPin>,
-        scope: Option<&Scope>,
-        limit: usize,
-    ) -> ContextResult<Vec<ContextRecord>> {
-        self.list_valid_records(type_filter, scope, limit, true)
-    }
-
-    /// List by the head's own lifecycle and time window, including readable historical dependencies.
-    pub fn query_locally_valid(
-        &self,
-        type_filter: Option<&RecordPin>,
-        scope: Option<&Scope>,
-        limit: usize,
-    ) -> ContextResult<Vec<ContextRecord>> {
-        self.list_valid_records(type_filter, scope, limit, false)
-    }
-
-    fn list_valid_records(
-        &self,
-        type_filter: Option<&RecordPin>,
-        scope: Option<&Scope>,
-        limit: usize,
-        current: bool,
-    ) -> ContextResult<Vec<ContextRecord>> {
-        if limit == 0 || limit > 1000 {
-            return Err(ContextError::InvalidInput(
-                "current-valid query limit must be 1..=1000".into(),
-            ));
-        }
-        let _guard = self.db.write_lock.lock();
-        let now = crate::now_ms();
-        let mut memo = std::collections::BTreeMap::new();
-        let mut out = Vec::new();
-        for kind in [RecordKind::Object, RecordKind::Relation] {
-            let mut start = owner_key(&self.access.owner);
-            start.push(kind_byte(kind));
-            for entry in self.parts.heads.range(start.clone()..) {
-                let (key, revision) = entry?;
-                if !key.starts_with(&start) {
-                    break;
-                }
-                if out.len() >= limit || key.len() != start.len() + 16 || revision.len() != 8 {
-                    break;
-                }
-                let id = u128::from_be_bytes(
-                    key[start.len()..]
-                        .try_into()
-                        .map_err(|_| ContextError::Corrupt("invalid record cursor".into()))?,
-                );
-                let reference = ContextRef {
-                    era: self.db.era_id,
-                    owner: self.access.owner.clone(),
-                    kind,
-                    id: Ulid(id),
-                };
-                let header = match self.head_locked(&reference) {
-                    Ok(header) => header,
-                    Err(ContextError::AccessDenied) => continue,
-                    Err(error) => return Err(error),
-                };
-                if !header.is_valid_at(now) {
-                    continue;
-                }
-                if scope.is_some_and(|expected| header.scope != *expected) {
-                    continue;
-                }
-                if type_filter.is_some_and(|expected| header.type_pin.as_ref() != Some(expected)) {
-                    continue;
-                }
-                if current
-                    && self
-                        .current_candidate(&header.pin, Some(now), &mut memo)?
-                        .is_none()
-                {
-                    continue;
-                }
-                if !current && !self.available_locked(&header.pin, false)? {
-                    continue;
-                }
-                out.push(self.read_locked(&header.pin)?);
-            }
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
     pub fn retract(
         &self,
         operation: OperationId,
@@ -365,7 +273,6 @@ impl ContextStore<'_> {
     }
 
     /// Makes this record and payloads derived from it unavailable immediately.
-    /// Physical chunk cleanup is bounded and resumable with `recover_payloads`.
     pub fn purge(
         &self,
         operation: OperationId,
@@ -428,15 +335,10 @@ impl ContextStore<'_> {
         self.replace_postings(&mut batch, &header, None)?;
         self.replace_adjacency(&mut batch, Some(&previous), &header)?;
         if state == RecordState::Purged {
-            batch.insert(
-                &self.parts.pending,
-                record_key(&pin.record),
-                encode(&StagedUpload {
-                    pin: pin.clone(),
-                    operation,
-                    purge: true,
-                })?,
-            );
+            for entry in self.parts.payloads.prefix(record_key(&pin.record)) {
+                let (chunk_key, _) = entry?;
+                batch.remove(&self.parts.payloads, chunk_key);
+            }
         }
         self.commit_operation(
             batch,

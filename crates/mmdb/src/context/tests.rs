@@ -181,7 +181,6 @@ fn committed_history_survives_a_lost_acknowledgement_without_duplication() {
         store.head(&expected.pin.record).unwrap().state,
         RecordState::Active
     );
-    assert_eq!(store.recover_payloads(1, 1).unwrap().uploads_removed, 0);
 }
 
 #[test]
@@ -429,74 +428,6 @@ fn temporal_fields_distinguishable() {
     assert_eq!(header.temporal.observed_at_ms, 1000);
     assert_eq!(header.temporal.valid_from_ms, Some(2000));
     assert_eq!(header.temporal.valid_to_ms, Some(9000));
-    // is_valid_at reasons only about the valid window + state.
-    assert!(!header.is_valid_at(1500));
-    assert!(header.is_valid_at(5000));
-    assert!(!header.is_valid_at(9000));
-}
-
-#[test]
-fn query_current_valid_filters_by_time_and_state() {
-    let (_dir, store) = fresh_store();
-    let typ = object_type(&store, "note");
-    let source = history_source(&store, "s", "e");
-
-    // Active, valid at now.
-    let active = store
-        .save_object(
-            OperationId::new(),
-            ObjectInput {
-                type_pin: typ.clone(),
-                scope: Scope::Personal,
-                properties: BTreeMap::from([("text".into(), json!("active"))]),
-                sources: vec![source.clone()],
-                information: InformationKind::Observation,
-                temporal: TemporalFacts::observed_at(1),
-            },
-        )
-        .unwrap();
-    // Not yet valid (valid window starts far in the future).
-    let future = store
-        .save_object(
-            OperationId::new(),
-            ObjectInput {
-                type_pin: typ.clone(),
-                scope: Scope::Personal,
-                properties: BTreeMap::from([("text".into(), json!("future"))]),
-                sources: vec![source.clone()],
-                information: InformationKind::Observation,
-                temporal: TemporalFacts {
-                    observed_at_ms: 1,
-                    source_at_ms: None,
-                    valid_from_ms: Some(i64::MAX),
-                    valid_to_ms: None,
-                },
-            },
-        )
-        .unwrap();
-    // Retracted.
-    let retracted = store
-        .save_object(
-            OperationId::new(),
-            ObjectInput {
-                type_pin: typ.clone(),
-                scope: Scope::Personal,
-                properties: BTreeMap::from([("text".into(), json!("retracted"))]),
-                sources: vec![source],
-                information: InformationKind::Observation,
-                temporal: TemporalFacts::observed_at(1),
-            },
-        )
-        .unwrap();
-    store
-        .retract(OperationId::new(), retracted.pin.clone())
-        .unwrap();
-
-    let current = store.query_current_valid(None, None, 100).unwrap();
-    let ids: Vec<_> = current.iter().map(|r| r.header.pin.record.id).collect();
-    assert!(ids.contains(&active.pin.record.id));
-    assert!(!ids.contains(&future.pin.record.id));
-    assert!(!ids.contains(&retracted.pin.record.id));
 }
 
 #[test]

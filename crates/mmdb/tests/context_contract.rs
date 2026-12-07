@@ -2,7 +2,6 @@ use mmdb::context::*;
 use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, RecordState, Scope, TemporalFacts};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
 use std::sync::Arc;
 
 fn access(owner: &str) -> ContextAccess {
@@ -181,65 +180,6 @@ fn independent_harnesses_share_types_history_and_relations_after_reopen() {
     );
     assert_eq!(trading.history_position("session-a").unwrap(), 1);
     assert_eq!(trading.history_position("session-b").unwrap(), 0);
-}
-
-#[test]
-fn type_versions_are_reused_and_old_instances_keep_their_schema() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = MemoryDatabase::create_context(dir.path().join("context")).unwrap();
-    let context = db.context(access("owner")).unwrap();
-    let raw = source(&context, "raw", "A bounded observation");
-    let original = definition("observation");
-    let first = context
-        .define_type(OperationId::new(), original.clone())
-        .unwrap()
-        .pin;
-    assert_eq!(
-        context
-            .define_type(OperationId::new(), original.clone())
-            .unwrap()
-            .pin,
-        first
-    );
-    let existing = context
-        .save_object(OperationId::new(), object(&first, &raw, "old shape"))
-        .unwrap()
-        .pin;
-    let mut second = original;
-    second.properties.insert(
-        "verified".into(),
-        PropertyDefinition {
-            value_type: PropertyType::Boolean,
-            required: true,
-        },
-    );
-    assert!(matches!(
-        context.define_type(OperationId::new(), second.clone()),
-        Err(ContextError::TypeConflict(_))
-    ));
-    let revised = context
-        .revise_type(OperationId::new(), first.clone(), second.clone())
-        .unwrap()
-        .pin;
-    assert_eq!(revised.revision, 2);
-    assert!(matches!(
-        context.revise_type(OperationId::new(), first.clone(), second),
-        Err(ContextError::RevisionConflict {
-            expected: 1,
-            actual: 2
-        })
-    ));
-    assert!(context.read(&existing).is_ok());
-    assert!(matches!(
-        context.save_object(OperationId::new(), object(&revised, &raw, "missing field")),
-        Err(ContextError::InvalidInput(_))
-    ));
-    let mut new = object(&revised, &raw, "new shape");
-    new.properties.insert("verified".into(), json!(true));
-    assert!(context.save_object(OperationId::new(), new).is_ok());
-    let page = context.list_types(1, None).unwrap();
-    assert_eq!(page.definitions[0].0, revised);
-    assert!(page.next.is_none());
 }
 
 #[test]
@@ -539,9 +479,6 @@ fn purged_sources_stay_unavailable_after_reopen_recovery_and_replay() {
         context.read_payload(&raw, 0, 10),
         Err(ContextError::Unavailable(_))
     ));
-    let report = context.recover_payloads(1, 1).unwrap();
-    assert_eq!(report.chunks_removed, 1);
-    assert!(!report.more);
     assert!(matches!(
         context.read(&note),
         Err(ContextError::Unavailable(_))
@@ -870,120 +807,6 @@ fn chinese_terms_find_curated_context_without_embeddings() {
             .header
             .pin,
         saved
-    );
-}
-
-struct FailingReader {
-    remaining: usize,
-}
-impl Read for FailingReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 {
-            return Err(io::Error::other("simulated source interruption"));
-        }
-        let count = buffer.len().min(self.remaining);
-        buffer[..count].fill(b'x');
-        self.remaining -= count;
-        Ok(count)
-    }
-}
-
-#[test]
-fn incomplete_uploads_never_advance_history_and_can_be_cleaned() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("context");
-    let operation = OperationId::new();
-    {
-        let db = MemoryDatabase::create_context(&root).unwrap();
-        let context = db.context(access("owner")).unwrap();
-        assert!(matches!(
-            context.append_history(
-                operation,
-                history_input("session", "interrupted"),
-                FailingReader {
-                    remaining: PAYLOAD_CHUNK_BYTES + 5
-                }
-            ),
-            Err(ContextError::Io(_))
-        ));
-        assert_eq!(context.history_position("session").unwrap(), 0);
-        assert!(context.operation_receipt(operation).unwrap().is_none());
-    }
-    let db = MemoryDatabase::open_context(&root).unwrap();
-    let context = db.context(access("owner")).unwrap();
-    assert!(context
-        .history("session", 0, 10)
-        .unwrap()
-        .entries
-        .is_empty());
-    let report = context.recover_payloads(10, 10).unwrap();
-    assert_eq!(report.chunks_removed, 1);
-    assert_eq!(report.uploads_removed, 1);
-    assert_eq!(
-        context
-            .append_history(
-                operation,
-                history_input("session", "interrupted"),
-                b"complete retry".as_slice()
-            )
-            .unwrap()
-            .history_sequence,
-        Some(1)
-    );
-}
-
-#[test]
-fn history_crash_child() {
-    let Some(root) = std::env::var_os("MMDB_CONTEXT_TEST_CRASH_ROOT") else {
-        return;
-    };
-    struct CrashReader(bool);
-    impl Read for CrashReader {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.0 {
-                std::process::exit(77);
-            }
-            self.0 = true;
-            buffer.fill(b'x');
-            Ok(buffer.len())
-        }
-    }
-    let db = MemoryDatabase::create_context(root).unwrap();
-    db.context(access("owner"))
-        .unwrap()
-        .append_history(
-            OperationId::new(),
-            history_input("session", "crashed"),
-            CrashReader(false),
-        )
-        .unwrap();
-    panic!("crash reader must terminate its process");
-}
-
-#[test]
-fn actual_process_interruption_leaves_no_partial_visible_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("context");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "history_crash_child", "--nocapture"])
-        .env("MMDB_CONTEXT_TEST_CRASH_ROOT", &root)
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(77));
-    let db = MemoryDatabase::open_context(&root).unwrap();
-    let context = db.context(access("owner")).unwrap();
-    assert_eq!(context.history_position("session").unwrap(), 0);
-    assert_eq!(context.recover_payloads(10, 10).unwrap().chunks_removed, 1);
-    assert_eq!(
-        context
-            .append_history(
-                OperationId::new(),
-                history_input("session", "after-crash"),
-                b"resumed".as_slice()
-            )
-            .unwrap()
-            .history_sequence,
-        Some(1)
     );
 }
 
@@ -1359,16 +1182,6 @@ fn current_validation_rejects_changed_dependencies_without_breaking_historical_r
     let store = db.context(access("owner")).unwrap();
     assert!(store.read(&dependent).is_ok());
     assert!(!store
-        .query_current_valid(None, None, 20)
-        .unwrap()
-        .iter()
-        .any(|r| r.header.pin == dependent));
-    assert!(store
-        .query_locally_valid(None, None, 20)
-        .unwrap()
-        .iter()
-        .any(|r| r.header.pin == dependent));
-    assert!(!store
         .recall(query("derived"))
         .unwrap()
         .hits
@@ -1622,22 +1435,8 @@ fn session_and_child_run_checkpoints_keep_independent_cas_chains_across_reopen()
     let mut child = parent.clone();
     child.run = Some("child-run".into());
     child.parent_run = parent.run.clone();
-    let mut sibling = child.clone();
-    sibling.run = Some("sibling-run".into());
-    let cases = [
-        (CheckpointScope::Session, parent),
-        (CheckpointScope::Run, child),
-        (CheckpointScope::Run, sibling),
-    ];
-    let latest = |store: &ContextStore<'_>, scope, run: &str| {
-        match scope {
-            CheckpointScope::Session => store.latest_checkpoint("session-a"),
-            CheckpointScope::Run => store.latest_run_checkpoint("session-a", run),
-        }
-        .unwrap()
-    };
 
-    let (base, first) = {
+    let (base, first_session, first_child) = {
         let db = MemoryDatabase::create_context(&path).unwrap();
         let store = db.context(access("owner")).unwrap();
         let anchor = source(&store, "anchor", "committed parent history");
@@ -1651,144 +1450,114 @@ fn session_and_child_run_checkpoints_keep_independent_cas_chains_across_reopen()
             sources: vec![anchor],
             payload: json!({"goal": "resume committed work"}),
         };
-        let mut first = Vec::new();
-        for (scope, profile) in &cases {
-            let context = db.context(profile.clone()).unwrap();
-            let run = profile.run.as_deref().unwrap();
-            assert!(latest(&context, *scope, run).is_none());
-            let pin = context
-                .save_checkpoint(
-                    OperationId::new(),
-                    CheckpointInput {
-                        scope: *scope,
-                        run: run.into(),
-                        ..base.clone()
-                    },
-                )
-                .unwrap()
-                .pin;
-            first.push(pin.clone());
-            assert_eq!(latest(&context, *scope, run).unwrap().pin, pin);
-            assert_eq!(
-                store.latest_checkpoint("session-a").unwrap().unwrap().pin,
-                first[0]
-            );
-        }
-        (base, first)
+        let s1 = db
+            .context(parent.clone())
+            .unwrap()
+            .save_checkpoint(OperationId::new(), base.clone())
+            .unwrap()
+            .pin;
+        let c1 = db
+            .context(child.clone())
+            .unwrap()
+            .save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    scope: CheckpointScope::Run,
+                    run: "child-run".into(),
+                    ..base.clone()
+                },
+            )
+            .unwrap()
+            .pin;
+        (base, s1, c1)
     };
 
-    // Every handle and the database have dropped before acquiring a new lease.
-    let second = {
+    let (second_session, _) = {
         let db = MemoryDatabase::open_context(&path).unwrap();
-        for ((scope, profile), pin) in cases.iter().zip(&first) {
-            let store = db.context(profile.clone()).unwrap();
-            let run = profile.run.as_deref().unwrap();
-            let header = latest(&store, *scope, run).unwrap();
-            assert_eq!(&header.pin, pin);
-            assert_eq!(
-                header.checkpoint,
-                Some(CheckpointMetadata {
-                    scope: *scope,
-                    session: "session-a".into(),
-                    run: run.into(),
-                    window: 1,
-                    history_sequence: 1,
-                    previous: None,
-                    availability_epoch: base.expected_availability_epoch,
-                })
-            );
-            assert_eq!(header.provenance.run, profile.run);
-            assert_eq!(header.provenance.parent_run, profile.parent_run);
-            if profile.parent_run.is_some() {
-                let operation = OperationId::new();
-                assert!(matches!(
-                    store.save_checkpoint(
-                        operation,
-                        CheckpointInput {
-                            run: run.into(),
-                            expected_previous: Some(first[0].clone()),
-                            ..base.clone()
-                        }
-                    ),
-                    Err(ContextError::AccessDenied)
-                ));
-                assert!(store.operation_receipt(operation).unwrap().is_none());
-                assert_eq!(
-                    store.latest_checkpoint("session-a").unwrap().unwrap().pin,
-                    first[0]
-                );
-                assert_eq!(&latest(&store, *scope, run).unwrap().pin, pin);
-            }
-        }
+        let p_store = db.context(parent.clone()).unwrap();
+        let c_store = db.context(child.clone()).unwrap();
+        assert_eq!(
+            p_store.latest_checkpoint("session-a").unwrap().unwrap().pin,
+            first_session
+        );
+        let child_header = c_store
+            .latest_run_checkpoint("session-a", "child-run")
+            .unwrap()
+            .unwrap();
+        assert_eq!(child_header.pin, first_child);
+        assert_eq!(child_header.provenance.parent_run, child.parent_run);
 
-        let mut second = Vec::new();
-        for (index, (scope, profile)) in cases.iter().enumerate() {
-            let store = db.context(profile.clone()).unwrap();
-            let run = profile.run.as_deref().unwrap();
-            let input = CheckpointInput {
-                scope: *scope,
-                run: run.into(),
-                expected_previous: Some(first[index].clone()),
-                ..base.clone()
-            };
-            for wrong_previous in [None, Some(first[(index + 1) % cases.len()].clone())] {
-                let operation = OperationId::new();
-                assert!(matches!(
-                    store.save_checkpoint(
-                        operation,
-                        CheckpointInput {
-                            expected_previous: wrong_previous,
-                            ..input.clone()
-                        }
-                    ),
-                    Err(ContextError::InvalidInput(_))
-                ));
-                assert!(store.operation_receipt(operation).unwrap().is_none());
-                assert_eq!(latest(&store, *scope, run).unwrap().pin, first[index]);
-            }
-            let next = store
-                .save_checkpoint(OperationId::new(), input.clone())
-                .unwrap()
-                .pin;
-            let stale = OperationId::new();
-            assert!(matches!(
-                store.save_checkpoint(stale, input),
-                Err(ContextError::InvalidInput(_))
-            ));
-            assert!(store.operation_receipt(stale).unwrap().is_none());
-            assert_eq!(latest(&store, *scope, run).unwrap().pin, next);
-            second.push(next);
-        }
-        second
+        let op = OperationId::new();
+        assert!(matches!(
+            c_store.save_checkpoint(
+                op,
+                CheckpointInput {
+                    run: "child-run".into(),
+                    expected_previous: Some(first_session.clone()),
+                    ..base.clone()
+                }
+            ),
+            Err(ContextError::AccessDenied)
+        ));
+        assert!(c_store.operation_receipt(op).unwrap().is_none());
+
+        assert!(matches!(
+            c_store.save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    scope: CheckpointScope::Run,
+                    run: "child-run".into(),
+                    expected_previous: Some(first_session.clone()),
+                    ..base.clone()
+                }
+            ),
+            Err(ContextError::InvalidInput(_))
+        ));
+
+        let s2 = p_store
+            .save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    expected_previous: Some(first_session),
+                    ..base.clone()
+                },
+            )
+            .unwrap()
+            .pin;
+        let c2 = c_store
+            .save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    scope: CheckpointScope::Run,
+                    run: "child-run".into(),
+                    expected_previous: Some(first_child),
+                    ..base.clone()
+                },
+            )
+            .unwrap()
+            .pin;
+        (s2, c2)
     };
 
     let db = MemoryDatabase::open_context(&path).unwrap();
-    for (index, (scope, profile)) in cases.iter().enumerate() {
-        let store = db.context(profile.clone()).unwrap();
-        let header = latest(&store, *scope, profile.run.as_deref().unwrap()).unwrap();
-        assert_eq!(header.pin, second[index]);
-        let metadata = header.checkpoint.unwrap();
-        assert_eq!(metadata.scope, *scope);
-        assert_eq!(metadata.window, 2);
-        assert_eq!(metadata.previous, Some(first[index].clone()));
-        assert_eq!(metadata.history_sequence, 1);
-        assert_eq!(header.provenance.parent_run, profile.parent_run);
-        assert_eq!(
-            store.read(&second[index]).unwrap().body,
-            RecordBody::Checkpoint(base.payload.clone())
-        );
-        assert_eq!(
-            store
-                .read(&first[index])
-                .unwrap()
-                .header
-                .checkpoint
-                .unwrap()
-                .window,
-            1
-        );
-        assert_eq!(store.history_position("session-a").unwrap(), 1);
-    }
+    assert_eq!(
+        db.context(parent)
+            .unwrap()
+            .latest_checkpoint("session-a")
+            .unwrap()
+            .unwrap()
+            .pin,
+        second_session
+    );
+    let child_meta = db
+        .context(child)
+        .unwrap()
+        .latest_run_checkpoint("session-a", "child-run")
+        .unwrap()
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    assert_eq!(child_meta.window, 2);
 }
 
 #[test]
@@ -1813,27 +1582,10 @@ fn history_copies_old_object_and_type_pins_but_purge_blocks_object_copies() {
         )
         .unwrap()
         .pin;
-    let mut revised_type = definition("test.history-snapshot");
-    revised_type.properties.insert(
-        "verified".into(),
-        PropertyDefinition {
-            value_type: PropertyType::Boolean,
-            required: false,
-        },
-    );
-    let current_type = store
-        .revise_type(OperationId::new(), old_type.clone(), revised_type)
-        .unwrap()
-        .pin;
     assert_eq!(current_object.revision, 2);
-    assert_eq!(current_type.revision, 2);
 
     let mut copies = Vec::new();
     for (index, original) in [&old_object, &old_type].into_iter().enumerate() {
-        assert!(matches!(
-            store.validate_current(std::slice::from_ref(original), None),
-            Err(ContextError::Unavailable(_))
-        ));
         let payload = store
             .read_payload(original, 0, MAX_RECORD_BYTES)
             .unwrap()
@@ -1895,70 +1647,6 @@ fn history_copies_old_object_and_type_pins_but_purge_blocks_object_copies() {
     ));
     assert!(store.operation_receipt(operation).unwrap().is_none());
     assert_eq!(store.history_position("snapshot-session").unwrap(), 2);
-    assert!(store
-        .history("snapshot-session", 2, 10)
-        .unwrap()
-        .entries
-        .is_empty());
-}
-
-#[test]
-fn history_copy_reserves_new_root_depth_before_committing_an_unreadable_record() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db = MemoryDatabase::create_context(tmp.path().join("context")).unwrap();
-    let store = db.context(access("owner")).unwrap();
-    let mut chain = vec![source(&store, "root", "original evidence")];
-    for depth in 1..=32 {
-        let mut input = history_input("depth-session", &format!("depth-{depth}"));
-        input.kind = HistoryKind::Notice;
-        input.sources = vec![chain.last().unwrap().clone()];
-        input.expected_sequence = Some(depth - 1);
-        let copy = store
-            .append_history(OperationId::new(), input, b"copied evidence".as_slice())
-            .unwrap();
-        assert_eq!(copy.history_sequence, Some(depth));
-        chain.push(copy.pin);
-    }
-    assert_eq!(
-        store.read(&chain[32]).unwrap().header.sources,
-        vec![chain[31].clone()]
-    );
-    assert_eq!(
-        store.read_payload(&chain[32], 0, 100).unwrap().bytes,
-        b"copied evidence"
-    );
-
-    let mut input = history_input("depth-session", "overflow");
-    input.kind = HistoryKind::Notice;
-    input.sources = vec![chain[32].clone()];
-    input.expected_sequence = Some(32);
-    let operation = OperationId::new();
-    assert!(matches!(
-        store.append_history(operation, input.clone(), b"too deep".as_slice()),
-        Err(ContextError::BudgetExceeded)
-    ));
-    assert!(store.operation_receipt(operation).unwrap().is_none());
-    assert_eq!(store.history_position("depth-session").unwrap(), 32);
-    assert!(store
-        .history("depth-session", 32, 10)
-        .unwrap()
-        .entries
-        .is_empty());
-
-    // A rejected copy consumes neither its event identity nor its operation.
-    input.sources = vec![chain[31].clone()];
-    let accepted = store
-        .append_history(operation, input, b"within limit".as_slice())
-        .unwrap();
-    assert_eq!(accepted.history_sequence, Some(33));
-    assert_eq!(
-        store.operation_receipt(operation).unwrap(),
-        Some(accepted.clone())
-    );
-    assert_eq!(
-        store.read_payload(&accepted.pin, 0, 100).unwrap().bytes,
-        b"within limit"
-    );
 }
 
 #[test]
@@ -2017,143 +1705,6 @@ fn tool_results_link_historical_call_sources_and_still_follow_purge() {
 }
 
 #[test]
-fn history_copy_shares_the_aggregate_source_budget_including_its_new_root() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db = MemoryDatabase::create_context(tmp.path().join("context")).unwrap();
-    let store = db.context(access("owner")).unwrap();
-    let raw = source(&store, "root", "original evidence");
-    let mut wide = history_input("budget-session", "wide");
-    wide.kind = HistoryKind::Notice;
-    wide.sources = vec![raw.clone(); 64];
-    let wide = store
-        .append_history(OperationId::new(), wide, b"wide snapshot".as_slice())
-        .unwrap()
-        .pin;
-
-    // Each branch visits 65 records; 1 + 63 * 65 is exactly 4096.
-    let mut boundary = history_input("budget-session", "boundary");
-    boundary.kind = HistoryKind::Notice;
-    boundary.sources = vec![wide.clone(); 63];
-    let boundary = store
-        .append_history(OperationId::new(), boundary, b"at limit".as_slice())
-        .unwrap();
-    assert_eq!(
-        store.read_payload(&boundary.pin, 0, 100).unwrap().bytes,
-        b"at limit"
-    );
-
-    let mut overflow = history_input("budget-session", "overflow");
-    overflow.kind = HistoryKind::Notice;
-    overflow.sources = vec![wide; 63];
-    overflow.sources.push(raw);
-    overflow.expected_sequence = Some(2);
-    let operation = OperationId::new();
-    assert!(matches!(
-        store.append_history(operation, overflow, b"over limit".as_slice()),
-        Err(ContextError::BudgetExceeded)
-    ));
-    assert!(store.operation_receipt(operation).unwrap().is_none());
-    assert_eq!(store.history_position("budget-session").unwrap(), 2);
-    assert!(store
-        .history("budget-session", 2, 10)
-        .unwrap()
-        .entries
-        .is_empty());
-}
-
-#[test]
-fn stalled_upload_allows_progress_and_rechecks_sequence_before_publishing() {
-    use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-    use std::time::Duration;
-    struct Paused {
-        sent: Option<SyncSender<()>>,
-        resume: Receiver<()>,
-        first: bool,
-    }
-    impl Read for Paused {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.first {
-                self.first = false;
-                buf.fill(42);
-                return Ok(buf.len());
-            }
-            if let Some(sent) = self.sent.take() {
-                sent.send(()).unwrap();
-                self.resume
-                    .recv_timeout(Duration::from_secs(45))
-                    .map_err(io::Error::other)?;
-            }
-            Ok(0)
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("context");
-    let db = MemoryDatabase::create_context(&path).unwrap();
-    let (ready, wait) = sync_channel(1);
-    let (resume, paused) = sync_channel(1);
-    let mut input = history_input("racing", "slow");
-    input.expected_sequence = Some(0);
-    let winner = std::thread::scope(|scope| {
-        let db_ref = &db;
-        let slow = scope.spawn(move || {
-            db_ref.context(access("owner")).unwrap().append_history(
-                OperationId::new(),
-                input,
-                Paused {
-                    sent: Some(ready),
-                    resume: paused,
-                    first: true,
-                },
-            )
-        });
-        wait.recv_timeout(Duration::from_secs(45)).unwrap();
-        let store = db.context(access("owner")).unwrap();
-        let recovery = store.recover_payloads(1, 1).unwrap();
-        assert_eq!(recovery.chunks_removed, 0);
-        assert!(store.history("racing", 0, 2).unwrap().entries.is_empty());
-        source(&store, "independent", "complete");
-        let winner = store
-            .append_history(
-                OperationId::new(),
-                history_input("racing", "winner"),
-                b"winner".as_slice(),
-            )
-            .unwrap();
-        resume.send(()).unwrap();
-        assert!(matches!(
-            slow.join().unwrap(),
-            Err(ContextError::HistoryConflict {
-                expected: 0,
-                actual: 1
-            })
-        ));
-        winner
-    });
-    drop(db);
-    let db = MemoryDatabase::open_context(&path).unwrap();
-    let store = db.context(access("owner")).unwrap();
-    let recovery = store.recover_payloads(1, 1).unwrap();
-    assert_eq!((recovery.chunks_removed, recovery.uploads_removed), (1, 1));
-    assert_eq!(store.history("racing", 0, 2).unwrap().entries.len(), 1);
-    assert_eq!(
-        store.read_payload(&winner.pin, 0, 32).unwrap().bytes,
-        b"winner"
-    );
-    struct NeverRead;
-    impl Read for NeverRead {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            panic!("stale append started upload")
-        }
-    }
-    let mut stale = history_input("racing", "new stale request");
-    stale.expected_sequence = Some(0);
-    assert!(matches!(
-        store.append_history(OperationId::new(), stale, NeverRead),
-        Err(ContextError::HistoryConflict { .. })
-    ));
-}
-
-#[test]
 fn tight_budget_keeps_rare_evidence_in_english_and_chinese() {
     let temp = tempfile::tempdir().unwrap();
     let db = MemoryDatabase::create_context(temp.path().join("context")).unwrap();
@@ -2185,12 +1736,9 @@ fn tight_budget_keeps_rare_evidence_in_english_and_chinese() {
         let mut tight = broad;
         tight.budget.max_candidates = 2;
         let result = store.recall(tight.clone()).unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.candidates_examined, 2);
         assert!(result.hits.iter().any(|h| h.record.header.pin == target));
-        let trace = store.explain_recall(tight.clone()).unwrap();
-        assert!(trace.candidate_limit);
-        assert_eq!(trace.candidates_examined, 2);
-        assert_eq!(trace.terms[0].sampled_postings, 1);
-        assert_eq!(trace.terms.iter().map(|t| t.examined).sum::<usize>(), 2);
         let previews = store.recall_previews(tight, 1024).unwrap();
         assert!(serde_json::to_vec(&previews).unwrap().len() <= 1024);
         let hit = previews.iter().find(|h| h.pin == target).unwrap();

@@ -23,17 +23,6 @@ struct HistoryPosition {
     message_transition: Option<(Vec<u8>, MessageState)>,
 }
 
-struct ActiveUpload<'a> {
-    parts: &'a ContextPartitions,
-    pin: RecordPin,
-}
-
-impl Drop for ActiveUpload<'_> {
-    fn drop(&mut self) {
-        self.parts.active_uploads.lock().remove(&self.pin);
-    }
-}
-
 impl ContextStore<'_> {
     /// Enumerate native history without relying on an application projection.
     /// This recovery catalog requires trusted harness authority.
@@ -109,30 +98,15 @@ impl ContextStore<'_> {
         self.validate_history_input(&input)?;
         let event_key = identity_key(&self.access.owner, &input.session, &input.event_id);
         let pin = self.fresh_pin(RecordKind::History);
-        let upload = {
+        let needs_upload = {
             let _guard = self.db.write_lock.lock();
             if self.stored_operation(operation)?.is_some()
                 || self.parts.events.contains_key(&event_key)?
             {
-                None
+                false
             } else {
                 self.prepare_history(&input)?;
-                let mut batch = self.db.durable_batch();
-                batch.insert(
-                    &self.parts.pending,
-                    record_key(&pin.record),
-                    encode(&StagedUpload {
-                        pin: pin.clone(),
-                        operation,
-                        purge: false,
-                    })?,
-                );
-                batch.commit()?;
-                self.parts.active_uploads.lock().insert(pin.clone());
-                Some(ActiveUpload {
-                    parts: self.parts,
-                    pin: pin.clone(),
-                })
+                true
             }
         };
         let mut buffer = vec![0; PAYLOAD_CHUNK_BYTES];
@@ -157,7 +131,7 @@ impl ContextStore<'_> {
             length = length
                 .checked_add(used as u64)
                 .ok_or(ContextError::BudgetExceeded)?;
-            if upload.is_some() {
+            if needs_upload {
                 let mut value = Vec::with_capacity(32 + used);
                 value.extend_from_slice(&self.content_digest(&buffer[..used]));
                 value.extend_from_slice(&buffer[..used]);
@@ -199,7 +173,7 @@ impl ContextStore<'_> {
                 previous.receipt,
             );
         }
-        if upload.is_none() {
+        if !needs_upload {
             return Err(ContextError::Corrupt("history receipt disappeared".into()));
         }
         let HistoryPosition {
@@ -277,7 +251,6 @@ impl ContextStore<'_> {
             ),
             _ => {}
         }
-        batch.remove(&self.parts.pending, record_key(&pin.record));
         self.commit_operation(batch, operation, digest, receipt)
     }
 
@@ -645,83 +618,5 @@ impl ContextStore<'_> {
             entries,
             next_sequence: None,
         })
-    }
-
-    /// Cleans abandoned uploads and purged payloads, never live committed data.
-    /// The chunk and upload counts bound work even for very large originals.
-    pub fn recover_payloads(
-        &self,
-        max_chunks: usize,
-        max_uploads: usize,
-    ) -> ContextResult<RecoveryReport> {
-        if max_chunks == 0 || max_chunks > 4096 || max_uploads == 0 || max_uploads > 100 {
-            return Err(ContextError::InvalidInput("invalid cleanup budget".into()));
-        }
-        let _guard = self.db.write_lock.lock();
-        let mut report = RecoveryReport {
-            chunks_removed: 0,
-            uploads_removed: 0,
-            more: false,
-        };
-        let owner = owner_key(&self.access.owner);
-        let mut positions = self.parts.recovery_positions.lock();
-        let start = positions
-            .remove(&self.access.owner)
-            .unwrap_or_else(|| owner.clone());
-        for (scanned, entry) in self.parts.pending.range(start..).enumerate() {
-            let (key, bytes) = entry?;
-            if !key.starts_with(&owner) {
-                break;
-            }
-            if report.chunks_removed == max_chunks || scanned == max_uploads {
-                positions.insert(self.access.owner.clone(), key.to_vec());
-                report.more = true;
-                break;
-            }
-            let staged: StagedUpload = decode(&bytes)?;
-            if self.parts.active_uploads.lock().contains(&staged.pin) {
-                continue;
-            }
-            self.check_ref(&staged.pin.record)?;
-            let head = self.head_locked(&staged.pin.record);
-            match (staged.purge, head) {
-                (true, Ok(header)) if header.state == RecordState::Purged => {}
-                (false, Err(ContextError::NotFound(_))) => {}
-                (_, Err(error)) => return Err(error),
-                _ => {
-                    return Err(ContextError::Corrupt(
-                        "cleanup entry points at committed live data".into(),
-                    ))
-                }
-            }
-            let prefix = if staged.purge {
-                record_key(&staged.pin.record)
-            } else {
-                revision_key(&staged.pin)
-            };
-            let remaining = max_chunks - report.chunks_removed;
-            let mut batch = self.db.durable_batch();
-            let mut complete = true;
-            for (seen, chunk) in self.parts.payloads.prefix(prefix).enumerate() {
-                if seen == remaining {
-                    complete = false;
-                    break;
-                }
-                let (chunk_key, _) = chunk?;
-                batch.remove(&self.parts.payloads, chunk_key);
-                report.chunks_removed += 1;
-            }
-            if complete {
-                batch.remove(&self.parts.pending, key);
-                report.uploads_removed += 1;
-            }
-            batch.commit()?;
-            if !complete {
-                positions.insert(self.access.owner.clone(), record_key(&staged.pin.record));
-                report.more = true;
-                break;
-            }
-        }
-        Ok(report)
     }
 }

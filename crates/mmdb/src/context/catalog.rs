@@ -48,31 +48,6 @@ impl ContextStore<'_> {
         )
     }
 
-    pub fn revise_type(
-        &self,
-        operation: OperationId,
-        expected: RecordPin,
-        definition: TypeDefinition,
-    ) -> ContextResult<WriteReceipt> {
-        let _guard = self.db.write_lock.lock();
-        self.validate_definition(&definition)?;
-        let digest = self.digest("revise-type", &(&expected, &definition))?;
-        if let Some(receipt) = self.replay(operation, digest)? {
-            return Ok(receipt);
-        }
-        let (_, pin) = self.next_revision(&expected)?;
-        let previous = self.type_definition_locked(&expected)?;
-        if previous.name != definition.name
-            || previous.scope != definition.scope
-            || std::mem::discriminant(&previous.kind) != std::mem::discriminant(&definition.kind)
-        {
-            return Err(ContextError::InvalidInput(
-                "type name, scope and category are immutable".into(),
-            ));
-        }
-        self.write_type_locked(operation, digest, pin, definition)
-    }
-
     fn write_type_locked(
         &self,
         operation: OperationId,
@@ -80,26 +55,7 @@ impl ContextStore<'_> {
         pin: RecordPin,
         definition: TypeDefinition,
     ) -> ContextResult<WriteReceipt> {
-        let mut batch = self.db.durable_batch();
-        self.stage_type(&mut batch, &pin, &definition)?;
-        self.commit_operation(
-            batch,
-            operation,
-            digest,
-            WriteReceipt {
-                pin,
-                history_sequence: None,
-            },
-        )
-    }
-
-    pub(crate) fn stage_type(
-        &self,
-        batch: &mut fjall::Batch,
-        pin: &RecordPin,
-        definition: &TypeDefinition,
-    ) -> ContextResult<()> {
-        self.validate_definition(definition)?;
+        self.validate_definition(&definition)?;
         let bytes = encode(&definition)?;
         let now = super::super::now_ms();
         let header = RecordHeader {
@@ -121,14 +77,23 @@ impl ContextStore<'_> {
             history: None,
             checkpoint: None,
         };
-        self.put_payload(batch, pin, &bytes);
-        self.put_header(batch, &header)?;
+        let mut batch = self.db.durable_batch();
+        self.put_payload(&mut batch, &pin, &bytes);
+        self.put_header(&mut batch, &header)?;
         batch.insert(
             &self.parts.names,
             name_key(&self.access.owner, &definition.scope, &definition.name)?,
             encode(&pin.record)?,
         );
-        Ok(())
+        self.commit_operation(
+            batch,
+            operation,
+            digest,
+            WriteReceipt {
+                pin,
+                history_sequence: None,
+            },
+        )
     }
 
     pub fn find_type(

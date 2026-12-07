@@ -3334,7 +3334,7 @@ impl MemoryDatabase {
                 candidates.entry(record).or_default().exact = true;
             }
 
-            let terms: Vec<_> = tokenize(&query.text)
+            let terms: Vec<_> = tokenize(&query.text, true)
                 .into_iter()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -4705,7 +4705,7 @@ impl MemoryDatabase {
         // payload authority is not constrained by the index budget: retain the
         // exact payload and deterministically index the first distinct terms.
         let mut term_hashes = BTreeSet::new();
-        for term in tokenize(text) {
+        for term in tokenize(text, true) {
             term_hashes.insert(self.index_hash(0x01, term.as_bytes()));
             if term_hashes.len() == MAX_INDEX_TERMS_PER_RECORD {
                 break;
@@ -6139,7 +6139,7 @@ fn validate_artifact_passage_batch(input: &mut NewArtifactPassageBatch) -> Memor
                 validate_artifact_range(range, field)?;
             }
         }
-        if tokenize(&passage.text).len() > MAX_INDEX_TERMS_PER_RECORD {
+        if tokenize(&passage.text, true).len() > MAX_INDEX_TERMS_PER_RECORD {
             return Err(MemoryError::InvalidInput(format!(
                 "indexed text exceeds {MAX_INDEX_TERMS_PER_RECORD} terms"
             )));
@@ -6510,7 +6510,13 @@ fn normalize_exact(input: &str) -> String {
     output
 }
 
-fn tokenize(input: &str) -> Vec<String> {
+pub(crate) fn tokenize(input: &str, allow_underscore: bool) -> Vec<String> {
+    let is_cjk = |c: char| {
+        matches!(
+            c as u32,
+            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f
+        )
+    };
     let mut tokens = Vec::new();
     let mut word = String::new();
     let mut cjk = Vec::new();
@@ -6533,7 +6539,7 @@ fn tokenize(input: &str) -> Vec<String> {
         if is_cjk(character) {
             flush_word(&mut word, &mut tokens);
             cjk.push(character);
-        } else if character.is_alphanumeric() || character == '_' {
+        } else if character.is_alphanumeric() || (allow_underscore && character == '_') {
             flush_cjk(&mut cjk, &mut tokens);
             word.push(character);
         } else {
@@ -6544,10 +6550,6 @@ fn tokenize(input: &str) -> Vec<String> {
     flush_word(&mut word, &mut tokens);
     flush_cjk(&mut cjk, &mut tokens);
     tokens
-}
-
-fn is_cjk(character: char) -> bool {
-    matches!(character as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff)
 }
 
 fn load_or_create_native_metadata(
@@ -6858,7 +6860,7 @@ mod tests {
             exact.push_str(&format!("evidence_term_{index:05} "));
         }
         exact.push_str("\nexact trailing bytes  \r\n");
-        assert!(tokenize(&exact).len() > MAX_INDEX_TERMS_PER_RECORD);
+        assert!(tokenize(&exact, true).len() > MAX_INDEX_TERMS_PER_RECORD);
         assert!(exact.len() < MAX_EVIDENCE_TEXT_BYTES);
 
         let captured = database
