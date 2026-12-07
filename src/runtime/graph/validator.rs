@@ -335,20 +335,17 @@ pub fn validate_plan_revision(revision: &PlanRevision) -> Result<(), GraphValida
         );
     }
     match &revision.reason {
-        PlanRevisionReason::Initial => {
-            if revision.revision != 1 || revision.parent_revision.is_some() {
-                push(
-                    &mut errors,
-                    GraphValidationCode::InvalidRevision,
-                    "parentRevision",
-                    "an initial plan must be revision 1 without a parent",
-                );
+            PlanRevisionReason::Initial => {
+                if revision.revision != 1 || revision.parent_revision.is_some() {
+                    push(
+                        &mut errors,
+                        GraphValidationCode::InvalidRevision,
+                        "parentRevision",
+                        "an initial plan must be revision 1 without a parent",
+                    );
+                }
             }
-        }
-        PlanRevisionReason::Fallback { failed_node_id } => {
-            validate_derived_revision(revision, failed_node_id, None, &mut errors);
-        }
-        PlanRevisionReason::Replan {
+            PlanRevisionReason::Replan {
             failed_node_id,
             explanation,
         } => {
@@ -1715,7 +1712,6 @@ mod tests {
             from_node_id: from.to_string(),
             to_node_id: to.to_string(),
             when: EdgeWhen::Always,
-            priority: 0,
         }
     }
 
@@ -1847,7 +1843,6 @@ mod tests {
                             value: ValueBinding::Literal { value: json!(true) },
                         },
                     },
-                    priority: 1,
                 },
                 edge("producer-consumer", "producer", "consumer"),
                 edge("alternate-consumer", "alternate", "consumer"),
@@ -1887,7 +1882,6 @@ mod tests {
                     when: EdgeWhen::OnFailure {
                         error_codes: Vec::new(),
                     },
-                    priority: 1,
                 },
                 edge("success-consumer", "success", "consumer"),
             ],

@@ -14,7 +14,7 @@ use super::frontier::*;
 
 use super::binding::{
     build_node_input, evaluate_predicate, record_expanded_node_output, record_node_output,
-    resolve_value, stable_effect_key, stable_hash, BindingContext, MaterializedNodeInputTooLarge,
+    resolve_value, stable_effect_key, stable_hash, BindingContext,
 };
 use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
@@ -28,7 +28,7 @@ use super::model::{
 use super::planner::{
     GraphPlanner, InitialPlanRequest, PlannerObservation, ReplanRequest, ToolContract,
 };
-use super::runtime_executor::{post_dispatch_failure, MAX_NODE_INPUT_BYTES, MAX_NODE_OUTPUT_BYTES};
+use super::runtime_executor::{post_dispatch_failure, MAX_NODE_OUTPUT_BYTES};
 use super::store::{CasWrite, GraphStore, Stored};
 use super::templates::{
     candidate_content_hash, template_content_hash, validate_schema_instance,
@@ -1525,13 +1525,10 @@ impl GraphEngine {
             expansion_item,
         };
         let mut preflight_failure = None;
-        let mut input = match build_node_input(&node, &context) {
+        let input = match build_node_input(&node, &context) {
             Ok(input) => input,
             Err(error) => {
-                let error_code = if error
-                    .downcast_ref::<MaterializedNodeInputTooLarge>()
-                    .is_some()
-                {
+                let error_code = if error.to_string().contains("would exceed maximum") {
                     "input_too_large"
                 } else {
                     "binding_error"
@@ -1543,31 +1540,6 @@ impl GraphEngine {
                 Value::Null
             }
         };
-        if preflight_failure.is_none() {
-            match serde_json::to_vec(&input) {
-                Ok(encoded) if encoded.len() > MAX_NODE_INPUT_BYTES => {
-                    preflight_failure = Some(NodeExecutionFailure::permanent(
-                        "input_too_large",
-                        format!(
-                            "materialized node input is {} bytes; maximum is \
-                             {MAX_NODE_INPUT_BYTES}",
-                            encoded.len()
-                        ),
-                    ));
-                    // Do not durably copy an oversized value merely to record
-                    // that it was rejected before dispatch.
-                    input = Value::Null;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    preflight_failure = Some(NodeExecutionFailure::permanent(
-                        "invalid_input",
-                        error.to_string(),
-                    ));
-                    input = Value::Null;
-                }
-            }
-        }
         let input_hash = stable_hash(&input)?;
         if preflight_failure.is_none() {
             if let Err(error) =
@@ -1644,11 +1616,6 @@ impl GraphEngine {
             output: None,
             input_hash: input_hash.clone(),
             output_hash: None,
-            state_revision_read: stored
-                .value
-                .state_revision
-                .saturating_add(u64::from(expansion.is_some())),
-            state_revision_written: None,
             started_at_ts: now,
             completed_at_ts: None,
             error_code: None,
@@ -1681,13 +1648,12 @@ impl GraphEngine {
                         EffectReceiptStatus::Committed
                             | EffectReceiptStatus::Unknown
                             | EffectReceiptStatus::PartiallyCommitted
-                            | EffectReceiptStatus::Compensated
                     )
                 })
             {
                 preflight_failure = Some(NodeExecutionFailure::effect_unknown(
                     "effect_receipt_already_resolved",
-                    "durable effect receipt is already committed, compensated, or unresolved",
+                    "durable effect receipt is already committed or unresolved",
                 ));
             }
             let receipt = match existing.as_ref() {
@@ -2238,7 +2204,6 @@ impl GraphEngine {
         execution.status = NodeExecutionStatus::Succeeded;
         execution.output_hash = Some(stable_hash(&output.output)?);
         execution.output = Some(output.output.clone());
-        execution.state_revision_written = Some(run.state_revision);
         execution.completed_at_ts = Some(run.updated_at_ts);
         execution.error_code = None;
         execution.error = None;
@@ -3794,6 +3759,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    use super::super::MAX_NODE_INPUT_BYTES;
     use crate::runtime::graph::model::{
         GraphEdge, GraphLimits, GraphNode, NodeInputBinding, Predicate, ReplanCause, RetryPolicy,
         TemplateCandidate, TemplateCandidateStatus, ValueBinding, WorkflowTemplateVersion,
@@ -4054,7 +4020,6 @@ mod tests {
             from_node_id: from.to_string(),
             to_node_id: to.to_string(),
             when: EdgeWhen::Always,
-            priority: 0,
         }
     }
 
@@ -4740,7 +4705,6 @@ mod tests {
                             value: branch_value.clone(),
                         },
                     },
-                    priority: 0,
                 },
                 GraphEdge {
                     edge_id: "guard-no".to_string(),
@@ -4753,7 +4717,6 @@ mod tests {
                             }),
                         },
                     },
-                    priority: 0,
                 },
                 edge("yes-join", "yes", "join"),
                 edge("no-join", "no", "join"),

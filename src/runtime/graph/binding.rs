@@ -1,5 +1,4 @@
 use serde_json::{Map, Value};
-use std::fmt;
 use std::io::{self, Write};
 
 use super::model::{GraphNode, NodeInputBinding, Predicate, ValueBinding};
@@ -12,23 +11,6 @@ pub struct BindingContext<'a> {
     pub state: &'a Value,
     pub expansion_item: Option<(&'a str, &'a Value)>,
 }
-
-#[derive(Debug)]
-pub struct MaterializedNodeInputTooLarge {
-    maximum: usize,
-}
-
-impl fmt::Display for MaterializedNodeInputTooLarge {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "materialized node input would exceed maximum of {} bytes",
-            self.maximum
-        )
-    }
-}
-
-impl std::error::Error for MaterializedNodeInputTooLarge {}
 
 pub fn build_node_input(node: &GraphNode, context: &BindingContext<'_>) -> anyhow::Result<Value> {
     let mut input = Value::Object(Map::new());
@@ -148,28 +130,17 @@ fn apply_input_binding_bounded(
 ) -> anyhow::Result<()> {
     let value = resolve_value_ref(&binding.value, context)?;
 
-    // Install a fixed-size placeholder first. This preserves the exact JSON
-    // pointer/container/overwrite semantics while allowing the final encoded
-    // size to be calculated without cloning the referenced value. The input
-    // accumulated so far is already bounded, and the source is cloned only
-    // after a streaming serializer proves the replacement will fit.
+    // Install a null placeholder first so pointer semantics and fixed overhead are
+    // checked before cloning potentially large referenced values.
     set_pointer(input, &binding.target_pointer, Value::Null)?;
-    let Some(placeholder_size) = serialized_size_bounded(input, maximum_bytes)? else {
-        return Err(MaterializedNodeInputTooLarge {
-            maximum: maximum_bytes,
-        }
-        .into());
-    };
-    const NULL_JSON_BYTES: usize = 4;
+    let placeholder_size = fits_within_budget(input, maximum_bytes)?
+        .ok_or_else(|| anyhow::anyhow!("materialized node input would exceed maximum of {maximum_bytes} bytes"))?;
     let fixed_size = placeholder_size
-        .checked_sub(NULL_JSON_BYTES)
+        .checked_sub(4)
         .ok_or_else(|| anyhow::anyhow!("materialized input placeholder size underflow"))?;
     let value_budget = maximum_bytes.saturating_sub(fixed_size);
-    if serialized_size_bounded(value, value_budget)?.is_none() {
-        return Err(MaterializedNodeInputTooLarge {
-            maximum: maximum_bytes,
-        }
-        .into());
+    if fits_within_budget(value, value_budget)?.is_none() {
+        anyhow::bail!("materialized node input would exceed maximum of {maximum_bytes} bytes");
     }
 
     set_pointer(input, &binding.target_pointer, value.clone())
@@ -206,41 +177,35 @@ fn resolve_value_ref<'a>(
     }
 }
 
-fn serialized_size_bounded(value: &Value, maximum_bytes: usize) -> anyhow::Result<Option<usize>> {
-    let mut writer = BoundedSizeWriter {
-        written: 0,
-        maximum: maximum_bytes,
-        exceeded: false,
-    };
-    match serde_json::to_writer(&mut writer, value) {
-        Ok(()) => Ok(Some(writer.written)),
-        Err(_) if writer.exceeded => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-struct BoundedSizeWriter {
-    written: usize,
-    maximum: usize,
+struct CapWriter {
+    remaining: usize,
     exceeded: bool,
 }
 
-impl Write for BoundedSizeWriter {
+impl Write for CapWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let Some(total) = self.written.checked_add(bytes.len()) else {
+        if bytes.len() > self.remaining {
             self.exceeded = true;
-            return Err(io::Error::other("serialized value size overflow"));
-        };
-        if total > self.maximum {
-            self.exceeded = true;
-            return Err(io::Error::other("serialized value exceeds bounded size"));
+            return Err(io::Error::other("serialized value exceeds budget"));
         }
-        self.written = total;
+        self.remaining -= bytes.len();
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+fn fits_within_budget(value: &Value, maximum_bytes: usize) -> anyhow::Result<Option<usize>> {
+    let mut writer = CapWriter {
+        remaining: maximum_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(Some(maximum_bytes - writer.remaining)),
+        Err(_) if writer.exceeded => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -296,6 +261,9 @@ fn set_pointer(root: &mut Value, pointer: &str, value: Value) -> anyhow::Result<
     let mut current = root;
     for (index, segment) in segments.iter().enumerate() {
         let is_last = index + 1 == segments.len();
+        if current.is_null() {
+            *current = Value::Object(Map::new());
+        }
         match current {
             Value::Object(map) => {
                 if is_last {
@@ -329,19 +297,6 @@ fn set_pointer(root: &mut Value, pointer: &str, value: Value) -> anyhow::Result<
                     items[item_index] = Value::Object(Map::new());
                 }
                 current = &mut items[item_index];
-            }
-            Value::Null => {
-                *current = Value::Object(Map::new());
-                let Value::Object(map) = current else {
-                    unreachable!()
-                };
-                if is_last {
-                    map.insert(segment.clone(), value);
-                    return Ok(());
-                }
-                current = map
-                    .entry(segment.clone())
-                    .or_insert_with(|| Value::Object(Map::new()));
             }
             _ => {
                 anyhow::bail!("JSON pointer '{pointer}' traverses a scalar at segment '{segment}'")
@@ -484,9 +439,6 @@ mod tests {
         let error = build_node_input(&node(bindings), &context).unwrap_err();
 
         assert!(error
-            .downcast_ref::<MaterializedNodeInputTooLarge>()
-            .is_some());
-        assert!(error
             .to_string()
             .contains("materialized node input would exceed maximum"));
     }
@@ -511,8 +463,8 @@ mod tests {
         let error = build_node_input(&node(bindings), &context).unwrap_err();
 
         assert!(error
-            .downcast_ref::<MaterializedNodeInputTooLarge>()
-            .is_some());
+            .to_string()
+            .contains("materialized node input would exceed maximum"));
     }
 
     #[test]

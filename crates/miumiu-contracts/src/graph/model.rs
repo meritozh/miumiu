@@ -228,8 +228,6 @@ pub struct GraphEdge {
     pub to_node_id: String,
     #[serde(default)]
     pub when: EdgeWhen,
-    #[serde(default)]
-    pub priority: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -280,9 +278,6 @@ pub struct PlanRevision {
 )]
 pub enum PlanRevisionReason {
     Initial,
-    Fallback {
-        failed_node_id: String,
-    },
     Replan {
         failed_node_id: String,
         explanation: String,
@@ -465,11 +460,9 @@ pub struct GraphRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NodeExecutionStatus {
-    Ready,
     Running,
     Succeeded,
     Failed,
-    Skipped,
     Suspended,
     Interrupted,
     EffectUnknown,
@@ -511,9 +504,6 @@ pub struct NodeExecution {
     pub input_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_hash: Option<String>,
-    pub state_revision_read: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_revision_written: Option<u64>,
     pub started_at_ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ts: Option<u64>,
@@ -531,7 +521,6 @@ pub enum EffectReceiptStatus {
     Unknown,
     NotCommitted,
     PartiallyCommitted,
-    Compensated,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -616,7 +616,6 @@ fn linear_graph(steps: Vec<(NodeKind, EffectClass, Vec<NodeInputBinding>)>) -> G
                 } else {
                     EdgeWhen::Always
                 },
-                priority: 0,
             })
         }
         approved = matches!(kind, NodeKind::Approval { .. });

@@ -989,12 +989,12 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
         })?;
         require_fields(
             object,
-            &["edgeId", "fromNodeId", "toNodeId", "when", "priority"],
+            &["edgeId", "fromNodeId", "toNodeId", "when"],
             &format!("edges[{index}]"),
         )?;
         reject_unknown_fields(
             object,
-            &["edgeId", "fromNodeId", "toNodeId", "when", "priority"],
+            &["edgeId", "fromNodeId", "toNodeId", "when"],
             &format!("edges[{index}]"),
         )?;
         let when = object
@@ -1165,7 +1165,6 @@ mod tests {
             from_node_id: "read".into(),
             to_node_id: "finish".into(),
             when: super::super::model::EdgeWhen::Always,
-            priority: 0,
         }];
         let raw = serde_json::to_string(&proposed).unwrap();
         assert_eq!(
@@ -1255,8 +1254,6 @@ mod tests {
             output: None,
             input_hash: "input".to_string(),
             output_hash: None,
-            state_revision_read: 0,
-            state_revision_written: None,
             started_at_ts: 1,
             completed_at_ts: Some(2),
             error_code: Some("unavailable".to_string()),

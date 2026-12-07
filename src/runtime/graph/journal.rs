@@ -1208,8 +1208,6 @@ mod tests {
             output: None,
             input_hash: "input-hash".to_string(),
             output_hash: None,
-            state_revision_read: 0,
-            state_revision_written: Some(1),
             started_at_ts: 20,
             completed_at_ts: None,
             error_code: None,
@@ -1388,8 +1386,9 @@ mod tests {
             run_id: "same".to_string(),
             revision: 2,
             parent_revision: Some(1),
-            reason: PlanRevisionReason::Fallback {
+            reason: PlanRevisionReason::Replan {
                 failed_node_id: "start".to_string(),
+                explanation: "replan".to_string(),
             },
             graph: graph("graph-2"),
             content_hash: "second".to_string(),

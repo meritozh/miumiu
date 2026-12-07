@@ -395,7 +395,6 @@ pub fn completed_node_ids(
                     execution.value.status,
                     NodeExecutionStatus::Succeeded
                         | NodeExecutionStatus::Failed
-                        | NodeExecutionStatus::Skipped
                         | NodeExecutionStatus::EffectUnknown
                 )
         })

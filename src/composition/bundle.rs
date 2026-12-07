@@ -57,8 +57,6 @@ use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::workflow::WorkflowRunner;
-#[cfg(feature = "feature-workflow")]
-use crate::workflow::WorkflowRuntimeDependencies;
 
 #[cfg(not(any(
     feature = "bundle-standard",
@@ -579,7 +577,7 @@ async fn start_services<B: Bundle>(
 
     #[cfg(feature = "feature-workflow")]
     let workflows = if compiled.contains(&crate::features::ORCHESTRATION_WORKFLOW) {
-        let mem = memory
+        memory
             .as_deref()
             .expect("memory must be enabled for workflow feature");
         let g = graph
@@ -590,21 +588,7 @@ async fn start_services<B: Bundle>(
         } else {
             config.workflows.paths.clone()
         };
-        let runner = Arc::new(
-            WorkflowRunner::load(
-                &workflow_paths,
-                WorkflowRuntimeDependencies {
-                    registry: tools.clone(),
-                    router: llm_router.clone(),
-                    graph_engine: g.engine.clone(),
-                    memory: mem.runtime.clone(),
-                    context: Some(context.clone()),
-                    feature_scope: FeatureScopeId::GLOBAL,
-                    feature_snapshot: default_features.clone(),
-                },
-            )
-            .await?,
-        );
+        let runner = Arc::new(WorkflowRunner::load(&workflow_paths, g.engine.clone()));
         Some(runner)
     } else {
         None

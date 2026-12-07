@@ -2342,9 +2342,16 @@ mod tests {
             )
             .unwrap();
         let run = RunContext::chat("script-originals", runtime.feature_snapshot());
-        let result = runtime.workflow_runner().unwrap().rhai_engine().execute_script_with_context(
+        let engine = crate::workflow::rhai_runtime::RhaiWorkflowEngine::new(
+            runtime.runtime_memory.clone().unwrap(),
+            runtime.tool_registry.clone(),
+            runtime.router.clone(),
+            FeatureScopeId::GLOBAL,
+            Arc::new(runtime.feature_snapshot().clone()),
+        );
+        let result = engine.execute_script_output(
             r#"tool_call("script_probe", #{value:"discarded"}); tool_call("script_probe", #{value:"next"}); 7"#,
-            "discarded-results", runtime.context.clone(), run).await.unwrap();
+            "discarded-results", runtime.context.clone(), run).await.unwrap().value;
         assert_eq!(result, serde_json::json!(7));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let originals = runtime

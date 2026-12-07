@@ -53,7 +53,6 @@ pub(super) fn examples() -> Value {
             from_node_id: first.node_id.clone(),
             to_node_id: second.node_id.clone(),
             when: EdgeWhen::Always,
-            priority: 0,
         }],
         nodes: vec![first.clone(), second],
         limits: GraphLimits::default(),

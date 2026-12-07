@@ -1,11 +1,8 @@
-use crate::llm::router::LlmRouter;
-use crate::memory::system::RuntimeMemoryHandle;
 use crate::runtime::graph::engine::{GraphEngine, GraphRunRequest};
 use crate::runtime::graph::model::{
     EffectClass, GraphDefinition, GraphLimits, GraphNode, GraphRunStatus, NodeKind,
     RetryPolicy as GraphRetryPolicy, GRAPH_SCHEMA_VERSION,
 };
-use crate::tools::registry::ToolRegistry;
 use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -19,56 +16,19 @@ pub mod rhai_runtime;
 pub struct WorkflowRunner {
     graph_engine: Arc<GraphEngine>,
     locks: Arc<std::sync::Mutex<HashSet<String>>>,
-    rhai: Arc<RhaiWorkflowEngine>,
     rhai_scripts: Arc<Vec<rhai_runtime::RhaiScriptInfo>>,
     rhai_paths: Arc<Vec<String>>,
 }
 
-pub(crate) struct WorkflowRuntimeDependencies {
-    pub registry: Arc<ToolRegistry>,
-    pub router: Arc<LlmRouter>,
-    pub graph_engine: Arc<GraphEngine>,
-    pub memory: RuntimeMemoryHandle,
-    pub context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
-    pub feature_scope: crate::features::FeatureScopeId,
-    pub feature_snapshot: Arc<crate::features::FeatureSnapshot>,
-}
-
 impl WorkflowRunner {
-    pub(crate) async fn load(
-        paths: &[String],
-        dependencies: WorkflowRuntimeDependencies,
-    ) -> anyhow::Result<Self> {
-        let WorkflowRuntimeDependencies {
-            registry,
-            router,
-            graph_engine,
-            memory,
-            context,
-            feature_scope,
-            feature_snapshot,
-        } = dependencies;
-
-        let rhai = RhaiWorkflowEngine::new(
-            memory,
-            registry.clone(),
-            router.clone(),
-            feature_scope,
-            feature_snapshot,
-        );
-        let rhai = Arc::new(match context {
-            Some(context) => rhai.with_context(context),
-            None => rhai,
-        });
-        let rhai_scripts = Arc::new(RhaiWorkflowEngine::list_scripts(paths));
-
-        Ok(Self {
+    #[cfg_attr(not(feature = "feature-workflow"), allow(dead_code))]
+    pub(crate) fn load(paths: &[String], graph_engine: Arc<GraphEngine>) -> Self {
+        Self {
             graph_engine,
             locks: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            rhai,
-            rhai_scripts,
+            rhai_scripts: Arc::new(RhaiWorkflowEngine::list_scripts(paths)),
             rhai_paths: Arc::new(paths.to_vec()),
-        })
+        }
     }
 
     /// List discovered Rhai workflow scripts.
@@ -87,16 +47,6 @@ impl WorkflowRunner {
             }
         }
         anyhow::bail!("rhai workflow not found: {name}")
-    }
-
-    /// Execute an inline Rhai script string.
-    pub async fn run_rhai_inline(&self, script: &str) -> anyhow::Result<serde_json::Value> {
-        self.run_rhai_graph(script, "inline").await
-    }
-
-    /// Access the underlying Rhai engine (for advanced use / testing).
-    pub fn rhai_engine(&self) -> &Arc<RhaiWorkflowEngine> {
-        &self.rhai
     }
 
     async fn run_rhai_graph(&self, script: &str, name: &str) -> anyhow::Result<serde_json::Value> {
@@ -220,17 +170,13 @@ impl Drop for WorkflowLockGuard {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use std::collections::HashMap;
     use tokio::sync::Notify;
 
-    use crate::llm::registry::Registry;
-    use crate::llm::types::LlmConfig;
     use crate::runtime::graph::executor::{
         GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
     };
     use crate::runtime::graph::store::GraphStore;
     use crate::runtime::store::RuntimeStore;
-    use mmdb::native_memory::MemoryDatabase;
 
     #[test]
     fn durable_graph_statuses_that_require_operator_or_driver_progress_block_rhai_reruns() {
@@ -262,10 +208,10 @@ mod tests {
     async fn effect_unknown_rhai_graph_blocks_a_second_manual_run() {
         let (_temp, _store, runner) = test_runner(FakeExecutorMode::EffectUnknown).await;
 
-        let first_error = runner.run_rhai_inline("42").await.unwrap_err();
+        let first_error = runner.run_rhai_graph("42", "inline").await.unwrap_err();
         assert!(first_error.to_string().contains("EffectUnknown"));
 
-        let second_error = runner.run_rhai_inline("42").await.unwrap_err();
+        let second_error = runner.run_rhai_graph("42", "inline").await.unwrap_err();
         let message = second_error.to_string();
         assert!(message.contains("unresolved durable graph run"));
         assert!(message.contains("EffectUnknown"));
@@ -321,12 +267,12 @@ mod tests {
         let (_temp, _store, runner) = test_runner_with_executor(executor).await;
 
         let first_runner = runner.clone();
-        let first = tokio::spawn(async move { first_runner.run_rhai_inline("42").await });
+        let first = tokio::spawn(async move { first_runner.run_rhai_graph("42", "inline").await });
         started.notified().await;
         first.abort();
         let _ = first.await;
 
-        let error = runner.run_rhai_inline("42").await.unwrap_err();
+        let error = runner.run_rhai_graph("42", "inline").await.unwrap_err();
         let message = error.to_string();
         assert!(message.contains("unresolved durable graph run"));
         assert!(message.contains("Running"));
@@ -413,35 +359,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(RuntimeStore::open(temp.path().join("store")).unwrap());
         let graph_engine = Arc::new(GraphEngine::new(GraphStore::new(store.clone()), executor));
-        let registry = Arc::new(ToolRegistry::new());
-        let llm_config = LlmConfig {
-            providers: HashMap::new(),
-            routing: HashMap::new(),
-            enabled_providers: None,
-            disabled_providers: Vec::new(),
-            memory_inference: Default::default(),
-        };
-        let llm_registry = Arc::new(Registry::build(Vec::new(), &llm_config).unwrap());
-        let router = Arc::new(LlmRouter::new(llm_registry));
-        let memory = crate::memory::system::AssistantMemory::bootstrap(
-            Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap()),
-            store.shared_state(),
-        )
-        .runtime;
-        let runner = WorkflowRunner::load(
-            &[],
-            WorkflowRuntimeDependencies {
-                registry,
-                router,
-                graph_engine,
-                memory,
-                context: None,
-                feature_scope: crate::features::FeatureScopeId::GLOBAL,
-                feature_snapshot: Arc::new(crate::features::standard_snapshot()),
-            },
-        )
-        .await
-        .unwrap();
+        let runner = WorkflowRunner::load(&[], graph_engine);
         (temp, store, runner)
     }
 }

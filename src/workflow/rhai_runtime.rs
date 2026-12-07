@@ -2,38 +2,12 @@
 //!
 //! Workflows are Rhai scripts that can call `agent()`, `tool_call()`,
 //! `memory_search()`, `memory_write()`, `sleep()`, `trigger()`, `emit()`,
-//! `log()`, and run tasks in parallel via `parallel([...]).all() / .any() /
-//! .stream(cb)`. Scripts live in `.miumiu/workflows/` and are triggered by
+//! and `log()`. Scripts live in `.miumiu/workflows/` and are triggered by
 //! timer, chat command, or file-watch events.
-//!
-//! Rhai scripts run in `spawn_blocking` so the calling tokio thread is never
-//! blocked. Async operations (agent calls, tool execution) are bridged via
-//! `Handle::current().block_on()`.
-//!
-//! # Script API
-//!
-//! ```rhai
-//! let reply = agent("what is the capital of France?");
-//! let result = tool_call("web_search", #{ query: "rust lang" });
-//! let facts = memory_search("rust", 5);
-//! let id = memory_write("rust is a systems language", "note");
-//!
-//! // Parallel — all (ordered results)
-//! let results = parallel([|| agent("A"), || agent("B")]).all();
-//!
-//! // Parallel — any (first success wins)
-//! let first = parallel([|| agent("fast"), || agent("slow")]).any();
-//!
-//! // Parallel — stream (callback per completion)
-//! parallel([|| t1(), || t2()]).stream(|r, i| { log("done " + i); });
-//!
-//! sleep(5);
-//! log("step complete");
-//! ```
 
 use std::sync::Arc;
 
-use rhai::{Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext};
+use rhai::{Array, Dynamic, Engine, EvalAltResult, Map};
 use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
@@ -99,25 +73,11 @@ impl ScriptContext {
     }
 }
 
-// ── ParallelTasks ────────────────────────────────────────────────────
-
-/// Opaque handle returned by `parallel([...])`. Methods `.all()`, `.any()`,
-/// and `.stream(cb)` control how results are collected.
-#[derive(Clone)]
-pub struct ParallelTasks {
-    tasks: Vec<FnPtr>,
-}
-
-// ── RhaiWorkflowEngine ───────────────────────────────────────────────
-
 /// Holds the Rhai engine and shared dependencies.
 pub struct RhaiWorkflowEngine {
     engine: Arc<Engine>,
-    #[allow(dead_code)]
     memory: RuntimeMemoryHandle,
-    #[allow(dead_code)]
     registry: Arc<ToolRegistry>,
-    #[allow(dead_code)]
     router: Arc<LlmRouter>,
     feature_scope: FeatureScopeId,
     feature_snapshot: Arc<FeatureSnapshot>,
@@ -169,9 +129,6 @@ impl RhaiWorkflowEngine {
                 .stopped()
                 .then(|| Dynamic::from("workflow cancelled or exceeded maximum execution time"))
         });
-
-        // Register ParallelTasks as a custom Rhai type.
-        engine.register_type_with_name::<ParallelTasks>("ParallelTasks");
 
         // ── agent(prompt) ────────────────────────────────────────────
         // Enforces MAX_AGENT_RECURSION to prevent unbounded agent nesting.
@@ -285,40 +242,6 @@ impl RhaiWorkflowEngine {
             );
         }
 
-        // memory_query as alias
-        {
-            let memory = memory.clone();
-            let context = context.clone();
-            let registry = registry.clone();
-            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
-            let feature_snapshot = feature_snapshot.clone();
-            engine.register_fn(
-                "memory_query",
-                move |query: String, limit: i64| -> Result<Dynamic, Box<EvalAltResult>> {
-                    if !memory_enabled {
-                        return Err(
-                            "knowledge/memory is not available in this feature scope".into()
-                        );
-                    }
-                    let rt = ScriptExecution::current();
-                    let memory = memory.clone();
-                    let context = context.clone();
-                    let registry = registry.clone();
-                    let feature_snapshot = feature_snapshot.clone();
-                    rt.block_on(async move {
-                        if context.is_some() {
-                            anyhow::ensure!((1..=12).contains(&limit), "context recall limit must be 1..=12");
-                            run_tool_call(registry, "context", &json!({"command":"recall", "query": {
-                                "text": query, "seeds": [], "valid_at_ms": chrono::Utc::now().timestamp_millis(),
-                                "budget": {"max_candidates":4096,"max_edges":512,"max_depth":2,"max_results":limit}
-                            }}), feature_scope, feature_snapshot, context).await
-                        } else { run_memory_search(memory, &query, limit as usize).await }
-                    })
-                    .map_err(|e| format!("memory_query() failed: {e}").into())
-                },
-            );
-        }
-
         // ── memory_write(content, kind) ──────────────────────────────
         {
             let memory = memory.clone();
@@ -335,26 +258,6 @@ impl RhaiWorkflowEngine {
                     let memory = memory.clone();
                     rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
                         .map_err(|e| format!("memory_write() failed: {e}").into())
-                },
-            );
-        }
-
-        // memory_put as backward-compatible alias
-        {
-            let memory = memory.clone();
-            let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
-            engine.register_fn(
-                "memory_put",
-                move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
-                    if !memory_enabled {
-                        return Err(
-                            "knowledge/memory is not available in this feature scope".into()
-                        );
-                    }
-                    let rt = ScriptExecution::current();
-                    let memory = memory.clone();
-                    rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
-                        .map_err(|e| format!("memory_put() failed: {e}").into())
                 },
             );
         }
@@ -406,156 +309,6 @@ impl RhaiWorkflowEngine {
             tracing::info!("[workflow] {msg:?}");
         });
 
-        // ── parallel([closures...]) → ParallelTasks ─────────────────
-        engine.register_fn(
-            "parallel",
-            |tasks: Array| -> Result<ParallelTasks, Box<EvalAltResult>> {
-                let mut fnptrs = Vec::with_capacity(tasks.len());
-                for (i, d) in tasks.into_iter().enumerate() {
-                    let type_name = d.type_name().to_string();
-                    let fp: FnPtr = d.try_cast().ok_or_else(|| {
-                        let err: Box<EvalAltResult> = format!(
-                            "parallel() element {i} must be a closure (|| ...), got {type_name}"
-                        )
-                        .into();
-                        err
-                    })?;
-                    fnptrs.push(fp);
-                }
-                Ok(ParallelTasks { tasks: fnptrs })
-            },
-        );
-
-        // ── ParallelTasks.all() ──────────────────────────────────────
-        // Each closure runs on its own OS thread (via std::thread::scope).
-        // FnPtr closures call agent()/tool_call() which internally block_on
-        // async work, so real threads give genuine parallelism.
-        engine.register_fn(
-            "all",
-            |ctx: NativeCallContext,
-             handle: ParallelTasks|
-             -> Result<Dynamic, Box<EvalAltResult>> {
-                let tasks = handle.tasks;
-                let n = tasks.len();
-
-                let results: Vec<Result<Dynamic, Box<EvalAltResult>>> = std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(n);
-                    for fnptr in tasks {
-                        let ctx_ref = &ctx;
-                        let scope = ScriptExecution::current();
-                        handles.push(s.spawn(move || {
-                            scope.enter(|| fnptr.call_within_context::<Dynamic>(ctx_ref, ()))
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| Err("thread panicked".into())))
-                        .collect()
-                });
-
-                let output: Vec<Dynamic> = results
-                    .into_iter()
-                    .map(|r| match r {
-                        Ok(v) => v,
-                        Err(e) => json_to_dynamic(&json!({
-                            "__error": true,
-                            "message": e.to_string(),
-                        })),
-                    })
-                    .collect();
-                Ok(Dynamic::from(output))
-            },
-        );
-
-        // ── ParallelTasks.any() ──────────────────────────────────────
-        engine.register_fn(
-            "any",
-            |ctx: NativeCallContext,
-             handle: ParallelTasks|
-             -> Result<Dynamic, Box<EvalAltResult>> {
-                let tasks = handle.tasks;
-
-                if tasks.is_empty() {
-                    return Ok(Dynamic::UNIT);
-                }
-
-                let (tx, rx) =
-                    std::sync::mpsc::channel::<(usize, Result<Dynamic, Box<EvalAltResult>>)>();
-
-                std::thread::scope(|s| {
-                    for (i, fnptr) in tasks.into_iter().enumerate() {
-                        let ctx_ref = &ctx;
-                        let tx = tx.clone();
-                        let scope = ScriptExecution::current();
-                        s.spawn(move || {
-                            let r =
-                                scope.enter(|| fnptr.call_within_context::<Dynamic>(ctx_ref, ()));
-                            let _ = tx.send((i, r));
-                        });
-                    }
-                    drop(tx);
-
-                    let mut last_err: Option<String> = None;
-                    while let Ok((_i, result)) = rx.recv() {
-                        match result {
-                            Ok(v) => return Ok(v),
-                            Err(e) => last_err = Some(e.to_string()),
-                        }
-                    }
-                    Ok(json_to_dynamic(&json!({
-                        "__error": true,
-                        "message": last_err.unwrap_or_else(|| "all tasks failed".into()),
-                    })))
-                })
-            },
-        );
-
-        // ── ParallelTasks.stream(callback) ───────────────────────────
-        engine.register_fn(
-            "stream",
-            |ctx: NativeCallContext,
-             handle: ParallelTasks,
-             callback: FnPtr|
-             -> Result<(), Box<EvalAltResult>> {
-                let tasks = handle.tasks;
-
-                let (tx, rx) =
-                    std::sync::mpsc::channel::<(usize, Result<Dynamic, Box<EvalAltResult>>)>();
-
-                std::thread::scope(|s| {
-                    for (i, fnptr) in tasks.into_iter().enumerate() {
-                        let ctx_ref = &ctx;
-                        let tx = tx.clone();
-                        let scope = ScriptExecution::current();
-                        s.spawn(move || {
-                            let r =
-                                scope.enter(|| fnptr.call_within_context::<Dynamic>(ctx_ref, ()));
-                            let _ = tx.send((i, r));
-                        });
-                    }
-                    drop(tx);
-
-                    while let Ok((i, result)) = rx.recv() {
-                        let val = match result {
-                            Ok(v) => v,
-                            Err(e) => json_to_dynamic(&json!({
-                                "__error": true,
-                                "message": e.to_string(),
-                            })),
-                        };
-                        callback
-                            .call_within_context::<()>(&ctx, (val, i as i64))
-                            .map_err(|e| {
-                                let err: Box<EvalAltResult> =
-                                    format!("stream callback error at {i}: {e}").into();
-                                err
-                            })?;
-                    }
-                    Ok(())
-                })
-            },
-        );
-
         Self {
             engine: Arc::new(engine),
             memory,
@@ -571,22 +324,6 @@ impl RhaiWorkflowEngine {
     pub fn with_context(mut self, context: Arc<ContextCoordinator>) -> Self {
         self.coordinator = Some(context);
         self
-    }
-
-    /// A per-execution engine captures trusted identity in every nested call,
-    /// including parallel closures. No mutable global session is shared.
-    #[cfg(test)]
-    pub(crate) async fn execute_script_with_context(
-        &self,
-        script: &str,
-        name: &str,
-        context: Arc<ContextCoordinator>,
-        run: RunContext,
-    ) -> anyhow::Result<Value> {
-        Ok(self
-            .execute_script_output(script, name, context, run)
-            .await?
-            .value)
     }
 
     pub(crate) async fn execute_script_output(
@@ -682,20 +419,6 @@ impl RhaiWorkflowEngine {
             .await??;
 
         Ok(dynamic_to_json(result))
-    }
-
-    /// Execute a named workflow from the scripts directory.
-    pub async fn execute_named(
-        &self,
-        scripts_dir: &std::path::Path,
-        name: &str,
-    ) -> anyhow::Result<Value> {
-        let script_path = scripts_dir.join(format!("{name}.rhai"));
-        if !script_path.exists() {
-            anyhow::bail!("workflow script not found: {script_path:?}");
-        }
-        let script = tokio::fs::read_to_string(&script_path).await?;
-        self.execute_script(&script, name).await
     }
 
     /// List available Rhai workflow scripts.
