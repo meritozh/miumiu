@@ -316,7 +316,6 @@ pub fn compute_ready(
             | NodeKind::Guard { .. }
             | NodeKind::Approval { .. }
             | NodeKind::Expand { .. }
-            | NodeKind::Subgraph { .. }
             | NodeKind::OpaqueLegacy { .. } => decisions.contains(&Some(true)),
         };
         if should_schedule {

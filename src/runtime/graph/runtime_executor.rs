@@ -562,8 +562,7 @@ impl RuntimeGraphExecutor {
             NodeKind::Guard { .. }
             | NodeKind::Approval { .. }
             | NodeKind::Expand { .. }
-            | NodeKind::Join { .. }
-            | NodeKind::Subgraph { .. } => Err(NodeExecutionFailure::permanent(
+            | NodeKind::Join { .. } => Err(NodeExecutionFailure::permanent(
                 "control_node_dispatched",
                 "graph control node was incorrectly dispatched to the leaf executor",
             )),

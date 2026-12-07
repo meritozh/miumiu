@@ -860,17 +860,6 @@ mod tests {
 }
 
 
-pub fn register_file_tools(
-    registry: &crate::tools::registry::ToolRegistry,
-    scope: crate::features::FeatureScopeId,
-    sandbox: Arc<crate::tools::sandbox::Sandbox>,
-) -> anyhow::Result<Vec<crate::tools::registry::ToolRegistration>> {
-    file_tools(sandbox)
-        .into_iter()
-        .map(|tool| registry.register_scoped(scope, tool))
-        .collect()
-}
-
 pub fn file_tools(sandbox: Arc<crate::tools::sandbox::Sandbox>) -> Vec<crate::tools::types::Tool> {
     native_file_tools(sandbox)
         .into_iter()

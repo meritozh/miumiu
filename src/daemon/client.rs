@@ -7,14 +7,14 @@ use crate::daemon::memory_wire::{
     MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
 use crate::daemon::protocol::{
-    ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent, ForkSessionRequest,
-    ModelRouteRequest, RecentLogs, SessionHistoryRequest, SessionHistoryResponse, SessionSnapshot,
-    SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest,
-    UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse, DAEMON_API_VERSION,
-    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MAX_SESSION_PAGE_BYTES,
+    ChatNewRequest, DaemonBootstrap, DaemonEvent, ModelRouteRequest, RecentLogs,
+    SessionHistoryRequest, SessionHistoryResponse, SessionSnapshot, SettingsSnapshot,
+    ToolExecuteRequest, ToolExecuteResponse, UpdateSettingsRequest, UpdateSettingsResponse,
+    DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    MAX_SESSION_PAGE_BYTES,
 };
 use crate::runtime::conversation::AttachmentRef;
-use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
+use crate::runtime::store::ChatSessionSummary;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 #[cfg(test)]
@@ -84,6 +84,7 @@ impl<T> OwnedEvents<T> {
         self.receiver.as_mut()?.recv().await
     }
 
+    #[cfg(test)]
     pub async fn shutdown(mut self) {
         self.receiver.take();
         if let Some(mut task) = self.task.take() {
@@ -599,56 +600,10 @@ impl DaemonClient {
             .await
     }
 
-    pub async fn reload(&self) -> anyhow::Result<serde_json::Value> {
-        self.post_json("/reload", &serde_json::json!({})).await
-    }
-
     pub async fn workspace_files(&self) -> anyhow::Result<Vec<String>> {
         let response: crate::daemon::protocol::WorkspaceFiles =
             self.get_json("/v1/workspace/files", &[]).await?;
         Ok(response.files)
-    }
-
-    pub async fn list_projects(&self) -> anyhow::Result<Vec<ProjectRecord>> {
-        #[derive(serde::Deserialize)]
-        struct Resp {
-            projects: Vec<ProjectRecord>,
-        }
-        let resp: Resp = self.get_json("/v1/projects", &[]).await?;
-        Ok(resp.projects)
-    }
-
-    pub async fn create_project(
-        &self,
-        name: &str,
-        workspace_root: Option<String>,
-        instructions: Option<String>,
-    ) -> anyhow::Result<ProjectRecord> {
-        self.post_json(
-            "/v1/projects",
-            &CreateProjectRequest {
-                name: name.to_string(),
-                workspace_root,
-                instructions,
-            },
-        )
-        .await
-    }
-
-    pub async fn update_project(
-        &self,
-        project_id: &str,
-        request: &UpdateProjectRequest,
-    ) -> anyhow::Result<ProjectRecord> {
-        self.patch_json(&format!("/v1/projects/{project_id}"), request)
-            .await
-    }
-
-    pub async fn delete_project(&self, project_id: &str) -> anyhow::Result<()> {
-        let _: serde_json::Value = self
-            .delete_json(&format!("/v1/projects/{project_id}"))
-            .await?;
-        Ok(())
     }
 
     pub async fn create_session_in_project(
@@ -664,38 +619,6 @@ impl DaemonClient {
             .post_json("/chat/new", &ChatNewRequest { project_id, title })
             .await?;
         Ok(resp.session)
-    }
-
-    pub async fn update_session(
-        &self,
-        session_id: &str,
-        request: &UpdateSessionRequest,
-    ) -> anyhow::Result<ChatSessionSummary> {
-        self.patch_json(&format!("/v1/sessions/{session_id}"), request)
-            .await
-    }
-
-    pub async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let _: serde_json::Value = self
-            .delete_json(&format!("/v1/sessions/{session_id}"))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn fork_session(
-        &self,
-        session_id: &str,
-        up_to_run_id: Option<String>,
-        title: Option<String>,
-    ) -> anyhow::Result<ChatSessionSummary> {
-        self.post_json(
-            &format!("/v1/sessions/{session_id}/fork"),
-            &ForkSessionRequest {
-                up_to_run_id,
-                title,
-            },
-        )
-        .await
     }
 
     pub async fn create_session(&self) -> anyhow::Result<String> {
@@ -1107,33 +1030,6 @@ impl DaemonClient {
                     .post(format!("{}{}", self.base_url, path))
                     .json(body),
             )
-            .send()
-            .await?;
-        self.decode_json(response).await
-    }
-
-    pub async fn patch_json<T, B>(&self, path: &str, body: &B) -> anyhow::Result<T>
-    where
-        T: serde::de::DeserializeOwned,
-        B: serde::Serialize + ?Sized,
-    {
-        let response = self
-            .request(
-                self.client
-                    .patch(format!("{}{}", self.base_url, path))
-                    .json(body),
-            )
-            .send()
-            .await?;
-        self.decode_json(response).await
-    }
-
-    pub async fn delete_json<T>(&self, path: &str) -> anyhow::Result<T>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let response = self
-            .request(self.client.delete(format!("{}{}", self.base_url, path)))
             .send()
             .await?;
         self.decode_json(response).await

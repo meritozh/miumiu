@@ -11,7 +11,6 @@ pub const MAX_NODE_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
 pub const MAX_NODE_INPUT_BINDINGS: usize = 64;
 pub const MAX_GRAPH_DEFINITION_BYTES: usize = 1024 * 1024;
 pub const MAX_GRAPH_FANOUT: usize = 16;
-pub const MAX_GRAPH_SUBGRAPH_DEPTH: usize = 4;
 pub const MAX_GRAPH_REPLANS: u32 = 2;
 const MAX_JSON_POINTER_BYTES: usize = 4_096;
 const MAX_JSON_POINTER_SEGMENTS: usize = 64;
@@ -26,27 +25,9 @@ impl GraphValidator {
     pub fn validate(definition: &GraphDefinition) -> Result<(), GraphValidationErrors> {
         validate_graph(definition)
     }
-
-    /// Validate a definition that is being entered at `subgraph_depth`.
-    ///
-    /// A caller resolving `Subgraph` nodes recursively should increment this
-    /// value for the referenced definition.
-    pub fn validate_at_subgraph_depth(
-        definition: &GraphDefinition,
-        subgraph_depth: usize,
-    ) -> Result<(), GraphValidationErrors> {
-        validate_graph_at_subgraph_depth(definition, subgraph_depth)
-    }
 }
 
 pub fn validate_graph(definition: &GraphDefinition) -> Result<(), GraphValidationErrors> {
-    validate_graph_at_subgraph_depth(definition, 0)
-}
-
-pub fn validate_graph_at_subgraph_depth(
-    definition: &GraphDefinition,
-    subgraph_depth: usize,
-) -> Result<(), GraphValidationErrors> {
     let mut errors = Vec::new();
 
     validate_schema_version(
@@ -56,7 +37,7 @@ pub fn validate_graph_at_subgraph_depth(
         &mut errors,
     );
     require_nonempty(&mut errors, "graphId", &definition.graph_id, "graph id");
-    validate_limits(definition, subgraph_depth, &mut errors);
+    validate_limits(definition, &mut errors);
     if serde_json::to_vec(definition)
         .is_ok_and(|encoded| encoded.len() > MAX_GRAPH_DEFINITION_BYTES)
     {
@@ -486,11 +467,7 @@ pub fn is_valid_json_pointer(pointer: &str) -> bool {
     true
 }
 
-fn validate_limits(
-    definition: &GraphDefinition,
-    subgraph_depth: usize,
-    errors: &mut Vec<GraphValidationError>,
-) {
+fn validate_limits(definition: &GraphDefinition, errors: &mut Vec<GraphValidationError>) {
     if definition.limits.max_nodes == 0 {
         push(
             errors,
@@ -521,38 +498,12 @@ fn validate_limits(
             format!("maxFanout cannot exceed {MAX_GRAPH_FANOUT}"),
         );
     }
-    if definition.limits.max_subgraph_depth == 0 {
-        push(
-            errors,
-            GraphValidationCode::InvalidLimit,
-            "limits.maxSubgraphDepth",
-            "maxSubgraphDepth must be greater than zero",
-        );
-    } else if definition.limits.max_subgraph_depth > MAX_GRAPH_SUBGRAPH_DEPTH {
-        push(
-            errors,
-            GraphValidationCode::LimitExceeded,
-            "limits.maxSubgraphDepth",
-            format!("maxSubgraphDepth cannot exceed {MAX_GRAPH_SUBGRAPH_DEPTH}"),
-        );
-    }
     if definition.limits.max_replans > MAX_GRAPH_REPLANS {
         push(
             errors,
             GraphValidationCode::LimitExceeded,
             "limits.maxReplans",
             format!("maxReplans cannot exceed {MAX_GRAPH_REPLANS}"),
-        );
-    }
-    if subgraph_depth > definition.limits.max_subgraph_depth {
-        push(
-            errors,
-            GraphValidationCode::LimitExceeded,
-            "limits.maxSubgraphDepth",
-            format!(
-                "subgraph depth {subgraph_depth} exceeds maxSubgraphDepth {}",
-                definition.limits.max_subgraph_depth
-            ),
         );
     }
 }
@@ -812,32 +763,6 @@ fn validate_node(
                     "Join nodes require at least two incoming edges",
                 );
             }
-        }
-        NodeKind::Subgraph {
-            template_id,
-            version,
-        } => {
-            require_nonempty(
-                errors,
-                format!("{base}.templateId"),
-                template_id,
-                "subgraph template id",
-            );
-            if *version == 0 {
-                push(
-                    errors,
-                    GraphValidationCode::InvalidRevision,
-                    format!("{base}.version"),
-                    "subgraph template version must be at least 1",
-                );
-            }
-            require_opaque_effect_safety(
-                node,
-                &base,
-                "Subgraph",
-                EffectClass::NonIdempotentWrite,
-                errors,
-            );
         }
         NodeKind::OpaqueLegacy { adapter, .. } => {
             require_nonempty(errors, format!("{base}.adapter"), adapter, "legacy adapter");
@@ -1865,10 +1790,9 @@ mod tests {
 
     #[test]
     fn graph_declared_limits_cannot_raise_runtime_ceilings() {
-        let mutations: [fn(&mut GraphLimits); 4] = [
+        let mutations: [fn(&mut GraphLimits); 3] = [
             |limits: &mut GraphLimits| limits.max_nodes = MAX_GRAPH_NODES + 1,
             |limits: &mut GraphLimits| limits.max_fanout = MAX_GRAPH_FANOUT + 1,
-            |limits: &mut GraphLimits| limits.max_subgraph_depth = MAX_GRAPH_SUBGRAPH_DEPTH + 1,
             |limits: &mut GraphLimits| limits.max_replans = MAX_GRAPH_REPLANS + 1,
         ];
         for mutate in mutations {
@@ -2126,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_and_subgraph_nodes_cannot_underdeclare_nested_effects() {
+    fn opaque_nodes_cannot_underdeclare_nested_effects() {
         let mut graph = linear_graph();
         graph.nodes[0].kind = NodeKind::OpaqueLegacy {
             adapter: "agent".to_string(),
@@ -2138,26 +2062,11 @@ mod tests {
 
         graph.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
         validate_graph(&graph).unwrap();
-
-        graph.nodes[0].kind = NodeKind::Subgraph {
-            template_id: "child".to_string(),
-            version: 1,
-        };
-        graph.nodes[0].effect_class = EffectClass::ReadOnly;
-        let errors = validate_graph(&graph).unwrap_err();
-        assert!(errors.contains_code(GraphValidationCode::InvalidNodeKind));
-
-        graph.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
-        validate_graph(&graph).unwrap();
     }
 
     #[test]
-    fn validates_subgraph_depth_and_plan_revision_lineage() {
+    fn validates_plan_revision_lineage() {
         let graph = linear_graph();
-        let depth_errors =
-            validate_graph_at_subgraph_depth(&graph, graph.limits.max_subgraph_depth + 1)
-                .unwrap_err();
-        assert!(depth_errors.contains_code(GraphValidationCode::LimitExceeded));
 
         let revision = PlanRevision {
             context_refs: Vec::new(),

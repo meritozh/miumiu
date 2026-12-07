@@ -1130,12 +1130,10 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let sandbox =
             crate::tools::sandbox::Sandbox::new(root.clone(), Default::default()).unwrap();
-        let _registrations = crate::tools::implementations::file_tools::register_file_tools(
-            &registry,
-            FeatureScopeId::GLOBAL,
-            sandbox,
-        )
-        .unwrap();
+        let _registrations: Vec<_> = crate::tools::implementations::file_tools::file_tools(sandbox)
+            .into_iter()
+            .map(|tool| registry.register_scoped(FeatureScopeId::GLOBAL, tool).unwrap())
+            .collect();
         let config = LlmConfig {
             providers: Default::default(),
             routing: Default::default(),

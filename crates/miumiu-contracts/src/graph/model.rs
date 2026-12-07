@@ -19,10 +19,6 @@ fn default_max_fanout() -> usize {
     16
 }
 
-fn default_max_subgraph_depth() -> usize {
-    4
-}
-
 fn default_max_replans() -> u32 {
     2
 }
@@ -40,8 +36,6 @@ fn default_expand_items() -> usize {
 pub struct GraphLimits {
     pub max_nodes: usize,
     pub max_fanout: usize,
-    /// Maximum nesting depth when one graph invokes another as a subgraph.
-    pub max_subgraph_depth: usize,
     pub max_replans: u32,
 }
 
@@ -50,7 +44,6 @@ impl Default for GraphLimits {
         Self {
             max_nodes: default_max_nodes(),
             max_fanout: default_max_fanout(),
-            max_subgraph_depth: default_max_subgraph_depth(),
             max_replans: default_max_replans(),
         }
     }
@@ -127,10 +120,6 @@ pub enum NodeKind {
     },
     Join {
         mode: JoinMode,
-    },
-    Subgraph {
-        template_id: String,
-        version: u64,
     },
     OpaqueLegacy {
         adapter: String,
@@ -712,7 +701,6 @@ mod tests {
             GraphLimits {
                 max_nodes: 128,
                 max_fanout: 16,
-                max_subgraph_depth: 4,
                 max_replans: 2,
             }
         );

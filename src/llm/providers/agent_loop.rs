@@ -1819,6 +1819,7 @@ mod tests {
     #[tokio::test]
     async fn tool_dispatch_uses_the_snapshot_that_produced_the_model_definitions() {
         struct ReplaceDuringCall {
+            registry: Arc<ToolRegistry>,
             registration: Arc<Mutex<Option<crate::tools::registry::ToolRegistration>>>,
             old_calls: Arc<AtomicUsize>,
         }
@@ -1830,12 +1831,13 @@ mod tests {
                 _context: &crate::tools::types::ToolInvocationContext,
             ) -> anyhow::Result<serde_json::Value> {
                 self.old_calls.fetch_add(1, Ordering::SeqCst);
-                self.registration
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .unwrap()
-                    .replace(Tool {
+                let mut guard = self.registration.lock().unwrap();
+                if let Some(previous) = guard.take() {
+                    previous.dispose();
+                }
+                *guard = Some(self.registry.register_scoped(
+                    FeatureScopeId::GLOBAL,
+                    Tool {
                         name: "echo".into(),
                         description: "replacement definition".into(),
                         input_schema: json!({"type":"object"}),
@@ -1844,7 +1846,8 @@ mod tests {
                         effect: ToolEffectContract::pure(),
                         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                         handler: Arc::new(EchoHandler),
-                    })?;
+                    },
+                )?);
                 Ok(json!({"original_handler": true}))
             }
         }
@@ -1864,6 +1867,7 @@ mod tests {
                         effect: ToolEffectContract::pure(),
                         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                         handler: Arc::new(ReplaceDuringCall {
+                            registry: registry.clone(),
                             registration: registration.clone(),
                             old_calls: old_calls.clone(),
                         }),

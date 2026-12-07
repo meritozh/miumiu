@@ -643,16 +643,6 @@ mod tests {
 }
 
 
-pub fn register_search_tools(
-    registry: &crate::tools::registry::ToolRegistry,
-    scope: crate::features::FeatureScopeId,
-) -> anyhow::Result<Vec<crate::tools::registry::ToolRegistration>> {
-    search_tools()
-        .into_iter()
-        .map(|tool| registry.register_scoped(scope, tool))
-        .collect()
-}
-
 pub fn search_tools() -> Vec<crate::tools::types::Tool> {
     native_search_tools()
         .into_iter()

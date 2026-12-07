@@ -6,18 +6,14 @@ use crate::{
 };
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{
-        sse::{Event, KeepAlive},
-        IntoResponse, Response, Sse,
-    },
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use futures::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, convert::Infallible, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 pub(super) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
@@ -31,7 +27,6 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .route("/v1/sessions/{session}/receipts/{message}", get(receipt))
         .route("/v1/harness/runs/{run}", get(run_view))
         .route("/v1/harness/runs/{run}/events", get(events))
-        .route("/v1/harness/runs/{run}/stream", get(subscribe))
         .route("/v1/harness/attempts/control", post(control))
         .route("/v1/harness/attempts/observe", post(observe))
         .route("/v1/harness/attempts/show", post(attempt_view))
@@ -569,89 +564,4 @@ async fn events(
         Ok(rows) => Json(rows.into_iter().map(public_event).collect::<Vec<_>>()).into_response(),
         Err(e) => internal(e),
     }
-}
-async fn subscribe(
-    State(runtime): State<Arc<Runtime>>,
-    Path(run): Path<String>,
-    Query(q): Query<CursorQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let last = headers
-        .get("last-event-id")
-        .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()));
-    if last == Some(None) {
-        return fail(StatusCode::BAD_REQUEST, "invalid Last-Event-ID");
-    }
-    let cursor = last.flatten().or(q.after).unwrap_or(0);
-    let ledger = runtime.harness().ledger().clone();
-    match ledger.snapshot(&run) {
-        Ok(Some(snapshot)) if cursor <= snapshot.last_cursor => {}
-        Ok(Some(_)) => {
-            return fail(
-                StatusCode::CONFLICT,
-                "cursor is ahead of the durable run; reload snapshot",
-            );
-        }
-        Ok(None) => return fail(StatusCode::NOT_FOUND, "harness run not found"),
-        Err(e) => return internal(e),
-    }
-    let Ok(permit) = runtime.sse_permits.clone().try_acquire_owned() else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "too many subscriptions");
-    };
-    let stream = stream::unfold(
-        (
-            runtime.harness().clone(),
-            run,
-            cursor,
-            VecDeque::<AttemptEvent>::new(),
-            None,
-            permit,
-        ),
-        |(owner, run, mut after, mut buffered, mut seen_draft, permit)| async move {
-            loop {
-                if let Some(row) = buffered.pop_front() {
-                    after = row.cursor;
-                    let event = Event::default()
-                        .event("harness_event")
-                        .id(after.to_string())
-                        .data(public_event(row).to_string());
-                    return Some((
-                        Ok::<_, Infallible>(event),
-                        (owner, run, after, buffered, seen_draft, permit),
-                    ));
-                }
-                match owner.ledger().events(&run, after, 64) {
-                    Ok(rows) if !rows.is_empty() => buffered.extend(rows),
-                    Ok(_) => {
-                        if let Ok(Some(snap)) = owner.ledger().snapshot(&run) {
-                            if let Some(draft) = owner.current_draft(&snap) {
-                                let stamp = (draft.key.clone(), draft.live_sequence);
-                                if draft.base_cursor <= after && seen_draft.as_ref() != Some(&stamp)
-                                {
-                                    seen_draft = Some(stamp);
-                                    // Only durable events carry an SSE id for Last-Event-ID.
-                                    let event = Event::default()
-                                        .event("harness_draft")
-                                        .json_data(draft)
-                                        .ok()?;
-                                    return Some((
-                                        Ok(event),
-                                        (owner, run, after, buffered, seen_draft, permit),
-                                    ));
-                                }
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
-                    Err(e) => {
-                        tracing::error!(error=%e,"harness event read failed");
-                        return None;
-                    }
-                }
-            }
-        },
-    );
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
 }

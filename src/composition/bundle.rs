@@ -35,7 +35,9 @@ use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
 #[cfg(feature = "feature-memory")]
 use crate::memory::inference::LlmMemoryInference;
-use crate::memory::system::{AssistantMemory, OperatorMemoryHandle, RuntimeMemoryHandle};
+#[cfg(any(test, feature = "feature-memory"))]
+use crate::memory::system::AssistantMemory;
+use crate::memory::system::{OperatorMemoryHandle, RuntimeMemoryHandle};
 #[cfg(test)]
 use crate::plugins::AgentPlugin;
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
@@ -379,7 +381,7 @@ async fn start_services<B: Bundle>(
         }
     }
     for route in config.llm.routing.values() {
-        validate_route_adapters(route, &llm_adapters)?;
+        validate_route_compiled::<B>(route)?;
     }
     let llm_router = Arc::new(LlmRouter::with_agent_loop(
         llm_registry.clone(),
@@ -1152,28 +1154,9 @@ pub(crate) fn tool_contracts(
     registry: &ToolRegistry,
     features: &crate::features::FeatureSnapshot,
 ) -> anyhow::Result<Vec<ToolContract>> {
-    registry
-        .snapshot(FeatureScopeId::GLOBAL, features)
-        .list_tools()
-        .into_iter()
-        .map(|tool| {
-            let schema_hash = crate::runtime::graph::runtime_executor::tool_contract_schema_hash(
-                &tool.input_schema,
-                &tool.output_schema,
-                tool.effect,
-            )?;
-            Ok(ToolContract {
-                name: tool.name,
-                feature: tool.feature,
-                description: tool.description,
-                input_schema: tool.input_schema,
-                output_schema: tool.output_schema,
-                schema_hash: Some(schema_hash),
-                effect_class: tool.effect.effect_class,
-                supports_idempotency: tool.effect.supports_idempotency_key,
-            })
-        })
-        .collect()
+    crate::runtime::graph::runtime_executor::tool_set_contracts(
+        &registry.snapshot(FeatureScopeId::GLOBAL, features),
+    )
 }
 
 pub(crate) fn validate_bundle_config<B: Bundle>(config: &AppConfig) -> anyhow::Result<()> {
@@ -1215,22 +1198,6 @@ fn validate_route_compiled<B: Bundle>(route: &RouteConfig) -> anyhow::Result<()>
     );
     if let Some(fallback) = &route.fallback {
         validate_route_compiled::<B>(fallback)?;
-    }
-    Ok(())
-}
-
-fn validate_route_adapters(
-    route: &RouteConfig,
-    adapters: &LlmAdapterRegistry,
-) -> anyhow::Result<()> {
-    let provider = ProviderId::from_route_name(&route.provider)
-        .ok_or_else(|| anyhow::anyhow!("unknown LLM provider `{}`", route.provider))?;
-    anyhow::ensure!(
-        adapters.contains(provider),
-        "LLM provider `{provider}` is configured but not compiled into this bundle"
-    );
-    if let Some(fallback) = &route.fallback {
-        validate_route_adapters(fallback, adapters)?;
     }
     Ok(())
 }

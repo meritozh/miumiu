@@ -1,4 +1,3 @@
-pub mod builtins;
 pub mod implementations;
 pub(crate) mod process;
 pub mod registry;

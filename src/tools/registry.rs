@@ -40,40 +40,6 @@ pub struct ToolRegistration {
 }
 
 impl ToolRegistration {
-    pub fn replace(&mut self, tool: Tool) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            tool.name == self.name,
-            "replacement tool name must remain `{}`",
-            self.name
-        );
-        let state = self
-            .state
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("tool registry is no longer available"))?;
-        let mut state = state.write().unwrap_or_else(|error| error.into_inner());
-        let key = (self.scope, self.name.clone());
-        let Some(current) = state.tools.get(&key) else {
-            anyhow::bail!("tool registration `{}` has been removed", self.name);
-        };
-        anyhow::ensure!(
-            current.generation == self.generation,
-            "tool registration `{}` has been superseded",
-            self.name
-        );
-        let feature_instance = current.feature_instance.clone();
-        state.next_generation = state.next_generation.saturating_add(1);
-        self.generation = state.next_generation;
-        state.tools.insert(
-            key,
-            RegisteredTool {
-                generation: self.generation,
-                feature_instance,
-                tool,
-            },
-        );
-        Ok(())
-    }
-
     pub fn dispose(mut self) {
         self.remove();
         self.state = Weak::new();

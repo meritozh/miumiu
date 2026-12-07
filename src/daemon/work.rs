@@ -29,11 +29,6 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .route("/v1/work-items/{id}/artifacts", get(artifacts))
         .route("/v1/work-items/{id}/artifacts/{artifact}", get(artifact))
         .route("/v1/work-items/{id}/content", post(content))
-        .route("/v1/work-items/{id}/content/text", post(content_text))
-        .route(
-            "/v1/work-items/{id}/content/metadata",
-            post(content_metadata),
-        )
         .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES))
 }
 
@@ -257,23 +252,6 @@ async fn content(
         work.read(id, &body.pin, body.offset, body.limit)
     })
     .await
-}
-async fn content_text(
-    State(runtime): State<Arc<Runtime>>,
-    Path(id): Path<WorkId>,
-    Json(body): Json<ContentRequest>,
-) -> Response {
-    execute(runtime, move |work| {
-        work.read_text(id, &body.pin, body.offset, body.limit)
-    })
-    .await
-}
-async fn content_metadata(
-    State(runtime): State<Arc<Runtime>>,
-    Path(id): Path<WorkId>,
-    Json(pin): Json<mmdb::context::RecordPin>,
-) -> Response {
-    execute(runtime, move |work| work.content_record(id, &pin)).await
 }
 
 #[cfg(all(test, feature = "feature-work"))]

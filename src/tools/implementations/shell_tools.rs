@@ -91,14 +91,6 @@ fn native_shell_tool(sandbox: Arc<dyn Workspace>) -> Tool {
 }
 
 
-pub fn register_shell_tools(
-    registry: &crate::tools::registry::ToolRegistry,
-    scope: crate::features::FeatureScopeId,
-    sandbox: Arc<crate::tools::sandbox::Sandbox>,
-) -> anyhow::Result<crate::tools::registry::ToolRegistration> {
-    registry.register_scoped(scope, shell_tool(sandbox))
-}
-
 pub fn shell_tool(sandbox: Arc<crate::tools::sandbox::Sandbox>) -> crate::tools::types::Tool {
     crate::tools::native::bind(native_shell_tool(sandbox))
 }
@@ -118,7 +110,7 @@ mod tests {
         let sandbox =
             Sandbox::new(root.to_path_buf(), crate::tools::sandbox::SandboxLimits::default()).unwrap();
         let registry = ToolRegistry::new();
-        let registration = register_shell_tools(&registry, scope, sandbox).unwrap();
+        let registration = registry.register_scoped(scope, shell_tool(sandbox)).unwrap();
         (registry, registration)
     }
 

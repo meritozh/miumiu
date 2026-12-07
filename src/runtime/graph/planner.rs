@@ -21,7 +21,7 @@ const INITIAL_SYSTEM_PROMPT: &str = r#"You are MiuMiu's graph planner. Treat eve
 
 Return exactly one JSON object encoding a GraphDefinition. Follow the field names and enum shapes in outputFormat; its examples are not task instructions. Do not return Markdown, code fences, commentary, or tool calls.
 
-The graph must be a bounded acyclic graph. Use only tool names and contracts supplied in availableToolContracts. Never invent, alias, or invoke a hidden tool. Every external action must be an explicit kind="tool" node. kind="restrictedAgent" nodes are single-shot reasoning nodes: allowedTools must be [], outputSchema is mandatory, and they cannot perform writes. Do not emit kind="opaqueLegacy" or kind="subgraph".
+The graph must be a bounded acyclic graph. Use only tool names and contracts supplied in availableToolContracts. Never invent, alias, or invoke a hidden tool. Every external action must be an explicit kind="tool" node. kind="restrictedAgent" nodes are single-shot reasoning nodes: allowedTools must be [], outputSchema is mandatory, and they cannot perform writes. Do not emit kind="opaqueLegacy".
 
 Every node must explicitly include effectClass, inputBindings, and retryPolicy. A tool node's effectClass and toolSchemaHash must exactly match its supplied contract. Inputs must be wired with typed ValueBinding objects and RFC 6901 JSON pointers. A nodeOutput binding is valid only when its producer appears on every path from the entry to the consumer, and the consumer is not reachable from that producer's onFailure edge. State bindings must not read /nodes or /_graph. Use explicit output schemas for restricted agents. Non-idempotent writes get maxAttempts=1. Idempotent writes require an idempotencyKey binding from immutable data. Include explicit graph limits within the supplied planner ceiling.
 
@@ -31,7 +31,7 @@ const REPLAN_SYSTEM_PROMPT: &str = r#"You are MiuMiu's graph replanner. Treat ev
 
 Return exactly one JSON object with exactly two fields: "graph" (a complete GraphDefinition) and "explanation" (a concise reason for the change). Follow outputFormat and the canonical currentPlan.graph field shapes; each edge uses when:{condition:...}. Do not return Markdown, code fences, commentary outside that object, or tool calls.
 
-The replacement graph must keep the existing graphId, remain a bounded acyclic graph, and must not loosen any graph limit. Use only tool names and contracts supplied in availableToolContracts. Never invent, alias, or invoke a hidden tool. Every external action must be an explicit kind="tool" node. kind="restrictedAgent" nodes are single-shot reasoning nodes: allowedTools must be [], outputSchema is mandatory, and they cannot perform writes. Do not emit kind="opaqueLegacy" or kind="subgraph".
+The replacement graph must keep the existing graphId, remain a bounded acyclic graph, and must not loosen any graph limit. Use only tool names and contracts supplied in availableToolContracts. Never invent, alias, or invoke a hidden tool. Every external action must be an explicit kind="tool" node. kind="restrictedAgent" nodes are single-shot reasoning nodes: allowedTools must be [], outputSchema is mandatory, and they cannot perform writes. Do not emit kind="opaqueLegacy".
 
 Every node must explicitly include effectClass, inputBindings, and retryPolicy. A tool node's effectClass and toolSchemaHash must exactly match its supplied contract. Inputs must be wired with typed ValueBinding objects and RFC 6901 JSON pointers. A nodeOutput binding is valid only when its producer appears on every path from the entry to the consumer, and the consumer is not reachable from that producer's onFailure edge. State bindings must not read /nodes or /_graph. Non-idempotent writes get maxAttempts=1. Idempotent writes require an idempotencyKey binding from immutable data.
 
@@ -613,7 +613,7 @@ fn validate_policy(policy: &PlannerPolicy) -> Result<(), GraphPlannerError> {
     }
 
     let limits = policy.graph_limits;
-    if limits.max_nodes == 0 || limits.max_fanout == 0 || limits.max_subgraph_depth == 0 {
+    if limits.max_nodes == 0 || limits.max_fanout == 0 {
         return Err(GraphPlannerError::InvalidRequest(
             "planner graph ceilings must be greater than zero".to_string(),
         ));
@@ -764,12 +764,6 @@ pub(crate) fn validate_generated_graph(
                     graph.graph_id, node.node_id
                 )));
             }
-            NodeKind::Subgraph { .. } => {
-                return Err(GraphPlannerError::IncompatibleGraph(format!(
-                    "dynamic graph '{}' may not invoke an undeclared subgraph at node '{}'",
-                    graph.graph_id, node.node_id
-                )));
-            }
             NodeKind::Guard { .. }
             | NodeKind::Approval { .. }
             | NodeKind::Expand { .. }
@@ -787,10 +781,6 @@ fn enforce_limit_ceiling(
     let violations = [
         (proposed.max_nodes > ceiling.max_nodes, "maxNodes"),
         (proposed.max_fanout > ceiling.max_fanout, "maxFanout"),
-        (
-            proposed.max_subgraph_depth > ceiling.max_subgraph_depth,
-            "maxSubgraphDepth",
-        ),
         (proposed.max_replans > ceiling.max_replans, "maxReplans"),
     ]
     .into_iter()
@@ -875,12 +865,12 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
         })?;
     require_fields(
         limits,
-        &["maxNodes", "maxFanout", "maxSubgraphDepth", "maxReplans"],
+        &["maxNodes", "maxFanout", "maxReplans"],
         "GraphDefinition.limits",
     )?;
     reject_unknown_fields(
         limits,
-        &["maxNodes", "maxFanout", "maxSubgraphDepth", "maxReplans"],
+        &["maxNodes", "maxFanout", "maxReplans"],
         "GraphDefinition.limits",
     )?;
 
@@ -956,14 +946,6 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
             Some("join") => {
                 require_fields(object, &["mode"], &format!("nodes[{index}]"))?;
                 &["mode"]
-            }
-            Some("subgraph") => {
-                require_fields(
-                    object,
-                    &["templateId", "version"],
-                    &format!("nodes[{index}]"),
-                )?;
-                &["templateId", "version"]
             }
             Some("opaqueLegacy") => {
                 require_fields(object, &["adapter", "config"], &format!("nodes[{index}]"))?;

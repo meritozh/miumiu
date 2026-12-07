@@ -104,7 +104,7 @@ fn requires_daemon_api_version(path: &str) -> bool {
         || path.starts_with("/chat")
         || path.starts_with("/graph")
         || path.starts_with("/rhai")
-        || matches!(path, "/metrics" | "/reload")
+        || path == "/reload"
 }
 
 /// Require the per-install capability for private control and memory routes,
@@ -711,17 +711,9 @@ struct ChatRequest {
     #[serde(default, rename = "modelMessage")]
     model_message: Option<String>,
     #[serde(default)]
-    messages: Vec<IncomingChatMessage>,
-    #[serde(default)]
     attachments: Vec<crate::runtime::conversation::AttachmentRef>,
     #[serde(default, rename = "sessionId")]
     session_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct IncomingChatMessage {
-    role: String,
-    content: IncomingChatContent,
 }
 
 #[derive(Deserialize)]
@@ -865,13 +857,6 @@ struct TemplateInvocationBody {
     inputs: Value,
     #[serde(flatten)]
     selector: TemplateInvocationSelector,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum IncomingChatContent {
-    Text(String),
-    Parts(Vec<ChatContentPart>),
 }
 
 pub struct ChatServer {
@@ -3002,14 +2987,6 @@ async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
     }))
 }
 
-async fn metrics_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
-    let snapshot = runtime.metrics.snapshot();
-    Json(
-        serde_json::to_value(&snapshot)
-            .unwrap_or_else(|_| json!({ "error": "serialization failed" })),
-    )
-}
-
 async fn reload_handler(State(runtime): State<Arc<Runtime>>) -> axum::response::Response {
     match runtime.reload_config().await {
         Ok(result) => Json(result).into_response(),
@@ -3717,27 +3694,6 @@ async fn graph_candidates_handler(
     }
 }
 
-async fn graph_candidate_handler(
-    Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-) -> Response {
-    if let Err(error) = validate_identifier("candidateId", &candidate_id) {
-        return bad_graph_request(error);
-    }
-    let graph = require_graph!(runtime);
-    match graph.store().get_candidate(&candidate_id) {
-        Ok(Some(candidate)) => {
-            Json(json!({ "candidate": stored_public_json(&candidate) })).into_response()
-        }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": "unknown template candidate" })),
-        )
-            .into_response(),
-        Err(error) => graph_internal_error("getCandidate", &error),
-    }
-}
-
 async fn graph_candidate_draft_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(body): Json<CandidateDraftBody>,
@@ -4089,44 +4045,6 @@ async fn graph_template_versions_handler(
         "limit": limit,
     }))
     .into_response()
-}
-
-async fn graph_template_version_handler(
-    Path((template_id, version)): Path<(String, u64)>,
-    State(runtime): State<Arc<Runtime>>,
-) -> Response {
-    if let Err(error) = validate_identifier("templateId", &template_id) {
-        return bad_graph_request(error);
-    }
-    let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.resolve(&template_id, TemplateSelector::Version(version)) {
-        Ok(template) => Json(json!({
-            "templateVersion": stored_public_json(&template),
-            "selector": { "type": "version", "version": version },
-        }))
-        .into_response(),
-        Err(error) => graph_operation_error("resolveTemplateVersion", &error),
-    }
-}
-
-async fn graph_template_active_handler(
-    Path(template_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-) -> Response {
-    if let Err(error) = validate_identifier("templateId", &template_id) {
-        return bad_graph_request(error);
-    }
-    let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.resolve(&template_id, TemplateSelector::Active) {
-        Ok(template) => Json(json!({
-            "templateVersion": stored_public_json(&template),
-            "selector": { "type": "active" },
-        }))
-        .into_response(),
-        Err(error) => graph_operation_error("resolveActiveTemplate", &error),
-    }
 }
 
 async fn graph_template_activate_handler(
@@ -4896,36 +4814,10 @@ fn request_parts(body: ChatRequest, allow_empty: bool) -> Result<Vec<ChatContent
     if !body.message.is_empty() {
         return Ok(vec![ChatContentPart::text(body.message)]);
     }
-
-    let Some(message) = body
-        .messages
-        .into_iter()
-        .rev()
-        .find(|message| message.role == "user")
-    else {
-        return if allow_empty {
-            Ok(Vec::new())
-        } else {
-            Err("missing message or user messages".to_string())
-        };
-    };
-
-    match message.content {
-        IncomingChatContent::Text(text) => {
-            if text.is_empty() && allow_empty {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![ChatContentPart::text(text)])
-            }
-        }
-        IncomingChatContent::Parts(parts) if parts.is_empty() => {
-            if allow_empty {
-                Ok(Vec::new())
-            } else {
-                Err("user message content parts cannot be empty".to_string())
-            }
-        }
-        IncomingChatContent::Parts(parts) => Ok(parts),
+    if allow_empty {
+        Ok(Vec::new())
+    } else {
+        Err("missing message".to_string())
     }
 }
 
@@ -4978,7 +4870,6 @@ impl ChatServer {
             .merge(super::work::routes())
             .merge(super::harness::routes())
             .route("/health", get(health_handler))
-            .route("/metrics", get(metrics_handler))
             .route("/reload", post(reload_handler))
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))
@@ -5086,10 +4977,6 @@ impl ChatServer {
                 post(graph_candidate_draft_handler),
             )
             .route(
-                "/graph/candidates/{candidate_id}",
-                get(graph_candidate_handler),
-            )
-            .route(
                 "/graph/candidates/{candidate_id}/validate",
                 post(graph_candidate_validate_handler),
             )
@@ -5105,14 +4992,6 @@ impl ChatServer {
             .route(
                 "/graph/templates/{template_id}/versions",
                 get(graph_template_versions_handler),
-            )
-            .route(
-                "/graph/templates/{template_id}/versions/{version}",
-                get(graph_template_version_handler),
-            )
-            .route(
-                "/graph/templates/{template_id}/active",
-                get(graph_template_active_handler),
             )
             .route(
                 "/graph/templates/{template_id}/activate",
