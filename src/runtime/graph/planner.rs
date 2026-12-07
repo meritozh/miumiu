@@ -39,10 +39,23 @@ For failures, prefer an existing explicit failure edge. For new evidence or chan
 
 pub use miumiu_contracts::graph::planner::*;
 
+const MAX_GOAL_BYTES: usize = 32 * 1024;
+const MAX_INPUTS_BYTES: usize = 64 * 1024;
+const MAX_TOOL_CONTRACTS: usize = 128;
+const MAX_TOOL_CONTRACT_BYTES: usize = 128 * 1024;
+const MAX_OBSERVATIONS: usize = 32;
+const MAX_OBSERVATION_BYTES: usize = 64 * 1024;
+const MAX_FAILED_EXECUTION_BYTES: usize = 64 * 1024;
+const MAX_PROMPT_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_EXPLANATION_BYTES: usize = 16 * 1024;
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
+const WORK_MAX_OUTPUT_TOKENS: u32 = 4_096;
+
 pub struct LlmGraphPlanner {
     execution: Option<crate::runtime::execution::ExecutionHandle>,
     router: Arc<LlmRouter>,
-    policy: PlannerPolicy,
+    max_output_tokens: u32,
     context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
 }
 
@@ -51,16 +64,7 @@ impl LlmGraphPlanner {
         Self {
             execution: None,
             router,
-            policy: PlannerPolicy::default(),
-            context: None,
-        }
-    }
-
-    pub fn with_policy(router: Arc<LlmRouter>, policy: PlannerPolicy) -> Self {
-        Self {
-            execution: None,
-            router,
-            policy,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             context: None,
         }
     }
@@ -71,7 +75,7 @@ impl LlmGraphPlanner {
     ) -> Self {
         let mut planner = Self::new(router);
         planner.execution = Some(execution);
-        planner.policy.max_output_tokens = 4096;
+        planner.max_output_tokens = WORK_MAX_OUTPUT_TOKENS;
         planner
     }
     pub fn with_context(
@@ -89,25 +93,19 @@ impl LlmGraphPlanner {
         run: Option<&crate::runtime::run::RunContext>,
         sources: Vec<mmdb::context::RecordPin>,
     ) -> Result<String, GraphPlannerError> {
-        if prompt.len() > self.policy.max_prompt_bytes {
-            return Err(GraphPlannerError::LimitExceeded(format!(
-                "serialized prompt is {} bytes; maximum is {}",
-                prompt.len(),
-                self.policy.max_prompt_bytes
-            )));
-        }
+        ensure_bytes("serialized prompt", prompt.len(), MAX_PROMPT_BYTES)?;
 
         let history_id = uuid::Uuid::new_v4().to_string();
         if let (Some(context), Some(run)) = (&self.context, run) {
             context.append_with_sources(run, format!("{history_id}:planner:input"), mmdb::context::HistoryKind::Notice,
-                serde_json::json!({ "model_request": { "system": system_prompt, "user": prompt, "max_tokens": self.policy.max_output_tokens, "task": "general" } }), sources.clone())
+                serde_json::json!({ "model_request": { "system": system_prompt, "user": prompt, "max_tokens": self.max_output_tokens, "task": "general" } }), sources.clone())
                 .await.map_err(GraphPlannerError::Llm)?;
         }
         let request = ChatRequest {
             messages: vec![ChatMessage::User(prompt)],
             task_type: TaskType::General,
             system_prompt: Some(system_prompt.to_string()),
-            max_tokens: Some(self.policy.max_output_tokens),
+            max_tokens: Some(self.max_output_tokens),
             temperature: Some(0.0),
             tools: Vec::new(),
             reasoning_effort: None,
@@ -153,11 +151,7 @@ impl LlmGraphPlanner {
             .content
             .filter(|content| !content.trim().is_empty())
             .ok_or(GraphPlannerError::EmptyResponse)?;
-        ensure_bytes(
-            "model response",
-            content.len(),
-            self.policy.max_response_bytes,
-        )?;
+        ensure_bytes("model response", content.len(), MAX_RESPONSE_BYTES)?;
         Ok(content)
     }
 }
@@ -168,9 +162,8 @@ impl GraphPlanner for LlmGraphPlanner {
         &self,
         request: InitialPlanRequest,
     ) -> Result<GraphDefinition, GraphPlannerError> {
-        validate_policy(&self.policy)?;
-        validate_initial_request(&request, &self.policy)?;
-        let prompt = build_initial_prompt(&request, &self.policy)?;
+        validate_initial_request(&request)?;
+        let prompt = build_initial_prompt(&request)?;
         let response = self
             .complete(
                 INITIAL_SYSTEM_PROMPT,
@@ -185,13 +178,12 @@ impl GraphPlanner for LlmGraphPlanner {
                     .collect(),
             )
             .await?;
-        parse_initial_response(&response, &request.available_tools, &self.policy)
+        parse_initial_response(&response, &request.available_tools)
     }
 
     async fn replan(&self, request: ReplanRequest) -> Result<ReplanResult, GraphPlannerError> {
-        validate_policy(&self.policy)?;
-        validate_replan_request(&request, &self.policy)?;
-        let prompt = build_replan_prompt(&request, &self.policy)?;
+        validate_replan_request(&request)?;
+        let prompt = build_replan_prompt(&request)?;
         let response = self
             .complete(
                 REPLAN_SYSTEM_PROMPT,
@@ -200,21 +192,15 @@ impl GraphPlanner for LlmGraphPlanner {
                 replan_sources(&request),
             )
             .await?;
-        parse_replan_response(
-            &response,
-            &request.available_tools,
-            &self.policy,
-            &request.current_plan,
-        )
+        parse_replan_response(&response, &request.available_tools, &request.current_plan)
     }
 
     async fn consider_update(
         &self,
         request: ReplanRequest,
     ) -> Result<Option<ReplanResult>, GraphPlannerError> {
-        validate_policy(&self.policy)?;
-        validate_replan_request(&request, &self.policy)?;
-        let prompt = build_replan_prompt(&request, &self.policy)?;
+        validate_replan_request(&request)?;
+        let prompt = build_replan_prompt(&request)?;
         let system = format!("{REPLAN_SYSTEM_PROMPT}\nFor new evidence, decide whether the remaining plan needs to change. If the plan is still suitable, return exactly {{\"graph\":null,\"explanation\":\"reason\"}}. Keep completed nodes and results unchanged. Changes to future steps may add validation, replace, remove or reorder them.");
         let response = self
             .complete(
@@ -235,7 +221,7 @@ impl GraphPlanner for LlmGraphPlanner {
         ensure_bytes(
             "explanation",
             decision.explanation.len(),
-            self.policy.max_explanation_bytes,
+            MAX_EXPLANATION_BYTES,
         )?;
         if decision.explanation.trim().is_empty() {
             return Err(GraphPlannerError::InvalidRequest(
@@ -245,13 +231,7 @@ impl GraphPlanner for LlmGraphPlanner {
         if decision.graph.is_none() {
             return Ok(None);
         }
-        parse_replan_response(
-            &response,
-            &request.available_tools,
-            &self.policy,
-            &request.current_plan,
-        )
-        .map(Some)
+        parse_replan_response(&response, &request.available_tools, &request.current_plan).map(Some)
     }
 }
 
@@ -337,10 +317,7 @@ struct ReplanEnvelope {
     explanation: String,
 }
 
-fn build_initial_prompt(
-    request: &InitialPlanRequest,
-    policy: &PlannerPolicy,
-) -> Result<String, GraphPlannerError> {
+fn build_initial_prompt(request: &InitialPlanRequest) -> Result<String, GraphPlannerError> {
     let prompt = InitialPrompt {
         operation: "initialPlan",
         output_format: output_format::examples(),
@@ -348,7 +325,7 @@ fn build_initial_prompt(
         inputs: &request.inputs,
         context: &request.context,
         available_tool_contracts: &request.available_tools,
-        planner_ceiling: policy.graph_limits,
+        planner_ceiling: GraphLimits::default(),
     };
     serialize_sanitized_prompt(&prompt, &request.inputs)
 }
@@ -366,10 +343,7 @@ fn serialize_sanitized_prompt(
         .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))
 }
 
-fn build_replan_prompt(
-    request: &ReplanRequest,
-    policy: &PlannerPolicy,
-) -> Result<String, GraphPlannerError> {
+fn build_replan_prompt(request: &ReplanRequest) -> Result<String, GraphPlannerError> {
     let prompt = ReplanPrompt {
         operation: "replan",
         output_format: output_format::examples(),
@@ -391,7 +365,7 @@ fn build_replan_prompt(
             .collect(),
         observations: &request.observations,
         available_tool_contracts: &request.available_tools,
-        planner_ceiling: policy.graph_limits,
+        planner_ceiling: GraphLimits::default(),
         replans_already_used: request.replan_count,
     };
     serialize_sanitized_prompt(&prompt, &request.source_inputs)
@@ -400,24 +374,22 @@ fn build_replan_prompt(
 fn parse_initial_response(
     raw: &str,
     tools: &[ToolContract],
-    policy: &PlannerPolicy,
 ) -> Result<GraphDefinition, GraphPlannerError> {
-    ensure_bytes("model response", raw.len(), policy.max_response_bytes)?;
+    ensure_bytes("model response", raw.len(), MAX_RESPONSE_BYTES)?;
     let value = parse_strict_json(raw)?;
     require_explicit_graph_shape(&value)?;
     let graph = serde_json::from_value::<GraphDefinition>(value)
         .map_err(|error| GraphPlannerError::InvalidJson(error.to_string()))?;
-    validate_generated_graph(&graph, tools, policy, None)?;
+    validate_generated_graph(&graph, tools, None)?;
     Ok(graph)
 }
 
 fn parse_replan_response(
     raw: &str,
     tools: &[ToolContract],
-    policy: &PlannerPolicy,
     current: &PlanRevision,
 ) -> Result<ReplanResult, GraphPlannerError> {
-    ensure_bytes("model response", raw.len(), policy.max_response_bytes)?;
+    ensure_bytes("model response", raw.len(), MAX_RESPONSE_BYTES)?;
     let value = parse_strict_json(raw)?;
     let graph_value = value
         .as_object()
@@ -430,8 +402,8 @@ fn parse_replan_response(
     require_explicit_graph_shape(graph_value)?;
     let envelope = serde_json::from_value::<ReplanEnvelope>(value)
         .map_err(|error| GraphPlannerError::InvalidJson(error.to_string()))?;
-    validate_explanation(&envelope.explanation, policy)?;
-    validate_generated_graph(&envelope.graph, tools, policy, Some(current))?;
+    validate_explanation(&envelope.explanation)?;
+    validate_generated_graph(&envelope.graph, tools, Some(current))?;
     Ok(ReplanResult {
         graph: envelope.graph,
         explanation: envelope.explanation,
@@ -449,22 +421,19 @@ fn parse_strict_json(raw: &str) -> Result<Value, GraphPlannerError> {
     Ok(value)
 }
 
-fn validate_initial_request(
-    request: &InitialPlanRequest,
-    policy: &PlannerPolicy,
-) -> Result<(), GraphPlannerError> {
+fn validate_initial_request(request: &InitialPlanRequest) -> Result<(), GraphPlannerError> {
     if request.goal.trim().is_empty() {
         return Err(GraphPlannerError::InvalidRequest(
             "goal must not be empty".to_string(),
         ));
     }
-    ensure_bytes("goal", request.goal.len(), policy.max_goal_bytes)?;
+    ensure_bytes("goal", request.goal.len(), MAX_GOAL_BYTES)?;
     let input_bytes = serde_json::to_vec(&request.inputs)
         .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))?
         .len();
-    ensure_bytes("serialized inputs", input_bytes, policy.max_inputs_bytes)?;
+    ensure_bytes("serialized inputs", input_bytes, MAX_INPUTS_BYTES)?;
     validate_planner_context(&request.context)?;
-    validate_tool_contracts(&request.available_tools, policy)
+    validate_tool_contracts(&request.available_tools)
 }
 
 fn validate_planner_context(context: &PlannerContext) -> Result<(), GraphPlannerError> {
@@ -479,30 +448,23 @@ fn validate_planner_context(context: &PlannerContext) -> Result<(), GraphPlanner
     ensure_bytes("selected context", bytes, 64 * 1024)
 }
 
-fn validate_replan_request(
-    request: &ReplanRequest,
-    policy: &PlannerPolicy,
-) -> Result<(), GraphPlannerError> {
-    validate_graph(&request.current_plan.graph).map_err(|error| {
-        GraphPlannerError::InvalidRequest(format!("current plan is invalid: {error}"))
-    })?;
-    validate_tool_contracts(&request.available_tools, policy)?;
-
+fn validate_replan_request(request: &ReplanRequest) -> Result<(), GraphPlannerError> {
+    validate_tool_contracts(&request.available_tools)?;
+    let ceiling = GraphLimits::default();
     let allowed_replans = request
         .current_plan
         .graph
         .limits
         .max_replans
-        .min(policy.graph_limits.max_replans);
+        .min(ceiling.max_replans);
     if request.replan_count >= allowed_replans {
         return Err(GraphPlannerError::LimitExceeded(format!(
             "run has used {} replans; maximum is {}",
             request.replan_count, allowed_replans
         )));
     }
-
     validate_planner_context(&request.context)?;
-    if request.completed_executions.len() > policy.graph_limits.max_nodes * 8 {
+    if request.completed_executions.len() > ceiling.max_nodes * 8 {
         return Err(GraphPlannerError::LimitExceeded(
             "completed execution context is too large".into(),
         ));
@@ -532,43 +494,20 @@ fn validate_replan_request(
                 failed.status
             )));
         }
-        if failed.run_id != request.current_plan.run_id {
-            return Err(GraphPlannerError::InvalidRequest(
-                "failed execution belongs to a different run".to_string(),
-            ));
-        }
-        if failed.plan_revision != request.current_plan.revision {
-            return Err(GraphPlannerError::InvalidRequest(
-                "failed execution does not belong to the active plan revision".to_string(),
-            ));
-        }
-        if !request
-            .current_plan
-            .graph
-            .nodes
-            .iter()
-            .any(|node| node.node_id == failed.node_id)
-        {
-            return Err(GraphPlannerError::InvalidRequest(
-                "failed execution node is absent from the current plan".to_string(),
-            ));
-        }
-
         let failed_bytes = serde_json::to_vec(&FailedExecutionContext::from(failed))
             .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))?
             .len();
         ensure_bytes(
             "failed execution context",
             failed_bytes,
-            policy.max_failed_execution_bytes,
+            MAX_FAILED_EXECUTION_BYTES,
         )?;
     }
 
-    if request.observations.len() > policy.max_observations {
+    if request.observations.len() > MAX_OBSERVATIONS {
         return Err(GraphPlannerError::LimitExceeded(format!(
-            "observation count is {}; maximum is {}",
+            "observation count is {}; maximum is {MAX_OBSERVATIONS}",
             request.observations.len(),
-            policy.max_observations
         )));
     }
     for (index, observation) in request.observations.iter().enumerate() {
@@ -584,52 +523,15 @@ fn validate_replan_request(
     ensure_bytes(
         "serialized observations",
         observation_bytes,
-        policy.max_observation_bytes,
+        MAX_OBSERVATION_BYTES,
     )
 }
 
-fn validate_policy(policy: &PlannerPolicy) -> Result<(), GraphPlannerError> {
-    let size_limits = [
-        ("maxGoalBytes", policy.max_goal_bytes),
-        ("maxInputsBytes", policy.max_inputs_bytes),
-        ("maxToolContracts", policy.max_tool_contracts),
-        ("maxToolContractBytes", policy.max_tool_contract_bytes),
-        ("maxObservations", policy.max_observations),
-        ("maxObservationBytes", policy.max_observation_bytes),
-        ("maxFailedExecutionBytes", policy.max_failed_execution_bytes),
-        ("maxPromptBytes", policy.max_prompt_bytes),
-        ("maxResponseBytes", policy.max_response_bytes),
-        ("maxExplanationBytes", policy.max_explanation_bytes),
-    ];
-    if let Some((name, _)) = size_limits.into_iter().find(|(_, value)| *value == 0) {
-        return Err(GraphPlannerError::InvalidRequest(format!(
-            "planner policy {name} must be greater than zero"
-        )));
-    }
-    if policy.max_output_tokens == 0 {
-        return Err(GraphPlannerError::InvalidRequest(
-            "planner policy maxOutputTokens must be greater than zero".to_string(),
-        ));
-    }
-
-    let limits = policy.graph_limits;
-    if limits.max_nodes == 0 || limits.max_fanout == 0 {
-        return Err(GraphPlannerError::InvalidRequest(
-            "planner graph ceilings must be greater than zero".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_tool_contracts(
-    tools: &[ToolContract],
-    policy: &PlannerPolicy,
-) -> Result<(), GraphPlannerError> {
-    if tools.len() > policy.max_tool_contracts {
+fn validate_tool_contracts(tools: &[ToolContract]) -> Result<(), GraphPlannerError> {
+    if tools.len() > MAX_TOOL_CONTRACTS {
         return Err(GraphPlannerError::LimitExceeded(format!(
-            "tool contract count is {}; maximum is {}",
+            "tool contract count is {}; maximum is {MAX_TOOL_CONTRACTS}",
             tools.len(),
-            policy.max_tool_contracts
         )));
     }
     let serialized_bytes = serde_json::to_vec(tools)
@@ -638,55 +540,13 @@ fn validate_tool_contracts(
     ensure_bytes(
         "serialized tool contracts",
         serialized_bytes,
-        policy.max_tool_contract_bytes,
-    )?;
-
-    let mut names = BTreeSet::new();
-    for (index, tool) in tools.iter().enumerate() {
-        if tool.name.trim().is_empty()
-            || tool.name.trim() != tool.name
-            || tool.description.trim().is_empty()
-        {
-            return Err(GraphPlannerError::InvalidRequest(format!(
-                "tool contract {index} requires a trimmed non-empty name and description"
-            )));
-        }
-        if !names.insert(tool.name.as_str()) {
-            return Err(GraphPlannerError::InvalidRequest(format!(
-                "duplicate tool contract '{}'",
-                tool.name
-            )));
-        }
-        if !is_json_schema(&tool.input_schema) || !is_json_schema(&tool.output_schema) {
-            return Err(GraphPlannerError::InvalidRequest(format!(
-                "tool contract '{}' requires object or boolean JSON schemas",
-                tool.name
-            )));
-        }
-        if tool
-            .schema_hash
-            .as_deref()
-            .is_some_and(|hash| hash.trim().is_empty())
-        {
-            return Err(GraphPlannerError::InvalidRequest(format!(
-                "tool contract '{}' has an empty schema hash",
-                tool.name
-            )));
-        }
-        if tool.effect_class == EffectClass::IdempotentWrite && !tool.supports_idempotency {
-            return Err(GraphPlannerError::InvalidRequest(format!(
-                "tool contract '{}' declares idempotentWrite without idempotency support",
-                tool.name
-            )));
-        }
-    }
-    Ok(())
+        MAX_TOOL_CONTRACT_BYTES,
+    )
 }
 
 pub(crate) fn validate_generated_graph(
     graph: &GraphDefinition,
     tools: &[ToolContract],
-    policy: &PlannerPolicy,
     current_plan: Option<&PlanRevision>,
 ) -> Result<(), GraphPlannerError> {
     if graph.schema_version != GRAPH_SCHEMA_VERSION {
@@ -695,7 +555,7 @@ pub(crate) fn validate_generated_graph(
             graph.schema_version, GRAPH_SCHEMA_VERSION
         )));
     }
-    enforce_limit_ceiling(graph.limits, policy.graph_limits, "planner ceiling")?;
+    enforce_limit_ceiling(graph.limits, GraphLimits::default(), "planner ceiling")?;
     if let Some(current) = current_plan {
         if graph.graph_id != current.graph.graph_id {
             return Err(GraphPlannerError::IncompatibleGraph(format!(
@@ -793,20 +653,13 @@ fn enforce_limit_ceiling(
     }
 }
 
-fn validate_explanation(
-    explanation: &str,
-    policy: &PlannerPolicy,
-) -> Result<(), GraphPlannerError> {
+fn validate_explanation(explanation: &str) -> Result<(), GraphPlannerError> {
     if explanation.trim().is_empty() {
         return Err(GraphPlannerError::InvalidJson(
             "replan explanation must not be empty".to_string(),
         ));
     }
-    ensure_bytes(
-        "replan explanation",
-        explanation.len(),
-        policy.max_explanation_bytes,
-    )
+    ensure_bytes("replan explanation", explanation.len(), MAX_EXPLANATION_BYTES)
 }
 
 fn is_json_schema(value: &Value) -> bool {
@@ -827,32 +680,16 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
     let graph = value.as_object().ok_or_else(|| {
         GraphPlannerError::InvalidJson("GraphDefinition must be a JSON object".to_string())
     })?;
-    require_fields(
-        graph,
-        &[
-            "schemaVersion",
-            "graphId",
-            "entryNodeId",
-            "terminalNodeIds",
-            "nodes",
-            "edges",
-            "limits",
-        ],
-        "GraphDefinition",
-    )?;
-    reject_unknown_fields(
-        graph,
-        &[
-            "schemaVersion",
-            "graphId",
-            "entryNodeId",
-            "terminalNodeIds",
-            "nodes",
-            "edges",
-            "limits",
-        ],
-        "GraphDefinition",
-    )?;
+    let graph_fields = [
+        "schemaVersion",
+        "graphId",
+        "entryNodeId",
+        "terminalNodeIds",
+        "nodes",
+        "edges",
+        "limits",
+    ];
+    check_fields(graph, &graph_fields, &[], "GraphDefinition")?;
 
     let limits = graph
         .get("limits")
@@ -860,14 +697,10 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
         .ok_or_else(|| {
             GraphPlannerError::InvalidJson("GraphDefinition.limits must be an object".to_string())
         })?;
-    require_fields(
+    check_fields(
         limits,
         &["maxNodes", "maxFanout", "maxReplans"],
-        "GraphDefinition.limits",
-    )?;
-    reject_unknown_fields(
-        limits,
-        &["maxNodes", "maxFanout", "maxReplans"],
+        &[],
         "GraphDefinition.limits",
     )?;
 
@@ -878,87 +711,51 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
             GraphPlannerError::InvalidJson("GraphDefinition.nodes must be an array".to_string())
         })?;
     for (index, node) in nodes.iter().enumerate() {
-        let object = node.as_object().ok_or_else(|| {
-            GraphPlannerError::InvalidJson(format!("nodes[{index}] must be an object"))
-        })?;
-        require_fields(
-            object,
-            &[
-                "nodeId",
-                "kind",
-                "effectClass",
-                "inputBindings",
-                "retryPolicy",
-            ],
-            &format!("nodes[{index}]"),
-        )?;
+        let path = format!("nodes[{index}]");
+        let object = node
+            .as_object()
+            .ok_or_else(|| GraphPlannerError::InvalidJson(format!("{path} must be an object")))?;
         let retry = object
             .get("retryPolicy")
             .and_then(Value::as_object)
             .ok_or_else(|| {
-                GraphPlannerError::InvalidJson(format!(
-                    "nodes[{index}].retryPolicy must be an object"
-                ))
+                GraphPlannerError::InvalidJson(format!("{path}.retryPolicy must be an object"))
             })?;
-        require_fields(
+        check_fields(
             retry,
             &["maxAttempts", "initialBackoffMs"],
-            &format!("nodes[{index}].retryPolicy"),
+            &["maxBackoffMs"],
+            &format!("{path}.retryPolicy"),
         )?;
-        reject_unknown_fields(
-            retry,
-            &["maxAttempts", "initialBackoffMs", "maxBackoffMs"],
-            &format!("nodes[{index}].retryPolicy"),
-        )?;
-
-        let kind_fields: &[&str] = match object.get("kind").and_then(Value::as_str) {
-            Some("tool") => {
-                require_fields(object, &["toolName"], &format!("nodes[{index}]"))?;
-                &["toolName", "toolSchemaHash"]
-            }
-            Some("restrictedAgent") => {
-                require_fields(
-                    object,
-                    &["prompt", "allowedTools", "outputSchema"],
-                    &format!("nodes[{index}]"),
-                )?;
-                &["prompt", "allowedTools", "outputSchema"]
-            }
-            Some("guard") => {
-                require_fields(object, &["predicate"], &format!("nodes[{index}]"))?;
-                &["predicate"]
-            }
-            Some("approval") => {
-                require_fields(object, &["prompt"], &format!("nodes[{index}]"))?;
-                &["prompt"]
-            }
-            Some("opaqueLegacy") => {
-                require_fields(object, &["adapter", "config"], &format!("nodes[{index}]"))?;
-                &["adapter", "config"]
-            }
-            Some(kind) => {
-                return Err(GraphPlannerError::InvalidJson(format!(
-                    "nodes[{index}].kind '{kind}' is unknown"
-                )));
-            }
-            None => {
-                return Err(GraphPlannerError::InvalidJson(format!(
-                    "nodes[{index}].kind must be a string"
-                )));
-            }
-        };
-        let mut allowed_fields = vec![
+        let (kind_req, kind_opt): (&[&str], &[&str]) =
+            match object.get("kind").and_then(Value::as_str) {
+                Some("tool") => (&["toolName"], &["toolSchemaHash"]),
+                Some("restrictedAgent") => (&["prompt", "allowedTools", "outputSchema"], &[]),
+                Some("guard") => (&["predicate"], &[]),
+                Some("approval") => (&["prompt"], &[]),
+                Some("opaqueLegacy") => (&["adapter", "config"], &[]),
+                Some(kind) => {
+                    return Err(GraphPlannerError::InvalidJson(format!(
+                        "{path}.kind '{kind}' is unknown"
+                    )));
+                }
+                None => {
+                    return Err(GraphPlannerError::InvalidJson(format!(
+                        "{path}.kind must be a string"
+                    )));
+                }
+            };
+        let mut required = vec![
             "nodeId",
             "kind",
             "effectClass",
             "inputBindings",
-            "outputPointer",
-            "idempotencyKey",
             "retryPolicy",
-            "timeoutMs",
         ];
-        allowed_fields.extend_from_slice(kind_fields);
-        reject_unknown_fields(object, &allowed_fields, &format!("nodes[{index}]"))?;
+        required.extend_from_slice(kind_req);
+        let mut optional = vec!["outputPointer", "idempotencyKey", "timeoutMs"];
+        optional.extend_from_slice(kind_opt);
+        check_fields(object, &required, &optional, &path)?;
     }
 
     let edges = graph
@@ -968,96 +765,73 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
             GraphPlannerError::InvalidJson("GraphDefinition.edges must be an array".to_string())
         })?;
     for (index, edge) in edges.iter().enumerate() {
-        let object = edge.as_object().ok_or_else(|| {
-            GraphPlannerError::InvalidJson(format!("edges[{index}] must be an object"))
-        })?;
-        require_fields(
+        let path = format!("edges[{index}]");
+        let object = edge
+            .as_object()
+            .ok_or_else(|| GraphPlannerError::InvalidJson(format!("{path} must be an object")))?;
+        check_fields(
             object,
             &["edgeId", "fromNodeId", "toNodeId", "when"],
-            &format!("edges[{index}]"),
+            &[],
+            &path,
         )?;
-        reject_unknown_fields(
-            object,
-            &["edgeId", "fromNodeId", "toNodeId", "when"],
-            &format!("edges[{index}]"),
-        )?;
+        let when_path = format!("{path}.when");
         let when = object
             .get("when")
             .and_then(Value::as_object)
-            .ok_or_else(|| {
-                GraphPlannerError::InvalidJson(format!("edges[{index}].when must be an object"))
-            })?;
-        let condition_fields: &[&str] = match when.get("condition").and_then(Value::as_str) {
+            .ok_or_else(|| GraphPlannerError::InvalidJson(format!("{when_path} must be an object")))?;
+        let cond_req: &[&str] = match when.get("condition").and_then(Value::as_str) {
             Some("always") => &[],
-            Some("predicate") => {
-                require_fields(when, &["predicate"], &format!("edges[{index}].when"))?;
-                &["predicate"]
-            }
-            Some("onFailure") => {
-                require_fields(when, &["errorCodes"], &format!("edges[{index}].when"))?;
-                &["errorCodes"]
-            }
-            Some("onApproval") => {
-                require_fields(when, &["approved"], &format!("edges[{index}].when"))?;
-                &["approved"]
-            }
+            Some("predicate") => &["predicate"],
+            Some("onFailure") => &["errorCodes"],
+            Some("onApproval") => &["approved"],
             Some(condition) => {
                 return Err(GraphPlannerError::InvalidJson(format!(
-                    "edges[{index}].when.condition '{condition}' is unknown"
+                    "{when_path}.condition '{condition}' is unknown"
                 )));
             }
             None => {
                 return Err(GraphPlannerError::InvalidJson(format!(
-                    "edges[{index}].when.condition must be a string"
+                    "{when_path}.condition must be a string"
                 )));
             }
         };
-        let mut allowed_fields = vec!["condition"];
-        allowed_fields.extend_from_slice(condition_fields);
-        reject_unknown_fields(when, &allowed_fields, &format!("edges[{index}].when"))?;
+        let mut required = vec!["condition"];
+        required.extend_from_slice(cond_req);
+        check_fields(when, &required, &[], &when_path)?;
     }
     Ok(())
 }
 
-fn require_fields(
+fn check_fields(
     object: &serde_json::Map<String, Value>,
-    fields: &[&str],
+    required: &[&str],
+    optional: &[&str],
     path: &str,
 ) -> Result<(), GraphPlannerError> {
-    let missing = fields
+    let missing: Vec<&str> = required
         .iter()
-        .filter(|field| !object.contains_key(**field))
         .copied()
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(GraphPlannerError::InvalidJson(format!(
+        .filter(|field| !object.contains_key(*field))
+        .collect();
+    if !missing.is_empty() {
+        return Err(GraphPlannerError::InvalidJson(format!(
             "{path} is missing explicit field(s): {}",
             missing.join(", ")
-        )))
+        )));
     }
-}
-
-fn reject_unknown_fields(
-    object: &serde_json::Map<String, Value>,
-    allowed_fields: &[&str],
-    path: &str,
-) -> Result<(), GraphPlannerError> {
-    let allowed = allowed_fields.iter().copied().collect::<BTreeSet<_>>();
-    let unknown = object
+    let unknown: Vec<&str> = object
         .keys()
-        .filter(|field| !allowed.contains(field.as_str()))
         .map(String::as_str)
-        .collect::<Vec<_>>();
-    if unknown.is_empty() {
-        Ok(())
-    } else {
-        Err(GraphPlannerError::InvalidJson(format!(
+        .filter(|field| !required.contains(field) && !optional.contains(field))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(GraphPlannerError::InvalidJson(format!(
             "{path} contains unknown field(s): {}",
             unknown.join(", ")
-        )))
+        )));
     }
+    Ok(())
 }
 
 fn replan_sources(request: &ReplanRequest) -> Vec<mmdb::context::RecordPin> {
@@ -1150,11 +924,8 @@ mod tests {
             when: super::super::model::EdgeWhen::Always,
         }];
         let raw = serde_json::to_string(&proposed).unwrap();
-        assert_eq!(
-            parse_initial_response(&raw, &[contract("read")], &PlannerPolicy::default()).unwrap(),
-            proposed
-        );
-        let conditions = [
+        assert_eq!(parse_initial_response(&raw, &[contract("read")]).unwrap(), proposed);
+        for condition in [
             super::super::model::EdgeWhen::OnFailure {
                 error_codes: vec!["missing_file".into()],
             },
@@ -1164,26 +935,18 @@ mod tests {
                     value: super::super::model::ValueBinding::Literal { value: json!(true) },
                 },
             },
-        ];
-        for condition in conditions {
+        ] {
             proposed.edges[0].when = condition;
             let value = serde_json::to_value(&proposed).unwrap();
             require_explicit_graph_shape(&value).unwrap();
-            assert_eq!(
-                serde_json::from_value::<GraphDefinition>(value)
-                    .unwrap()
-                    .edges,
-                proposed.edges
-            );
+            assert_eq!(serde_json::from_value::<GraphDefinition>(value).unwrap().edges, proposed.edges);
         }
     }
 
     #[test]
     fn live_quality_planner_output_examples_use_the_executable_contract() {
         let format = output_format::examples();
-        let graph =
-            parse_initial_response(&format["graph"].to_string(), &[], &PlannerPolicy::default())
-                .unwrap();
+        let graph = parse_initial_response(&format["graph"].to_string(), &[]).unwrap();
         assert_eq!(graph.edges.len(), 1);
         let request = InitialPlanRequest {
             run: None,
@@ -1192,10 +955,7 @@ mod tests {
             inputs: json!({}),
             available_tools: vec![],
         };
-        let prompt: Value = serde_json::from_str(
-            &build_initial_prompt(&request, &PlannerPolicy::default()).unwrap(),
-        )
-        .unwrap();
+        let prompt: Value = serde_json::from_str(&build_initial_prompt(&request).unwrap()).unwrap();
         assert_eq!(prompt["outputFormat"], format);
         let mut wrong = serde_json::to_value(graph).unwrap();
         wrong["edges"][0]["condition"] = json!("onFailure");
@@ -1243,80 +1003,54 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_strict_valid_graph() {
-        let graph = graph("read");
-        let raw = serde_json::to_string(&graph).unwrap();
-        let parsed =
-            parse_initial_response(&raw, &[contract("read")], &PlannerPolicy::default()).unwrap();
-        assert_eq!(parsed, graph);
-    }
+    fn parses_strict_graph_and_rejects_missing_or_incompatible_fields() {
+        let g = graph("read");
+        assert_eq!(
+            parse_initial_response(&serde_json::to_string(&g).unwrap(), &[contract("read")]).unwrap(),
+            g
+        );
 
-    #[test]
-    fn rejects_markdown_and_missing_explicit_effect_class() {
-        let graph = graph("read");
-        let raw = format!("```json\n{}\n```", serde_json::to_string(&graph).unwrap());
+        let wrapped = format!("```json\n{}\n```", serde_json::to_string(&g).unwrap());
         assert!(matches!(
-            parse_initial_response(&raw, &[contract("read")], &PlannerPolicy::default()),
+            parse_initial_response(&wrapped, &[contract("read")]),
             Err(GraphPlannerError::InvalidJson(_))
         ));
 
-        let mut value = serde_json::to_value(graph).unwrap();
-        value["nodes"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("effectClass");
+        let mut missing_effect = serde_json::to_value(&g).unwrap();
+        missing_effect["nodes"][0].as_object_mut().unwrap().remove("effectClass");
         assert!(matches!(
-            parse_initial_response(
-                &serde_json::to_string(&value).unwrap(),
-                &[contract("read")],
-                &PlannerPolicy::default()
-            ),
+            parse_initial_response(&missing_effect.to_string(), &[contract("read")]),
             Err(GraphPlannerError::InvalidJson(_))
         ));
-    }
 
-    #[test]
-    fn rejects_hidden_tools_and_effect_mismatches() {
-        let hidden = graph("hidden");
-        let raw = serde_json::to_string(&hidden).unwrap();
         assert!(matches!(
-            parse_initial_response(&raw, &[contract("read")], &PlannerPolicy::default()),
+            parse_initial_response(&serde_json::to_string(&graph("hidden")).unwrap(), &[contract("read")]),
             Err(GraphPlannerError::IncompatibleGraph(_))
         ));
 
         let mut mismatched = graph("read");
         mismatched.nodes[0].effect_class = EffectClass::Pure;
-        let raw = serde_json::to_string(&mismatched).unwrap();
         assert!(matches!(
-            parse_initial_response(&raw, &[contract("read")], &PlannerPolicy::default()),
+            parse_initial_response(&serde_json::to_string(&mismatched).unwrap(), &[contract("read")]),
             Err(GraphPlannerError::IncompatibleGraph(_))
         ));
-    }
 
-    #[test]
-    fn rejects_tool_access_hidden_inside_restricted_agents() {
-        let mut proposed = graph("read");
-        proposed.nodes[0].kind = NodeKind::RestrictedAgent {
+        let mut restricted = graph("read");
+        restricted.nodes[0].kind = NodeKind::RestrictedAgent {
             prompt: "Return a JSON object".to_string(),
             allowed_tools: vec!["read".to_string()],
             output_schema: Some(json!({"type": "object"})),
         };
-        proposed.nodes[0].effect_class = EffectClass::Pure;
-
-        let raw = serde_json::to_string(&proposed).unwrap();
+        restricted.nodes[0].effect_class = EffectClass::Pure;
         assert!(matches!(
-            parse_initial_response(&raw, &[contract("read")], &PlannerPolicy::default()),
+            parse_initial_response(&serde_json::to_string(&restricted).unwrap(), &[contract("read")]),
             Err(GraphPlannerError::InvalidGraph(_)) | Err(GraphPlannerError::IncompatibleGraph(_))
         ));
-    }
 
-    #[test]
-    fn planner_ceiling_cannot_be_self_increased() {
-        let mut proposed = graph("read");
-        proposed.limits.max_nodes = 129;
-        let raw = serde_json::to_string(&proposed).unwrap();
+        let mut over_limit = graph("read");
+        over_limit.limits.max_nodes = 129;
         assert!(matches!(
-            parse_initial_response(&raw, &[contract("read")], &PlannerPolicy::default()),
+            parse_initial_response(&serde_json::to_string(&over_limit).unwrap(), &[contract("read")]),
             Err(GraphPlannerError::LimitExceeded(_))
         ));
     }
@@ -1334,7 +1068,7 @@ mod tests {
             }),
             available_tools: vec![contract("read")],
         };
-        let prompt = build_initial_prompt(&initial, &PlannerPolicy::default()).unwrap();
+        let prompt = build_initial_prompt(&initial).unwrap();
         assert!(!prompt.contains("plain-credential"));
         assert!(!prompt.contains("sk-live-secret"));
         assert!(!prompt.contains("top-secret-token"));
@@ -1372,53 +1106,42 @@ mod tests {
             source_inputs: json!({"password": "plain-credential"}),
             replan_count: 0,
         };
-        let prompt = build_replan_prompt(&replan, &PlannerPolicy::default()).unwrap();
+        let prompt = build_replan_prompt(&replan).unwrap();
         assert!(!prompt.contains("plain-credential"));
         assert!(prompt.contains("[REDACTED]"));
     }
 
     #[test]
-    fn parses_replan_envelope_and_preserves_graph_identity() {
+    fn replan_envelope_and_effect_unknown_guard() {
         let current = revision(graph("read"));
-        let replacement = graph("read");
         let raw = json!({
-            "graph": replacement,
+            "graph": graph("read"),
             "explanation": "retry with a corrected bound input"
         })
         .to_string();
-        let result = parse_replan_response(
-            &raw,
-            &[contract("read")],
-            &PlannerPolicy::default(),
-            &current,
-        )
-        .unwrap();
+        let result = parse_replan_response(&raw, &[contract("read")], &current).unwrap();
         assert_eq!(result.graph.graph_id, "planned");
         assert!(!result.explanation.is_empty());
-    }
 
-    #[test]
-    fn effect_unknown_is_not_replannable() {
-        let current = revision(graph("read"));
-        let mut failed = failed_execution();
-        failed.status = NodeExecutionStatus::EffectUnknown;
+        let mut unknown = failed_execution();
+        unknown.status = NodeExecutionStatus::EffectUnknown;
         let request = ReplanRequest {
             run: None,
             context: PlannerContext::default(),
             completed_executions: Vec::new(),
             cause: ReplanCause::ExecutionFailure {
-                execution_id: failed.execution_id.clone(),
-                node_id: failed.node_id.clone(),
+                execution_id: unknown.execution_id.clone(),
+                node_id: unknown.node_id.clone(),
             },
             current_plan: current,
-            failed_execution: Some(failed),
+            failed_execution: Some(unknown),
             observations: Vec::new(),
             available_tools: vec![contract("read")],
             source_inputs: serde_json::json!({}),
             replan_count: 0,
         };
         assert!(matches!(
-            validate_replan_request(&request, &PlannerPolicy::default()),
+            validate_replan_request(&request),
             Err(GraphPlannerError::InvalidRequest(_))
         ));
     }

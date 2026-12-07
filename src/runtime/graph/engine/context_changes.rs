@@ -1,5 +1,5 @@
 use super::super::model::{GraphContextState, GraphNode, PlannerContext, ReplanCause};
-use super::super::planner::{validate_generated_graph, PlannerPolicy};
+use super::super::planner::validate_generated_graph;
 use super::*;
 use crate::runtime::run::RunContext;
 use mmdb::context::{HistoryKind, RecordPin};
@@ -299,7 +299,6 @@ impl GraphEngine {
                 validate_generated_graph(
                     &proposed.graph,
                     &self.available_tools(&tool_snapshot).await?,
-                    &PlannerPolicy::default(),
                     Some(&current),
                 )?;
                 anyhow::ensure!(

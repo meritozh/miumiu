@@ -10,8 +10,9 @@ use std::sync::Arc;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map};
 use serde_json::{json, Value};
 
-use crate::agent::core::Agent;
-use crate::agent::types::{AgentConfig, AgentEvent};
+use crate::agent::types::AgentConfig;
+#[cfg(test)]
+use crate::agent::types::AgentEvent;
 use crate::features::{
     FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY, WORKSPACE_READ, WORKSPACE_WRITE,
 };
@@ -467,103 +468,51 @@ async fn run_agent_turn(
     feature_snapshot: Arc<FeatureSnapshot>,
     context: Option<ScriptContext>,
 ) -> anyhow::Result<Dynamic> {
-    let agent = Agent::new(
-        router,
-        registry,
-        AgentConfig {
-            feature_scope,
-            feature_snapshot: feature_snapshot.clone(),
-            ..Default::default()
+    use crate::runtime::graph::runtime_executor::{
+        run_durable_subagent_turn, DurableTurnMode,
+    };
+    let config = AgentConfig {
+        feature_scope,
+        feature_snapshot: feature_snapshot.clone(),
+        ..Default::default()
+    };
+    let mode = match &context {
+        Some(ctx) => DurableTurnMode::Turn {
+            context: &ctx.context,
+            run: ctx.child_run(&feature_snapshot),
+            recall_memory: feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
         },
-    );
-    let mut rx = agent.subscribe();
-    if let Some(context) = context {
-        use crate::llm::types::ChatContentPart;
-        use crate::runtime::conversation::ConversationTurnRecord;
-        let run = context.child_run(&feature_snapshot);
-        let parts = vec![ChatContentPart::text(prompt)];
-        let turn = context
-            .context
-            .begin_turn(
-                run.clone(),
-                parts.clone(),
-                ConversationTurnRecord::new(
-                    &run.thread_id,
-                    &run.run_id,
-                    crate::runtime::run::RunKind::Subagent,
-                    prompt,
-                ),
-                None,
-            )
-            .await?;
-        turn.add_context_sources(vec![turn.user.pin.clone()])
-            .await?;
-        let mut prefixes = Vec::new();
-        if feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY) {
-            let (prefix, sources) = context
-                .context
-                .recall_prefix_with_sources(&run, prompt.to_owned(), Some(turn.user.pin.clone()))
-                .await?;
-            turn.add_context_sources(sources).await?;
-            prefixes.push(ChatContentPart::text(prefix));
-        }
-        agent
-            .prompt_parts_durable(parts.clone(), parts, prefixes, run, turn.clone())
-            .await?;
-        let sources = turn.context_sources().await;
-        {
-            let mut collected = context
-                .sources
-                .lock()
-                .map_err(|_| anyhow::anyhow!("script source collector failed"))?;
-            crate::tools::types::merge_context_sources(&mut collected, sources)?;
-        }
-        let (completed, _) = turn.projected_turn().await;
-        context
-            .context
-            .runtime
-            .cache_conversation_turn(&completed)?;
-    } else {
-        agent.prompt(prompt).await?;
-    }
-
-    let mut text = String::new();
-    let mut usage = json!({});
-    while let Ok(event) = rx.try_recv() {
-        match event {
-            AgentEvent::TextDelta { delta } => text.push_str(&delta),
-            AgentEvent::Done { usage: u, .. } => {
-                usage = u
-                    .map(|u| {
-                        json!({
-                            "input_tokens": u.input_tokens,
-                            "output_tokens": u.output_tokens,
-                            "total_tokens": u.total_tokens,
-                        })
-                    })
-                    .unwrap_or(serde_json::Value::Null);
-                break;
-            }
-            AgentEvent::Error { message } => {
-                return Ok(json_to_dynamic(&json!({
-                    "__error": true,
-                    "message": message,
-                })));
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(message) = agent
-        .messages()
+        None => DurableTurnMode::None,
+    };
+    let turn = run_durable_subagent_turn(router, registry, config, prompt, mode, None, false)
         .await
-        .into_iter()
-        .rev()
-        .find(|message| message.role() == "assistant")
-    {
-        text = message.text_for_storage();
+        .map_err(anyhow::Error::from)?;
+    if let (Some(ctx), false) = (&context, turn.context_sources.is_empty()) {
+        let mut collected = ctx
+            .sources
+            .lock()
+            .map_err(|_| anyhow::anyhow!("script source collector failed"))?;
+        crate::tools::types::merge_context_sources(&mut collected, turn.context_sources)?;
     }
-    Ok(json_to_dynamic(&json!({ "text": text, "usage": usage })))
+    if let Some(message) = turn.error_event {
+        return Ok(json_to_dynamic(&json!({
+            "__error": true,
+            "message": message,
+        })));
+    }
+    let usage = turn
+        .usage
+        .map(|u| {
+            json!({
+                "input_tokens": u.input_tokens,
+                "output_tokens": u.output_tokens,
+                "total_tokens": u.total_tokens,
+            })
+        })
+        .unwrap_or(Value::Null);
+    Ok(json_to_dynamic(
+        &json!({ "text": turn.text.unwrap_or_default(), "usage": usage }),
+    ))
 }
 
 async fn run_tool_call(
@@ -576,8 +525,10 @@ async fn run_tool_call(
 ) -> anyhow::Result<Dynamic> {
     let snapshot = registry.snapshot(feature_scope, &feature_snapshot);
     let result = if let Some(context) = context {
+        use crate::runtime::graph::runtime_executor::{
+            record_durable_tool_end, record_durable_tool_start,
+        };
         use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
-        use mmdb::context::{HistoryKind, ToolOutcome as SavedOutcome};
         let run = context.child_run(&feature_snapshot);
         let call_id = format!("{}:tool", run.run_id);
         let definition = snapshot.get(tool);
@@ -589,39 +540,18 @@ async fn run_tool_call(
             .map_or_else(MemoryExposureContract::none, |tool| {
                 tool.memory_exposure.clone()
             });
-        let start = AgentEvent::ToolStart {
-            tool_name: tool.into(),
-            tool_call_id: call_id.clone(),
-            arguments: args.clone(),
-            effect_contract: effect,
-            memory_exposure: exposure.clone(),
-        };
-        context
-            .context
-            .append(
-                &run,
-                format!("{}:tool:{call_id}:call", run.run_id),
-                HistoryKind::ToolCall {
-                    message_id: None,
-                    call_id: call_id.clone(),
-                    tool_name: tool.into(),
-                },
-                serde_json::to_value(start)?,
-            )
-            .await?;
-        context
-            .context
-            .runtime
-            .record_tool_call_start_with_memory_exposure(
-                &run.thread_id,
-                &run.run_id,
-                &call_id,
-                tool,
-                args,
-                effect,
-                exposure,
-            )
-            .await?;
+        record_durable_tool_start(
+            &context.context,
+            &run,
+            format!("{}:tool:{call_id}:call", run.run_id),
+            &call_id,
+            tool,
+            args,
+            effect,
+            exposure,
+        )
+        .await
+        .map_err(|(_, e)| e)?;
         let invocation = ToolInvocationContext::new(feature_scope, &feature_snapshot)
             .with_run(run.clone())
             .with_invocation_id(call_id.clone());
@@ -640,51 +570,34 @@ async fn run_tool_call(
                 Some(error.to_string()),
             ),
         };
-        let saved = match outcome {
-            ToolOutcome::Succeeded => SavedOutcome::Succeeded,
-            ToolOutcome::RejectedBeforeDispatch => SavedOutcome::RejectedBeforeDispatch,
-            ToolOutcome::FailedNoEffect => SavedOutcome::FailedNoEffect,
-            ToolOutcome::EffectUnknown => SavedOutcome::EffectUnknown,
-        };
-        let end = AgentEvent::ToolEnd {
-            tool_name: tool.into(),
-            tool_call_id: call_id.clone(),
-            result: output.clone(),
-            success,
-            outcome,
-            error: error.clone(),
-        };
-        context
-            .context
-            .append_with_sources(
-                &run,
-                format!("{}:tool:{call_id}:result", run.run_id),
-                HistoryKind::ToolResult {
-                    call_id: call_id.clone(),
-                    outcome: saved,
-                },
-                serde_json::to_value(end)?,
-                dispatched
-                    .as_ref()
-                    .map(|result| result.context_sources.clone())
-                    .unwrap_or_default(),
-            )
-            .await?;
+        let sources = dispatched
+            .as_ref()
+            .map(|result| result.context_sources.clone())
+            .unwrap_or_default();
         if let Ok(result) = &dispatched {
-            let mut sources = context
+            let mut merged = context
                 .sources
                 .lock()
                 .map_err(|_| anyhow::anyhow!("script source collector failed"))?;
             crate::tools::types::merge_context_sources(
-                &mut sources,
+                &mut merged,
                 result.context_sources.iter().cloned(),
             )?;
         }
-        context
-            .context
-            .runtime
-            .record_tool_call_end(&call_id, &output, outcome, error.as_deref())
-            .await?;
+        record_durable_tool_end(
+            &context.context,
+            &run,
+            format!("{}:tool:{call_id}:result", run.run_id),
+            &call_id,
+            tool,
+            output,
+            success,
+            outcome,
+            error,
+            sources,
+        )
+        .await
+        .map_err(|(_, e)| e)?;
         dispatched?
     } else {
         snapshot

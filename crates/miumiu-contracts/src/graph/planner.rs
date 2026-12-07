@@ -64,41 +64,6 @@ pub struct ReplanResult {
     pub explanation: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct PlannerPolicy {
-    pub graph_limits: GraphLimits,
-    pub max_goal_bytes: usize,
-    pub max_inputs_bytes: usize,
-    pub max_tool_contracts: usize,
-    pub max_tool_contract_bytes: usize,
-    pub max_observations: usize,
-    pub max_observation_bytes: usize,
-    pub max_failed_execution_bytes: usize,
-    pub max_prompt_bytes: usize,
-    pub max_response_bytes: usize,
-    pub max_explanation_bytes: usize,
-    pub max_output_tokens: u32,
-}
-
-impl Default for PlannerPolicy {
-    fn default() -> Self {
-        Self {
-            graph_limits: GraphLimits::default(),
-            max_goal_bytes: 32 * 1024,
-            max_inputs_bytes: 64 * 1024,
-            max_tool_contracts: 128,
-            max_tool_contract_bytes: 128 * 1024,
-            max_observations: 32,
-            max_observation_bytes: 64 * 1024,
-            max_failed_execution_bytes: 64 * 1024,
-            max_prompt_bytes: 256 * 1024,
-            max_response_bytes: 256 * 1024,
-            max_explanation_bytes: 16 * 1024,
-            max_output_tokens: 16_384,
-        }
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum GraphPlannerError {
     #[error("invalid planner request: {0}")]

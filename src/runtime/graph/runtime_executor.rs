@@ -4,15 +4,24 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
-use crate::agent::types::{AgentConfig, AgentRunBudget};
+use crate::agent::types::{AgentConfig, AgentEvent, AgentRunBudget, TokenUsage};
 use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
-use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
+use crate::llm::types::{
+    AssistantMessage, ChatContentPart, ChatMessage, ChatRequest, StopReason, TaskType,
+};
 use crate::memory::system::RuntimeMemoryHandle;
-use crate::runtime::run::RunContext;
+use crate::runtime::context::ContextCoordinator;
+use crate::runtime::conversation::ConversationTurnRecord;
+use crate::runtime::execution::ExecutionHandle;
+use crate::runtime::run::{RunContext, RunKind};
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
-use crate::tools::types::{GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext};
+use crate::tools::types::{
+    GraphToolInvocationContext, MemoryExposureContract, ToolEffectContract, ToolInvocationContext,
+    ToolOutcome,
+};
 use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
+use mmdb::context::{HistoryKind, RecordPin, ToolOutcome as SavedToolOutcome};
 
 use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
@@ -204,9 +213,11 @@ impl RuntimeGraphExecutor {
                 _ => NodeExecutionFailure::effect_unknown("tool_effect_unknown", message),
             });
         }
-        let mut output = unbounded_output(result.output, request.node.effect_class)?;
-        output.context_sources = result.context_sources;
-        Ok(output)
+        Ok(NodeExecutionOutput {
+            context_sources: result.context_sources,
+            output: result.output,
+            external_receipt_id: None,
+        })
     }
 
     async fn execute_restricted_agent(
@@ -286,28 +297,12 @@ impl RuntimeGraphExecutor {
         }
         let response = result
             .map_err(|error| NodeExecutionFailure::transient("llm_error", error.to_string()))?;
-        if !response.tool_calls.is_empty() {
-            return Err(NodeExecutionFailure::permanent(
-                "restricted_agent_tool_call",
-                "restricted agent attempted a tool call",
-            ));
-        }
-        let content = response.content.unwrap_or_default();
-        let output = if let Some(schema) = output_schema {
-            let parsed: Value = serde_json::from_str(&content).map_err(|error| {
-                NodeExecutionFailure::permanent(
-                    "invalid_agent_output",
-                    format!("restricted agent did not return valid JSON: {error}"),
-                )
-            })?;
-            validate_json_schema(schema, &parsed)?;
-            parsed
-        } else {
-            json!({ "text": content })
-        };
-        let mut output = unbounded_output(output, EffectClass::Pure)?;
-        output.context_sources = sources;
-        Ok(output)
+        let output = finish_restricted_agent_response(response, output_schema, false)?;
+        Ok(NodeExecutionOutput {
+            context_sources: sources,
+            output,
+            external_receipt_id: None,
+        })
     }
 
     async fn execute_legacy(
@@ -349,9 +344,11 @@ impl RuntimeGraphExecutor {
                 })
             }
             .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
-            let mut result = unbounded_output(output.value, request.node.effect_class)?;
-            result.context_sources = output.sources;
-            return Ok(result);
+            return Ok(NodeExecutionOutput {
+                context_sources: output.sources,
+                output: output.value,
+                external_receipt_id: None,
+            });
         }
         if adapter != "agent" {
             return Err(NodeExecutionFailure::permanent(
@@ -375,116 +372,69 @@ impl RuntimeGraphExecutor {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        let agent = Agent::new(
-            self.router.clone(),
-            self.registry.clone(),
-            AgentConfig {
-                run_budget: AgentRunBudget {
-                    max_duration: request
-                        .node
-                        .timeout_ms
-                        .map(std::time::Duration::from_millis),
-                    ..Default::default()
-                },
-                feature_scope: self.feature_scope,
-                feature_snapshot: self.worker_feature_snapshot.clone(),
-                system_prompt: legacy_system_prompt.unwrap_or_default(),
-                ..Default::default()
-            },
-        );
         let mut run_context = RunContext::external(
             &request.thread_id,
             &request.execution_id,
             &self.worker_feature_snapshot,
         );
         run_context.parent_run_id = Some(request.run_id.clone());
-        let mut sources = Vec::new();
-        if let Some(context) = &self.context {
-            use crate::llm::types::ChatContentPart;
-            use crate::runtime::conversation::ConversationTurnRecord;
-            let parts = vec![ChatContentPart::Text {
-                text: prompt.clone(),
-            }];
-            let turn = context
-                .begin_turn(
-                    run_context.clone(),
-                    parts.clone(),
-                    ConversationTurnRecord::new(
-                        &request.thread_id,
-                        &request.execution_id,
-                        crate::runtime::run::RunKind::Subagent,
-                        &prompt,
-                    ),
-                    None,
-                )
-                .await
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_write", error.to_string())
-                })?;
-            turn.add_context_sources(vec![turn.user.pin.clone()])
-                .await
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_budget", error.to_string())
-                })?;
-            let mut prefixes = Vec::new();
-            if self
-                .worker_feature_snapshot
-                .contains_feature_id(KNOWLEDGE_MEMORY)
-            {
-                let (prefix, selected) = context
-                    .recall_prefix_with_sources(
-                        &run_context,
-                        prompt.chars().take(4096).collect(),
-                        Some(turn.user.pin.clone()),
-                    )
-                    .await
-                    .map_err(|error| {
-                        NodeExecutionFailure::permanent("context_read", error.to_string())
-                    })?;
-                turn.add_context_sources(selected).await.map_err(|error| {
-                    NodeExecutionFailure::permanent("context_budget", error.to_string())
-                })?;
-                prefixes.push(ChatContentPart::text(prefix));
+        let recall_memory = self
+            .worker_feature_snapshot
+            .contains_feature_id(KNOWLEDGE_MEMORY);
+        let config = AgentConfig {
+            run_budget: AgentRunBudget {
+                max_duration: request
+                    .node
+                    .timeout_ms
+                    .map(std::time::Duration::from_millis),
+                ..Default::default()
+            },
+            feature_scope: self.feature_scope,
+            feature_snapshot: self.worker_feature_snapshot.clone(),
+            system_prompt: legacy_system_prompt.unwrap_or_default(),
+            ..Default::default()
+        };
+        let mode = match &self.context {
+            Some(context) => DurableTurnMode::Turn {
+                context,
+                run: run_context.clone(),
+                recall_memory,
+            },
+            None => DurableTurnMode::None,
+        };
+        let turn = run_durable_subagent_turn(
+            self.router.clone(),
+            self.registry.clone(),
+            config,
+            &prompt,
+            mode,
+            Some(run_context),
+            false,
+        )
+        .await
+        .map_err(|error| match error {
+            DurableTurnError::ContextWrite(e) => {
+                NodeExecutionFailure::permanent("context_write", e.to_string())
             }
-            agent
-                .prompt_parts_durable(
-                    parts.clone(),
-                    parts,
-                    prefixes,
-                    run_context,
-                    turn.clone(),
-                )
-                .await
-                .map_err(|error| {
-                    classify_failure(request.node.effect_class, error.to_string())
-                })?;
-            sources = turn.context_sources().await;
-            let (completed, _) = turn.projected_turn().await;
-            context
-                .runtime
-                .cache_conversation_turn(&completed)
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_projection", error.to_string())
-                })?;
-        } else {
-            agent
-                .prompt_with_context(&prompt, run_context)
-                .await
-                .map_err(|error| {
-                    classify_failure(request.node.effect_class, error.to_string())
-                })?;
-        }
-        let text = agent
-            .messages()
-            .await
-            .into_iter()
-            .rev()
-            .find(|message| message.role() == "assistant")
-            .map(|message| message.text_for_storage())
-            .unwrap_or_else(|| "(no output)".to_string());
-        let mut output = unbounded_output(json!({ "text": text }), request.node.effect_class)?;
-        output.context_sources = sources;
-        Ok(output)
+            DurableTurnError::ContextRead(e) => {
+                NodeExecutionFailure::permanent("context_read", e.to_string())
+            }
+            DurableTurnError::ContextBudget(e) => {
+                NodeExecutionFailure::permanent("context_budget", e.to_string())
+            }
+            DurableTurnError::Projection(e) => {
+                NodeExecutionFailure::permanent("context_projection", e.to_string())
+            }
+            DurableTurnError::Prompt { error, .. } | DurableTurnError::EmptyAnswer { error, .. } => {
+                classify_failure(request.node.effect_class, error.to_string())
+            }
+        })?;
+        let text = turn.text.unwrap_or_else(|| "(no output)".to_string());
+        Ok(NodeExecutionOutput {
+            context_sources: turn.context_sources,
+            output: json!({ "text": text }),
+            external_receipt_id: None,
+        })
     }
 }
 
@@ -595,9 +545,6 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
         &self,
         request: NodeExecutionRequest,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        use crate::agent::types::AgentEvent;
-        use crate::tools::types::{MemoryExposureContract, ToolOutcome};
-        use mmdb::context::HistoryKind;
         let run = RunContext::external(&request.thread_id, &request.run_id, &self.feature_snapshot);
         let call_id = request.execution_id.clone();
         let name = match &request.node.kind {
@@ -609,45 +556,18 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
             ..ToolEffectContract::default()
         };
         if let Some(context) = &self.context {
-            let event = AgentEvent::ToolStart {
-                tool_call_id: call_id.clone(),
-                tool_name: name.clone(),
-                arguments: request.input.clone(),
-                effect_contract: effect,
-                memory_exposure: MemoryExposureContract::none(),
-            };
-            context
-                .append(
-                    &run,
-                    format!("{call_id}:leaf:call"),
-                    HistoryKind::ToolCall {
-                        message_id: None,
-                        call_id: call_id.clone(),
-                        tool_name: name.clone(),
-                    },
-                    serde_json::to_value(event).map_err(|error| {
-                        NodeExecutionFailure::permanent("context_encode", error.to_string())
-                    })?,
-                )
-                .await
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_write", error.to_string())
-                })?;
-            context
-                .runtime
-                .record_tool_call_start_with_memory_exposure(
-                    &run.thread_id,
-                    &run.run_id,
-                    &call_id,
-                    &name,
-                    &request.input,
-                    effect,
-                    MemoryExposureContract::none(),
-                )
-                .await
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_projection", error.to_string())
-                })?;
+            record_durable_tool_start(
+                context,
+                &run,
+                format!("{call_id}:leaf:call"),
+                &call_id,
+                &name,
+                &request.input,
+                effect,
+                MemoryExposureContract::none(),
+            )
+            .await
+            .map_err(|(code, error)| NodeExecutionFailure::permanent(code, error.to_string()))?;
         }
         // Keep the exact handlers and schemas used for dispatch through output
         // validation, even if registration leases change while the tool runs.
@@ -674,61 +594,25 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
                     Some(error.to_string()),
                 ),
             };
-            let history_outcome = match outcome {
-                ToolOutcome::Succeeded => mmdb::context::ToolOutcome::Succeeded,
-                ToolOutcome::EffectUnknown => mmdb::context::ToolOutcome::EffectUnknown,
-                ToolOutcome::FailedNoEffect => mmdb::context::ToolOutcome::FailedNoEffect,
-                ToolOutcome::RejectedBeforeDispatch => {
-                    mmdb::context::ToolOutcome::RejectedBeforeDispatch
-                }
-            };
-            let event = AgentEvent::ToolEnd {
-                tool_call_id: call_id.clone(),
-                tool_name: name,
-                result: output.to_string(),
-                success: outcome == ToolOutcome::Succeeded,
+            record_durable_tool_end(
+                context,
+                &run,
+                format!("{call_id}:leaf:result"),
+                &call_id,
+                &name,
+                output.to_string(),
+                outcome == ToolOutcome::Succeeded,
                 outcome,
-                error: error.clone(),
-            };
-            context
-                .append_with_sources(
-                    &run,
-                    format!("{call_id}:leaf:result"),
-                    HistoryKind::ToolResult {
-                        call_id: call_id.clone(),
-                        outcome: history_outcome,
-                    },
-                    serde_json::to_value(event).map_err(|error| {
-                        post_dispatch_failure(
-                            request.node.effect_class,
-                            "context_encode",
-                            error.to_string(),
-                        )
-                    })?,
-                    result
-                        .as_ref()
-                        .map(|output| output.context_sources.clone())
-                        .unwrap_or_default(),
-                )
-                .await
-                .map_err(|error| {
-                    post_dispatch_failure(
-                        request.node.effect_class,
-                        "context_write",
-                        error.to_string(),
-                    )
-                })?;
-            context
-                .runtime
-                .record_tool_call_end(&call_id, &output.to_string(), outcome, error.as_deref())
-                .await
-                .map_err(|error| {
-                    post_dispatch_failure(
-                        request.node.effect_class,
-                        "context_projection",
-                        error.to_string(),
-                    )
-                })?;
+                error,
+                result
+                    .as_ref()
+                    .map(|output| output.context_sources.clone())
+                    .unwrap_or_default(),
+            )
+            .await
+            .map_err(|(code, error)| {
+                post_dispatch_failure(request.node.effect_class, code, error)
+            })?;
         }
         let output = result?;
         let tools = tools?;
@@ -749,30 +633,403 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
     }
 }
 
-fn unbounded_output(
-    output: Value,
-    _effect: EffectClass,
-) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-    Ok(NodeExecutionOutput {
-        context_sources: Vec::new(),
-        output,
-        external_receipt_id: None,
+pub(crate) enum DurableTurnMode<'a> {
+    None,
+    Turn {
+        context: &'a Arc<ContextCoordinator>,
+        run: RunContext,
+        recall_memory: bool,
+    },
+    WorkChild {
+        context: &'a Arc<ContextCoordinator>,
+        lease: &'a ExecutionHandle,
+        sources: Vec<RecordPin>,
+    },
+}
+
+pub(crate) struct DurableTurnOutput {
+    pub text: Option<String>,
+    pub context_sources: Vec<RecordPin>,
+    pub usage: Option<TokenUsage>,
+    pub error_event: Option<String>,
+}
+
+pub(crate) enum DurableTurnError {
+    ContextWrite(anyhow::Error),
+    ContextRead(anyhow::Error),
+    ContextBudget(anyhow::Error),
+    Projection(anyhow::Error),
+    Prompt {
+        error: anyhow::Error,
+        dispatched_tools: bool,
+    },
+    EmptyAnswer {
+        error: anyhow::Error,
+        dispatched_tools: bool,
+    },
+}
+
+impl From<DurableTurnError> for anyhow::Error {
+    fn from(value: DurableTurnError) -> Self {
+        match value {
+            DurableTurnError::ContextWrite(e)
+            | DurableTurnError::ContextRead(e)
+            | DurableTurnError::ContextBudget(e)
+            | DurableTurnError::Projection(e)
+            | DurableTurnError::Prompt { error: e, .. }
+            | DurableTurnError::EmptyAnswer { error: e, .. } => e,
+        }
+    }
+}
+
+pub(crate) async fn run_durable_subagent_turn(
+    router: Arc<LlmRouter>,
+    registry: Arc<ToolRegistry>,
+    config: AgentConfig,
+    prompt: &str,
+    mode: DurableTurnMode<'_>,
+    fallback_run: Option<RunContext>,
+    require_nonempty: bool,
+) -> Result<DurableTurnOutput, DurableTurnError> {
+    let agent = Agent::new(router, registry, config);
+    let mut rx = agent.subscribe();
+    let mut context_sources = Vec::new();
+    let mut delta_text = String::new();
+    let mut usage = None;
+    let mut error_event = None;
+    let mut message_text = None;
+
+    let durable_setup = match mode {
+        DurableTurnMode::None => {
+            let outcome = match fallback_run {
+                Some(run) => agent.prompt_with_context(prompt, run).await,
+                None => agent.prompt(prompt).await,
+            };
+            outcome.map_err(|error| DurableTurnError::Prompt {
+                error,
+                dispatched_tools: false,
+            })?;
+            None
+        }
+        DurableTurnMode::Turn {
+            context,
+            run,
+            recall_memory,
+        } => {
+            let parts = vec![ChatContentPart::text(prompt)];
+            let turn = context
+                .begin_turn(
+                    run.clone(),
+                    parts.clone(),
+                    ConversationTurnRecord::new(
+                        &run.thread_id,
+                        &run.run_id,
+                        RunKind::Subagent,
+                        prompt,
+                    ),
+                    None,
+                )
+                .await
+                .map_err(DurableTurnError::ContextWrite)?;
+            turn.add_context_sources(vec![turn.user.pin.clone()])
+                .await
+                .map_err(DurableTurnError::ContextBudget)?;
+            let mut prefixes = Vec::new();
+            if recall_memory {
+                let (prefix, selected) = context
+                    .recall_prefix_with_sources(
+                        &run,
+                        prompt.chars().take(4096).collect(),
+                        Some(turn.user.pin.clone()),
+                    )
+                    .await
+                    .map_err(DurableTurnError::ContextRead)?;
+                turn.add_context_sources(selected)
+                    .await
+                    .map_err(DurableTurnError::ContextBudget)?;
+                prefixes.push(ChatContentPart::text(prefix));
+            }
+            Some((context, turn, run, parts, prefixes))
+        }
+        DurableTurnMode::WorkChild {
+            context,
+            lease,
+            sources,
+        } => {
+            let parts = vec![ChatContentPart::text(prompt)];
+            let turn = context
+                .begin_work_child(lease, prompt, sources)
+                .await
+                .map_err(DurableTurnError::ContextWrite)?;
+            Some((context, turn, lease.run().clone(), parts, Vec::new()))
+        }
+    };
+
+    if let Some((context, turn, run, parts, prefixes)) = durable_setup {
+        if let Err(error) = agent
+            .prompt_parts_durable(parts.clone(), parts, prefixes, run, turn.clone())
+            .await
+        {
+            return Err(DurableTurnError::Prompt {
+                error,
+                dispatched_tools: turn.has_dispatched_tools().await,
+            });
+        }
+        message_text = agent
+            .messages()
+            .await
+            .into_iter()
+            .rev()
+            .find(|m| m.role() == "assistant")
+            .map(|m| m.text_for_storage());
+        if require_nonempty && message_text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            return Err(DurableTurnError::EmptyAnswer {
+                error: anyhow::anyhow!("delegate finished without an answer"),
+                dispatched_tools: turn.has_dispatched_tools().await,
+            });
+        }
+        context_sources = turn.context_sources().await;
+        let (completed, _) = turn.projected_turn().await;
+        context
+            .runtime
+            .cache_conversation_turn(&completed)
+            .map_err(DurableTurnError::Projection)?;
+    }
+
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AgentEvent::TextDelta { delta } => delta_text.push_str(&delta),
+            AgentEvent::Done { usage: u, .. } => {
+                usage = u;
+                break;
+            }
+            AgentEvent::Error { message } => {
+                error_event = Some(message);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if message_text.is_none() {
+        message_text = agent
+            .messages()
+            .await
+            .into_iter()
+            .rev()
+            .find(|m| m.role() == "assistant")
+            .map(|m| m.text_for_storage())
+            .or_else(|| (!delta_text.is_empty()).then_some(delta_text));
+    }
+    Ok(DurableTurnOutput {
+        text: message_text,
+        context_sources,
+        usage,
+        error_event,
     })
 }
 
-fn validate_json_schema(schema: &Value, output: &Value) -> Result<(), NodeExecutionFailure> {
-    let validator = jsonschema::Validator::new(schema).map_err(|error| {
-        NodeExecutionFailure::permanent(
+pub(crate) async fn record_durable_tool_start(
+    context: &ContextCoordinator,
+    run: &RunContext,
+    idempotency_key: String,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+    effect_contract: ToolEffectContract,
+    memory_exposure: MemoryExposureContract,
+) -> Result<(), (&'static str, anyhow::Error)> {
+    let event = AgentEvent::ToolStart {
+        tool_call_id: call_id.to_owned(),
+        tool_name: tool_name.to_owned(),
+        arguments: arguments.clone(),
+        effect_contract,
+        memory_exposure: memory_exposure.clone(),
+    };
+    let encoded = serde_json::to_value(event).map_err(|e| ("context_encode", e.into()))?;
+    context
+        .append(
+            run,
+            idempotency_key,
+            HistoryKind::ToolCall {
+                message_id: None,
+                call_id: call_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+            },
+            encoded,
+        )
+        .await
+        .map_err(|e| ("context_write", e))?;
+    context
+        .runtime
+        .record_tool_call_start_with_memory_exposure(
+            &run.thread_id,
+            &run.run_id,
+            call_id,
+            tool_name,
+            arguments,
+            effect_contract,
+            memory_exposure,
+        )
+        .await
+        .map_err(|e| ("context_projection", e))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_durable_tool_end(
+    context: &ContextCoordinator,
+    run: &RunContext,
+    idempotency_key: String,
+    call_id: &str,
+    tool_name: &str,
+    result_str: String,
+    success: bool,
+    outcome: ToolOutcome,
+    error: Option<String>,
+    sources: Vec<RecordPin>,
+) -> Result<(), (&'static str, anyhow::Error)> {
+    let history_outcome = match outcome {
+        ToolOutcome::Succeeded => SavedToolOutcome::Succeeded,
+        ToolOutcome::EffectUnknown => SavedToolOutcome::EffectUnknown,
+        ToolOutcome::FailedNoEffect => SavedToolOutcome::FailedNoEffect,
+        ToolOutcome::RejectedBeforeDispatch => SavedToolOutcome::RejectedBeforeDispatch,
+    };
+    let event = AgentEvent::ToolEnd {
+        tool_call_id: call_id.to_owned(),
+        tool_name: tool_name.to_owned(),
+        result: result_str.clone(),
+        success,
+        outcome,
+        error: error.clone(),
+    };
+    let encoded = serde_json::to_value(event).map_err(|e| ("context_encode", e.into()))?;
+    context
+        .append_with_sources(
+            run,
+            idempotency_key,
+            HistoryKind::ToolResult {
+                call_id: call_id.to_owned(),
+                outcome: history_outcome,
+            },
+            encoded,
+            sources,
+        )
+        .await
+        .map_err(|e| ("context_write", e))?;
+    context
+        .runtime
+        .record_tool_call_end(call_id, &result_str, outcome, error.as_deref())
+        .await
+        .map_err(|e| ("context_projection", e))
+}
+
+fn finish_restricted_agent_response(
+    response: AssistantMessage,
+    output_schema: Option<&Value>,
+    check_stop_reason: bool,
+) -> Result<Value, NodeExecutionFailure> {
+    if check_stop_reason && response.stop_reason != StopReason::Stop {
+        return Err(NodeExecutionFailure::permanent(
+            "incomplete_model_node",
+            format!("incomplete model node: {}", response.stop_reason),
+        ));
+    }
+    if !response.tool_calls.is_empty() {
+        return Err(NodeExecutionFailure::permanent(
+            "restricted_agent_tool_call",
+            "restricted agent attempted a tool call",
+        ));
+    }
+    let content = response.content.unwrap_or_default();
+    if let Some(schema) = output_schema {
+        let parsed: Value = serde_json::from_str(&content).map_err(|error| {
+            NodeExecutionFailure::permanent(
+                "invalid_agent_output",
+                format!("restricted agent did not return valid JSON: {error}"),
+            )
+        })?;
+        validate_with_schema(
+            schema,
+            &parsed,
             "invalid_output_schema",
-            format!("invalid restricted-agent output schema: {error}"),
+            "invalid restricted-agent output schema",
+            "invalid_agent_output",
+            "restricted-agent output failed schema validation",
+            EffectClass::Pure,
+            false,
+        )?;
+        Ok(parsed)
+    } else {
+        Ok(json!({ "text": content }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_with_schema(
+    schema: &Value,
+    instance: &Value,
+    schema_code: &str,
+    schema_prefix: &str,
+    value_code: &str,
+    value_prefix: &str,
+    effect_class: EffectClass,
+    post_dispatch: bool,
+) -> Result<(), NodeExecutionFailure> {
+    let fail = |code: &str, msg: String| {
+        if post_dispatch {
+            post_dispatch_failure(effect_class, code, msg)
+        } else {
+            NodeExecutionFailure::permanent(code, msg)
+        }
+    };
+    let validator =
+        jsonschema::Validator::new(schema).map_err(|e| fail(schema_code, format!("{schema_prefix}: {e}")))?;
+    validator
+        .validate(instance)
+        .map_err(|e| fail(value_code, format!("{value_prefix}: {e}")))
+}
+
+fn validate_tool_output_schema(
+    tool_name: &str,
+    schema: &Value,
+    output: &Value,
+    effect_class: EffectClass,
+) -> Result<(), NodeExecutionFailure> {
+    validate_with_schema(
+        schema,
+        output,
+        "incompatible_tool",
+        &format!("tool '{tool_name}' has an invalid output schema"),
+        "invalid_tool_output",
+        &format!("tool '{tool_name}' output failed its declared schema"),
+        effect_class,
+        true,
+    )
+}
+
+fn validate_tool_input_schema(
+    tool_name: &str,
+    input_schema: &Value,
+    output_schema: &Value,
+    input: &Value,
+) -> Result<(), NodeExecutionFailure> {
+    // Compile the successful-result contract before dispatch so an invalid
+    // schema can never be discovered only after a write may have committed.
+    jsonschema::Validator::new(output_schema).map_err(|error| {
+        NodeExecutionFailure::permanent(
+            "incompatible_tool",
+            format!("tool '{tool_name}' has an invalid output schema: {error}"),
         )
     })?;
-    validator.validate(output).map_err(|error| {
-        NodeExecutionFailure::permanent(
-            "invalid_agent_output",
-            format!("restricted-agent output failed schema validation: {error}"),
-        )
-    })
+    validate_with_schema(
+        input_schema,
+        input,
+        "incompatible_tool",
+        &format!("tool '{tool_name}' has an invalid input schema"),
+        "invalid_tool_input",
+        &format!("tool '{tool_name}' input failed its declared schema"),
+        EffectClass::Pure,
+        false,
+    )
 }
 
 fn bounded_output(
@@ -852,56 +1109,6 @@ pub(crate) fn tool_contract_schema_hash(
     Ok(blake3::hash(&encoded).to_hex().to_string())
 }
 
-fn validate_tool_output_schema(
-    tool_name: &str,
-    schema: &Value,
-    output: &Value,
-    effect_class: EffectClass,
-) -> Result<(), NodeExecutionFailure> {
-    let validator = jsonschema::Validator::new(schema).map_err(|error| {
-        post_dispatch_failure(
-            effect_class,
-            "incompatible_tool",
-            format!("tool '{tool_name}' has an invalid output schema: {error}"),
-        )
-    })?;
-    validator.validate(output).map_err(|error| {
-        post_dispatch_failure(
-            effect_class,
-            "invalid_tool_output",
-            format!("tool '{tool_name}' output failed its declared schema: {error}"),
-        )
-    })
-}
-
-fn validate_tool_input_schema(
-    tool_name: &str,
-    input_schema: &Value,
-    output_schema: &Value,
-    input: &Value,
-) -> Result<(), NodeExecutionFailure> {
-    let input_validator = jsonschema::Validator::new(input_schema).map_err(|error| {
-        NodeExecutionFailure::permanent(
-            "incompatible_tool",
-            format!("tool '{tool_name}' has an invalid input schema: {error}"),
-        )
-    })?;
-    // Compile the successful-result contract before dispatch so an invalid
-    // schema can never be discovered only after a write may have committed.
-    jsonschema::Validator::new(output_schema).map_err(|error| {
-        NodeExecutionFailure::permanent(
-            "incompatible_tool",
-            format!("tool '{tool_name}' has an invalid output schema: {error}"),
-        )
-    })?;
-    input_validator.validate(input).map_err(|error| {
-        NodeExecutionFailure::permanent(
-            "invalid_tool_input",
-            format!("tool '{tool_name}' input failed its declared schema: {error}"),
-        )
-    })
-}
-
 fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecutionFailure {
     let lower = message.to_ascii_lowercase();
     // Once registry dispatch has been entered, its string-only error channel
@@ -942,13 +1149,47 @@ mod tests {
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
     use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
 
-    async fn assert_inspected_graph_copies_follow_source_purge(through_rhai: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let database =
-            Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
-        let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
+    fn open_test_context(path: &std::path::Path) -> (Arc<ContextCoordinator>, RuntimeMemoryHandle) {
+        let database = Arc::new(MemoryDatabase::create_context(path.join("context")).unwrap());
+        let runtime = Arc::new(RuntimeStore::open(path.join("runtime")).unwrap());
         let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
         let context = ContextCoordinator::new(database, runtime).unwrap();
+        (context, memory)
+    }
+
+    async fn save_note_object(
+        context: &ContextCoordinator,
+        run: &RunContext,
+        text: &str,
+        sources: Vec<RecordPin>,
+    ) -> RecordPin {
+        let native = context
+            .database
+            .context(context.access(Some(run), Actor::System))
+            .unwrap();
+        let type_pin = native
+            .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
+            .unwrap()
+            .pin;
+        native
+            .save_object(
+                OperationId::new(),
+                ObjectInput {
+                    type_pin,
+                    scope: Scope::Personal,
+                    properties: std::collections::BTreeMap::from([("text".into(), json!(text))]),
+                    sources,
+                    information: InformationKind::Observation,
+                    temporal: TemporalFacts::observed_at(1),
+                },
+            )
+            .unwrap()
+            .pin
+    }
+
+    async fn assert_inspected_graph_copies_follow_source_purge(through_rhai: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let (context, memory) = open_test_context(temp.path());
         let registry = Arc::new(ToolRegistry::new());
         let tool = context.tool();
         let mut profile = crate::features::standard_profile();
@@ -983,37 +1224,15 @@ mod tests {
         let run = RunContext::chat("graph-inspect-purge", &features);
         let seed_payload = json!({"task": "inspect an existing note"});
         let seed = context
-            .append(
-                &run,
-                "seed".into(),
-                HistoryKind::Notice,
-                seed_payload.clone(),
-            )
+            .append(&run, "seed".into(), HistoryKind::Notice, seed_payload.clone())
             .await
             .unwrap();
+        let text = "private-graph-copy-完整原文;".repeat(2048);
+        let source = save_note_object(&context, &run, &text, vec![seed.pin.clone()]).await;
         let store = context
             .database
             .context(context.access(Some(&run), Actor::System))
             .unwrap();
-        let type_pin = store
-            .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
-            .unwrap()
-            .pin;
-        let text = "private-graph-copy-完整原文;".repeat(2048);
-        let source = store
-            .save_object(
-                OperationId::new(),
-                ObjectInput {
-                    type_pin,
-                    scope: Scope::Personal,
-                    properties: std::collections::BTreeMap::from([("text".into(), json!(text))]),
-                    sources: vec![seed.pin.clone()],
-                    information: InformationKind::Inference,
-                    temporal: TemporalFacts::observed_at(1),
-                },
-            )
-            .unwrap()
-            .pin;
         let inspected = serde_json::to_value(store.read(&source).unwrap()).unwrap();
         let input = json!({"request":{"command": "inspect", "pin": source}});
         let (node, input, expected) = if through_rhai {
@@ -1171,24 +1390,20 @@ mod tests {
     }
 
     #[test]
-    fn oversized_output_is_rejected() {
+    fn oversized_output_respects_effect_class() {
         let value = Value::String("x".repeat(MAX_NODE_OUTPUT_BYTES + 1));
-        let failure = bounded_output(value, EffectClass::ReadOnly).unwrap_err();
-        assert_eq!(failure.code, "output_too_large");
-        assert!(!failure.effect_unknown);
+        let ro = bounded_output(value.clone(), EffectClass::ReadOnly).unwrap_err();
+        assert_eq!(ro.code, "output_too_large");
+        assert!(!ro.effect_unknown);
+
+        let write = bounded_output(value, EffectClass::IdempotentWrite).unwrap_err();
+        assert_eq!(write.code, "output_too_large");
+        assert!(write.effect_unknown);
+        assert!(!write.retryable);
     }
 
     #[test]
-    fn oversized_output_after_write_is_effect_unknown() {
-        let value = Value::String("x".repeat(MAX_NODE_OUTPUT_BYTES + 1));
-        let failure = bounded_output(value, EffectClass::IdempotentWrite).unwrap_err();
-        assert_eq!(failure.code, "output_too_large");
-        assert!(failure.effect_unknown);
-        assert!(!failure.retryable);
-    }
-
-    #[test]
-    fn tool_schema_drift_is_suspended_as_incompatible() {
+    fn tool_schema_drift_and_capability_hash() {
         let schema = json!({"type": "object", "properties": {"query": {"type": "string"}}});
         let output_schema = json!({"type": "object"});
         let effect = ToolEffectContract::read_only();
@@ -1200,18 +1415,13 @@ mod tests {
                 .unwrap_err();
         assert_eq!(failure.code, "incompatible_tool");
         assert!(!failure.retryable);
-    }
 
-    #[test]
-    fn tool_contract_hash_includes_effect_capabilities() {
-        let input = json!({"type": "object"});
-        let output = json!({"type": "object"});
         let without_key =
-            tool_contract_schema_hash(&input, &output, ToolEffectContract::idempotent_write())
+            tool_contract_schema_hash(&schema, &output_schema, ToolEffectContract::idempotent_write())
                 .unwrap();
         let with_key = tool_contract_schema_hash(
-            &input,
-            &output,
+            &schema,
+            &output_schema,
             ToolEffectContract::idempotent_write().with_idempotency_key_support(),
         )
         .unwrap();
@@ -1219,43 +1429,36 @@ mod tests {
     }
 
     #[test]
-    fn write_output_schema_failure_is_effect_unknown() {
-        let failure = validate_tool_output_schema(
+    fn tool_schema_validation_enforces_input_output_and_effect_class() {
+        let out_err = validate_tool_output_schema(
             "writer",
             &json!({"type": "object", "required": ["id"]}),
             &json!({"ok": true}),
             EffectClass::NonIdempotentWrite,
         )
         .unwrap_err();
-        assert_eq!(failure.code, "invalid_tool_output");
-        assert!(failure.effect_unknown);
-    }
+        assert_eq!(out_err.code, "invalid_tool_output");
+        assert!(out_err.effect_unknown);
 
-    #[test]
-    fn tool_input_and_both_contract_schemas_are_preflighted() {
-        let failure = validate_tool_input_schema(
+        let in_err = validate_tool_input_schema(
             "reader",
-            &json!({
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-                "required": ["query"]
-            }),
+            &json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}),
             &json!({"type": "object"}),
             &json!({"query": 7}),
         )
         .unwrap_err();
-        assert_eq!(failure.code, "invalid_tool_input");
-        assert!(!failure.effect_unknown);
+        assert_eq!(in_err.code, "invalid_tool_input");
+        assert!(!in_err.effect_unknown);
 
-        let failure = validate_tool_input_schema(
+        let schema_err = validate_tool_input_schema(
             "writer",
             &json!({"type": "object"}),
             &json!({"type": "definitely-not-a-json-schema-type"}),
             &json!({}),
         )
         .unwrap_err();
-        assert_eq!(failure.code, "incompatible_tool");
-        assert!(!failure.effect_unknown);
+        assert_eq!(schema_err.code, "incompatible_tool");
+        assert!(!schema_err.effect_unknown);
     }
 }
 
