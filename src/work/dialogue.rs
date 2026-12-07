@@ -50,16 +50,6 @@ pub(super) struct DialogueBasis {
 impl super::intake::WorkIntake {
     pub(super) fn basis(&self, handle: &UserTurnHandle) -> WorkResult<DialogueBasis> {
         let state = &self.runtime.store.state;
-        let key = format!(
-            "basis/{}",
-            operation(
-                &serde_json::to_string(&(handle.session_id(), handle.message_id()))
-                    .expect("string tuple")
-            )
-        );
-        if let Some(entry) = state.get(NS, &key).map_err(WorkError::Storage)? {
-            return Ok(serde_json::from_value(entry.value)?);
-        }
         let entries: Vec<DialogueEntry> = state
             .get(NS, session_key(handle.session_id()))
             .map_err(WorkError::Storage)?
@@ -92,9 +82,6 @@ impl super::intake::WorkIntake {
             }
             basis.presented.push(entry.reference);
         }
-        state
-            .apply(NS, vec![put(key, &basis, 0)?])
-            .map_err(WorkError::Storage)?;
         Ok(basis)
     }
 
@@ -106,44 +93,16 @@ impl super::intake::WorkIntake {
         text: String,
         attention: Option<AttentionVersion>,
     ) -> anyhow::Result<()> {
-        #[derive(Serialize, Deserialize)]
-        struct Saved {
-            attention: Option<AttentionVersion>,
-            view: WorkView,
-            text: String,
-            at_ms: u64,
-            #[serde(default)]
-            millisecond_timestamps: bool,
-        }
-        let state = &self.runtime.store.state;
-        let key = format!("query/{identity}");
-        let saved = if let Some(entry) = state.get(NS, &key)? {
-            serde_json::from_value::<Saved>(entry.value)?
-        } else {
-            let saved = Saved {
-                attention,
-                view: view.clone(),
-                text,
-                at_ms: super::engine::now_ms(),
-                millisecond_timestamps: true,
-            };
-            state.apply(NS, vec![put(key, &saved, 0)?])?;
-            saved
-        };
         self.present_original(
             handle.session_id(),
             handle.original(),
             handle.epoch(),
             identity,
-            &saved.view,
-            saved.text,
+            view,
+            text,
             false,
-            if saved.millisecond_timestamps {
-                saved.at_ms
-            } else {
-                saved.at_ms / 1000
-            },
-            saved.attention,
+            super::engine::now_ms(),
+            attention,
         )
         .await
     }

@@ -1084,7 +1084,7 @@ async fn child_creation_replay_preserves_one_plan_and_rejects_conflicting_input(
     let root = start.scope.handle();
     let lease = root.child("child-run", &BTreeSet::new()).unwrap();
     let owner = WorkGraphOwner {
-        tool_roles: None,
+        tool_roles: Some(Default::default()),
         binding: input.run.work.unwrap(),
         root_run_id: input.run.run_id.clone(),
         invocation_id: "call-a".into(),

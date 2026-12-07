@@ -241,8 +241,6 @@ pub(crate) struct WorkState {
     pub answer_priority: bool,
     #[serde(default)]
     pub continue_after_stop: bool,
-    #[serde(default)]
-    pub has_external_write: bool,
     pub last_progress: Option<String>,
     pub origin: RecordPin,
 }

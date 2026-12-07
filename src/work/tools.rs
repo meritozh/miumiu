@@ -86,6 +86,13 @@ impl WorkTools {
             sources,
         })
     }
+    async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(Arc<Self>) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let me = self.clone();
+        self.runtime.blocking(move || work(me)).await
+    }
 }
 
 pub(crate) fn assemble(
@@ -212,7 +219,7 @@ pub(crate) fn assemble(
     tools.extend(super::graphs::tools(runtime, input, &spec.mandate, &tools));
     let report_schema = json!({"type":"object","properties":{
         "body":{"type":"string"}, "processed_inputs":{"type":"array","items":{"type":"integer"}},
-        "artifacts":{"type":"array","items":{"type":"object","properties":{"requirement":{"type":"string"},"artifact":pin_schema(),"evidence":{"type":"array","items":pin_schema()}},"required":["requirement","artifact","evidence"],"additionalProperties":false}},
+        "artifacts":{"type":"array","items":artifact_schema()},
         "new_sources":{"type":"array","items":pin_schema()}, "next":{"type":"string","enum":["deliver","continue"]}, "next_action":{"type":["string","null"]}
     },"required":["body","processed_inputs","artifacts","new_sources","next","next_action"],"additionalProperties":false});
     tools.push(ExecutionTool::work(tool("work_report", "Durably report this round and end execution. Deliver only with saved artifact pins satisfying every requirement. Sources must be original pins returned inside tool results, not the outer tool-envelope transcript source. Use next=deliver when the result is ready, including under human_review: delivery makes it available for human acceptance. Continue needs concrete new progress and a next action. No tools or final summary follow a successful report.", ORCHESTRATION_WORK,
@@ -285,7 +292,7 @@ impl ToolHandler for PinnedRead {
         let path = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
-        let (mut value, location, body, truncated) = if path == "." || path.is_empty() {
+        let (value, location, body, truncated) = if path == "." || path.is_empty() {
             anyhow::ensure!(page.offset == 0, "use an after cursor for a listing");
             let result = self
                 .checkout
@@ -326,10 +333,10 @@ impl ToolHandler for PinnedRead {
             let truncated = page.offset != 0 || !result["next_offset"].is_null();
             (result, location, text, truncated)
         };
-        let owner = self.owner.clone();
-        let runtime = owner.runtime.clone();
-        let record = runtime
-            .blocking(move || {
+        let mut value = value;
+        let record = self
+            .owner
+            .run(move |owner| {
                 Ok(owner.save(
                     identity,
                     ContentKind::Source {
@@ -377,10 +384,8 @@ impl ToolHandler for ReadSource {
             .iter()
             .find_map(|s| s.jail(path).ok().map(|resolved| (s.clone(), resolved)))
             .ok_or_else(|| anyhow::anyhow!("file is outside authorized source directories"))?;
-        let owner = self.owner.clone();
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
+        self.owner
+            .run(move |owner| {
                 use std::io::Read;
                 let file = sandbox.open_regular(&resolved)?;
                 anyhow::ensure!(file.metadata()?.is_file(), "source is not a regular file");
@@ -406,7 +411,7 @@ impl ToolHandler for ReadSource {
                     text.clone(),
                     vec![],
                 )?;
-                Ok::<_, anyhow::Error>(source_output(record, &text))
+                Ok(source_output(record, &text))
             })
             .await
     }
@@ -447,12 +452,10 @@ impl ToolHandler for WebSource {
                 .into(),
             truncated: result["truncated"].as_bool().unwrap_or(false),
         };
-        let owner = self.owner.clone();
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
+        self.owner
+            .run(move |owner| {
                 let record = owner.save(identity, kind, body.clone(), vec![])?;
-                Ok::<_, anyhow::Error>(source_output(record, &body))
+                Ok(source_output(record, &body))
             })
             .await
     }
@@ -503,11 +506,8 @@ impl ToolHandler for ArtifactTool {
             !input.sources.is_empty() && input.title.len() <= 512,
             "artifact needs sources and a bounded title"
         );
-        let owner = self.0.clone();
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
-                let body = input.body;
+        self.0
+            .run(move |owner| {
                 let record = owner.save_derived(
                     identity,
                     ContentKind::Artifact {
@@ -515,10 +515,10 @@ impl ToolHandler for ArtifactTool {
                         version: input.version,
                         title: input.title,
                     },
-                    body,
+                    input.body,
                     input.sources,
                 )?;
-                Ok::<_, anyhow::Error>(serde_json::to_value(&record)?)
+                Ok(serde_json::to_value(&record)?)
             })
             .await
     }
@@ -557,11 +557,9 @@ impl ToolHandler for ReportTool {
         // Saving the report text is a durable effect. Reject contradictory
         // artifact mappings before writing the first record for this invocation.
         super::transition::report_requirement_keys(&input.artifacts).map_err(NoToolEffect::new)?;
-        let owner = self.owner.clone();
         let decision = self.decision;
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
+        self.owner
+            .run(move |owner| {
                 let binding = owner.input.run.work.expect("work binding");
                 let sources = (|| -> anyhow::Result<BTreeSet<RecordPin>> {
                     let mut sources = input.new_sources.iter().cloned().collect::<BTreeSet<_>>();
@@ -708,29 +706,41 @@ impl ToolHandler for ContextTools {
     ) -> anyhow::Result<DerivedToolOutput> {
         let identity = self.0.identity(invocation)?;
         let command: ContextCommand = serde_json::from_value(input["request"].clone())?;
-        let owner = self.0.clone();
-        let runtime = owner.runtime.clone();
-        runtime.blocking(move || {
-            let mut dependencies = Vec::new();
-            let value = match command {
-                ContextCommand::Read { pin, offset, limit } => {
-                    let page = owner.runtime.context.read(owner.work(), &pin, offset, limit)?;
-                    dependencies.push(pin);
-                    json!({"text":String::from_utf8_lossy(&page.bytes),"next_offset":page.next_offset,"total_bytes":page.total_bytes,"offset":offset})
-                },
-                ContextCommand::Inspect { pin } => { let record = owner.owned(&pin)?; dependencies.push(pin); serde_json::to_value(record)? },
-                ContextCommand::Recall { after, limit } => {
-                    let page = owner.runtime.context.list(owner.work(), after.as_deref(), limit)?;
-                    dependencies.extend(page.items.iter().map(|r| r.pin.clone())); serde_json::to_value(page)?
-                },
-                ContextCommand::SaveNote { text, sources } => {
-                    anyhow::ensure!(!sources.is_empty() && text.len() <= 60 * 1024, "a bounded note needs exact sources");
-                    let record = owner.save_derived(identity, ContentKind::Note, text, sources)?;
-                    dependencies.push(record.pin.clone()); serde_json::to_value(record)?
-                },
-            };
-            Ok::<_, anyhow::Error>(DerivedToolOutput { value, sources: dependencies })
-        }).await
+        self.0
+            .run(move |owner| {
+                let mut dependencies = Vec::new();
+                let value = match command {
+                    ContextCommand::Read { pin, offset, limit } => {
+                        let page = owner.runtime.context.read(owner.work(), &pin, offset, limit)?;
+                        dependencies.push(pin);
+                        json!({"text":String::from_utf8_lossy(&page.bytes),"next_offset":page.next_offset,"total_bytes":page.total_bytes,"offset":offset})
+                    }
+                    ContextCommand::Inspect { pin } => {
+                        let record = owner.owned(&pin)?;
+                        dependencies.push(pin);
+                        serde_json::to_value(record)?
+                    }
+                    ContextCommand::Recall { after, limit } => {
+                        let page = owner.runtime.context.list(owner.work(), after.as_deref(), limit)?;
+                        dependencies.extend(page.items.iter().map(|r| r.pin.clone()));
+                        serde_json::to_value(page)?
+                    }
+                    ContextCommand::SaveNote { text, sources } => {
+                        anyhow::ensure!(
+                            !sources.is_empty() && text.len() <= 60 * 1024,
+                            "a bounded note needs exact sources"
+                        );
+                        let record = owner.save_derived(identity, ContentKind::Note, text, sources)?;
+                        dependencies.push(record.pin.clone());
+                        serde_json::to_value(record)?
+                    }
+                };
+                Ok(DerivedToolOutput {
+                    value,
+                    sources: dependencies,
+                })
+            })
+            .await
     }
 }
 

@@ -2,8 +2,7 @@
 //! Each effect has a durable dispatch intent before crossing into the host.
 use super::{
     context::{put, SaveContent},
-    environment::{git, EnvironmentRecord},
-    environment_files,
+    environment::{self, git, EnvironmentRecord},
     store::NAMESPACE,
     *,
 };
@@ -13,7 +12,6 @@ use crate::{
     tools::types::*,
 };
 use miumiu_core::WorkId;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 
@@ -114,18 +112,6 @@ pub(super) fn assemble(
         .collect())
 }
 
-#[derive(Serialize, Deserialize)]
-struct Call {
-    digest: String,
-    environment: String,
-    run: String,
-    invocation: String,
-    tool: String,
-    input: Value,
-    output: Option<Value>,
-    #[serde(default)]
-    error: Option<String>,
-}
 impl Bound {
     fn apply(&self, writes: Vec<mmdb::StateMutation>) -> anyhow::Result<()> {
         self.runtime.store.state.apply(NAMESPACE, writes)?;
@@ -151,14 +137,11 @@ impl ToolHandler for Bound {
             return Ok(None);
         }
         let path = Path::new(field(input, "path")?);
-        environment_files::validate(path)?;
+        environment::validate(path)?;
         let target = crate::rooted_file::PinnedTarget::capture(&self.env.root_handle()?, path)?;
         let (args, description) = if matches!(self.kind, Kind::Write) {
             let content = field(input, "content")?;
-            anyhow::ensure!(
-                content.len() <= environment_files::FILE_LIMIT,
-                "write exceeds limit"
-            );
+            anyhow::ensure!(content.len() <= environment::FILE_LIMIT, "write exceeds limit");
             (
                 json!({"content":content}),
                 format!(
@@ -243,7 +226,6 @@ impl Bound {
         stopped: impl Fn() -> bool,
     ) -> anyhow::Result<Value> {
         let root = self.env.root_handle().map_err(NoToolEffect::new)?;
-        let name = self.kind.spec().0;
         if matches!(self.kind, Kind::List) {
             let pattern = input["pattern"].as_str().unwrap_or(".");
             let bytes = git(
@@ -268,35 +250,11 @@ impl Bound {
         }
         if matches!(self.kind, Kind::Read) {
             return Ok(
-                json!({"text":String::from_utf8(environment_files::read(&root,Path::new(field(&input,"path")?))?)?}),
+                json!({"text":String::from_utf8(environment::read(&root,Path::new(field(&input,"path")?))?)?}),
             );
         }
         let op = super::context::operation(&format!("{}:{invocation}", self.input.run.run_id));
         let key = format!("environment-call/{}/{op}", self.env.work);
-        let digest = super::engine::digest(&(name, &self.env.id, &input))?;
-        if let Some(old) = self.runtime.store.get::<Call>(&key)? {
-            anyhow::ensure!(
-                old.value.digest == digest,
-                "invocation reused with different inputs"
-            );
-            if let Some(error) = old.value.error {
-                return Err(anyhow::anyhow!(error));
-            }
-            return old
-                .value
-                .output
-                .ok_or_else(|| anyhow::anyhow!("prior dispatch result unknown; inspect effects"));
-        }
-        let mut call = Call {
-            digest,
-            environment: self.env.id.clone(),
-            run: self.input.run.run_id.clone(),
-            invocation,
-            tool: name.into(),
-            input,
-            output: None,
-            error: None,
-        };
         let env_key = format!("environment/{}", self.env.work);
         let mut stored = self
             .runtime
@@ -304,7 +262,7 @@ impl Bound {
             .require::<EnvironmentRecord>(&env_key)?;
         stored.value.check_confirmed().map_err(NoToolEffect::new)?;
         let mut declare = |path: &str| -> anyhow::Result<()> {
-            environment_files::validate(Path::new(path))?;
+            environment::validate(Path::new(path))?;
             anyhow::ensure!(
                 path.len() <= 4096 && !path.contains(char::is_control),
                 "invalid validation input"
@@ -317,14 +275,14 @@ impl Bound {
             Ok(())
         };
         if matches!(self.kind, Kind::Write | Kind::Edit) {
-            declare(field(&call.input, "path")?).map_err(NoToolEffect::new)?;
+            declare(field(&input, "path")?).map_err(NoToolEffect::new)?;
         }
-        if matches!(self.kind, Kind::Shell) && !call.input["validationInputs"].is_null() {
-            let paths = call.input["validationInputs"].as_array().ok_or_else(|| {
+        if matches!(self.kind, Kind::Shell) && !input["validationInputs"].is_null() {
+            let paths = input["validationInputs"].as_array().ok_or_else(|| {
                 NoToolEffect::new(anyhow::anyhow!("expected validationInputs array"))
             })?;
             anyhow::ensure!(
-                call.input["verify"] == true && paths.len() <= 128,
+                input["verify"] == true && paths.len() <= 128,
                 "validationInputs requires verify=true and at most 128 paths"
             );
             for path in paths {
@@ -335,66 +293,61 @@ impl Bound {
                 .map_err(NoToolEffect::new)?;
             }
         }
-        self.apply(vec![put(key.clone(), &call, 0)?])?;
-        let result = (|| -> anyhow::Result<Value> {
-            if stopped() {
-                return Err(NoToolEffect::new(anyhow::anyhow!(
-                    "work stopped before physical dispatch"
-                ))
-                .into());
-            }
-            let args = &call.input;
-            match self.kind {
-                Kind::Edit | Kind::Write => {
-                    let path = Path::new(field(args, "path")?);
-                    let content = if matches!(self.kind, Kind::Edit) {
-                        let bytes = match &self.approved_file {
-                            Some(target) => {
-                                target.open_regular().and_then(environment_files::read_file)
-                            }
-                            None => environment_files::read(&root, path),
-                        }
-                        .map_err(NoToolEffect::new)?;
-                        let text = String::from_utf8(bytes).map_err(NoToolEffect::new)?;
-                        let old = field(args, "old_text")?;
-                        if old.is_empty() || text.matches(old).count() != 1 {
-                            return Err(NoToolEffect::new(anyhow::anyhow!(
-                                "old text must match exactly once"
-                            ))
-                            .into());
-                        }
-                        text.replacen(old, field(args, "new_text")?, 1)
-                    } else {
-                        field(args, "content")?.to_owned()
-                    };
-                    if let Some(target) = &self.approved_file {
-                        anyhow::ensure!(
-                            content.len() <= environment_files::FILE_LIMIT,
-                            "write exceeds limit"
-                        );
-                        target.replace(content.as_bytes())?;
-                    } else {
-                        environment_files::write(&root, path, content.as_bytes())?;
-                    }
-                    Ok(
-                        json!({"environment":self.env.id,"path":path,"blake3":blake3::hash(content.as_bytes()).to_hex().to_string()}),
-                    )
-                }
-                Kind::Shell => self.shell(&stored.value, &key, args, executor, stopped),
-                Kind::Evidence => self.freeze(&stored.value, &key),
-                _ => unreachable!("reads have no effect intent"),
-            }
-        })();
-        match &result {
-            Ok(value) => call.output = Some(value.clone()),
-            Err(error) => call.error = Some(error.to_string()),
+        if stopped() {
+            return Err(NoToolEffect::new(anyhow::anyhow!(
+                "work stopped before physical dispatch"
+            ))
+            .into());
         }
-        let mut writes = vec![put(key, &call, 1)?];
+        let binding = self.input.run.work.expect("work binding");
+        let args = &input;
+        let result = match self.kind {
+            Kind::Edit | Kind::Write => {
+                let path = Path::new(field(args, "path")?);
+                let content = if matches!(self.kind, Kind::Edit) {
+                    let bytes = match &self.approved_file {
+                        Some(target) => target.open_regular().and_then(environment::read_file),
+                        None => environment::read(&root, path),
+                    }
+                    .map_err(NoToolEffect::new)?;
+                    let text = String::from_utf8(bytes).map_err(NoToolEffect::new)?;
+                    let old = field(args, "old_text")?;
+                    if old.is_empty() || text.matches(old).count() != 1 {
+                        return Err(NoToolEffect::new(anyhow::anyhow!(
+                            "old text must match exactly once"
+                        ))
+                        .into());
+                    }
+                    text.replacen(old, field(args, "new_text")?, 1)
+                } else {
+                    field(args, "content")?.to_owned()
+                };
+                self.runtime
+                    .store
+                    .mark_external_write(binding.work_id, binding.cycle_no)?;
+                if let Some(target) = &self.approved_file {
+                    anyhow::ensure!(content.len() <= environment::FILE_LIMIT, "write exceeds limit");
+                    target.replace(content.as_bytes())?;
+                } else {
+                    environment::write(&root, path, content.as_bytes())?;
+                }
+                Ok(
+                    json!({"environment":self.env.id,"path":path,"blake3":blake3::hash(content.as_bytes()).to_hex().to_string()}),
+                )
+            }
+            Kind::Shell => {
+                self.runtime
+                    .store
+                    .mark_external_write(binding.work_id, binding.cycle_no)?;
+                self.shell(&stored.value, &key, args, executor, stopped)
+            }
+            Kind::Evidence => self.freeze(&stored.value, &key),
+            _ => unreachable!("reads have no effect intent"),
+        };
         if result.is_ok() && matches!(self.kind, Kind::Write | Kind::Edit | Kind::Shell) {
             stored.value.confirm_effect()?;
-            writes.push(put(env_key, &stored.value, stored.revision)?);
+            self.apply(vec![put(env_key, &stored.value, stored.revision)?])?;
         }
-        self.apply(writes)?;
         result
     }
     fn shell(
@@ -419,12 +372,16 @@ impl Bound {
         let timeout = std::time::Duration::from_secs(
             args["timeoutSecs"].as_u64().unwrap_or(30).clamp(1, 120),
         );
-        let mut output=executor.block_on(crate::tools::process::run_observed(command,&self.env.directory,timeout,stopped,|pid|
-            self.apply(vec![put(format!("{key}/started"),&json!({"pid":pid,"group":pid,"cwd":self.env.directory,"run":self.input.run.run_id}),0)?])))?;
+        let mut output = executor.block_on(crate::tools::process::run_observed(
+            command,
+            &self.env.directory,
+            timeout,
+            stopped,
+            |_| Ok(()),
+        ))?;
         if let Some(before) = before {
             let after = env.version()?.digest;
             output["validationInputs"] = json!(env.validation_inputs);
-            output["validationScopeVersion"] = json!(2);
             output["verified"] = json!(output["success"] == true && before == after);
             output["before"] = json!(before);
             output["after"] = json!(after);
@@ -432,7 +389,6 @@ impl Bound {
             output["spec_revision"] = json!(self.input.spec_revision);
             self.save_validation(&output)?;
         }
-        self.apply(vec![put(format!("{key}/exit"), &output, 0)?])?;
         anyhow::ensure!(
             output["stop_reason"].is_null(),
             "shell terminated: {}; actual status saved",
@@ -513,12 +469,7 @@ fn current_validation(
     let receipt = store
         .get::<Value>(&format!("validation/{work}"))?
         .map(|record| record.value)
-        .filter(|v| {
-            v["validationScopeVersion"] == 2
-                && v["verified"] == true
-                && v["after"] == version
-                && v["spec_revision"] == spec_revision
-        });
+        .filter(|v| v["verified"] == true && v["after"] == version && v["spec_revision"] == spec_revision);
     receipt.map(Some).ok_or(WorkError::Invalid(
         "run shell with verify=true for this specification and checkout version",
     ))

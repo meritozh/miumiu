@@ -322,24 +322,8 @@ impl WorkRuntime {
         }
         let user = UserAuthority::from_local_input(original_pin, features);
         self.verify_user(&user)?;
-        if request.related_artifacts.len() > MAX_DELIVERABLES {
-            return Err(WorkError::LimitExceeded);
-        }
-        let mut related_records = Vec::new();
-        if let Some(related) = request.related_work {
-            self.store.work(related)?;
-            for pin in &request.related_artifacts {
-                let record = self.context.owned(related, pin)?;
-                if !matches!(record.kind, ContentKind::Artifact { .. }) {
-                    return Err(WorkError::Invalid(
-                        "related material must name an exact prior artifact",
-                    ));
-                }
-                related_records.push(record);
-            }
-        } else if !request.related_artifacts.is_empty() {
-            return Err(WorkError::Invalid("related artifacts need related work"));
-        }
+        let related_records =
+            self.validate_related_artifacts(request.related_work, &request.related_artifacts)?;
         request.spec = self.normalize_spec(request.spec, &user.features)?;
         let spec = self.build_spec(&request.spec, request.related_artifacts, &user.features)?;
         let receipt = self.create_work_with_digest(&user, op, spec, request.related_work, &digest)?;
@@ -407,11 +391,8 @@ impl WorkRuntime {
                 amendment: Some(patch),
                 ..
             } => Some(self.apply_amendment(work, patch.clone(), &user.features)?),
-            WorkUserAction::Revise { spec } => {
-                let normalized = self.normalize_spec(spec.clone(), &user.features)?;
-                Some(self.build_spec(&normalized, vec![], &user.features)?)
-            }
-            WorkUserAction::Reopen { spec: Some(spec) } => {
+            WorkUserAction::Revise { spec }
+            | WorkUserAction::Reopen { spec: Some(spec) } => {
                 let normalized = self.normalize_spec(spec.clone(), &user.features)?;
                 Some(self.build_spec(&normalized, vec![], &user.features)?)
             }
@@ -435,6 +416,35 @@ impl WorkRuntime {
         Ok(receipt)
     }
 
+    fn validate_related_artifacts(
+        &self,
+        related_work: Option<WorkId>,
+        artifacts: &[RecordPin],
+    ) -> WorkResult<Vec<ContentRecord>> {
+        if artifacts.len() > MAX_DELIVERABLES {
+            return Err(WorkError::LimitExceeded);
+        }
+        let Some(related) = related_work else {
+            if !artifacts.is_empty() {
+                return Err(WorkError::Invalid("related artifacts need related work"));
+            }
+            return Ok(Vec::new());
+        };
+        self.store.work(related)?;
+        artifacts
+            .iter()
+            .map(|pin| {
+                let record = self.context.owned(related, pin)?;
+                if !matches!(record.kind, ContentKind::Artifact { .. }) {
+                    return Err(WorkError::Invalid(
+                        "related material must name an exact prior artifact",
+                    ));
+                }
+                Ok(record)
+            })
+            .collect()
+    }
+
     pub(super) fn normalize(
         &self,
         request: IntakeRequest,
@@ -442,23 +452,7 @@ impl WorkRuntime {
     ) -> WorkResult<IntakeRequest> {
         Ok(match request {
             IntakeRequest::Create(mut v) => {
-                if v.related_artifacts.len() > MAX_DELIVERABLES {
-                    return Err(WorkError::LimitExceeded);
-                }
-                if let Some(related) = v.related_work {
-                    for pin in &v.related_artifacts {
-                        if !matches!(
-                            self.context.owned(related, pin)?.kind,
-                            ContentKind::Artifact { .. }
-                        ) {
-                            return Err(WorkError::Invalid(
-                                "related material must name an exact prior artifact",
-                            ));
-                        }
-                    }
-                } else if !v.related_artifacts.is_empty() {
-                    return Err(WorkError::Invalid("related artifacts need related work"));
-                }
+                self.validate_related_artifacts(v.related_work, &v.related_artifacts)?;
                 v.spec = self.normalize_spec(v.spec, features)?;
                 IntakeRequest::Create(v)
             }

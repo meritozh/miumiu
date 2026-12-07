@@ -1,5 +1,5 @@
 use super::*;
-use crate::work::{environment_files, CodingProject, EnvironmentStatus, WorkRuntime};
+use crate::work::{environment, CodingProject, EnvironmentStatus, WorkRuntime};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -99,18 +99,18 @@ fn b1_worktree_ownership_versions_and_maintenance_survive_reopen() {
     let a_fd = a_env.root_handle().unwrap();
     let b_fd = b_env.root_handle().unwrap();
     let path = Path::new("value.txt");
-    environment_files::write(&a_fd, path, b"left").unwrap();
-    environment_files::write(&b_fd, path, b"right").unwrap();
+    environment::write(&a_fd, path, b"left").unwrap();
+    environment::write(&b_fd, path, b"right").unwrap();
     assert_eq!(fs::read(repo.join(path)).unwrap(), b"source\n");
-    assert_eq!(environment_files::read(&a_fd, path).unwrap(), b"left");
-    assert_eq!(environment_files::read(&b_fd, path).unwrap(), b"right");
+    assert_eq!(environment::read(&a_fd, path).unwrap(), b"left");
+    assert_eq!(environment::read(&b_fd, path).unwrap(), b"right");
     let version = a_env.version().unwrap().digest;
     fs::write(a_env.directory.join("new.txt"), "additional").unwrap();
     assert_ne!(version, a_env.version().unwrap().digest);
     let foreign = a_env.directory.join("foreign");
     std::os::unix::fs::symlink(&repo, &foreign).unwrap();
     for bad in ["foreign/value.txt", "../value.txt", ".git", "/etc/passwd"] {
-        assert!(environment_files::write(&a_fd, Path::new(bad), b"attack").is_err());
+        assert!(environment::write(&a_fd, Path::new(bad), b"attack").is_err());
     }
     assert!(
         runtime.prepare_environment(a, &project).is_err(),

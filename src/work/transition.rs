@@ -53,7 +53,6 @@ pub(crate) fn create(
         ready: true,
         answer_priority: false,
         continue_after_stop: false,
-        has_external_write: false,
         last_progress: None,
         origin: user.source.clone(),
     };
@@ -331,7 +330,6 @@ fn reopen_work(
     change.state.pause = None;
     change.state.recovery.clear();
     change.state.continue_after_stop = false;
-    change.state.has_external_write = false;
     change.state.current_delivery = None;
     change.state.execution_sealed = false;
     change.state.stop_requested = false;

@@ -133,10 +133,7 @@ impl WorkIntake {
         let old = state.get(NS, &key)?;
         let (mut frozen, mut revision) = if let Some(entry) = old {
             let frozen: FrozenProposal = serde_json::from_value(entry.value)?;
-            anyhow::ensure!(
-                matches!(frozen.version, 1 | 2),
-                "unsupported proposal version"
-            );
+            anyhow::ensure!(frozen.version == 2, "unsupported proposal version");
             anyhow::ensure!(frozen.digest == digest && &frozen.original == handle.original(), "this message already froze a different proposal; corrections need a new human message");
             (frozen, entry.revision)
         } else {
@@ -158,22 +155,10 @@ impl WorkIntake {
                         item.work_id.is_none() && item.expected_revision.is_none(),
                         "create cannot also target existing work"
                     );
-                    anyhow::ensure!(
-                        related_artifacts.len() <= MAX_DELIVERABLES,
-                        "too many related artifacts"
-                    );
-                    if let Some(related) = related_work {
+                    if related_work.is_some() {
                         anyhow::ensure!(
                             !related_artifacts.is_empty(),
                             "related work needs exact prior artifact references"
-                        );
-                        for pin in related_artifacts {
-                            self.runtime.context.owned(*related, pin)?;
-                        }
-                    } else {
-                        anyhow::ensure!(
-                            related_artifacts.is_empty(),
-                            "artifact relation needs related_work"
                         );
                     }
                     anyhow::ensure!(
@@ -210,33 +195,7 @@ impl WorkIntake {
                     let expected_revision = item.expected_revision.ok_or_else(|| {
                         anyhow::anyhow!("existing work needs its observed revision")
                     })?;
-                    let action = match &item.action {
-                        IntakeAction::FollowUp {
-                            amendment,
-                            purpose,
-                            resume,
-                            answer,
-                        } => WorkUserAction::FollowUp {
-                            amendment: amendment.clone(),
-                            purpose: *purpose,
-                            resume: *resume,
-                            answer: answer.clone(),
-                        },
-                        IntakeAction::Pause => WorkUserAction::Pause,
-                        IntakeAction::Resume => WorkUserAction::Resume,
-                        IntakeAction::Cancel => WorkUserAction::Cancel,
-                        IntakeAction::Retry => WorkUserAction::Retry,
-                        IntakeAction::Accept {
-                            cycle_no,
-                            spec_revision,
-                            delivery_version,
-                        } => WorkUserAction::Accept {
-                            cycle_no: *cycle_no,
-                            spec_revision: *spec_revision,
-                            delivery_version: *delivery_version,
-                        },
-                        IntakeAction::Create { .. } => unreachable!(),
-                    };
+                    let action = item.action.user_action();
                     IntakeRequest::Command(
                         work,
                         WorkCommandRequest {
@@ -247,14 +206,11 @@ impl WorkIntake {
                         },
                     )
                 };
-                // Full shape, references and resource bounds are checked before
-                // any item is frozen or submitted. CAS is still checked at commit.
                 if matches!(&request, IntakeRequest::Command(_,WorkCommandRequest{action:WorkUserAction::FollowUp{amendment:Some(a),..},..}) if a.shell.is_some() || a.personal_goal.is_some())
                 {
                     anyhow::bail!("change shell authorization or personal plans through the authorized Work form or CLI");
                 }
-                let request = self.runtime.normalize(request, handle.features())?;
-                resolved.push(request);
+                resolved.push(self.runtime.normalize(request, handle.features())?);
             }
             let outcomes = resolved
                 .iter()
@@ -366,11 +322,7 @@ impl WorkIntake {
                     view,
                     notice.clone(),
                     true,
-                    if frozen.version >= 2 {
-                        *at_ms
-                    } else {
-                        *at_ms / 1000
-                    },
+                    *at_ms,
                 )
                 .await?;
             }
@@ -405,10 +357,7 @@ impl WorkIntake {
             return Ok(vec![]);
         };
         let mut frozen: FrozenProposal = serde_json::from_value(entry.value)?;
-        anyhow::ensure!(
-            matches!(frozen.version, 1 | 2),
-            "unsupported proposal version"
-        );
+        anyhow::ensure!(frozen.version == 2, "unsupported proposal version");
         let mut changed = false;
         for (index, request) in frozen.resolved.iter().enumerate() {
             if !matches!(
@@ -456,11 +405,7 @@ impl WorkIntake {
                         view,
                         notice.clone(),
                         true,
-                        if frozen.version >= 2 {
-                            *at_ms
-                        } else {
-                            *at_ms / 1000
-                        },
+                        *at_ms,
                         None,
                     )
                     .await?;
@@ -542,6 +487,38 @@ impl WorkIntake {
         String::from_utf8(page.bytes).map_err(|_| WorkError::Invalid("work text is not UTF-8"))
     }
 }
+impl IntakeAction {
+    fn user_action(&self) -> WorkUserAction {
+        match self {
+            Self::FollowUp {
+                amendment,
+                purpose,
+                resume,
+                answer,
+            } => WorkUserAction::FollowUp {
+                amendment: amendment.clone(),
+                purpose: *purpose,
+                resume: *resume,
+                answer: answer.clone(),
+            },
+            Self::Pause => WorkUserAction::Pause,
+            Self::Resume => WorkUserAction::Resume,
+            Self::Cancel => WorkUserAction::Cancel,
+            Self::Retry => WorkUserAction::Retry,
+            Self::Accept {
+                cycle_no,
+                spec_revision,
+                delivery_version,
+            } => WorkUserAction::Accept {
+                cycle_no: *cycle_no,
+                spec_revision: *spec_revision,
+                delivery_version: *delivery_version,
+            },
+            Self::Create { .. } => unreachable!(),
+        }
+    }
+}
+
 fn message_key(session: &str, message: &str) -> String {
     format!(
         "message/{}",

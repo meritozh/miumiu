@@ -5,13 +5,96 @@ use crate::tools::sandbox::Sandbox;
 use miumiu_core::WorkId;
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::File,
     io::Read,
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
+pub(super) const FILE_LIMIT: usize = 512 * 1024;
 const OUTPUT_LIMIT: usize = 768 * 1024;
+
+pub(super) fn validate(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.components().count() > 0,
+        "expected relative checkout path"
+    );
+    for component in path.components() {
+        let Component::Normal(s) = component else {
+            anyhow::bail!("expected relative checkout path");
+        };
+        let text = s
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("UTF-8 path required"))?;
+        // macOS may ignore Unicode format controls when looking up a filename.
+        let folded: String = text.chars().filter(|c|!matches!(*c,'\u{200c}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{206a}'..='\u{206f}'|'\u{feff}')).collect();
+        anyhow::ensure!(
+            !folded.eq_ignore_ascii_case(".git")
+                && !folded.to_ascii_lowercase().starts_with("git~"),
+            "Git metadata is protected"
+        );
+    }
+    Ok(())
+}
+pub(super) fn read(root: &File, path: &Path) -> anyhow::Result<Vec<u8>> {
+    validate(path)?;
+    read_file(crate::rooted_file::open_regular(root, path)?)
+}
+pub(super) fn read_file(f: File) -> anyhow::Result<Vec<u8>> {
+    let meta = f.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= FILE_LIMIT as u64,
+        "file type or size unsupported"
+    );
+    let mut bytes = Vec::new();
+    f.take(FILE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= FILE_LIMIT, "file grew past limit");
+    Ok(bytes)
+}
+pub(super) fn write(root: &File, path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    validate(path)?;
+    anyhow::ensure!(content.len() <= FILE_LIMIT, "write exceeds limit");
+    crate::rooted_file::replace(root, path, content)
+}
+fn fingerprint(
+    root: &File,
+    path: &Path,
+    remaining: usize,
+    capture: Option<usize>,
+) -> anyhow::Result<(u32, usize, blake3::Hash, Vec<u8>)> {
+    validate(path)?;
+    let mut f = crate::rooted_file::open_regular(root, path)?;
+    let meta = f.metadata()?;
+    let budget = capture.map_or(remaining, |limit| remaining.min(limit));
+    anyhow::ensure!(
+        meta.len() <= budget as u64,
+        "{} exceeds remaining verification budget of {} bytes",
+        path.display(),
+        budget
+    );
+    let mut data = Vec::new();
+    let mut size = 0;
+    let mut hash = blake3::Hasher::new();
+    let mut buf = [0u8; 32768];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n;
+        anyhow::ensure!(
+            size <= budget,
+            "{} grew beyond verification budget",
+            path.display()
+        );
+        hash.update(&buf[..n]);
+        if capture.is_some() {
+            data.extend_from_slice(&buf[..n]);
+        }
+    }
+    Ok((meta.mode(), size, hash.finalize(), data))
+}
 pub use miumiu_contracts::work::CodingProject;
 pub(super) trait ResolveCodingProject {
     fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()>;
@@ -84,14 +167,13 @@ fn ident(path: &Path) -> anyhow::Result<(u64, u64)> {
 }
 pub(super) fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let mut cmd = Command::new("git");
-    // Repo discovery, config and object locations must not come from a
-    // daemon's inherited Git command environment.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(key);
         }
     }
-    cmd.current_dir(cwd)
+    let out = cmd
+        .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -115,78 +197,19 @@ pub(super) fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
         ])
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    use std::os::unix::process::CommandExt as _;
-    use std::time::{Duration, Instant};
-    let mut child = cmd.process_group(0).spawn()?;
-    let mut stdout = child.stdout.take().expect("Git stdout");
-    let mut stderr = child.stderr.take().expect("Git stderr");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut output = Vec::new();
-    let mut diagnostic = Vec::new();
-    let result = (|| -> anyhow::Result<std::process::ExitStatus> {
-        use std::os::fd::AsRawFd as _;
-        let mut pipes = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        let mut buffer = [0u8; 8192];
-        while pipes.iter().any(|p| p.fd >= 0) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            anyhow::ensure!(!remaining.is_zero(), "Git operation timed out");
-            // SAFETY: both descriptors remain owned here. A negative fd is ignored by poll.
-            let n = unsafe { libc::poll(pipes.as_mut_ptr(), 2, remaining.as_millis() as i32) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err.into());
-            }
-            for (ix, pipe) in pipes.iter_mut().enumerate().filter(|(_, p)| p.revents != 0) {
-                let stream: &mut dyn Read = if ix == 0 { &mut stdout } else { &mut stderr };
-                let bytes = stream.read(&mut buffer)?;
-                if bytes == 0 {
-                    pipe.fd = -1;
-                    continue;
-                }
-                if ix == 0 {
-                    anyhow::ensure!(
-                        output.len() + bytes <= OUTPUT_LIMIT,
-                        "Git output exceeds evidence limit"
-                    );
-                    output.extend_from_slice(&buffer[..bytes]);
-                } else {
-                    diagnostic.extend_from_slice(&buffer[..bytes.min(4096 - diagnostic.len())]);
-                }
-            }
-        }
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(status);
-            }
-            anyhow::ensure!(Instant::now() < deadline, "Git operation timed out");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    })();
-    if result.is_err() {
-        // The child has not been reaped on this path, so its group id is still reserved.
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(child.id() as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        let _ = child.wait();
-    }
-    let status = result?;
+        .output()?;
     anyhow::ensure!(
-        status.success(),
-        "git {} failed ({status}): {}",
+        out.status.success(),
+        "git {} failed ({}): {}",
         args[0],
-        String::from_utf8_lossy(&diagnostic)
+        out.status,
+        String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)])
     );
-    Ok(output)
+    anyhow::ensure!(
+        out.stdout.len() <= OUTPUT_LIMIT,
+        "Git output exceeds evidence limit"
+    );
+    Ok(out.stdout)
 }
 
 fn line(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
@@ -310,21 +333,12 @@ impl WorkRuntime {
                     "bound project or base changed"
                 );
                 if s.value.status != EnvironmentStatus::Preparing {
-                    let mut env = s.value;
-                    let version = env.version()?;
-                    let legacy = env.confirmed_version.is_none();
+                    let version = s.value.version()?;
                     anyhow::ensure!(
-                        env.confirmed_version.as_ref() == Some(&version.digest)
-                            || (legacy && version.head == env.base && version.diff.is_empty()
-                                && version.staged_diff.is_empty() && version.added_files.is_empty()
-                                && git(&env.directory, &["status", "--porcelain", "--untracked-files=all"])?.is_empty()),
+                        s.value.confirmed_version.as_ref() == Some(&version.digest),
                         "checkout differs from its last confirmed effect; inspect and restore the recorded version before resuming"
                     );
-                    if legacy {
-                        env.confirmed_version = Some(version.digest);
-                        self.save_environment(&env, s.revision)?;
-                    }
-                    return Ok(env);
+                    return Ok(s.value);
                 }
                 (s.value, s.revision)
             }
@@ -497,7 +511,7 @@ impl EnvironmentRecord {
         {
             anyhow::ensure!(files.len() < 8192, "too many source files to verify");
             let path = Path::new(std::str::from_utf8(p)?);
-            super::environment_files::validate(path)?;
+            validate(path)?;
             hasher.update(&(p.len() as u64).to_be_bytes());
             hasher.update(p);
             let meta = match std::fs::symlink_metadata(self.directory.join(path)) {
@@ -523,7 +537,7 @@ impl EnvironmentRecord {
                     .to_vec();
                 (meta.mode(), content.len(), blake3::hash(&content), content)
             } else {
-                super::environment_files::fingerprint(
+                fingerprint(
                     &root,
                     path,
                     TOTAL.saturating_sub(bytes),

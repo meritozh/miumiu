@@ -260,41 +260,18 @@ impl ToolHandler for Query {
                     .await?;
                 json!({"work":view,"goal":goal,"requirements":requirements,"question":question,"delivery":delivery})
             }
-            QueryRequest::Inputs {
-                work_id,
-                after,
-                limit,
-            } => {
+            QueryRequest::Inputs { work_id, after, limit }
+            | QueryRequest::Deliveries { work_id, after, limit }
+            | QueryRequest::Attention { work_id, after, limit } => {
                 bounded(limit)?;
-                serde_json::to_value(runtime.query(WorkQuery::Inputs {
-                    work_id,
-                    after,
-                    limit,
-                })?)?
-            }
-            QueryRequest::Deliveries {
-                work_id,
-                after,
-                limit,
-            } => {
-                bounded(limit)?;
-                serde_json::to_value(runtime.query(WorkQuery::Deliveries {
-                    work_id,
-                    after,
-                    limit,
-                })?)?
-            }
-            QueryRequest::Attention {
-                work_id,
-                after,
-                limit,
-            } => {
-                bounded(limit)?;
-                serde_json::to_value(runtime.query(WorkQuery::Attention {
-                    work_id,
-                    after,
-                    limit,
-                })?)?
+                let q = match request {
+                    QueryRequest::Inputs { .. } => WorkQuery::Inputs { work_id, after, limit },
+                    QueryRequest::Deliveries { .. } => {
+                        WorkQuery::Deliveries { work_id, after, limit }
+                    }
+                    _ => WorkQuery::Attention { work_id, after, limit },
+                };
+                serde_json::to_value(runtime.query(q)?)?
             }
             QueryRequest::Artifacts {
                 work_id,

@@ -9,7 +9,6 @@ pub use goal::{
     GoalPlan, GoalSchedule, GoalState, GoalTodo, MissedTrigger, PlanReview, SessionGoal,
 };
 mod environment;
-mod environment_files;
 pub(crate) mod graphs;
 pub(crate) mod harness;
 pub use environment::{CodingProject, EnvironmentRecord, EnvironmentStatus};

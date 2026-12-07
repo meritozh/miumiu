@@ -20,9 +20,6 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(super) struct GraphServices {
     pub(super) tasks: tokio_util::task::TaskTracker,
     context: Arc<crate::runtime::context::ContextCoordinator>,
-    serial: std::sync::Mutex<
-        std::collections::HashMap<miumiu_core::WorkId, std::sync::Weak<tokio::sync::Mutex<()>>>,
-    >,
     registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
 }
@@ -44,7 +41,6 @@ impl WorkRuntime {
                     context,
                     registry,
                     router,
-                    serial: Default::default()
                 })
                 .is_ok(),
             "duplicate graph services"
@@ -186,6 +182,48 @@ impl ChildRequest {
 }
 
 impl ChildTool {
+    fn open_child(
+        &self,
+        id: &str,
+        tools: &BTreeSet<String>,
+        root: &ExecutionHandle,
+        ctx: &ToolInvocationContext,
+    ) -> anyhow::Result<(ExecutionHandle, GraphEngine, Vec<ToolContract>)> {
+        let child = root.child(id, tools).map_err(NoToolEffect::new)?;
+        let snapshot = ctx
+            .tool_snapshot()
+            .ok_or_else(|| anyhow::anyhow!("missing parent tool instances"))?
+            .for_child(child.clone())?;
+        let contracts = tool_set_contracts(&snapshot)?;
+        let router = self
+            .runtime
+            .graph_services
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("work graph services missing"))?
+            .router
+            .clone();
+        let planner = Arc::new(LlmGraphPlanner::for_work(router, child.clone()));
+        let services = self
+            .runtime
+            .graph_services
+            .get()
+            .expect("work graph services");
+        let engine = GraphEngine::new(
+            GraphStore::new(self.runtime.runtime.clone()),
+            Arc::new(WorkNodeExecutor {
+                context: services.context.clone(),
+                sources: self.input.guard_sources(),
+                registry: services.registry.clone(),
+                router: services.router.clone(),
+                tools: snapshot,
+                lease: child.clone(),
+            }),
+        )
+        .with_feature_snapshot(child.features().clone())
+        .with_planner(planner);
+        Ok((child, engine, contracts))
+    }
+
     async fn start(&self, raw: &Value, ctx: &ToolInvocationContext) -> anyhow::Result<Value> {
         let root = ctx
             .execution
@@ -198,24 +236,6 @@ impl ChildTool {
             .filter(|id| !id.is_empty() && id.len() <= 512)
             .ok_or_else(|| anyhow::anyhow!("missing stable parent invocation"))?;
         let req = ChildRequest::parse(raw).map_err(NoToolEffect::new)?;
-        let services = self
-            .runtime
-            .graph_services
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("work graph services missing"))?;
-        let serial = {
-            let mut guards = services.serial.lock().unwrap_or_else(|e| e.into_inner());
-            guards.retain(|_, gate| gate.strong_count() != 0);
-            let weak = guards
-                .entry(self.input.run.work.expect("work input").work_id)
-                .or_default();
-            weak.upgrade().unwrap_or_else(|| {
-                let gate = Arc::new(tokio::sync::Mutex::new(()));
-                *weak = Arc::downgrade(&gate);
-                gate
-            })
-        };
-        let _serial = serial.lock().await;
         root.validate_run(root.run())?;
         let binding = self.input.run.work.expect("work input");
         if let Some(resume) = &req.resume_child {
@@ -225,7 +245,7 @@ impl ChildTool {
             "wg-{}",
             super::engine::digest(&(&self.input.run.run_id, invocation))?
         );
-        let child = root.child(&id, &req.tools).map_err(NoToolEffect::new)?;
+        let (child, engine, contracts) = self.open_child(&id, &req.tools, root, ctx)?;
         let owner = WorkGraphOwner {
             tool_roles: Some(
                 req.tools
@@ -243,25 +263,10 @@ impl ChildTool {
             environment_id: self.input.environment_id.clone(),
             request_digest: super::engine::digest(&(self.mode, raw))?,
         };
-        let snapshot = ctx
-            .tool_snapshot()
-            .ok_or_else(|| anyhow::anyhow!("missing parent tool instances"))?
-            .for_child(child.clone())?;
-        let contracts = tool_set_contracts(&snapshot)?;
-        let planner = Arc::new(LlmGraphPlanner::for_work(
-            services.router.clone(),
-            child.clone(),
-        ));
-        let engine = self.engine(&owner, child, snapshot, planner);
+        let engine = engine.with_work(owner.clone(), child);
         if let Some(found) = engine.store().get_run(&id)? {
             anyhow::ensure!(
-                found.value.work_owner.as_ref().is_some_and(|saved| {
-                    let mut expected = owner.clone();
-                    if saved.tool_roles.is_none() {
-                        expected.tool_roles = None;
-                    }
-                    saved == &expected
-                }),
+                found.value.work_owner.as_ref() == Some(&owner),
                 "conflicting parent invocation"
             );
             // A replay observes the original execution; it cannot obtain a second driver.
@@ -346,26 +351,19 @@ impl ChildTool {
                 "recovered child checkpoint changed"
             );
         }
-        let child = root.child(id, &owner.tools)?;
+        let (child, engine, _) = self.open_child(id, &owner.tools, root, ctx)?;
+        let roles = owner
+            .tool_roles
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing child tool roles"))?;
         anyhow::ensure!(
-            owner.tools.iter().all(|name| {
-                let saved = match &owner.tool_roles {
-                    Some(roles) => roles.get(name).copied(),
-                    None => Some(WorkToolRole::legacy(name)),
-                };
-                saved == child.role(name)
-            }),
+            owner
+                .tools
+                .iter()
+                .all(|name| roles.get(name).copied() == child.role(name)),
             "child tool operation changed since creation"
         );
-        let snap = ctx
-            .tool_snapshot()
-            .ok_or_else(|| anyhow::anyhow!("missing parent snapshot"))?
-            .for_child(child.clone())?;
-        let planner = Arc::new(LlmGraphPlanner::for_work(
-            self.runtime.graph_services.get().unwrap().router.clone(),
-            child.clone(),
-        ));
-        let engine = self.engine(owner, child, snap, planner);
+        let engine = engine.with_work(owner.clone(), child);
         if let Some(decision) = pending_decision(&run) {
             let state = self.runtime.store.work(binding.work_id)?;
             let key =
@@ -403,33 +401,6 @@ impl ChildTool {
         }
         let run = engine.drive_work(id).await?;
         self.result(&run, invocation)
-    }
-    fn engine(
-        &self,
-        owner: &WorkGraphOwner,
-        child: ExecutionHandle,
-        tools: crate::tools::registry::ToolSetSnapshot,
-        planner: Arc<LlmGraphPlanner>,
-    ) -> GraphEngine {
-        let services = self
-            .runtime
-            .graph_services
-            .get()
-            .expect("work graph services");
-        GraphEngine::new(
-            GraphStore::new(self.runtime.runtime.clone()),
-            Arc::new(WorkNodeExecutor {
-                context: services.context.clone(),
-                sources: self.input.guard_sources(),
-                registry: services.registry.clone(),
-                router: services.router.clone(),
-                tools,
-                lease: child.clone(),
-            }),
-        )
-        .with_feature_snapshot(child.features().clone())
-        .with_work(owner.clone(), child)
-        .with_planner(planner)
     }
 }
 #[async_trait::async_trait]
@@ -734,14 +705,9 @@ impl super::WorkRuntime {
                         .runtime
                         .tool_receipts(&round.run_id, cursor.as_deref())
                         .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-                    for call in calls {
-                        if call.terminal
-                            && call
-                                .outcome
-                                .is_some_and(|o| o != ToolOutcome::EffectUnknown)
-                        {
-                            continue;
-                        }
+                    for call in calls.into_iter().filter(|c| {
+                        !c.terminal || c.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown)
+                    }) {
                         if call.id != owner.invocation_id
                             || round.run_id != owner.root_run_id
                             || !matches!(call.name.as_str(), "delegate" | "work_graph")

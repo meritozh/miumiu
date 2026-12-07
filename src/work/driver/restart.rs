@@ -213,10 +213,11 @@ impl WorkDriver {
                 None,
             )
             .map_err(WorkError::SourceUnavailable)?;
-            // A model instruction alone cannot prevent replay of a shell or edit.
-            // Until the next action has a machine-verifiable effect identity, hold
-            // any cycle with a prior external write for explicit reconciliation.
-            if !self.no_prior_external_write(work, None)? {
+            if self
+                .runtime
+                .store
+                .has_external_write(work.work_id, work.cycle_no)?
+            {
                 return Ok(Some(RecoveryReason::CheckpointUnproven));
             }
         }
@@ -418,101 +419,9 @@ impl WorkDriver {
         {
             return Ok(false);
         }
-        self.no_prior_external_write(work, Some((&round.run_id, &child.invocation)))
-    }
-
-    fn no_prior_external_write(
-        &self,
-        work: &WorkState,
-        child: Option<(&str, &str)>,
-    ) -> WorkResult<bool> {
-        let graphs = crate::runtime::graph::GraphStore::new(self.runtime.runtime.clone());
-        let children = graphs
-            .work_children(work.work_id, work.cycle_no)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        let mut after = None;
-        loop {
-            let page: Page<ExecutionRound> = self.runtime.store.page(
-                &format!("work/{}/round/", work.work_id),
-                after.as_deref(),
-                16,
-            )?;
-            for round in page
-                .items
-                .into_iter()
-                .filter(|r| r.binding.cycle_no == work.cycle_no)
-            {
-                let mut cursor = None;
-                loop {
-                    let (calls, next) = self
-                        .runs
-                        .tool_receipts(&round.run_id, cursor.as_deref())
-                        .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-                    for call in calls {
-                        use crate::tools::types::{ToolOutcome, WorkToolRole};
-                        if call.role == WorkToolRole::ChildExecution
-                            && child == Some((round.run_id.as_str(), call.id.as_str()))
-                        {
-                            continue;
-                        }
-                        if !call.terminal
-                            || matches!(call.outcome, None | Some(ToolOutcome::EffectUnknown))
-                        {
-                            return Ok(false);
-                        }
-                        if matches!(
-                            call.outcome,
-                            Some(ToolOutcome::FailedNoEffect | ToolOutcome::RejectedBeforeDispatch)
-                        ) {
-                            continue;
-                        }
-                        if call.role == WorkToolRole::ChildExecution {
-                            use crate::runtime::graph::model::{
-                                EffectReceiptStatus as Effect, GraphRunStatus,
-                            };
-                            let Some(g) = children.iter().find(|g| {
-                                g.work_owner.as_ref().is_some_and(|o| {
-                                    o.root_run_id == round.run_id
-                                        && o.invocation_id == call.id
-                                        && o.binding == round.binding
-                                })
-                            }) else {
-                                return Ok(false);
-                            };
-                            let owner = g.work_owner.as_ref().unwrap();
-                            if g.status != GraphRunStatus::Completed
-                                || !owner.tools.iter().all(|t| match &owner.tool_roles {
-                                    Some(roles) => roles.get(t) == Some(&WorkToolRole::Source),
-                                    None => WorkToolRole::legacy(t) == WorkToolRole::Source,
-                                })
-                                || graphs
-                                    .list_effects(&g.run_id)
-                                    .map_err(|e| WorkError::Corrupt(e.to_string()))?
-                                    .iter()
-                                    .any(|e| {
-                                        !matches!(
-                                            e.value.status,
-                                            Effect::Committed | Effect::NotCommitted
-                                        )
-                                    })
-                            {
-                                return Ok(false);
-                            }
-                        } else if !matches!(call.role, WorkToolRole::Source | WorkToolRole::Local) {
-                            // New mutators must supply a durable replay rule before auto-recovery.
-                            return Ok(false);
-                        }
-                    }
-                    cursor = next;
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-            }
-            after = page.next;
-            if after.is_none() {
-                return Ok(true);
-            }
-        }
+        Ok(!self
+            .runtime
+            .store
+            .has_external_write(work.work_id, work.cycle_no)?)
     }
 }

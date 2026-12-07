@@ -194,6 +194,27 @@ impl WorkStore {
         Ok(Some(stored.value.receipt))
     }
 
+    pub(super) fn mark_external_write(&self, id: WorkId, cycle_no: u64) -> WorkResult<()> {
+        self.state
+            .apply(
+                NAMESPACE,
+                vec![StateMutation::Put {
+                    key: format!("work/{id}/external_write/{cycle_no:020}").into_bytes(),
+                    value: serde_json::Value::Bool(true),
+                    expected_revision: None,
+                }],
+            )
+            .map_err(WorkError::Storage)
+    }
+
+    pub(super) fn has_external_write(&self, id: WorkId, cycle_no: u64) -> WorkResult<bool> {
+        Ok(self
+            .state
+            .get(NAMESPACE, format!("work/{id}/external_write/{cycle_no:020}"))
+            .map_err(WorkError::Storage)?
+            .is_some())
+    }
+
     pub(super) fn receipt(&self, operation: OperationId) -> WorkResult<Option<WorkReceipt>> {
         let Some(stored) = self.get::<OperationRecord>(&operation_key(operation))? else {
             return Ok(None);
