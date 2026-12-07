@@ -245,6 +245,7 @@ impl Fixture {
                 InternalAction::Assign {
                     session_id: format!("worker-{id}"),
                     environment_id: None,
+                    prior: None,
                 },
             )
             .unwrap();
@@ -331,6 +332,8 @@ impl Fixture {
                 binding: round.binding,
                 run_id: round.id.clone(),
                 outcome,
+                parked_child: None,
+                unclaimed: false,
             },
         )
     }
@@ -768,19 +771,13 @@ fn question_answers_are_versioned_and_do_not_clear_a_user_pause() {
     let f = Fixture::new();
     let id = f.create(CompletionPolicy::HumanReview);
     let round = f.start(id);
-    let question = f.history(
-        HistoryKind::AssistantMessage,
-        Some(&round),
-        vec![],
-        "choose a research direction",
-    );
     f.propose(
         &round,
         f.report(
             &round,
             ReportNext::NeedDecision {
                 child: None,
-                question,
+                question: "choose a research direction".into(),
                 choices: vec![],
             },
             vec![],
@@ -1105,15 +1102,11 @@ fn repeated_sources_without_new_processed_input_do_not_drive_an_endless_continua
     let id = f.create(CompletionPolicy::HumanReview);
     let source = f.history(HistoryKind::Notice, None, vec![], "reference material");
     let first = f.start(id);
-    let next = f.history(
-        HistoryKind::Notice,
-        Some(&first),
-        vec![],
-        "continue reading",
-    );
     let mut report = f.report(
         &first,
-        ReportNext::Continue { next_action: next },
+        ReportNext::Continue {
+            next_action: "continue reading".into(),
+        },
         vec![source.clone()],
     );
     report.artifacts.clear();
@@ -1122,15 +1115,11 @@ fn repeated_sources_without_new_processed_input_do_not_drive_an_endless_continua
     assert_eq!(f.view(id).phase, WorkPhase::Queued);
     let second = f.start(id);
     assert!(second.inputs.is_empty());
-    let next = f.history(
-        HistoryKind::Notice,
-        Some(&second),
-        vec![],
-        "worded differently but no progress",
-    );
     let mut report = f.report(
         &second,
-        ReportNext::Continue { next_action: next },
+        ReportNext::Continue {
+            next_action: "worded differently but no progress".into(),
+        },
         vec![source],
     );
     report.artifacts.clear();
@@ -1153,6 +1142,7 @@ fn late_old_generation_report_is_history_and_does_not_seal_current_execution() {
         InternalAction::Assign {
             session_id: format!("worker-{id}"),
             environment_id: None,
+            prior: None,
         },
     )
     .unwrap();

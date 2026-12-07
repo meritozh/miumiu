@@ -239,6 +239,7 @@ impl WorkDriver {
                 InternalAction::Assign {
                     session_id: format!("work-{}-{}", work.work_id, work.cycle_no),
                     environment_id: environment.as_ref().map(|e| e.id.clone()),
+                    prior: None,
                 },
             )?;
             work = self.runtime.store.work(work.work_id)?;
@@ -247,7 +248,7 @@ impl WorkDriver {
         let mut after = None;
         loop {
             let page: Page<WorkInput> = self.runtime.store.page(
-                &format!("pending_input/{}/{:020}/", work.work_id, work.cycle_no),
+                &format!("work/{}/input/", work.work_id),
                 after.as_deref(),
                 50,
             )?;
@@ -264,7 +265,22 @@ impl WorkDriver {
                 break;
             }
         }
-        let continuation = work.current_continuation().map(|cp| format!("Predecessor run {}. Use its durable checkpoint and original history. Read the referenced work source at {}.", cp.run_id, serde_json::to_string(&cp.next_action).expect("record pin"))).unwrap_or_default();
+        let continuation = work
+            .current_continuation()
+            .map(|cp| {
+                if cp.next_action.is_empty() {
+                    format!(
+                        "Predecessor run {}. Use its durable checkpoint and original history.",
+                        cp.run_id
+                    )
+                } else {
+                    format!(
+                        "Predecessor run {}. Use its durable checkpoint and original history. Next action: {}",
+                        cp.run_id, cp.next_action
+                    )
+                }
+            })
+            .unwrap_or_default();
         let run_id = uuid::Uuid::new_v4().to_string();
         let input = self.runtime.reserve_execution(
             &self.runs,
@@ -519,6 +535,8 @@ impl WorkDriver {
                     binding: round.binding,
                     run_id: run_id.clone(),
                     outcome,
+                    parked_child: None,
+                    unclaimed: false,
                 },
             ) {
                 Err(WorkError::RevisionConflict { .. }) => continue,

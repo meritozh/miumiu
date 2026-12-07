@@ -287,25 +287,6 @@ impl WorkStore {
         ];
         for record in &change.records {
             mutations.push(record_mutation(work.work_id, record)?);
-            if let RecordChange::Input(input) = record {
-                let key = format!(
-                    "pending_input/{}/{:020}/{:020}",
-                    work.work_id, input.value.cycle_no, input.value.sequence
-                )
-                .into_bytes();
-                mutations.push(if input.value.status == InputStatus::Pending {
-                    StateMutation::Put {
-                        key,
-                        value: serde_json::to_value(&input.value)?,
-                        expected_revision: None,
-                    }
-                } else {
-                    StateMutation::Delete {
-                        key,
-                        expected_revision: None,
-                    }
-                });
-            }
         }
         if let Some(previous) = previous {
             for key in index_keys(previous) {
@@ -411,21 +392,9 @@ impl WorkStore {
         after: Option<&str>,
         limit: usize,
     ) -> WorkResult<Page<WorkState>> {
-        self.index_page("active/", after, limit)
-    }
-    pub(super) fn ordinary_ready(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> WorkResult<Page<WorkState>> {
-        self.index_page("ordinary/", after, limit)
-    }
-    pub(super) fn priority_ready(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> WorkResult<Page<WorkState>> {
-        self.index_page("priority/", after, limit)
+        let mut page = self.list(after, limit)?;
+        page.items.retain(|w| w.active_run.is_some());
+        Ok(page)
     }
 
     pub(super) fn index_page(
@@ -512,27 +481,17 @@ fn record_mutation(id: WorkId, record: &RecordChange) -> WorkResult<StateMutatio
 }
 
 fn index_keys(work: &WorkState) -> Vec<String> {
-    let suffix = format!(
-        "{:020}/{:020}/{}",
+    let mut keys = vec![format!(
+        "list/all/{:020}/{:020}/{}",
         u64::MAX - work.updated_at_ms,
         work.revision,
         work.work_id
-    );
-    let mut keys = vec![format!("list/all/{suffix}")];
-    if work.active_run.is_some() {
-        keys.push(format!("active/{suffix}"));
-    }
-    if work.attention.is_some() && work.outcome.is_none() {
-        keys.push(format!("attention/{suffix}"));
-    }
+    )];
     if work.can_run() {
-        let key = format!("{:020}/{:020}/{}", work.queue_cursor, work.revision, work.work_id);
-        keys.push(format!("ready/{key}"));
-        if work.answer_priority {
-            keys.push(format!("priority/{key}"));
-        } else {
-            keys.push(format!("ordinary/{key}"));
-        }
+        keys.push(format!(
+            "ready/{:020}/{:020}/{}",
+            work.queue_cursor, work.revision, work.work_id
+        ));
     }
     keys
 }
@@ -589,13 +548,12 @@ pub(super) fn harness_guard_key(id: WorkId) -> String {
     format!("dispatch_guard/{id}")
 }
 
-/// Read the fence before examining authority. Any Work change between these
-/// reads and the caller's commit invalidates its compare-and-swap.
-pub(crate) fn harness_dispatch_guard(
+fn harness_guard(
     state: &StateStore,
     binding: miumiu_core::WorkBinding,
     run_id: &str,
-) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+    active_only: bool,
+) -> anyhow::Result<(mmdb::NamespacedStateMutation, bool)> {
     let id = binding.work_id;
     let key = harness_guard_key(id);
     let revision = state.get(NAMESPACE, &key)?.map_or(0, |row| row.revision);
@@ -611,37 +569,50 @@ pub(crate) fn harness_dispatch_guard(
             .ok_or(WorkError::NotFound)?
             .value,
     )?;
-    // The active segment is created together with the unique claim. A
-    // reservation alone (which already has a RunID) must never be dispatched.
-    let active = state
-        .get(NAMESPACE, super::usage::segment_key(id, run_id))?
-        .ok_or(WorkError::StaleExecution)?;
-    let active: super::usage::ActiveSegment = serde_json::from_value(active.value)?;
-    anyhow::ensure!(
-        work.binding() == Some(binding)
-            && work.active_run.as_deref() == Some(run_id)
-            && round.binding == binding
-            && round.run_id == run_id
-            && work.spec_revision == round.spec_revision
-            && work.control_revision == round.control_revision
-            && work.pause.is_none()
-            && work.outcome.is_none()
-            && work.recovery.is_empty()
+    let base_ok = work.binding() == Some(binding)
+        && work.active_run.as_deref() == Some(run_id)
+        && round.binding == binding
+        && round.run_id == run_id
+        && work.spec_revision == round.spec_revision
+        && work.control_revision == round.control_revision
+        && work.pause.is_none()
+        && work.outcome.is_none()
+        && work.recovery.is_empty()
+        && !work.stop_requested;
+    let ok = if active_only {
+        let usage = state
+            .get(NAMESPACE, super::usage::usage_key(id))?
+            .and_then(|row| serde_json::from_value::<super::usage::WorkUsage>(row.value).ok());
+        base_ok
             && !work.execution_sealed
-            && !work.stop_requested
-            && active.run_id == run_id
-            && active.elapsed_ms.is_none()
-            && matches!(round.status, RoundStatus::Reserved | RoundStatus::Delivered),
-        WorkError::StaleExecution
-    );
-    Ok(mmdb::NamespacedStateMutation::new(
-        NAMESPACE,
-        StateMutation::Put {
-            key: key.into_bytes(),
-            value: serde_json::Value::Null,
-            expected_revision: Some(revision),
-        },
+            && usage.is_some_and(|u| u.active_run.as_deref() == Some(run_id))
+            && matches!(round.status, RoundStatus::Reserved | RoundStatus::Delivered)
+    } else {
+        base_ok && matches!(round.status, RoundStatus::Delivered)
+    };
+    Ok((
+        mmdb::NamespacedStateMutation::new(
+            NAMESPACE,
+            StateMutation::Put {
+                key: key.into_bytes(),
+                value: serde_json::Value::Null,
+                expected_revision: Some(revision),
+            },
+        ),
+        ok,
     ))
+}
+
+/// Read the fence before examining authority. Any Work change between these
+/// reads and the caller's commit invalidates its compare-and-swap.
+pub(crate) fn harness_dispatch_guard(
+    state: &StateStore,
+    binding: miumiu_core::WorkBinding,
+    run_id: &str,
+) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+    let (mutation, ok) = harness_guard(state, binding, run_id, true)?;
+    anyhow::ensure!(ok, WorkError::StaleExecution);
+    Ok(mutation)
 }
 
 /// A result remains evidence even after Work changes. Capture whether it is
@@ -652,41 +623,5 @@ pub(crate) fn harness_result_guard(
     binding: miumiu_core::WorkBinding,
     run_id: &str,
 ) -> anyhow::Result<(mmdb::NamespacedStateMutation, bool)> {
-    let id = binding.work_id;
-    let key = harness_guard_key(id);
-    let revision = state.get(NAMESPACE, &key)?.map_or(0, |r| r.revision);
-    let work: WorkState = serde_json::from_value(
-        state
-            .get(NAMESPACE, work_key(id))?
-            .ok_or(WorkError::NotFound)?
-            .value,
-    )?;
-    let round: ExecutionRound = serde_json::from_value(
-        state
-            .get(NAMESPACE, round_key(id, run_id))?
-            .ok_or(WorkError::NotFound)?
-            .value,
-    )?;
-    let applicable = work.binding() == Some(binding)
-        && work.active_run.as_deref() == Some(run_id)
-        && round.binding == binding
-        && round.run_id == run_id
-        && work.spec_revision == round.spec_revision
-        && work.control_revision == round.control_revision
-        && work.pause.is_none()
-        && work.outcome.is_none()
-        && work.recovery.is_empty()
-        && !work.stop_requested
-        && matches!(round.status, RoundStatus::Delivered);
-    Ok((
-        mmdb::NamespacedStateMutation::new(
-            NAMESPACE,
-            StateMutation::Put {
-                key: key.into_bytes(),
-                value: serde_json::Value::Null,
-                expected_revision: Some(revision),
-            },
-        ),
-        applicable,
-    ))
+    harness_guard(state, binding, run_id, false)
 }

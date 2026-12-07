@@ -18,43 +18,44 @@ pub(crate) fn create(
         authorization_source: user.source.clone(),
     };
     let state = WorkState {
-        personal_goal: spec
-            .definition
-            .personal_goal
-            .as_ref()
-            .map(|g| super::GoalState::pending(g, None)),
+        core: WorkCore {
+            personal_goal: spec
+                .definition
+                .personal_goal
+                .as_ref()
+                .map(|g| super::GoalState::pending(g, None)),
+            work_id: id,
+            revision: 1,
+            cycle_no: 1,
+            control_revision: 1,
+            pause: None,
+            outcome: None,
+            recovery: BTreeSet::new(),
+            active_run: None,
+            execution_sealed: false,
+            stop_requested: false,
+            pending_inputs: 0,
+            attention: None,
+            current_delivery: None,
+            related_work,
+            created_at_ms: now,
+            updated_at_ms: now,
+        },
         schema_version: SCHEMA_VERSION,
         continuation: None,
         queue_cursor: 0,
-        first_dispatch: None,
-        work_id: id,
-        revision: 1,
-        cycle_no: 1,
         spec_revision: 1,
-        control_revision: 1,
         assignment_generation: 0,
         assignment: None,
-        active_run: None,
-        execution_sealed: false,
-        stop_requested: false,
-        pause: None,
-        outcome: None,
-        recovery: BTreeSet::new(),
         input_sequence: 0,
-        pending_inputs: 0,
         attention_sequence: 0,
-        attention: None,
         delivery_sequence: 0,
-        current_delivery: None,
         ready: true,
         answer_priority: false,
-        resume_interrupted: false,
-        continue_after_round: None,
+        continue_after_stop: false,
+        has_external_write: false,
         last_progress: None,
-        related_work,
         origin: user.source.clone(),
-        created_at_ms: now,
-        updated_at_ms: now,
     };
     let mut change = Change::new(state, WorkEventKind::Created, Some(user.source.clone()));
     change.required_sources.extend(spec.sources());
@@ -140,13 +141,9 @@ pub(crate) fn user(
         };
         if *resume {
             resume_work(&mut change, snapshot)?;
-            if let Some(run_id) = &change.state.active_run {
+            if change.state.active_run.is_some() {
                 if change.state.stop_requested {
-                    change.state.continue_after_round = Some(ContinueAfterRound {
-                        run_id: run_id.clone(),
-                        control_revision: change.state.control_revision,
-                        source: user.source.clone(),
-                    });
+                    change.state.continue_after_stop = true;
                 }
             } else {
                 retry_settled_work(&mut change, snapshot)?;
@@ -211,6 +208,7 @@ pub(crate) fn user(
         }
         WorkUserAction::Pause => {
             change.event = WorkEventKind::Paused;
+            change.state.continue_after_stop = false;
             change.state.pause = Some(ControlFact {
                 source: user.source.clone(),
                 at_ms: now,
@@ -227,6 +225,7 @@ pub(crate) fn user(
                 source: user.source.clone(),
                 at_ms: now,
             };
+            change.state.continue_after_stop = false;
             change.state.outcome = Some(outcome.clone());
             change.state.ready = false;
             change.state.current_delivery = None;
@@ -327,21 +326,12 @@ fn reopen_work(
     change.state.cycle_no = next(change.state.cycle_no)?;
     change.state.control_revision = next(change.state.control_revision)?;
     change.state.assignment = None;
-    change.state.first_dispatch = None;
     change.state.continuation = None;
     change.state.outcome = None;
     change.state.pause = None;
-    if change
-        .state
-        .recovery
-        .contains(&RecoveryReason::AwaitingResume)
-        && change.state.resume_interrupted
-    {
-        change.state.recovery.remove(&RecoveryReason::Interrupted);
-    }
-    change.state.resume_interrupted = false;
     change.state.recovery.clear();
-    change.state.continue_after_round = None;
+    change.state.continue_after_stop = false;
+    change.state.has_external_write = false;
     change.state.current_delivery = None;
     change.state.execution_sealed = false;
     change.state.stop_requested = false;
@@ -399,9 +389,10 @@ fn retry_settled_work(change: &mut Change, snapshot: &Snapshot) -> WorkResult<()
 }
 
 fn resume_work(change: &mut Change, snapshot: &Snapshot) -> WorkResult<()> {
+    let updated_at_ms = change.state.updated_at_ms;
     if change.state.pause.is_some() || !change.state.recovery.is_empty() {
         if let Some(goal) = &mut change.state.personal_goal {
-            goal.eligible_since_ms = change.state.updated_at_ms;
+            goal.eligible_since_ms = updated_at_ms;
         }
     }
     change.state.pause = None;
@@ -416,16 +407,10 @@ fn resume_work(change: &mut Change, snapshot: &Snapshot) -> WorkResult<()> {
     if change
         .state
         .recovery
-        .contains(&RecoveryReason::AwaitingResume)
-        && change.state.resume_interrupted
+        .remove(&RecoveryReason::AwaitingResume)
     {
         change.state.recovery.remove(&RecoveryReason::Interrupted);
     }
-    change.state.resume_interrupted = false;
-    change
-        .state
-        .recovery
-        .remove(&RecoveryReason::AwaitingResume);
     change.state.control_revision = next(change.state.control_revision)?;
     change.required_sources.extend(snapshot.spec.sources());
     Ok(())
@@ -437,93 +422,81 @@ pub(crate) fn internal(
     now: u64,
     sources_current: bool,
 ) -> WorkResult<Change> {
-    if let InternalAction::RetireUnclaimed { binding, run_id } = action {
-        let state = &snapshot.state;
-        let round = checked_round(snapshot, binding, run_id)?;
-        if state.active_run.as_deref() != Some(run_id)
-            || state.binding() != Some(*binding)
-            || state.spec_revision != round.value.spec_revision
-            || state.control_revision != round.value.control_revision
-            || state.pause.is_some()
-            || state.stop_requested
-            || !state.recovery.is_empty()
-            || state.outcome.is_some()
-            || !matches!(round.value.status, RoundStatus::Reserved)
-            || snapshot.report.is_some()
-            || round.value.history.is_some()
-            || (state.first_dispatch.is_none() && state.current_continuation().is_none())
-        {
-            return Err(WorkError::StaleExecution);
-        }
-        let mut change = super::settlement::finish(
-            snapshot,
-            binding,
-            run_id,
-            RoundOutcome::Interrupted,
-            now,
-            sources_current,
-        )?;
-        change.state.recovery.remove(&RecoveryReason::Interrupted);
-        change.state.first_dispatch = state.first_dispatch.clone();
-        change.state.continuation = state.continuation.clone();
-        return Ok(change);
-    }
-    if let InternalAction::ParkRecoveredChild {
-        binding,
-        run_id,
-        child,
-    } = action
-    {
-        let state = &snapshot.state;
-        let round = checked_round(snapshot, binding, run_id)?;
-        if state.active_run.as_deref() != Some(run_id)
-            || state.binding() != Some(*binding)
-            || state.spec_revision != round.value.spec_revision
-            || state.control_revision != round.value.control_revision
-            || state.pause.is_some()
-            || state.outcome.is_some()
-            || !state.recovery.is_empty()
-            || state.stop_requested
-            || state.current_delivery.is_some()
-            || state.attention.is_some()
-            || snapshot.report.is_some()
-        {
-            return Err(WorkError::StaleExecution);
-        }
-        let mut change = super::settlement::finish(
-            snapshot,
-            binding,
-            run_id,
-            RoundOutcome::Interrupted,
-            now,
-            sources_current,
-        )?;
-        change.state.recovery.remove(&RecoveryReason::Interrupted);
-        change.state.continuation = Some(Continuation {
-            run_id: run_id.clone(),
-            binding: *binding,
-            control_revision: state.control_revision,
-            spec_revision: state.spec_revision,
-            next_action: snapshot.spec.authorization_source.clone(),
-            child: Some(child.clone()),
-            recovered: None,
-        });
-        return Ok(change);
-    }
     if let InternalAction::FinishRound {
         binding,
         run_id,
         outcome,
+        parked_child,
+        unclaimed,
     } = action
     {
-        return super::settlement::finish(
-            snapshot,
-            binding,
-            run_id,
-            *outcome,
-            now,
-            sources_current,
-        );
+        let state = &snapshot.state;
+        if *unclaimed {
+            let round = checked_round(snapshot, binding, run_id)?;
+            if state.active_run.as_deref() != Some(run_id)
+                || state.binding() != Some(*binding)
+                || state.spec_revision != round.value.spec_revision
+                || state.control_revision != round.value.control_revision
+                || state.pause.is_some()
+                || state.stop_requested
+                || !state.recovery.is_empty()
+                || state.outcome.is_some()
+                || !matches!(round.value.status, RoundStatus::Reserved)
+                || snapshot.report.is_some()
+                || round.value.history.is_some()
+                || (state.assignment.is_none() && state.current_continuation().is_none())
+            {
+                return Err(WorkError::StaleExecution);
+            }
+            let mut change = finish_round(
+                snapshot,
+                binding,
+                run_id,
+                RoundOutcome::Interrupted,
+                now,
+                sources_current,
+            )?;
+            change.state.recovery.remove(&RecoveryReason::Interrupted);
+            change.state.continuation = state.continuation.clone();
+            return Ok(change);
+        }
+        if let Some(child) = parked_child {
+            let round = checked_round(snapshot, binding, run_id)?;
+            if state.active_run.as_deref() != Some(run_id)
+                || state.binding() != Some(*binding)
+                || state.spec_revision != round.value.spec_revision
+                || state.control_revision != round.value.control_revision
+                || state.pause.is_some()
+                || state.outcome.is_some()
+                || !state.recovery.is_empty()
+                || state.stop_requested
+                || state.current_delivery.is_some()
+                || state.attention.is_some()
+                || snapshot.report.is_some()
+            {
+                return Err(WorkError::StaleExecution);
+            }
+            let mut change = finish_round(
+                snapshot,
+                binding,
+                run_id,
+                RoundOutcome::Interrupted,
+                now,
+                sources_current,
+            )?;
+            change.state.recovery.remove(&RecoveryReason::Interrupted);
+            change.state.continuation = Some(Continuation {
+                run_id: run_id.clone(),
+                binding: *binding,
+                control_revision: state.control_revision,
+                spec_revision: state.spec_revision,
+                next_action: String::new(),
+                child: Some(child.clone()),
+                recovered: None,
+            });
+            return Ok(change);
+        }
+        return finish_round(snapshot, binding, run_id, *outcome, now, sources_current);
     }
     let mut change = start(snapshot, WorkEventKind::Assigned, None, now)?;
     change.execution_binding = match action {
@@ -577,85 +550,49 @@ pub(crate) fn internal(
                 change.event = WorkEventKind::ScheduledOccurrenceSkipped;
             }
         }
-        InternalAction::RecoverContinuation {
-            prior,
-            run_id,
-            next_action,
-            session_id,
-            environment_id,
-        } => {
-            let state = &mut change.state;
-            let cp = state
-                .continuation
-                .as_ref()
-                .ok_or(WorkError::StaleExecution)?;
-            if !state.can_run()
-                || cp.recovered.is_some()
-                || state.binding() != Some(*prior)
-                || cp.binding != *prior
-                || cp.run_id != *run_id
-                || cp.next_action != *next_action
-                || cp.spec_revision != state.spec_revision
-                || cp.control_revision != state.control_revision
-            {
-                return Err(WorkError::StaleExecution);
-            }
-            state.assignment_generation = next(state.assignment_generation)?;
-            state.assignment = Some(AssignmentId::new());
-            let binding = state.binding().expect("new assignment");
-            state.continuation.as_mut().unwrap().recovered = Some(binding);
-            change.records.push(RecordChange::Assignment(Assignment {
-                binding,
-                session_id: session_id.clone(),
-                environment_id: environment_id.clone(),
-                feature_digest: snapshot.spec.definition.mandate.features.digest.clone(),
-            }));
-            change.event = WorkEventKind::ContinuationRecovered;
-            change.run_id = Some(run_id.clone());
-            change.source = Some(next_action.clone());
-            change.required_sources.extend(snapshot.spec.sources());
-            change.required_sources.insert(next_action.clone());
-        }
-        InternalAction::RecoverUnstarted {
-            prior,
-            session_id,
-            environment_id,
-        } => {
-            if !change.state.can_run()
-                || change.state.binding() != Some(*prior)
-                || !matches!(change.state.first_dispatch, Some(FirstDispatch::Assigned))
-            {
-                return Err(WorkError::StaleExecution);
-            }
-            change.state.assignment_generation = next(change.state.assignment_generation)?;
-            change.state.assignment = Some(AssignmentId::new());
-            change.state.first_dispatch = Some(FirstDispatch::Recovered);
-            change.records.push(RecordChange::Assignment(Assignment {
-                binding: change.state.binding().unwrap(),
-                session_id: session_id.clone(),
-                environment_id: environment_id.clone(),
-                feature_digest: snapshot.spec.definition.mandate.features.digest.clone(),
-            }));
-            change.event = WorkEventKind::ContinuationRecovered;
-            change.required_sources.extend(snapshot.spec.sources());
-        }
         InternalAction::Assign {
             session_id,
             environment_id,
+            prior,
         } => {
             require_open(&change.state)?;
             if !change.state.can_run() {
-                return Err(WorkError::Blocked("work is not ready to assign"));
+                return Err(if prior.is_some() {
+                    WorkError::StaleExecution
+                } else {
+                    WorkError::Blocked("work is not ready to assign")
+                });
             }
-            change.state.first_dispatch = Some(FirstDispatch::Assigned);
             valid_identity(session_id)?;
             if let Some(environment) = environment_id {
                 valid_identity(environment)?;
             }
+            if let Some(prior_binding) = prior {
+                if change.state.binding() != Some(*prior_binding) {
+                    return Err(WorkError::StaleExecution);
+                }
+                change.event = WorkEventKind::ContinuationRecovered;
+                if let Some(cp) = &change.state.continuation {
+                    if cp.recovered.is_some()
+                        || cp.binding != *prior_binding
+                        || cp.spec_revision != change.state.spec_revision
+                        || cp.control_revision != change.state.control_revision
+                    {
+                        return Err(WorkError::StaleExecution);
+                    }
+                    change.run_id = Some(cp.run_id.clone());
+                }
+            }
             change.state.assignment_generation = next(change.state.assignment_generation)?;
             change.state.assignment = Some(AssignmentId::new());
+            let binding = change.state.binding().expect("assignment was created");
+            if prior.is_some() {
+                if let Some(cp) = change.state.continuation.as_mut() {
+                    cp.recovered = Some(binding);
+                }
+            }
             change.records.push(RecordChange::Assignment(Assignment {
-                binding: change.state.binding().expect("assignment was created"),
+                binding,
                 session_id: session_id.clone(),
                 environment_id: environment_id.clone(),
                 feature_digest: snapshot.spec.definition.mandate.features.digest.clone(),
@@ -787,16 +724,11 @@ pub(crate) fn internal(
         }
         InternalAction::RequireRecovery { reason } => {
             change.event = WorkEventKind::RecoveryRequired;
-            if *reason == RecoveryReason::AwaitingResume {
-                change.state.resume_interrupted = change.state.active_run.is_some()
-                    || change.state.recovery.contains(&RecoveryReason::Interrupted);
-            }
+            change.state.continue_after_stop = false;
             change.state.recovery.insert(*reason);
             request_stop(&mut change)?;
         }
-        InternalAction::RetireUnclaimed { .. }
-        | InternalAction::ParkRecoveredChild { .. }
-        | InternalAction::FinishRound { .. } => {
+        InternalAction::FinishRound { .. } => {
             unreachable!("handled before other internal commands")
         }
     }
@@ -936,18 +868,6 @@ pub(crate) fn report_sources(proposal: &ReportDraft) -> BTreeSet<RecordPin> {
         pins.insert(artifact.artifact.clone());
         pins.extend(artifact.evidence.iter().cloned());
     }
-    match &proposal.next {
-        ReportNext::Continue { next_action } => {
-            pins.insert(next_action.clone());
-        }
-        ReportNext::NeedDecision {
-            question, choices, ..
-        } => {
-            pins.insert(question.clone());
-            pins.extend(choices.iter().cloned());
-        }
-        _ => {}
-    }
     pins
 }
 
@@ -967,20 +887,27 @@ fn validate_report(
         ));
     }
     let requirements = report_requirement_keys(&proposal.artifacts)?;
-    if let ReportNext::NeedDecision { choices, .. } = &proposal.next {
-        if choices.len() > 8 {
-            return Err(WorkError::LimitExceeded);
-        }
-    }
-    // A stale report is still evidence. Only the specification under which it
-    // ran can determine whether it fulfilled the delivery requirements.
-    if matches!(proposal.next, ReportNext::Deliver) && snapshot.spec.revision == round.spec_revision
-    {
-        for required in &snapshot.spec.definition.requirements {
-            if !requirements.contains(&required.key) {
-                return Err(WorkError::Invalid("required artifact is missing"));
+    match &proposal.next {
+        ReportNext::Continue { next_action } => valid_text(next_action, "invalid next action")?,
+        ReportNext::NeedDecision {
+            question, choices, ..
+        } => {
+            valid_text(question, "invalid question")?;
+            if choices.len() > 8 {
+                return Err(WorkError::LimitExceeded);
+            }
+            for choice in choices {
+                valid_text(choice, "invalid choice")?;
             }
         }
+        ReportNext::Deliver if snapshot.spec.revision == round.spec_revision => {
+            for required in &snapshot.spec.definition.requirements {
+                if !requirements.contains(&required.key) {
+                    return Err(WorkError::Invalid("required artifact is missing"));
+                }
+            }
+        }
+        ReportNext::Deliver => {}
     }
     Ok(())
 }
@@ -1001,13 +928,19 @@ pub(super) fn report_requirement_keys(
     Ok(requirements)
 }
 
+fn valid_text(value: &str, err: &'static str) -> WorkResult<()> {
+    if value.trim().is_empty() || value.len() > 32 * 1024 {
+        Err(WorkError::Invalid(err))
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
     if let Some(g) = &spec.personal_goal {
         g.validate()?;
     }
-    if spec.goal.trim().is_empty() || spec.goal.len() > 32 * 1024 {
-        return Err(WorkError::Invalid("invalid goal"));
-    }
+    valid_text(&spec.goal, "invalid goal")?;
     if spec.requirements.is_empty()
         || spec.requirements.len() > MAX_DELIVERABLES
         || spec.constraints.len() > 64
@@ -1017,12 +950,8 @@ fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
     {
         return Err(WorkError::LimitExceeded);
     }
-    if spec
-        .constraints
-        .iter()
-        .any(|c| c.trim().is_empty() || c.len() > 32 * 1024)
-    {
-        return Err(WorkError::Invalid("invalid constraint"));
+    for c in &spec.constraints {
+        valid_text(c, "invalid constraint")?;
     }
     spec.mandate
         .features
@@ -1058,9 +987,7 @@ fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
     let mut requirements = BTreeSet::new();
     for requirement in &spec.requirements {
         valid_identity(&requirement.key)?;
-        if requirement.description.trim().is_empty() || requirement.description.len() > 32 * 1024 {
-            return Err(WorkError::Invalid("invalid requirement description"));
-        }
+        valid_text(&requirement.description, "invalid requirement description")?;
         if !requirements.insert(&requirement.key) {
             return Err(WorkError::Invalid("duplicate delivery requirement"));
         }
@@ -1138,6 +1065,233 @@ pub(crate) fn bounded_unique(values: &[u64], max: usize) -> WorkResult<()> {
         return Err(WorkError::Invalid(
             "input identities must be distinct and positive",
         ));
+    }
+    Ok(())
+}
+
+fn finish_round(
+    snapshot: &Snapshot,
+    binding: &miumiu_core::WorkBinding,
+    run_id: &str,
+    outcome: RoundOutcome,
+    now: u64,
+    sources_current: bool,
+) -> WorkResult<Change> {
+    let mut round = checked_round(snapshot, binding, run_id)?;
+    if matches!(round.value.status, RoundStatus::Settled { .. }) {
+        return Err(WorkError::Invalid("round is already settled"));
+    }
+    let mut change = start(snapshot, WorkEventKind::RoundFinished, None, now)?;
+    change.run_id = Some(run_id.into());
+    change.execution_binding = Some(*binding);
+    change.source = snapshot
+        .report
+        .as_ref()
+        .map(|report| report.draft.report.clone());
+    let is_current = change.state.binding().as_ref() == Some(binding)
+        && change.state.active_run.as_deref() == Some(run_id);
+    let mut applied = false;
+    if is_current {
+        change.state.continuation = None;
+        let authorized_continuation = change.state.continue_after_stop
+            && change.state.stop_requested
+            && change.state.pause.is_none()
+            && outcome == RoundOutcome::Interrupted;
+        change.state.continue_after_stop = false;
+        change.state.active_run = None;
+        change.state.execution_sealed = false;
+        change.state.stop_requested = false;
+        if outcome == RoundOutcome::EffectUnknown {
+            change.state.recovery.insert(RecoveryReason::UnknownEffects);
+        }
+        if change.state.outcome.is_none() {
+            if outcome != RoundOutcome::Succeeded {
+                if outcome != RoundOutcome::EffectUnknown
+                    && change.state.pause.is_none()
+                    && !authorized_continuation
+                {
+                    change.state.recovery.insert(RecoveryReason::Interrupted);
+                }
+                change.state.ready = true;
+            } else if round.value.spec_revision != change.state.spec_revision
+                || change.state.pause.is_some()
+                || !change.state.recovery.is_empty()
+                || round.value.control_revision != change.state.control_revision
+            {
+                change.state.ready = true;
+            } else if let Some(report) = &snapshot.report {
+                if sources_current {
+                    apply_report(snapshot, &mut change, report)?;
+                    applied = true;
+                } else {
+                    change
+                        .state
+                        .recovery
+                        .insert(RecoveryReason::SourceUnavailable);
+                    change.state.ready = true;
+                }
+            } else {
+                change.state.recovery.insert(RecoveryReason::MissingReport);
+                change.state.ready = true;
+            }
+        }
+    }
+    round.value.status = RoundStatus::Settled {
+        outcome,
+        report_applied: applied,
+    };
+    change.records.push(RecordChange::Round(round));
+    Ok(change)
+}
+
+fn apply_report(
+    snapshot: &Snapshot,
+    change: &mut Change,
+    report: &ReportProposal,
+) -> WorkResult<()> {
+    let proposal = &report.draft;
+    change.required_sources.extend(snapshot.spec.sources());
+    change.required_sources.extend(report_sources(proposal));
+    let mut processed = Vec::new();
+    for mut input in snapshot.inputs.clone() {
+        if proposal.processed_inputs.contains(&input.value.sequence) {
+            if input.value.status != InputStatus::Pending
+                || input.value.last_delivered_run.as_deref() != Some(&report.run_id)
+            {
+                return Err(WorkError::Corrupt(
+                    "reported input lacks a current delivery receipt".into(),
+                ));
+            }
+            change.required_sources.insert(input.value.source.clone());
+            input.value.status = InputStatus::Processed {
+                run_id: report.run_id.clone(),
+            };
+            change.state.pending_inputs = change
+                .state
+                .pending_inputs
+                .checked_sub(1)
+                .ok_or_else(|| WorkError::Corrupt("negative pending input count".into()))?;
+            processed.push(input.value.sequence);
+            change.records.push(RecordChange::Input(input));
+        }
+    }
+    if processed.len() != proposal.processed_inputs.len() {
+        return Err(WorkError::Corrupt(
+            "report input manifest is incomplete".into(),
+        ));
+    }
+    let mut evidence = proposal
+        .new_sources
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    evidence.extend(proposal.artifacts.iter().map(|a| a.artifact.clone()));
+    let new_evidence = evidence
+        .difference(&snapshot.seen_evidence)
+        .cloned()
+        .collect::<Vec<_>>();
+    for source in &new_evidence {
+        change
+            .records
+            .push(RecordChange::ProgressEvidence(ProgressEvidence {
+                cycle_no: change.state.cycle_no,
+                source: source.clone(),
+                run_id: report.run_id.clone(),
+            }));
+    }
+    match &proposal.next {
+        ReportNext::Continue { next_action } => {
+            change.state.continuation = Some(Continuation {
+                run_id: report.run_id.clone(),
+                binding: report.binding,
+                spec_revision: change.state.spec_revision,
+                control_revision: change.state.control_revision,
+                next_action: next_action.clone(),
+                recovered: None,
+                child: None,
+            });
+            let mut sources = proposal.new_sources.clone();
+            sources.sort();
+            sources.dedup();
+            let mut artifacts = proposal
+                .artifacts
+                .iter()
+                .map(|a| &a.artifact)
+                .collect::<Vec<_>>();
+            artifacts.sort();
+            artifacts.dedup();
+            processed.sort();
+            let fingerprint =
+                blake3::hash(&serde_json::to_vec(&(&sources, &artifacts, &processed))?)
+                    .to_hex()
+                    .to_string();
+            if (new_evidence.is_empty() && processed.is_empty())
+                || change.state.last_progress.as_ref() == Some(&fingerprint)
+            {
+                change.state.recovery.insert(RecoveryReason::NoProgress);
+            } else {
+                change.state.last_progress = Some(fingerprint);
+            }
+            change.state.ready = true;
+        }
+        ReportNext::NeedDecision {
+            question,
+            choices,
+            child,
+        } => {
+            if child.is_none() && change.state.pending_inputs > 0 {
+                change.state.ready = true;
+            } else {
+                change.state.attention_sequence = next(change.state.attention_sequence)?;
+                let id = change.state.attention_sequence;
+                change.state.attention = Some(id);
+                change.state.ready = false;
+                change.attention = Some(id);
+                change.records.push(RecordChange::Attention(Stored {
+                    revision: 0,
+                    value: Attention {
+                        child: child.clone(),
+                        child_answer: None,
+                        id,
+                        revision: 1,
+                        cycle_no: change.state.cycle_no,
+                        spec_revision: change.state.spec_revision,
+                        question: question.clone(),
+                        choices: choices.clone(),
+                        status: AttentionStatus::Pending,
+                    },
+                }));
+            }
+        }
+        ReportNext::Deliver => {
+            if change.state.pending_inputs > 0 {
+                change.state.ready = true;
+            } else {
+                change.state.delivery_sequence = next(change.state.delivery_sequence)?;
+                let version = change.state.delivery_sequence;
+                change.state.current_delivery = Some(version);
+                change.state.ready = false;
+                change.delivery_version = Some(version);
+                change.records.push(RecordChange::Delivery(Delivery {
+                    version,
+                    cycle_no: change.state.cycle_no,
+                    spec_revision: change.state.spec_revision,
+                    run_id: report.run_id.clone(),
+                    report: proposal.report.clone(),
+                    artifacts: proposal.artifacts.clone(),
+                    created_at_ms: change.state.updated_at_ms,
+                }));
+                if snapshot.spec.definition.completion == CompletionPolicy::OnDelivery {
+                    complete(
+                        change,
+                        snapshot.cycle.clone(),
+                        version,
+                        CompletionPolicy::OnDelivery,
+                        None,
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

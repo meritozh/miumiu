@@ -1,15 +1,15 @@
 use super::{contracts::*, model::*, store::*, transition};
-use base64::Engine as _;
 use miumiu_core::WorkId;
 use mmdb::context::{HistoryKind, InformationKind, RecordPin, MAX_CONTEXT_SOURCES};
 use mmdb::native_memory::{Actor, OperationId};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeSet;
 
-#[derive(Serialize, Deserialize)]
-struct ListCursor {
-    phase: Option<WorkPhase>,
-    key: String,
+fn phase_tag(phase: Option<WorkPhase>) -> String {
+    match phase {
+        Some(p) => format!("{p:?}|"),
+        None => "*|".into(),
+    }
 }
 
 impl super::WorkRuntime {
@@ -263,12 +263,11 @@ impl super::WorkRuntime {
     pub fn query(&self, query: WorkQuery) -> WorkResult<WorkQueryResult> {
         match query {
             WorkQuery::PendingAttention { after, limit } => {
-                let page = self
-                    .store
-                    .index_page("attention/", after.as_deref(), limit)?;
+                let page = self.store.list(after.as_deref(), limit)?;
                 let items = page
                     .items
                     .into_iter()
+                    .filter(|s| s.attention.is_some() && s.outcome.is_none())
                     .map(|s| self.view(s))
                     .collect::<WorkResult<Vec<_>>>()?;
                 Ok(WorkQueryResult::List(Page {
@@ -282,104 +281,68 @@ impl super::WorkRuntime {
                 after,
                 limit,
             } => {
+                let tag = phase_tag(phase);
                 let after = after
                     .map(|token| {
                         if token.len() > 1024 {
                             return Err(WorkError::LimitExceeded);
                         }
-                        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                            .decode(token)
-                            .map_err(|_| WorkError::Invalid("invalid list cursor"))?;
-                        let cursor: ListCursor = serde_json::from_slice(&bytes)
-                            .map_err(|_| WorkError::Invalid("invalid list cursor"))?;
-                        if cursor.phase != phase {
-                            return Err(WorkError::Invalid("cursor belongs to another query"));
-                        }
-                        Ok(cursor.key)
+                        token
+                            .strip_prefix(&tag)
+                            .map(str::to_owned)
+                            .ok_or(WorkError::Invalid("cursor belongs to another query"))
                     })
                     .transpose()?;
-                // Source availability can change without a work mutation. Apply
-                // phase filtering to the same live projection as Get, within
-                // one bounded all-work page; an empty page may have a cursor.
                 let page = self.store.list(after.as_deref(), limit)?;
                 let mut items = Vec::new();
                 for state in page.items {
                     let view = self.view(state)?;
-                    if phase.is_none_or(|phase| phase == view.phase) {
+                    if phase.is_none_or(|p| p == view.phase) {
                         items.push(view);
                     }
                 }
-                let next = page
-                    .next
-                    .map(|key| {
-                        serde_json::to_vec(&ListCursor { phase, key }).map(|bytes| {
-                            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-                        })
-                    })
-                    .transpose()?;
+                let next = page.next.map(|key| format!("{tag}{key}"));
                 Ok(WorkQueryResult::List(Page { items, next }))
             }
-            WorkQuery::Changes { after, limit } => {
-                let cursor = format!("change/{after:020}");
-                Ok(WorkQueryResult::Events(sequence_page(self.store.page(
-                    "change/",
-                    Some(&cursor),
-                    limit,
-                )?)?))
-            }
+            WorkQuery::Changes { after, limit } => Ok(WorkQueryResult::Events(sequence_page(
+                self.store
+                    .page("change/", Some(&format!("change/{after:020}")), limit)?,
+            )?)),
             WorkQuery::Events {
                 work_id,
                 after,
                 limit,
-            } => {
-                self.store.work(work_id)?;
-                Ok(WorkQueryResult::Events(
-                    self.numbered_page(work_id, "event", after, limit)?,
-                ))
-            }
+            } => Ok(WorkQueryResult::Events(
+                self.numbered_page(work_id, "event", after, limit)?,
+            )),
             WorkQuery::Inputs {
                 work_id,
                 after,
                 limit,
-            } => {
-                self.store.work(work_id)?;
-                Ok(WorkQueryResult::Inputs(
-                    self.numbered_page(work_id, "input", after, limit)?,
-                ))
-            }
+            } => Ok(WorkQueryResult::Inputs(
+                self.numbered_page(work_id, "input", after, limit)?,
+            )),
             WorkQuery::Deliveries {
                 work_id,
                 after,
                 limit,
-            } => {
-                self.store.work(work_id)?;
-                Ok(WorkQueryResult::Deliveries(
-                    self.numbered_page(work_id, "delivery", after, limit)?,
-                ))
-            }
+            } => Ok(WorkQueryResult::Deliveries(
+                self.numbered_page(work_id, "delivery", after, limit)?,
+            )),
             WorkQuery::Cycles {
                 work_id,
                 after,
                 limit,
-            } => {
-                self.store.work(work_id)?;
-                Ok(WorkQueryResult::Cycles(
-                    self.numbered_page(work_id, "cycle", after, limit)?,
-                ))
-            }
+            } => Ok(WorkQueryResult::Cycles(
+                self.numbered_page(work_id, "cycle", after, limit)?,
+            )),
             WorkQuery::Attention {
                 work_id,
                 after,
                 limit,
-            } => {
-                self.store.work(work_id)?;
-                Ok(WorkQueryResult::Attention(self.numbered_page(
-                    work_id,
-                    "attention",
-                    after,
-                    limit,
-                )?))
-            }
+            } => Ok(WorkQueryResult::Attention(
+                self.numbered_page(work_id, "attention", after, limit)?,
+            )),
         }
     }
 
@@ -390,6 +353,7 @@ impl super::WorkRuntime {
         after: u64,
         limit: usize,
     ) -> WorkResult<Page<T, u64>> {
+        self.store.work(id)?;
         let prefix = format!("work/{id}/{kind}/");
         sequence_page(
             self.store
@@ -443,8 +407,6 @@ impl super::WorkRuntime {
             InternalAction::ReserveRound { run_id, inputs, .. } => (run_id, Some(inputs)),
             InternalAction::DeliverInputs { run_id, .. }
             | InternalAction::Report { run_id, .. }
-            | InternalAction::RetireUnclaimed { run_id, .. }
-            | InternalAction::ParkRecoveredChild { run_id, .. }
             | InternalAction::FinishRound { run_id, .. } => (run_id, None),
             _ => return Ok(()),
         };

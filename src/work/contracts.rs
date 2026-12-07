@@ -98,30 +98,10 @@ pub(crate) enum InternalAction {
         observed_at_ms: u64,
         running_since_ms: u64,
     },
-    RetireUnclaimed {
-        binding: WorkBinding,
-        run_id: String,
-    },
-    RecoverUnstarted {
-        prior: WorkBinding,
-        session_id: String,
-        environment_id: Option<String>,
-    },
-    ParkRecoveredChild {
-        binding: WorkBinding,
-        run_id: String,
-        child: super::model::ChildCheckpoint,
-    },
-    RecoverContinuation {
-        prior: WorkBinding,
-        run_id: String,
-        next_action: RecordPin,
-        session_id: String,
-        environment_id: Option<String>,
-    },
     Assign {
         session_id: String,
         environment_id: Option<String>,
+        prior: Option<WorkBinding>,
     },
     ReserveRound {
         binding: WorkBinding,
@@ -142,6 +122,8 @@ pub(crate) enum InternalAction {
         binding: WorkBinding,
         run_id: String,
         outcome: RoundOutcome,
+        parked_child: Option<super::model::ChildCheckpoint>,
+        unclaimed: bool,
     },
     RequireRecovery {
         reason: RecoveryReason,
@@ -162,13 +144,13 @@ pub use miumiu_contracts::work::{ChildDecision, ChildEffectObservation};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ReportNext {
     Continue {
-        next_action: RecordPin,
+        next_action: String,
     },
     NeedDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child: Option<ChildDecision>,
-        question: RecordPin,
-        choices: Vec<RecordPin>,
+        question: String,
+        choices: Vec<String>,
     },
     Deliver,
 }

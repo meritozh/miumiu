@@ -210,16 +210,10 @@ impl ToolHandler for Query {
                         })?
                     {
                         if let Some(attention) = page.items.into_iter().find(|a| a.id == id) {
-                            let body = self.intake.read_text(work_id, &attention.question)?;
-                            let choices = attention
-                                .choices
-                                .iter()
-                                .map(|p| self.intake.read_text(work_id, p))
-                                .collect::<WorkResult<Vec<_>>>()?;
                             text.push_str(&format!(
                                 "\n待回答：{}\n{}\nattention={} revision={}",
-                                body,
-                                choices.join("\n"),
+                                attention.question,
+                                attention.choices.join("\n"),
                                 attention.id,
                                 attention.revision
                             ));
@@ -227,8 +221,9 @@ impl ToolHandler for Query {
                                 attention: attention.id,
                                 revision: attention.revision,
                             });
-                            question =
-                                Some(json!({"attention":attention,"text":body,"choices":choices}));
+                            question = Some(
+                                json!({"attention":attention,"text":&attention.question,"choices":&attention.choices}),
+                            );
                         }
                     }
                 }

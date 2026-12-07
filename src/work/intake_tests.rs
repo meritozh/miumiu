@@ -603,17 +603,11 @@ async fn a_versioned_answer_records_the_human_reply_without_unpausing_the_work()
     let (_runtime, context, intake) = setup(&f);
     let id = f.create(CompletionPolicy::HumanReview);
     let round = f.start(id);
-    let question = f.history(
-        HistoryKind::AssistantMessage,
-        Some(&round),
-        vec![],
-        "Which alternative, first or second?",
-    );
     let report = f.report(
         &round,
         ReportNext::NeedDecision {
             child: None,
-            question,
+            question: "Which alternative, first or second?".into(),
             choices: vec![],
         },
         vec![],

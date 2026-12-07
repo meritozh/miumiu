@@ -80,7 +80,7 @@ fn ready_work_keeps_commit_order_when_wall_clock_moves_backwards() {
         expected.push(receipt.work_id);
     }
     let f = f.reopen();
-    let ready = f.work.store.ordinary_ready(None, 2).unwrap();
+    let ready = f.work.store.ready(None, 2).unwrap();
     assert_eq!(
         ready
             .items
@@ -235,6 +235,7 @@ async fn driver_reports_waits_resumes_and_delivers_only_after_terminal_receipts(
         InternalAction::Assign {
             session_id: format!("work-{id}-1"),
             environment_id: None,
+            prior: None,
         },
     )
     .unwrap();
@@ -564,7 +565,7 @@ async fn shutdown_timeout_joins_execution_and_restart_preserves_unknown_usage() 
         AttemptLedger, AttemptPhase, ControlAction, ControlCommand, ControlStatus,
     };
     let ledger = AttemptLedger::new(f.runtime.shared_state());
-    let run = f.view(id).active_run.unwrap();
+    let run = f.view(id).core.active_run.unwrap();
     let original = ledger.current(&run).unwrap().unwrap();
     ledger.recover().unwrap();
     context.recover_pending().await.unwrap();

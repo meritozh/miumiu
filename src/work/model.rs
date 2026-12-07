@@ -98,8 +98,8 @@ pub struct Attention {
     pub revision: u64,
     pub cycle_no: u64,
     pub spec_revision: u64,
-    pub question: RecordPin,
-    pub choices: Vec<RecordPin>,
+    pub question: String,
+    pub choices: Vec<String>,
     pub status: AttentionStatus,
 }
 
@@ -171,15 +171,12 @@ pub struct WorkEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkView {
+pub struct WorkCore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_goal: Option<super::GoalState>,
-    pub usage: super::usage::WorkUsage,
     pub work_id: WorkId,
     pub revision: u64,
     pub cycle_no: u64,
-    pub spec: WorkSpec,
-    pub phase: WorkPhase,
     pub control_revision: u64,
     pub pause: Option<ControlFact>,
     pub outcome: Option<CycleOutcome>,
@@ -187,29 +184,25 @@ pub struct WorkView {
     pub active_run: Option<String>,
     pub stop_requested: bool,
     pub execution_sealed: bool,
-    pub assignment: Option<WorkBinding>,
     pub pending_inputs: u64,
     pub attention: Option<u64>,
     pub current_delivery: Option<u64>,
-    pub sources_available: bool,
     pub related_work: Option<WorkId>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
-/// One explicit continuation applies only after the run it superseded settles.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ContinueAfterRound {
-    pub run_id: String,
-    pub control_revision: u64,
-    pub source: RecordPin,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkView {
+    #[serde(flatten)]
+    pub core: WorkCore,
+    pub usage: super::usage::WorkUsage,
+    pub spec: WorkSpec,
+    pub phase: WorkPhase,
+    pub assignment: Option<WorkBinding>,
+    pub sources_available: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) enum FirstDispatch {
-    Assigned,
-    Recovered,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChildCheckpoint {
     pub id: String,
@@ -222,7 +215,7 @@ pub(crate) struct Continuation {
     pub binding: WorkBinding,
     pub spec_revision: u64,
     pub control_revision: u64,
-    pub next_action: RecordPin,
+    pub next_action: String,
     pub recovered: Option<WorkBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<ChildCheckpoint>,
@@ -230,47 +223,51 @@ pub(crate) struct Continuation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personal_goal: Option<super::GoalState>,
+    #[serde(flatten)]
+    pub core: WorkCore,
     pub schema_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
     #[serde(default)]
     pub queue_cursor: u64,
-    /// Retained until the first round settles, so an unclaimed reservation can be retired.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_dispatch: Option<FirstDispatch>,
-    pub work_id: WorkId,
-    pub revision: u64,
-    pub cycle_no: u64,
     pub spec_revision: u64,
-    pub control_revision: u64,
     pub assignment_generation: u64,
     pub assignment: Option<AssignmentId>,
-    pub active_run: Option<String>,
-    pub execution_sealed: bool,
-    pub stop_requested: bool,
-    pub pause: Option<ControlFact>,
-    pub outcome: Option<CycleOutcome>,
-    pub recovery: BTreeSet<RecoveryReason>,
     pub input_sequence: u64,
-    pub pending_inputs: u64,
     pub attention_sequence: u64,
-    pub attention: Option<u64>,
     pub delivery_sequence: u64,
-    pub current_delivery: Option<u64>,
     pub ready: bool,
     #[serde(default)]
     pub answer_priority: bool,
     #[serde(default)]
-    pub resume_interrupted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continue_after_round: Option<ContinueAfterRound>,
+    pub continue_after_stop: bool,
+    #[serde(default)]
+    pub has_external_write: bool,
     pub last_progress: Option<String>,
-    pub related_work: Option<WorkId>,
     pub origin: RecordPin,
-    pub created_at_ms: u64,
-    pub updated_at_ms: u64,
+}
+
+impl std::ops::Deref for WorkState {
+    type Target = WorkCore;
+    fn deref(&self) -> &WorkCore {
+        &self.core
+    }
+}
+impl std::ops::DerefMut for WorkState {
+    fn deref_mut(&mut self) -> &mut WorkCore {
+        &mut self.core
+    }
+}
+impl std::ops::Deref for WorkView {
+    type Target = WorkCore;
+    fn deref(&self) -> &WorkCore {
+        &self.core
+    }
+}
+impl std::ops::DerefMut for WorkView {
+    fn deref_mut(&mut self) -> &mut WorkCore {
+        &mut self.core
+    }
 }
 
 impl WorkState {
@@ -329,28 +326,12 @@ impl WorkState {
 
     pub fn view(&self, spec: WorkSpec) -> WorkView {
         WorkView {
+            core: self.core.clone(),
             usage: super::usage::WorkUsage::default(),
-            personal_goal: self.personal_goal.clone(),
-            work_id: self.work_id,
-            revision: self.revision,
-            cycle_no: self.cycle_no,
             spec,
             phase: self.phase(),
-            control_revision: self.control_revision,
-            pause: self.pause.clone(),
-            outcome: self.outcome.clone(),
-            recovery: self.recovery.clone(),
-            active_run: self.active_run.clone(),
-            stop_requested: self.stop_requested,
-            execution_sealed: self.execution_sealed,
             assignment: self.binding(),
-            pending_inputs: self.pending_inputs,
-            attention: self.attention,
-            current_delivery: self.current_delivery,
             sources_available: true,
-            related_work: self.related_work,
-            created_at_ms: self.created_at_ms,
-            updated_at_ms: self.updated_at_ms,
         }
     }
 }

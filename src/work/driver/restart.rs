@@ -39,12 +39,17 @@ impl WorkDriver {
         let mut after = None;
         loop {
             let page: Page<WorkInput> = self.runtime.store.page(
-                &format!("pending_input/{}/{:020}/", work.work_id, work.cycle_no),
+                &format!("work/{}/input/", work.work_id),
                 after.as_deref(),
                 16,
             )?;
-            if !page.items.is_empty() {
-                let pins = page.items.into_iter().map(|i| i.source).collect::<Vec<_>>();
+            let pins: Vec<_> = page
+                .items
+                .into_iter()
+                .filter(|i| i.cycle_no == work.cycle_no && i.status == InputStatus::Pending)
+                .map(|i| i.source)
+                .collect();
+            if !pins.is_empty() {
                 ctx.validate_current(&pins, None)
                     .map_err(WorkError::SourceUnavailable)?;
             }
@@ -104,47 +109,6 @@ impl WorkDriver {
         let Some(binding) = work.binding() else {
             return Ok(None);
         };
-        if let Some(first) = &work.first_dispatch {
-            let a = self
-                .runtime
-                .store
-                .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?
-                .value;
-            if a.binding != binding
-                || a.environment_id != env.as_ref().map(|e| e.id.clone())
-                || a.feature_digest != spec.definition.mandate.features.digest
-                || !graphs.is_empty()
-                || self
-                    .runs
-                    .work_session_owner(&a.session_id)
-                    .map_err(|e| WorkError::Corrupt(e.to_string()))?
-                    .is_some_and(|owner| owner != id)
-            {
-                return Ok(Some(RecoveryReason::EnvironmentChanged));
-            }
-            if matches!(first, crate::work::model::FirstDispatch::Assigned) {
-                self.runtime.internal(
-                    id,
-                    work.revision,
-                    operation(&format!("recover-first/{id}/{}", binding.assignment_id)),
-                    InternalAction::RecoverUnstarted {
-                        prior: binding,
-                        session_id: a.session_id,
-                        environment_id: a.environment_id,
-                    },
-                )?;
-            }
-            return Ok(None);
-        }
-        let Some(cp) = &work.continuation else {
-            return Ok(Some(RecoveryReason::CheckpointUnproven));
-        };
-        if cp.spec_revision != work.spec_revision
-            || cp.control_revision != work.control_revision
-            || cp.recovered.unwrap_or(cp.binding) != binding
-        {
-            return Ok(Some(RecoveryReason::CheckpointUnproven));
-        }
         let assignment = self
             .runtime
             .store
@@ -157,7 +121,40 @@ impl WorkDriver {
                 .runs
                 .work_session_owner(&assignment.session_id)
                 .map_err(|e| WorkError::Corrupt(e.to_string()))?
-                != Some(id)
+                .is_some_and(|owner| owner != id)
+        {
+            return Ok(Some(RecoveryReason::EnvironmentChanged));
+        }
+        let Some(cp) = &work.continuation else {
+            if !graphs.is_empty() {
+                return Ok(Some(RecoveryReason::EnvironmentChanged));
+            }
+            if self.has_started_round(id, binding)? {
+                return Ok(Some(RecoveryReason::CheckpointUnproven));
+            }
+            self.runtime.internal(
+                id,
+                work.revision,
+                operation(&format!("recover-first/{id}/{}", binding.assignment_id)),
+                InternalAction::Assign {
+                    session_id: assignment.session_id,
+                    environment_id: assignment.environment_id,
+                    prior: Some(binding),
+                },
+            )?;
+            return Ok(None);
+        };
+        if cp.spec_revision != work.spec_revision
+            || cp.control_revision != work.control_revision
+            || cp.recovered.unwrap_or(cp.binding) != binding
+        {
+            return Ok(Some(RecoveryReason::CheckpointUnproven));
+        }
+        if self
+            .runs
+            .work_session_owner(&assignment.session_id)
+            .map_err(|e| WorkError::Corrupt(e.to_string()))?
+            != Some(id)
         {
             return Ok(Some(RecoveryReason::EnvironmentChanged));
         }
@@ -198,7 +195,7 @@ impl WorkDriver {
                 )
                 || report.binding != cp.binding
                 || report.run_id != cp.run_id
-                || !matches!(&report.draft.next,ReportNext::Continue{next_action} if next_action==&cp.next_action)
+                || !matches!(&report.draft.next, ReportNext::Continue { next_action } if next_action == &cp.next_action)
             {
                 return Err(WorkError::Corrupt(
                     "continuation does not match its settled report".into(),
@@ -231,16 +228,35 @@ impl WorkDriver {
                     "recover-checkpoint/{id}/{}/{}",
                     work.cycle_no, cp.run_id
                 )),
-                InternalAction::RecoverContinuation {
-                    prior: binding,
-                    run_id: cp.run_id.clone(),
-                    next_action: cp.next_action.clone(),
+                InternalAction::Assign {
                     session_id: assignment.session_id,
                     environment_id: assignment.environment_id,
+                    prior: Some(binding),
                 },
             )?;
         }
         Ok(None)
+    }
+
+    fn has_started_round(&self, id: WorkId, binding: miumiu_core::WorkBinding) -> WorkResult<bool> {
+        let mut after = None;
+        loop {
+            let page: Page<ExecutionRound> =
+                self.runtime
+                    .store
+                    .page(&format!("work/{id}/round/"), after.as_deref(), 16)?;
+            if page
+                .items
+                .iter()
+                .any(|r| r.binding == binding && (r.history.is_some() || r.report_submitted))
+            {
+                return Ok(true);
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(false);
+            }
+        }
     }
 
     pub(super) fn retire_unclaimed(&self, work: &WorkState) -> WorkResult<bool> {
@@ -248,7 +264,7 @@ impl WorkDriver {
             || work.outcome.is_some()
             || work.pause.is_some()
             || !work.recovery.is_empty()
-            || (work.first_dispatch.is_none() && work.current_continuation().is_none())
+            || (work.assignment.is_none() && work.current_continuation().is_none())
         {
             return Ok(false);
         }
@@ -278,9 +294,12 @@ impl WorkDriver {
             work.work_id,
             work.revision,
             operation(&format!("retire-unclaimed/{id}")),
-            InternalAction::RetireUnclaimed {
+            InternalAction::FinishRound {
                 binding: input.run.work.unwrap(),
                 run_id: id.clone(),
+                outcome: RoundOutcome::Interrupted,
+                parked_child: None,
+                unclaimed: true,
             },
         )?;
         Ok(true)
@@ -352,10 +371,12 @@ impl WorkDriver {
             work.work_id,
             work.revision,
             operation(&format!("park-child/{run}")),
-            InternalAction::ParkRecoveredChild {
+            InternalAction::FinishRound {
                 binding: round.binding,
                 run_id: run.into(),
-                child,
+                outcome: RoundOutcome::Interrupted,
+                parked_child: Some(child),
+                unclaimed: false,
             },
         )?;
         Ok(true)

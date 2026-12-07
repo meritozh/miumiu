@@ -206,6 +206,7 @@ async fn renamed_child_write_and_ignored_input_govern_delivery_acceptance() {
         InternalAction::Assign {
             session_id: format!("worker-{id}"),
             environment_id: Some(env.id.clone()),
+            prior: None,
         },
     )
     .unwrap();

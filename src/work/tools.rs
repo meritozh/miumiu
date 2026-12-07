@@ -591,34 +591,25 @@ impl ToolHandler for ReportTool {
                 })()
                 .map_err(NoToolEffect::new)?;
                 let next = if decision {
+                    let question = input
+                        .question
+                        .ok_or_else(|| anyhow::anyhow!("question is required"))?;
                     anyhow::ensure!(
-                        input.next.is_none() && input.choices.len() <= 8,
+                        input.next.is_none()
+                            && input.choices.len() <= 8
+                            && !question.trim().is_empty()
+                            && question.len() <= 32 * 1024
+                            && input
+                                .choices
+                                .iter()
+                                .all(|c| !c.trim().is_empty() && c.len() <= 32 * 1024),
                         "invalid decision report"
                     );
-                    let question = owner
-                        .save(
-                            format!("{identity}/question"),
-                            ContentKind::Report,
-                            input
-                                .question
-                                .ok_or_else(|| anyhow::anyhow!("question is required"))?,
-                            sources.iter().cloned().collect(),
-                        )?
-                        .pin;
-                    let mut choices = Vec::new();
-                    for (i, choice) in input.choices.into_iter().enumerate() {
-                        choices.push(
-                            owner
-                                .save(
-                                    format!("{identity}/choice/{i}"),
-                                    ContentKind::Report,
-                                    choice,
-                                    vec![question.clone()],
-                                )?
-                                .pin,
-                        );
+                    ReportNext::NeedDecision {
+                        question,
+                        choices: input.choices,
+                        child: None,
                     }
-                    ReportNext::NeedDecision { question, choices, child:None }
                 } else {
                     anyhow::ensure!(
                         input.question.is_none() && input.choices.is_empty(),
@@ -626,18 +617,16 @@ impl ToolHandler for ReportTool {
                     );
                     match input.next.as_deref() {
                         Some("deliver") => ReportNext::Deliver,
-                        Some("continue") => ReportNext::Continue {
-                            next_action: owner
-                                .save(
-                                    format!("{identity}/next"),
-                                    ContentKind::Report,
-                                    input.next_action.ok_or_else(|| {
-                                        anyhow::anyhow!("next_action is required")
-                                    })?,
-                                    sources.iter().cloned().collect(),
-                                )?
-                                .pin,
-                        },
+                        Some("continue") => {
+                            let next_action = input
+                                .next_action
+                                .ok_or_else(|| anyhow::anyhow!("next_action is required"))?;
+                            anyhow::ensure!(
+                                !next_action.trim().is_empty() && next_action.len() <= 32 * 1024,
+                                "next_action is invalid"
+                            );
+                            ReportNext::Continue { next_action }
+                        }
                         _ => anyhow::bail!("next must be deliver or continue"),
                     }
                 };

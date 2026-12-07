@@ -515,12 +515,7 @@ impl WorkRuntime {
                 })?
                 .pin)
         };
-        let question = save("question", question)?;
-        let choices = choices
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| save(&format!("choice/{i}"), v.into()))
-            .collect::<anyhow::Result<_>>()?;
+        let choices: Vec<String> = choices.into_iter().map(Into::into).collect();
         let body = save(
             "body",
             format!("子执行 {} 正在等待人工核对。", child.execution_id),

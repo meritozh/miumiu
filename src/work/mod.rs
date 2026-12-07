@@ -27,7 +27,6 @@ pub use runtime::{
 mod engine;
 pub(crate) mod execution;
 mod model;
-mod settlement;
 mod store;
 pub(crate) use store::{harness_dispatch_guard, harness_result_guard, validate_existing_storage};
 mod transition;

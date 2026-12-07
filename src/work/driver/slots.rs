@@ -134,15 +134,7 @@ impl WorkDriver {
         for priority in [!ordinary_turn, ordinary_turn] {
             let mut after = None;
             loop {
-                let page = if priority {
-                    self.runtime
-                        .store
-                        .priority_ready(after.as_deref(), 8)?
-                } else {
-                    self.runtime
-                        .store
-                        .ordinary_ready(after.as_deref(), 8)?
-                };
+                let page = self.runtime.store.ready(after.as_deref(), 8)?;
                 if let Some(work) = page
                     .items
                     .into_iter()

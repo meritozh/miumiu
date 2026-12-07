@@ -25,6 +25,7 @@ fn reservation(f: &Fixture, id: WorkId) -> (WorkId, u64, OperationId, InternalAc
             InternalAction::Assign {
                 session_id: format!("worker-{id}"),
                 environment_id: None,
+                prior: None,
             },
         )
         .unwrap();
@@ -247,7 +248,11 @@ async fn input_notice_recovers_lost_delivery_ack_and_remains_non_authoritative()
     );
     assert_eq!(f.view(id).usage.active_ms, 12);
     assert_eq!(
-        f.work.active_segments(id, None, 10).unwrap().items[0].elapsed_ms,
+        f.view(id)
+            .usage
+            .finished_segments
+            .get(&input.run.run_id)
+            .copied(),
         Some(12)
     );
 }
@@ -385,6 +390,8 @@ async fn missing_usage_and_open_active_time_are_retained_across_reopen() {
             binding: input.run.work.unwrap(),
             run_id: input.run.run_id,
             outcome: RoundOutcome::Interrupted,
+            parked_child: None,
+            unclaimed: false,
         },
     )
     .unwrap();
@@ -397,8 +404,7 @@ async fn missing_usage_and_open_active_time_are_retained_across_reopen() {
     assert!(view.recovery.contains(&RecoveryReason::UsageUncertain));
     assert_eq!(view.usage.open_segments, 1);
     assert_eq!(view.usage.reserved_tokens, 110);
-    let calls = f.work.usage_calls(id, None, 10).unwrap().items;
-    assert_eq!(calls.len(), 1);
+    assert_eq!(view.usage.calls.len(), 1);
 
     let (rid, rrev, rop, raction) = reservation(&f, id);
     assert!(matches!(
@@ -619,6 +625,8 @@ async fn session_worker_and_checkpoint_share_cumulative_budget_and_restore_as_wo
             binding: input.run.work.unwrap(),
             run_id: input.run.run_id.clone(),
             outcome: RoundOutcome::Succeeded,
+            parked_child: None,
+            unclaimed: false,
         },
     )
     .unwrap();
