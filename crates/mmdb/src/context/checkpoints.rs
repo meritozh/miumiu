@@ -1,4 +1,4 @@
-use super::super::{OperationId, RecordState, TemporalFacts};
+use super::super::{OperationId, TemporalFacts};
 use super::storage::*;
 use super::*;
 
@@ -7,39 +7,36 @@ impl ContextStore<'_> {
         let _guard = self.db.write_lock.lock();
         self.availability_epoch_locked()
     }
-    pub(crate) fn availability_epoch_locked(&self) -> ContextResult<u64> {
-        self.parts
-            .lifecycle
-            .get(owner_key(&self.access.owner))?
-            .map(|bytes| decode(&bytes))
-            .transpose()
-            .map(|epoch| epoch.unwrap_or(0))
-    }
 
-    fn checkpoint_redaction_key(&self) -> Vec<u8> {
-        let mut key = owner_key(&self.access.owner);
-        key.extend_from_slice(b"checkpoint-redaction");
-        key
+    pub(crate) fn availability_epoch_locked(&self) -> ContextResult<u64> {
+        Ok(self
+            .get_meta(&meta_key(
+                TAG_AVAILABILITY_EPOCH,
+                &owner_key(&self.access.owner),
+            ))?
+            .unwrap_or(0))
     }
 
     pub(crate) fn checkpoint_redaction_epoch_locked(&self) -> ContextResult<u64> {
-        self.parts
-            .lifecycle
-            .get(self.checkpoint_redaction_key())?
-            .map(|bytes| decode(&bytes))
-            .transpose()
-            .map(|epoch| epoch.unwrap_or(0))
+        Ok(self
+            .get_meta(&meta_key(
+                TAG_REDACTION_EPOCH,
+                &owner_key(&self.access.owner),
+            ))?
+            .unwrap_or(0))
     }
 
     pub(crate) fn advance_availability_epoch(
         &self,
         batch: &mut fjall::Batch,
     ) -> ContextResult<u64> {
-        let current = self.availability_epoch_locked()?;
-        let next = current.checked_add(1).ok_or(ContextError::BudgetExceeded)?;
+        let next = self
+            .availability_epoch_locked()?
+            .checked_add(1)
+            .ok_or(ContextError::BudgetExceeded)?;
         batch.insert(
-            &self.parts.lifecycle,
-            owner_key(&self.access.owner),
+            &self.parts.meta,
+            meta_key(TAG_AVAILABILITY_EPOCH, &owner_key(&self.access.owner)),
             encode(&next)?,
         );
         Ok(next)
@@ -51,8 +48,8 @@ impl ContextStore<'_> {
         epoch: u64,
     ) -> ContextResult<()> {
         batch.insert(
-            &self.parts.lifecycle,
-            self.checkpoint_redaction_key(),
+            &self.parts.meta,
+            meta_key(TAG_REDACTION_EPOCH, &owner_key(&self.access.owner)),
             encode(&epoch)?,
         );
         Ok(())
@@ -79,10 +76,8 @@ impl ContextStore<'_> {
                 .run
                 .as_ref()
                 .is_some_and(|run| *run != input.run)
+            || (self.access.parent_run.is_some() && input.scope != CheckpointScope::Run)
         {
-            return Err(ContextError::AccessDenied);
-        }
-        if self.access.parent_run.is_some() && input.scope != CheckpointScope::Run {
             return Err(ContextError::AccessDenied);
         }
         let bytes = encode(&input.payload)?;
@@ -102,12 +97,7 @@ impl ContextStore<'_> {
             ));
         }
         let key = checkpoint_key(&self.access.owner, &input.session, input.scope, &input.run);
-        let previous: Option<RecordPin> = self
-            .parts
-            .checkpoints
-            .get(&key)?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
+        let previous: Option<RecordPin> = self.get_meta(&key)?;
         if previous != input.expected_previous {
             return Err(ContextError::InvalidInput(
                 "checkpoint parent changed".into(),
@@ -130,25 +120,18 @@ impl ContextStore<'_> {
         }
         self.validate_sources(&anchor.scope, &sources, InformationKind::Inference, None)?;
         let pin = self.fresh_pin(RecordKind::Checkpoint);
-        let now = super::super::now_ms();
-        let header = RecordHeader {
-            pin: pin.clone(),
-            scope: anchor.scope,
-            state: RecordState::Active,
-            type_pin: None,
+        let header = self.build_header(
+            pin.clone(),
+            anchor.scope,
+            None,
             sources,
-            provenance: self.provenance(),
-            information: InformationKind::Inference,
-            temporal: TemporalFacts::observed_at(now),
-            recorded_at_ms: now,
-            payload: PayloadDescriptor {
-                revision: 1,
-                bytes: bytes.len() as u64,
-                digest: self.content_digest(&bytes),
-            },
-            endpoints: None,
-            history: None,
-            checkpoint: Some(CheckpointMetadata {
+            InformationKind::Inference,
+            TemporalFacts::observed_at(super::super::now_ms()),
+            bytes.len() as u64,
+            self.content_digest(&bytes),
+            None,
+            None,
+            Some(CheckpointMetadata {
                 scope: input.scope,
                 session: input.session,
                 run: input.run,
@@ -157,11 +140,11 @@ impl ContextStore<'_> {
                 previous,
                 availability_epoch: self.availability_epoch_locked()?,
             }),
-        };
+        );
         let mut batch = self.db.durable_batch();
         self.put_payload(&mut batch, &pin, &bytes);
         self.put_header(&mut batch, &header)?;
-        batch.insert(&self.parts.checkpoints, key, encode(&pin)?);
+        batch.insert(&self.parts.meta, key, encode(&pin)?);
         self.commit_operation(
             batch,
             operation,
@@ -174,13 +157,7 @@ impl ContextStore<'_> {
     }
 
     pub fn latest_checkpoint(&self, session: &str) -> ContextResult<Option<RecordHeader>> {
-        validate_name(session, "session")?;
-        let _guard = self.db.write_lock.lock();
-        self.parts
-            .checkpoints
-            .get(session_key(&self.access.owner, session))?
-            .map(|bytes| self.header_locked(&decode(&bytes)?))
-            .transpose()
+        self.latest_checkpoint_for(session, None)
     }
 
     /// A run-local summary cannot advance another model window's session cursor.
@@ -189,24 +166,32 @@ impl ContextStore<'_> {
         session: &str,
         run: &str,
     ) -> ContextResult<Option<RecordHeader>> {
+        self.latest_checkpoint_for(session, Some(run))
+    }
+
+    fn latest_checkpoint_for(
+        &self,
+        session: &str,
+        run: Option<&str>,
+    ) -> ContextResult<Option<RecordHeader>> {
         validate_name(session, "session")?;
-        validate_name(run, "run")?;
+        if let Some(run) = run {
+            validate_name(run, "run")?;
+        }
         let _guard = self.db.write_lock.lock();
-        self.parts
-            .checkpoints
-            .get(checkpoint_key(
-                &self.access.owner,
-                session,
-                CheckpointScope::Run,
-                run,
-            ))?
-            .map(|bytes| self.header_locked(&decode(&bytes)?))
+        let (scope, run) = match run {
+            Some(run) => (CheckpointScope::Run, run),
+            None => (CheckpointScope::Session, ""),
+        };
+        let key = checkpoint_key(&self.access.owner, session, scope, run);
+        self.get_meta::<RecordPin>(&key)?
+            .map(|pin| self.header_locked(&pin))
             .transpose()
     }
 }
 
 fn checkpoint_key(owner: &str, session: &str, scope: CheckpointScope, run: &str) -> Vec<u8> {
-    let mut key = session_key(owner, session);
+    let mut key = meta_key(TAG_CHECKPOINT, &session_key(owner, session));
     if scope == CheckpointScope::Run {
         segment(&mut key, run.as_bytes());
     }

@@ -1,4 +1,4 @@
-use super::super::{Actor, OperationId, RecordState, Scope, TemporalFacts};
+use super::super::{Actor, OperationId, Scope, TemporalFacts};
 use super::storage::*;
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -10,20 +10,38 @@ struct SessionHead {
     scope: Scope,
 }
 
-fn identity_key(owner: &str, session: &str, identity: &str) -> Vec<u8> {
-    let mut key = session_key(owner, session);
-    segment(&mut key, identity.as_bytes());
-    key
+fn history_message_id(kind: &HistoryKind) -> Option<&str> {
+    match kind {
+        HistoryKind::AssistantStarted { message_id }
+        | HistoryKind::AssistantFragment { message_id, .. }
+        | HistoryKind::AssistantTerminal { message_id, .. }
+        | HistoryKind::ToolCall {
+            message_id: Some(message_id),
+            ..
+        } => Some(message_id),
+        _ => None,
+    }
 }
 
 struct HistoryPosition {
-    session_key: Vec<u8>,
+    session_tail: Vec<u8>,
     next_sequence: u64,
     call_sources: Vec<RecordPin>,
     message_transition: Option<(Vec<u8>, MessageState)>,
 }
 
 impl ContextStore<'_> {
+    fn session_head_locked(&self, session: &str) -> ContextResult<Option<SessionHead>> {
+        let head: Option<SessionHead> = self.get_meta(&meta_key(
+            TAG_HISTORY_HEAD,
+            &session_key(&self.access.owner, session),
+        ))?;
+        if let Some(head) = &head {
+            self.check_scope(&head.scope)?;
+        }
+        Ok(head)
+    }
+
     /// Enumerate native history without relying on an application projection.
     /// This recovery catalog requires trusted harness authority.
     pub fn history_sessions(
@@ -38,13 +56,13 @@ impl ContextStore<'_> {
             validate_name(after, "session cursor")?;
         }
         let _guard = self.db.write_lock.lock();
-        let prefix = owner_key(&self.access.owner);
+        let prefix = meta_key(TAG_HISTORY_HEAD, &owner_key(&self.access.owner));
         let start = after.map_or_else(
             || prefix.clone(),
-            |session| session_key(&self.access.owner, session),
+            |session| meta_key(TAG_HISTORY_HEAD, &session_key(&self.access.owner, session)),
         );
         let (sessions, next) = paginate_prefix(
-            &self.parts.history_heads,
+            &self.parts.meta,
             &prefix,
             start,
             after.is_some(),
@@ -83,12 +101,12 @@ impl ContextStore<'_> {
         mut payload: R,
     ) -> ContextResult<WriteReceipt> {
         self.validate_history_input(&input)?;
-        let event_key = identity_key(&self.access.owner, &input.session, &input.event_id);
+        let event_key = identity_key(TAG_EVENT, &self.access.owner, &input.session, &input.event_id);
         let pin = self.fresh_pin(RecordKind::History);
         let needs_upload = {
             let _guard = self.db.write_lock.lock();
             if self.stored_operation(operation)?.is_some()
-                || self.parts.events.contains_key(&event_key)?
+                || self.parts.meta.contains_key(&event_key)?
             {
                 false
             } else {
@@ -119,10 +137,7 @@ impl ContextStore<'_> {
                 .checked_add(used as u64)
                 .ok_or(ContextError::BudgetExceeded)?;
             if needs_upload {
-                let mut value = Vec::with_capacity(32 + used);
-                value.extend_from_slice(&self.content_digest(&buffer[..used]));
-                value.extend_from_slice(&buffer[..used]);
-                chunks.insert(&self.parts.payloads, payload_key(&pin, chunk), value);
+                self.write_chunk(&mut chunks, &pin, chunk, &buffer[..used]);
                 // Persist the first chunk promptly. Group the remaining chunks into at most 1 MiB.
                 if chunk == 0 || chunks.len() == 32 {
                     std::mem::replace(&mut chunks, self.db.durable_batch()).commit()?;
@@ -135,12 +150,7 @@ impl ContextStore<'_> {
         }
         let payload_digest = *hasher.finalize().as_bytes();
         let _guard = self.db.write_lock.lock();
-        let previous_event: Option<StoredEvent> = self
-            .parts
-            .events
-            .get(&event_key)?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
+        let previous_event: Option<StoredReceipt> = self.get_meta(&event_key)?;
         let digest = self.digest("append-history", &(&input, length, payload_digest))?;
         if let Some(receipt) = self.replay(operation, digest)? {
             return Ok(receipt);
@@ -164,7 +174,7 @@ impl ContextStore<'_> {
             return Err(ContextError::Corrupt("history receipt disappeared".into()));
         }
         let HistoryPosition {
-            session_key,
+            session_tail,
             next_sequence,
             call_sources,
             message_transition,
@@ -176,64 +186,57 @@ impl ContextStore<'_> {
             kind: input.kind.clone(),
             media_type: input.media_type,
         };
-        let mut provenance = self.provenance();
-        provenance.session = Some(input.session.clone());
-        let header = RecordHeader {
-            pin: pin.clone(),
-            scope: input.scope.clone(),
-            state: RecordState::Active,
-            type_pin: None,
-            sources: call_sources,
-            provenance,
-            information: InformationKind::Observation,
-            temporal: TemporalFacts::observed_at(input.occurred_at_ms),
-            recorded_at_ms: super::super::now_ms(),
-            payload: PayloadDescriptor {
-                revision: pin.revision,
-                bytes: length,
-                digest: payload_digest,
-            },
-            endpoints: None,
-            history: Some(history),
-            checkpoint: None,
-        };
+        let mut header = self.build_header(
+            pin.clone(),
+            input.scope.clone(),
+            None,
+            call_sources,
+            InformationKind::Observation,
+            TemporalFacts::observed_at(input.occurred_at_ms),
+            length,
+            payload_digest,
+            None,
+            Some(history),
+            None,
+        );
+        header.provenance.session = Some(input.session.clone());
         let receipt = WriteReceipt {
             pin: pin.clone(),
             history_sequence: Some(next_sequence),
         };
         let mut batch = self.db.durable_batch();
         if let Some((key, state)) = message_transition {
-            batch.insert(&self.parts.messages, key, encode(&state)?);
+            batch.insert(&self.parts.meta, key, encode(&state)?);
         }
         self.put_header(&mut batch, &header)?;
-        let mut order_key = session_key.clone();
+        let mut order_key = meta_key(TAG_HISTORY_ORDER, &session_tail);
         order_key.extend_from_slice(&next_sequence.to_be_bytes());
-        batch.insert(&self.parts.history_order, order_key, encode(&pin.record)?);
+        batch.insert(&self.parts.meta, order_key, encode(&pin.record)?);
         batch.insert(
-            &self.parts.history_heads,
-            session_key,
+            &self.parts.meta,
+            meta_key(TAG_HISTORY_HEAD, &session_tail),
             encode(&SessionHead {
                 sequence: next_sequence,
                 scope: input.scope,
             })?,
         );
         batch.insert(
-            &self.parts.events,
+            &self.parts.meta,
             event_key,
-            encode(&StoredEvent {
+            encode(&StoredReceipt {
                 digest: event_digest,
                 receipt: receipt.clone(),
             })?,
         );
         match input.kind {
             HistoryKind::ToolCall { call_id, .. } => batch.insert(
-                &self.parts.calls,
-                identity_key(&self.access.owner, &input.session, &call_id),
+                &self.parts.meta,
+                identity_key(TAG_CALL, &self.access.owner, &input.session, &call_id),
                 encode(&pin.record)?,
             ),
             HistoryKind::ToolResult { call_id, .. } => batch.insert(
-                &self.parts.results,
-                identity_key(&self.access.owner, &input.session, &call_id),
+                &self.parts.meta,
+                identity_key(TAG_RESULT, &self.access.owner, &input.session, &call_id),
                 encode(&pin.record)?,
             ),
             _ => {}
@@ -242,15 +245,8 @@ impl ContextStore<'_> {
     }
 
     fn prepare_history(&self, input: &HistoryInput) -> ContextResult<HistoryPosition> {
-        let session_key = session_key(&self.access.owner, &input.session);
-        let head: Option<SessionHead> = self
-            .parts
-            .history_heads
-            .get(&session_key)?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
+        let head = self.session_head_locked(&input.session)?;
         if let Some(head) = &head {
-            self.check_scope(&head.scope)?;
             if head.scope != input.scope {
                 return Err(ContextError::InvalidInput(
                     "a session's history scope cannot change".into(),
@@ -258,26 +254,23 @@ impl ContextStore<'_> {
             }
         }
         let sequence = head.map_or(0, |head| head.sequence);
-        let call_sources = {
-            if let Some(expected) = input.expected_sequence {
-                if expected != sequence {
-                    return Err(ContextError::HistoryConflict {
-                        expected,
-                        actual: sequence,
-                    });
-                }
+        if let Some(expected) = input.expected_sequence {
+            if expected != sequence {
+                return Err(ContextError::HistoryConflict {
+                    expected,
+                    actual: sequence,
+                });
             }
-            let mut sources = self.validate_call_link(input)?;
-            sources.extend(input.sources.clone());
-            self.validate_history_sources(&input.scope, &sources)?;
-            sources
-        };
+        }
+        let mut call_sources = self.validate_call_link(input)?;
+        call_sources.extend(input.sources.clone());
+        self.validate_history_sources(&input.scope, &call_sources)?;
         let message_transition = self.message_transition(input)?;
         let next_sequence = sequence
             .checked_add(1)
             .ok_or(ContextError::BudgetExceeded)?;
         Ok(HistoryPosition {
-            session_key,
+            session_tail: session_key(&self.access.owner, &input.session),
             next_sequence,
             call_sources,
             message_transition,
@@ -294,14 +287,11 @@ impl ContextStore<'_> {
             .session
             .as_ref()
             .is_some_and(|session| session != &input.session)
-        {
-            return Err(ContextError::AccessDenied);
-        }
-        if input.kind == HistoryKind::UserMessage
-            && !matches!(
-                self.access.actor,
-                Actor::User | Actor::System | Actor::Operator
-            )
+            || (input.kind == HistoryKind::UserMessage
+                && !matches!(
+                    self.access.actor,
+                    Actor::User | Actor::System | Actor::Operator
+                ))
         {
             return Err(ContextError::AccessDenied);
         }
@@ -340,13 +330,8 @@ impl ContextStore<'_> {
             | HistoryKind::AssistantTerminal { message_id, .. } => message_id,
             _ => return Ok(None),
         };
-        let key = identity_key(&self.access.owner, &input.session, message_id);
-        let previous: Option<MessageState> = self
-            .parts
-            .messages
-            .get(&key)?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
+        let key = identity_key(TAG_MESSAGE, &self.access.owner, &input.session, message_id);
+        let previous: Option<MessageState> = self.get_meta(&key)?;
         let state = match (&input.kind, previous) {
             (HistoryKind::AssistantStarted { .. }, None) => MessageState {
                 next_fragment: 0,
@@ -385,20 +370,13 @@ impl ContextStore<'_> {
         validate_name(session, "session")?;
         validate_name(message_id, "assistant message identity")?;
         let _guard = self.db.write_lock.lock();
-        let head: Option<SessionHead> = self
-            .parts
-            .history_heads
-            .get(session_key(&self.access.owner, session))?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
-        if let Some(head) = head {
-            self.check_scope(&head.scope)?;
-        }
-        self.parts
-            .messages
-            .get(identity_key(&self.access.owner, session, message_id))?
-            .map(|bytes| decode(&bytes))
-            .transpose()
+        self.session_head_locked(session)?;
+        self.get_meta(&identity_key(
+            TAG_MESSAGE,
+            &self.access.owner,
+            session,
+            message_id,
+        ))
     }
 
     pub(crate) fn history_anchor_locked(
@@ -406,31 +384,25 @@ impl ContextStore<'_> {
         session: &str,
         sequence: u64,
     ) -> ContextResult<RecordHeader> {
-        let mut key = session_key(&self.access.owner, session);
+        let mut key = meta_key(TAG_HISTORY_ORDER, &session_key(&self.access.owner, session));
         key.extend_from_slice(&sequence.to_be_bytes());
-        let record = self.parts.history_order.get(key)?.ok_or_else(|| {
+        let record: ContextRef = self.get_meta(&key)?.ok_or_else(|| {
             ContextError::InvalidInput("checkpoint history position has not been committed".into())
         })?;
-        self.head_locked(&decode(&record)?)
+        self.head_locked(&record)
     }
 
     pub(crate) fn message_available_locked(&self, history: &HistoryEntry) -> ContextResult<bool> {
-        let id = match &history.kind {
-            HistoryKind::AssistantStarted { message_id }
-            | HistoryKind::AssistantFragment { message_id, .. }
-            | HistoryKind::AssistantTerminal { message_id, .. }
-            | HistoryKind::ToolCall {
-                message_id: Some(message_id),
-                ..
-            } => message_id,
-            _ => return Ok(true),
+        let Some(id) = history_message_id(&history.kind) else {
+            return Ok(true);
         };
         let state: MessageState = self
-            .parts
-            .messages
-            .get(identity_key(&self.access.owner, &history.session, id))?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
+            .get_meta(&identity_key(
+                TAG_MESSAGE,
+                &self.access.owner,
+                &history.session,
+                id,
+            ))?
             .ok_or_else(|| ContextError::Corrupt("missing message lifecycle".into()))?;
         Ok(!state.unavailable)
     }
@@ -440,26 +412,15 @@ impl ContextStore<'_> {
         batch: &mut fjall::Batch,
         history: &HistoryEntry,
     ) -> ContextResult<()> {
-        let id = match &history.kind {
-            HistoryKind::AssistantStarted { message_id }
-            | HistoryKind::AssistantFragment { message_id, .. }
-            | HistoryKind::AssistantTerminal { message_id, .. }
-            | HistoryKind::ToolCall {
-                message_id: Some(message_id),
-                ..
-            } => message_id,
-            _ => return Ok(()),
+        let Some(id) = history_message_id(&history.kind) else {
+            return Ok(());
         };
-        let key = identity_key(&self.access.owner, &history.session, id);
+        let key = identity_key(TAG_MESSAGE, &self.access.owner, &history.session, id);
         let mut state: MessageState = self
-            .parts
-            .messages
-            .get(&key)?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
+            .get_meta(&key)?
             .ok_or_else(|| ContextError::Corrupt("missing message lifecycle".into()))?;
         state.unavailable = true;
-        batch.insert(&self.parts.messages, key, encode(&state)?);
+        batch.insert(&self.parts.meta, key, encode(&state)?);
         Ok(())
     }
 
@@ -472,11 +433,12 @@ impl ContextStore<'_> {
             } => {
                 if let Some(message_id) = message_id {
                     let state: MessageState = self
-                        .parts
-                        .messages
-                        .get(identity_key(&self.access.owner, &input.session, message_id))?
-                        .map(|bytes| decode(&bytes))
-                        .transpose()?
+                        .get_meta(&identity_key(
+                            TAG_MESSAGE,
+                            &self.access.owner,
+                            &input.session,
+                            message_id,
+                        ))?
                         .ok_or_else(|| {
                             ContextError::InvalidInput(
                                 "tool references an unknown assistant message".into(),
@@ -488,7 +450,8 @@ impl ContextStore<'_> {
                         ));
                     }
                 }
-                if self.parts.calls.contains_key(identity_key(
+                if self.parts.meta.contains_key(identity_key(
+                    TAG_CALL,
                     &self.access.owner,
                     &input.session,
                     call_id,
@@ -497,21 +460,30 @@ impl ContextStore<'_> {
                 }
             }
             HistoryKind::ToolResult { call_id, .. } => {
-                let key = identity_key(&self.access.owner, &input.session, call_id);
-                let call = self.parts.calls.get(&key)?.ok_or_else(|| {
-                    ContextError::InvalidInput(
-                        "tool result has no preceding call in this session".into(),
-                    )
-                })?;
-                let reference = decode(&call)?;
+                let reference: ContextRef = self
+                    .get_meta(&identity_key(
+                        TAG_CALL,
+                        &self.access.owner,
+                        &input.session,
+                        call_id,
+                    ))?
+                    .ok_or_else(|| {
+                        ContextError::InvalidInput(
+                            "tool result has no preceding call in this session".into(),
+                        )
+                    })?;
                 let header = self.head_locked(&reference)?;
-                // A completed operation may have revised a source used by its
-                // call. Pair immutable originals using historical readability;
-                // purge and message unavailability still invalidate the link.
+                // Pair immutable originals using historical readability; purge
+                // and message unavailability still invalidate the link.
                 if !self.available_locked(&header.pin, false)? {
                     return Err(ContextError::Unavailable(reference));
                 }
-                if self.parts.results.contains_key(key)? {
+                if self.parts.meta.contains_key(identity_key(
+                    TAG_RESULT,
+                    &self.access.owner,
+                    &input.session,
+                    call_id,
+                ))? {
                     return Err(ContextError::IdempotencyConflict);
                 }
                 return Ok(vec![header.pin]);
@@ -524,18 +496,9 @@ impl ContextStore<'_> {
     pub fn history_position(&self, session: &str) -> ContextResult<u64> {
         validate_name(session, "session")?;
         let _guard = self.db.write_lock.lock();
-        let head: Option<SessionHead> = self
-            .parts
-            .history_heads
-            .get(session_key(&self.access.owner, session))?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
-        if let Some(head) = head {
-            self.check_scope(&head.scope)?;
-            Ok(head.sequence)
-        } else {
-            Ok(0)
-        }
+        Ok(self
+            .session_head_locked(session)?
+            .map_or(0, |head| head.sequence))
     }
 
     /// Exact original headers for one call/result pair, including tombstones.
@@ -548,20 +511,12 @@ impl ContextStore<'_> {
         validate_name(session, "session")?;
         validate_name(call_id, "tool call identity")?;
         let _guard = self.db.write_lock.lock();
-        let key = identity_key(&self.access.owner, session, call_id);
-        let call = self
-            .parts
-            .calls
-            .get(&key)?
-            .map(|bytes| self.head_locked(&decode(&bytes)?))
-            .transpose()?;
-        let result = self
-            .parts
-            .results
-            .get(&key)?
-            .map(|bytes| self.head_locked(&decode(&bytes)?))
-            .transpose()?;
-        Ok((call, result))
+        let read_ref = |tag| -> ContextResult<Option<RecordHeader>> {
+            self.get_meta::<ContextRef>(&identity_key(tag, &self.access.owner, session, call_id))?
+                .map(|r| self.head_locked(&r))
+                .transpose()
+        };
+        Ok((read_ref(TAG_CALL)?, read_ref(TAG_RESULT)?))
     }
 
     pub fn history(
@@ -577,11 +532,11 @@ impl ContextStore<'_> {
             ));
         }
         let _guard = self.db.write_lock.lock();
-        let prefix = session_key(&self.access.owner, session);
+        let prefix = meta_key(TAG_HISTORY_ORDER, &session_key(&self.access.owner, session));
         let mut start = prefix.clone();
         start.extend_from_slice(&after_sequence.to_be_bytes());
         let mut entries = Vec::new();
-        for entry in self.parts.history_order.range(start.clone()..) {
+        for entry in self.parts.meta.range(start.clone()..) {
             let (key, reference) = entry?;
             if !key.starts_with(&prefix) {
                 break;
@@ -590,16 +545,15 @@ impl ContextStore<'_> {
                 continue;
             }
             if entries.len() == limit {
-                let next_sequence = entries.last().and_then(|header: &RecordHeader| {
-                    header.history.as_ref().map(|history| history.sequence)
-                });
+                let next_sequence = entries
+                    .last()
+                    .and_then(|header: &RecordHeader| header.history.as_ref().map(|h| h.sequence));
                 return Ok(HistoryPage {
                     entries,
                     next_sequence,
                 });
             }
-            let header = self.head_locked(&decode(&reference)?)?;
-            entries.push(header);
+            entries.push(self.head_locked(&decode(&reference)?)?);
         }
         Ok(HistoryPage {
             entries,

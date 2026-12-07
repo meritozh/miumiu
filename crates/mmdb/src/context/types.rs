@@ -469,13 +469,7 @@ pub struct HistorySearch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct StoredOperation {
-    pub digest: [u8; 32],
-    pub receipt: WriteReceipt,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct StoredEvent {
+pub(crate) struct StoredReceipt {
     pub digest: [u8; 32],
     pub receipt: WriteReceipt,
 }
