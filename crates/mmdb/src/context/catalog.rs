@@ -128,11 +128,6 @@ impl ContextStore<'_> {
     }
 
     pub fn list_types(&self, limit: usize, after: Option<&ContextRef>) -> ContextResult<TypePage> {
-        if limit == 0 || limit > 100 {
-            return Err(ContextError::InvalidInput(
-                "type page limit must be 1..=100".into(),
-            ));
-        }
         let _guard = self.db.write_lock.lock();
         let mut prefix = owner_key(&self.access.owner);
         prefix.push(kind_byte(RecordKind::Type));
@@ -147,50 +142,37 @@ impl ContextStore<'_> {
         } else {
             prefix.clone()
         };
-        let mut definitions = Vec::new();
-        let mut next = None;
-        let mut scanned = 0;
-        for entry in self.parts.heads.range(start.clone()..) {
-            let (key, revision) = entry?;
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            if after.is_some() && key.as_ref() == start {
-                continue;
-            }
-            if definitions.len() == limit || scanned == 4096 {
-                return Ok(TypePage { definitions, next });
-            }
-            if key.len() != prefix.len() + 16 || revision.len() != 8 {
-                return Err(ContextError::Corrupt("invalid type cursor".into()));
-            }
-            let id = u128::from_be_bytes(
-                key[prefix.len()..]
-                    .try_into()
-                    .map_err(|_| ContextError::Corrupt("invalid type identity".into()))?,
-            );
-            let reference = ContextRef {
-                era: self.db.era_id,
-                owner: self.access.owner.clone(),
-                kind: RecordKind::Type,
-                id: ulid::Ulid(id),
-            };
-            next = Some(reference.clone());
-            scanned += 1;
-            let header = match self.head_locked(&reference) {
-                Ok(header) => header,
-                Err(ContextError::AccessDenied) => continue,
-                Err(e) => return Err(e),
-            };
-            definitions.push((
-                header.pin.clone(),
-                self.type_definition_locked(&header.pin)?,
-            ));
-        }
-        Ok(TypePage {
-            definitions,
-            next: None,
-        })
+        let (definitions, next) = paginate_prefix(
+            &self.parts.heads,
+            &prefix,
+            start,
+            after.is_some(),
+            limit,
+            "type page limit must be 1..=100",
+            |key, value| {
+                parse_kind_cursor(
+                    self.db.era_id,
+                    &self.access.owner,
+                    RecordKind::Type,
+                    prefix.len(),
+                    key,
+                    value,
+                    "type",
+                )
+            },
+            |reference, _| {
+                let header = match self.head_locked(reference) {
+                    Ok(header) => header,
+                    Err(ContextError::AccessDenied) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                Ok(Some((
+                    header.pin.clone(),
+                    self.type_definition_locked(&header.pin)?,
+                )))
+            },
+        )?;
+        Ok(TypePage { definitions, next })
     }
 
     pub(crate) fn type_definition_locked(&self, pin: &RecordPin) -> ContextResult<TypeDefinition> {

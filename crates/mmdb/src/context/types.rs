@@ -15,7 +15,6 @@ pub enum RecordKind {
     History,
     Checkpoint,
     Action,
-    ActionExecution,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -286,7 +285,6 @@ pub enum RecordBody {
     History(HistoryEntry),
     Checkpoint(Value),
     Action(ActionDefinition),
-    ActionExecution(ActionExecution),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,38 +510,6 @@ pub struct ActionOffer {
 pub struct ActionPage {
     pub actions: Vec<ActionOffer>,
     pub next: Option<ContextRef>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActionInvocation {
-    pub action: RecordPin,
-    pub target: RecordPin,
-    pub inputs: Properties,
-    pub sources: Vec<RecordPin>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionStatus {
-    Prepared,
-    Succeeded,
-    RejectedBeforeDispatch,
-    FailedNoEffect,
-    EffectUnknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActionExecution {
-    pub invocation: ActionInvocation,
-    pub status: ActionStatus,
-    pub result: Value,
-    pub result_sources: Vec<RecordPin>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionPreparation {
-    pub receipt: WriteReceipt,
-    pub already_present: bool,
 }
 
 /// Owner-scoped session catalog for trusted harness recovery.

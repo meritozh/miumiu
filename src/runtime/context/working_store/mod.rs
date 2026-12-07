@@ -65,14 +65,6 @@ pub struct WorkingContext {
 }
 
 impl WorkingContext {
-    pub fn new(db: Arc<MemoryDatabase>, state: Arc<StateStore>, shadow: bool) -> Result<Self> {
-        Self::with_trace(
-            db,
-            state,
-            shadow,
-            Arc::new(miumiu_contracts::log::TracingSink),
-        )
-    }
     pub fn with_trace(
         db: Arc<MemoryDatabase>,
         state: Arc<StateStore>,
@@ -268,9 +260,8 @@ impl WorkingContext {
         })
     }
 
-    /// Missing (old run, reset era, compacted revision) is distinct from
-    /// unavailable sources or corrupt/future data. No raw payload is returned.
-    pub fn snapshot(
+    #[cfg(test)]
+    pub(crate) fn snapshot(
         &self,
         access: ContextAccess,
         revision: Option<u64>,

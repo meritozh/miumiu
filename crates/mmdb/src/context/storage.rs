@@ -1,4 +1,4 @@
-use super::super::{Actor, OperationId, RecordState, Scope};
+use super::super::{Actor, EraId, OperationId, RecordState, Scope};
 use super::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,8 +41,67 @@ pub(crate) fn kind_byte(kind: RecordKind) -> u8 {
         RecordKind::History => 3,
         RecordKind::Checkpoint => 4,
         RecordKind::Action => 5,
-        RecordKind::ActionExecution => 6,
     }
+}
+
+pub(super) fn parse_kind_cursor(
+    era: EraId,
+    owner: &str,
+    kind: RecordKind,
+    prefix_len: usize,
+    key: &[u8],
+    value: &[u8],
+    label: &str,
+) -> ContextResult<ContextRef> {
+    if key.len() != prefix_len + 16 || value.len() != 8 {
+        return Err(ContextError::Corrupt(format!("invalid {label} index")));
+    }
+    let id = u128::from_be_bytes(
+        key[prefix_len..]
+            .try_into()
+            .map_err(|_| ContextError::Corrupt(format!("invalid {label} identity")))?,
+    );
+    Ok(ContextRef {
+        era,
+        owner: owner.to_string(),
+        kind,
+        id: ulid::Ulid(id),
+    })
+}
+
+pub(super) fn paginate_prefix<K, T>(
+    partition: &PartitionHandle,
+    prefix: &[u8],
+    start: Vec<u8>,
+    skip_start: bool,
+    limit: usize,
+    limit_msg: &str,
+    mut parse_cursor: impl FnMut(&[u8], &[u8]) -> ContextResult<K>,
+    mut visit: impl FnMut(&K, &[u8]) -> ContextResult<Option<T>>,
+) -> ContextResult<(Vec<T>, Option<K>)> {
+    if limit == 0 || limit > 100 {
+        return Err(ContextError::InvalidInput(limit_msg.into()));
+    }
+    let mut items = Vec::new();
+    let mut next = None;
+    for (scanned, entry) in partition.range(start.clone()..).enumerate() {
+        let (key, value) = entry?;
+        if !key.starts_with(prefix) {
+            break;
+        }
+        if skip_start && key.as_ref() == start.as_slice() {
+            continue;
+        }
+        if items.len() == limit || scanned == 4096 {
+            return Ok((items, next));
+        }
+        let cursor = parse_cursor(&key, &value)?;
+        if let Some(item) = visit(&cursor, &value)? {
+            items.push(item);
+        }
+        next = Some(cursor);
+    }
+    Ok((items, None))
 }
 
 pub(crate) fn record_key(record: &ContextRef) -> Vec<u8> {
@@ -561,9 +620,6 @@ impl ContextStore<'_> {
                     .ok_or_else(|| ContextError::Corrupt("history metadata missing".into()))?,
             ),
             RecordKind::Action => RecordBody::Action(decode(&self.small_payload_locked(&header)?)?),
-            RecordKind::ActionExecution => {
-                RecordBody::ActionExecution(decode(&self.small_payload_locked(&header)?)?)
-            }
             RecordKind::Checkpoint => {
                 RecordBody::Checkpoint(decode(&self.small_payload_locked(&header)?)?)
             }

@@ -908,22 +908,12 @@ fn action_discovery_and_preparation_share_the_same_target_scope() {
             .actions
             .iter()
             .any(|v| v.pin == pin);
-        let prepared = other.prepare_action(
-            OperationId::new(),
-            ActionInvocation {
-                action: pin,
-                target: target.clone(),
-                inputs: BTreeMap::new(),
-                sources: vec![],
-            },
-        );
         assert_eq!(offered, allowed);
-        assert_eq!(prepared.is_ok(), allowed);
     }
 }
 
 #[test]
-fn action_contract_enforces_authority_versions_conditions_and_one_preparation() {
+fn action_contract_enforces_authority_versions_and_conditions() {
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(MemoryDatabase::create_context(tmp.path().join("context")).unwrap());
     let store = db.context(access("owner")).unwrap();
@@ -973,103 +963,10 @@ fn action_contract_enforces_authority_versions_conditions_and_one_preparation() 
     let offers = assistant.actions_for(&target, 10, None).unwrap();
     assert_eq!(offers.actions.len(), 1);
     assert!(offers.actions[0].preconditions_met);
-    let invocation = ActionInvocation {
-        action: action_pin.clone(),
-        target: target.clone(),
-        inputs: BTreeMap::from([("text".into(), json!("completed"))]),
-        sources: Vec::new(),
-    };
-    assert!(matches!(
-        assistant.prepare_action(OperationId::new(), invocation.clone()),
-        Err(ContextError::AccessDenied)
-    ));
-    let operation = OperationId::new();
-    let handles = (0..2)
-        .map(|_| {
-            let db = db.clone();
-            let invocation = invocation.clone();
-            std::thread::spawn(move || {
-                db.context(access("owner"))
-                    .unwrap()
-                    .prepare_action_once(operation, invocation)
-                    .unwrap()
-            })
-        })
-        .collect::<Vec<_>>();
-    let prepared = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(prepared[0].receipt, prepared[1].receipt);
-    assert_eq!(
-        prepared
-            .iter()
-            .filter(|result| !result.already_present)
-            .count(),
-        1
-    );
-    let preparation = prepared[0].receipt.pin.clone();
-    assert!(matches!(
-        assistant.retract(OperationId::new(), preparation.clone()),
-        Err(ContextError::AccessDenied)
-    ));
-    let mut expired = object(&kind, &evidence, "pending");
-    expired.temporal.valid_from_ms = Some(0);
-    expired.temporal.valid_to_ms = Some(1);
-    let expired = store.save_object(OperationId::new(), expired).unwrap().pin;
-    assert!(matches!(
-        store.prepare_action(
-            OperationId::new(),
-            ActionInvocation {
-                target: expired,
-                ..invocation.clone()
-            }
-        ),
-        Err(ContextError::Unavailable(_))
-    ));
-    assert!(matches!(
-        assistant.finish_action(
-            OperationId::new(),
-            preparation.clone(),
-            ActionStatus::Succeeded,
-            json!({}),
-            vec![evidence.clone()]
-        ),
-        Err(ContextError::AccessDenied)
-    ));
-    let updated = store
-        .revise_object(OperationId::new(), target, object(&kind, &evidence, "done"))
-        .unwrap()
-        .pin;
-    let outcome = store
-        .finish_action(
-            OperationId::new(),
-            preparation,
-            ActionStatus::Succeeded,
-            json!({"actual":"done"}),
-            vec![evidence.clone()],
-        )
+    store
+        .revise_object(OperationId::new(), target.clone(), object(&kind, &evidence, "done"))
         .unwrap();
-    assert!(matches!(
-        store.read(&outcome.pin).unwrap().body,
-        RecordBody::ActionExecution(ActionExecution {
-            status: ActionStatus::Succeeded,
-            ..
-        })
-    ));
-    assert!(store
-        .prepare_action(OperationId::new(), invocation.clone())
-        .is_err());
-    let mut changed = invocation;
-    changed.target = updated;
-    assert!(store.prepare_action(OperationId::new(), changed).is_err());
-    assert!(!store
-        .actions_for(
-            &store.head(&outcome.pin.record).unwrap().sources[1],
-            10,
-            None
-        )
-        .is_ok());
+    assert!(!store.actions_for(&target, 10, None).is_ok());
     let revised = assistant
         .revise_action(
             OperationId::new(),

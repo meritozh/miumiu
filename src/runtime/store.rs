@@ -245,6 +245,7 @@ impl RuntimeStore {
 
     /// Seal the exact persisted running conversation revision for an atomic
     /// terminal memory commit. Callers must not persist `turn` separately.
+    #[cfg(test)]
     pub(crate) fn terminal_conversation_commit(
         &self,
         turn: &ConversationTurnRecord,

@@ -35,13 +35,8 @@ use crate::runtime::store::{
 };
 
 pub(crate) use crate::memory::recall::bounded_native_source_text;
-use crate::memory::recall::{
-    bounded_native_recall_query, memory_citation_from_native, prepare_context,
-};
-pub use crate::memory::recall::{
-    MemoryCitation, MemoryEvidenceCitation, PreparedMemoryContext, MAX_CONTEXT_BYTES,
-    MAX_CONTEXT_ESTIMATED_TOKENS, MAX_CONTEXT_ITEMS,
-};
+use crate::memory::recall::{bounded_native_recall_query, memory_citation_from_native};
+pub use crate::memory::recall::{MemoryCitation, MemoryEvidenceCitation};
 use crate::memory::sources::{
     evidence_source_pin, evidence_source_session_prefix, persist_evidence_source_pin,
     NS_EVIDENCE_SOURCES, NS_EVIDENCE_SOURCES_BY_SESSION,
@@ -322,7 +317,7 @@ pub enum PreparationStatus {
 #[derive(Clone)]
 pub struct PreparedTurnMemory {
     pub token: MemoryTurnToken,
-    pub context: PreparedMemoryContext,
+    pub citations: Vec<MemoryCitation>,
     pub status: PreparationStatus,
     pub recall_case_id: RecallCaseId,
 }
@@ -1000,7 +995,7 @@ impl fmt::Debug for PreparedTurnMemory {
         formatter
             .debug_struct("PreparedTurnMemory")
             .field("token", &self.token)
-            .field("context", &self.context)
+            .field("citations", &self.citations)
             .field("status", &self.status)
             .field("recall_case_id", &self.recall_case_id)
             .finish()
@@ -1429,8 +1424,13 @@ impl AssistantMemory {
             .lock()
             .await
             .insert(input.run_id.clone(), capability_id);
-        let context = prepare_context(recalled.recall.citations, &self.runtime_state)?;
-        let status = if context.citations.is_empty() {
+        let citations = recalled
+            .recall
+            .citations
+            .into_iter()
+            .map(|citation| memory_citation_from_native(citation, &self.runtime_state))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let status = if citations.is_empty() {
             PreparationStatus::Empty
         } else {
             PreparationStatus::Ready
@@ -1445,7 +1445,7 @@ impl AssistantMemory {
                 evidence_revision: recalled.evidence.availability_revision,
                 scope: input.scope,
             },
-            context,
+            citations,
             status,
             recall_case_id: recalled.recall.case_id,
         })
@@ -3425,124 +3425,6 @@ mod tests {
         evidence_id
     }
 
-    #[test]
-    fn recall_context_preserves_typed_evidence_lifecycle_truth() {
-        use mmdb::native_memory::{EvidenceLifecycleTruth, RecallCitation, RecallEvidenceCitation};
-
-        let direct_id = EvidenceId::new();
-        let failed_id = EvidenceId::new();
-        let cancelled_id = EvidenceId::new();
-        let interrupted_id = EvidenceId::new();
-        let temp = tempfile::tempdir().unwrap();
-        let state = open_test_state(temp.path().join("runtime"));
-        let context = prepare_context(
-            vec![
-                RecallCitation {
-                    record: RecordRef::Evidence(direct_id),
-                    revision: 1,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    evidence_ids: vec![direct_id],
-                    evidence: vec![RecallEvidenceCitation {
-                        id: direct_id,
-                        revision: 1,
-                        class: EvidenceClass::UserAssertion,
-                        lifecycle: EvidenceLifecycleTruth::Direct,
-                        artifact: None,
-                    }],
-                    text: "direct user assertion".into(),
-                    exact_match: true,
-                    matched_term_count: 2,
-                },
-                RecallCitation {
-                    record: RecordRef::Evidence(failed_id),
-                    revision: 1,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(200),
-                    evidence_ids: vec![failed_id],
-                    evidence: vec![RecallEvidenceCitation {
-                        id: failed_id,
-                        revision: 1,
-                        class: EvidenceClass::ActionOutcome,
-                        lifecycle: EvidenceLifecycleTruth::TerminalTurn {
-                            source_event_digest: [7; 32],
-                            status: mmdb::native_memory::TerminalTurnStatus::Failed,
-                        },
-                        artifact: None,
-                    }],
-                    text: "failed action outcome".into(),
-                    exact_match: false,
-                    matched_term_count: 1,
-                },
-                RecallCitation {
-                    record: RecordRef::Evidence(cancelled_id),
-                    revision: 1,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(300),
-                    evidence_ids: vec![cancelled_id],
-                    evidence: vec![RecallEvidenceCitation {
-                        id: cancelled_id,
-                        revision: 1,
-                        class: EvidenceClass::ActionOutcome,
-                        lifecycle: EvidenceLifecycleTruth::TerminalTurn {
-                            source_event_digest: [8; 32],
-                            status: mmdb::native_memory::TerminalTurnStatus::Cancelled,
-                        },
-                        artifact: None,
-                    }],
-                    text: "cancelled action outcome".into(),
-                    exact_match: false,
-                    matched_term_count: 1,
-                },
-                RecallCitation {
-                    record: RecordRef::Evidence(interrupted_id),
-                    revision: 1,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(400),
-                    evidence_ids: vec![interrupted_id],
-                    evidence: vec![RecallEvidenceCitation {
-                        id: interrupted_id,
-                        revision: 1,
-                        class: EvidenceClass::ActionOutcome,
-                        lifecycle: EvidenceLifecycleTruth::TerminalTurn {
-                            source_event_digest: [9; 32],
-                            status: mmdb::native_memory::TerminalTurnStatus::Interrupted,
-                        },
-                        artifact: None,
-                    }],
-                    text: "interrupted action outcome".into(),
-                    exact_match: false,
-                    matched_term_count: 1,
-                },
-            ],
-            &state,
-        )
-        .unwrap();
-
-        assert_eq!(
-            context.citations[0].evidence[0].citation.class,
-            EvidenceClass::UserAssertion
-        );
-        assert_eq!(
-            context.citations[1].evidence[0].citation.class,
-            EvidenceClass::ActionOutcome
-        );
-        assert_eq!(
-            context.citations[2].evidence[0].citation.class,
-            EvidenceClass::ActionOutcome
-        );
-        assert_eq!(
-            context.citations[3].evidence[0].citation.class,
-            EvidenceClass::ActionOutcome
-        );
-        assert!(context.prompt_prefix.contains("UserAssertion"));
-        assert!(context.prompt_prefix.contains("ActionOutcome"));
-        assert!(context.prompt_prefix.contains("Direct"));
-        assert!(context.prompt_prefix.contains("Failed"));
-        assert!(context.prompt_prefix.contains("Cancelled"));
-        assert!(context.prompt_prefix.contains("Interrupted"));
-    }
-
     #[tokio::test]
     async fn begin_turn_captures_native_evidence_and_survives_reopen() {
         let temp = tempfile::tempdir().unwrap();
@@ -3568,7 +3450,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(evidence.text.as_deref(), Some("I prefer jasmine tea"));
-            assert!(prepared.context.citations.iter().all(
+            assert!(prepared.citations.iter().all(
                 |citation| citation.record != RecordRef::Evidence(prepared.token.evidence_id())
             ));
             prepared.token.evidence_id()

@@ -1,7 +1,6 @@
 use super::super::{Actor, OperationId, RecordState, Scope, TemporalFacts};
 use super::storage::*;
 use super::*;
-use serde_json::Value;
 
 fn action_name_key(owner: &str, scope: &Scope, name: &str) -> ContextResult<Vec<u8>> {
     let mut key = owner_key(owner);
@@ -186,11 +185,6 @@ impl ContextStore<'_> {
         limit: usize,
         after: Option<&ContextRef>,
     ) -> ContextResult<ActionPage> {
-        if limit == 0 || limit > 100 {
-            return Err(ContextError::InvalidInput(
-                "action page limit must be 1..=100".into(),
-            ));
-        }
         let _guard = self.db.write_lock.lock();
         let target_record = self.current_action_target(target)?;
         let RecordBody::Object(properties) = target_record.body else {
@@ -211,233 +205,46 @@ impl ContextStore<'_> {
         } else {
             prefix.clone()
         };
-        let mut actions = Vec::new();
-        let mut next = None;
-        for (scanned, entry) in self.parts.heads.range(start.clone()..).enumerate() {
-            let (key, revision) = entry?;
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            if after.is_some() && key.as_ref() == start {
-                continue;
-            }
-            if actions.len() == limit || scanned == 4096 {
-                return Ok(ActionPage { actions, next });
-            }
-            if key.len() != prefix.len() + 16 || revision.len() != 8 {
-                return Err(ContextError::Corrupt("invalid action index".into()));
-            }
-            let id = u128::from_be_bytes(
-                key[prefix.len()..]
-                    .try_into()
-                    .map_err(|_| ContextError::Corrupt("invalid action identity".into()))?,
-            );
-            let reference = ContextRef {
-                era: self.db.era_id,
-                owner: self.access.owner.clone(),
-                kind: RecordKind::Action,
-                id: ulid::Ulid(id),
-            };
-            next = Some(reference.clone());
-            let header = match self.head_locked(&reference) {
-                Ok(header) => header,
-                Err(ContextError::AccessDenied) => continue,
-                Err(error) => return Err(error),
-            };
-            if !self.available_locked(&header.pin, true)? {
-                continue;
-            }
-            let definition = self.action_locked(&header.pin)?;
-            if applicable_target(&definition, &target_record.header).is_err() {
-                continue;
-            }
-            let preconditions_met = conditions_match(&definition.preconditions, &properties);
-            actions.push(ActionOffer {
-                pin: header.pin,
-                definition,
-                preconditions_met,
-            });
-        }
-        Ok(ActionPage {
-            actions,
-            next: None,
-        })
-    }
-
-    /// A durable execution intent. Only a trusted harness may create it.
-    /// Replaying the operation returns the original receipt; inspect its HEAD
-    /// before deciding whether a previous invocation already settled.
-    pub fn prepare_action(
-        &self,
-        operation: OperationId,
-        invocation: ActionInvocation,
-    ) -> ContextResult<WriteReceipt> {
-        Ok(self.prepare_action_once(operation, invocation)?.receipt)
-    }
-
-    pub fn prepare_action_once(
-        &self,
-        operation: OperationId,
-        invocation: ActionInvocation,
-    ) -> ContextResult<ActionPreparation> {
-        let _guard = self.db.write_lock.lock();
-        self.require_action_harness()?;
-        let digest = self.digest("prepare-action", &invocation)?;
-        if let Some(receipt) = self.replay(operation, digest)? {
-            return Ok(ActionPreparation {
-                receipt,
-                already_present: true,
-            });
-        }
-        let definition = self.action_locked(&invocation.action)?;
-        if !self.available_locked(&invocation.action, true)? {
-            return Err(ContextError::Unavailable(invocation.action.record.clone()));
-        }
-        if self.head_locked(&invocation.action.record)?.pin != invocation.action {
-            return Err(ContextError::InvalidInput("action version changed".into()));
-        }
-        let target = self.current_action_target(&invocation.target)?;
-        applicable_target(&definition, &target.header)?;
-        let RecordBody::Object(properties) = target.body else {
-            return Err(ContextError::InvalidInput(
-                "action target is not an object".into(),
-            ));
-        };
-        if !conditions_match(&definition.preconditions, &properties) {
-            return Err(ContextError::InvalidInput(
-                "action preconditions are not satisfied".into(),
-            ));
-        }
-        let input_type = TypeDefinition {
-            name: definition.name,
-            scope: definition.scope,
-            kind: TypeKind::Object,
-            properties: definition.inputs,
-        };
-        self.validate_properties(&input_type, &invocation.inputs, &target.header.scope)?;
-        let mut sources = invocation.sources.clone();
-        sources.push(invocation.action.clone());
-        sources.push(invocation.target.clone());
-        self.validate_sources(
-            &target.header.scope,
-            &sources,
-            InformationKind::Observation,
-            None,
-        )?;
-        let pin = self.fresh_pin(RecordKind::ActionExecution);
-        let execution = ActionExecution {
-            invocation,
-            status: ActionStatus::Prepared,
-            result: Value::Null,
-            result_sources: Vec::new(),
-        };
-        let bytes = encode(&execution)?;
-        if bytes.len() > MAX_RECORD_BYTES {
-            return Err(ContextError::BudgetExceeded);
-        }
-        let header = self.action_header(
-            pin.clone(),
-            target.header.scope,
-            sources,
-            InformationKind::Observation,
-            &bytes,
-        );
-        let mut batch = self.db.durable_batch();
-        self.put_payload(&mut batch, &pin, &bytes);
-        self.put_header(&mut batch, &header)?;
-        Ok(ActionPreparation {
-            receipt: self.commit_operation(
-                batch,
-                operation,
-                digest,
-                WriteReceipt {
-                    pin,
-                    history_sequence: None,
-                },
-            )?,
-            already_present: false,
-        })
-    }
-
-    /// Stores the actual harness outcome. A prepared or unknown write must
-    /// never be automatically re-executed merely because its result is absent.
-    pub fn finish_action(
-        &self,
-        operation: OperationId,
-        expected: RecordPin,
-        status: ActionStatus,
-        result: Value,
-        result_sources: Vec<RecordPin>,
-    ) -> ContextResult<WriteReceipt> {
-        let _guard = self.db.write_lock.lock();
-        self.require_action_harness()?;
-        let digest = self.digest(
-            "finish-action",
-            &(&expected, status, &result, &result_sources),
-        )?;
-        if let Some(receipt) = self.replay(operation, digest)? {
-            return Ok(receipt);
-        }
-        if expected.record.kind != RecordKind::ActionExecution || status == ActionStatus::Prepared {
-            return Err(ContextError::InvalidInput(
-                "invalid action outcome transition".into(),
-            ));
-        }
-        let (previous, pin) = self.next_revision(&expected)?;
-        // A target may have changed as a consequence of this action. Its exact
-        // previous revision remains provenance, without asserting it is current.
-        let mut execution: ActionExecution = decode(&self.small_payload_locked(&previous)?)?;
-        if execution.status != ActionStatus::Prepared {
-            return Err(ContextError::InvalidInput(
-                "action already has a terminal outcome".into(),
-            ));
-        }
-        self.validate_sources(
-            &previous.scope,
-            &result_sources,
-            InformationKind::Observation,
-            Some(&expected.record),
-        )?;
-        execution.status = status;
-        execution.result = result;
-        execution.result_sources = result_sources.clone();
-        let bytes = encode(&execution)?;
-        if bytes.len() > MAX_RECORD_BYTES {
-            return Err(ContextError::BudgetExceeded);
-        }
-        let mut sources = previous.sources;
-        sources.extend(result_sources);
-        if sources.len() > MAX_CONTEXT_SOURCES {
-            return Err(ContextError::BudgetExceeded);
-        }
-        let header = self.action_header(
-            pin.clone(),
-            previous.scope,
-            sources,
-            InformationKind::Observation,
-            &bytes,
-        );
-        let mut batch = self.db.durable_batch();
-        self.advance_availability_epoch(&mut batch)?;
-        self.put_payload(&mut batch, &pin, &bytes);
-        self.put_header(&mut batch, &header)?;
-        self.commit_operation(
-            batch,
-            operation,
-            digest,
-            WriteReceipt {
-                pin,
-                history_sequence: None,
+        let (actions, next) = paginate_prefix(
+            &self.parts.heads,
+            &prefix,
+            start,
+            after.is_some(),
+            limit,
+            "action page limit must be 1..=100",
+            |key, value| {
+                parse_kind_cursor(
+                    self.db.era_id,
+                    &self.access.owner,
+                    RecordKind::Action,
+                    prefix.len(),
+                    key,
+                    value,
+                    "action",
+                )
             },
-        )
-    }
-
-    fn require_action_harness(&self) -> ContextResult<()> {
-        if matches!(self.access.actor, Actor::System | Actor::Operator) {
-            Ok(())
-        } else {
-            Err(ContextError::AccessDenied)
-        }
+            |reference, _| {
+                let header = match self.head_locked(reference) {
+                    Ok(header) => header,
+                    Err(ContextError::AccessDenied) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                if !self.available_locked(&header.pin, true)? {
+                    return Ok(None);
+                }
+                let definition = self.action_locked(&header.pin)?;
+                if applicable_target(&definition, &target_record.header).is_err() {
+                    return Ok(None);
+                }
+                let preconditions_met = conditions_match(&definition.preconditions, &properties);
+                Ok(Some(ActionOffer {
+                    pin: header.pin,
+                    definition,
+                    preconditions_met,
+                }))
+            },
+        )?;
+        Ok(ActionPage { actions, next })
     }
 
     fn action_locked(&self, pin: &RecordPin) -> ContextResult<ActionDefinition> {

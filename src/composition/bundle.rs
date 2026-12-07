@@ -172,6 +172,7 @@ pub type DefaultBundle = ResearchBundle;
 pub type DefaultBundle = StandardBundle;
 
 pub(crate) struct MemoryRuntimeServices {
+    #[cfg(test)]
     pub memory: Arc<AssistantMemory>,
     pub runtime: RuntimeMemoryHandle,
     pub operator: OperatorMemoryHandle,
@@ -643,8 +644,7 @@ async fn start_services<B: Bundle>(
         SessionRuntimeDependencies {
             harness: harness.clone(),
             store: store.clone(),
-            context: Some(context.clone()),
-            memory: memory.as_ref().map(|m| m.memory.clone()),
+            context: context.clone(),
             run_engine: runs.clone(),
             prompts: prompts.clone(),
             metrics: metrics.clone(),
@@ -898,6 +898,7 @@ async fn start_memory(
     let _ = wakeup_tx.try_send(());
     cleanup.memory = Some((bootstrap.memory.clone(), worker));
     Ok(Arc::new(MemoryRuntimeServices {
+        #[cfg(test)]
         memory: bootstrap.memory,
         runtime: bootstrap.runtime,
         operator: bootstrap.operator,

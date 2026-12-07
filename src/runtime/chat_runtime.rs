@@ -11,16 +11,15 @@ use crate::llm::types::{content_parts_text, ChatContentPart};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
-use crate::memory::system::{
-    AssistantMemory, BeginTurn, OperatorMemoryHandle, PreparedTurnMemory, RuntimeMemoryHandle,
-    TerminalTurnRef,
-};
+#[cfg(test)]
+use crate::memory::system::BeginTurn;
+use crate::memory::system::{AssistantMemory, OperatorMemoryHandle, RuntimeMemoryHandle};
 #[cfg(test)]
 use crate::plugins::AgentPlugin;
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{
-    AttachmentRef, ConversationEvent, ConversationItemContent, ConversationProjector,
-    ConversationStatus, ConversationTurnRecord,
+    AttachmentRef, ConversationEvent, ConversationItemContent, ConversationStatus,
+    ConversationTurnRecord,
 };
 use crate::runtime::graph::{EffectResolution, GraphEngine, GraphRun, GraphRunStatus};
 use crate::runtime::run::{
@@ -32,7 +31,7 @@ use crate::tools::registry::ToolRegistry;
 use crate::workflow::WorkflowRunner;
 use miumiu_contracts::metrics::RuntimeMetrics;
 use miumiu_contracts::progress::{SubagentProgress, TaskProgress};
-use miumiu_contracts::prompt::{PromptRequest, Prompts};
+use miumiu_contracts::prompt::Prompts;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -62,8 +61,7 @@ pub struct SessionAgent {
     session_id: String,
     pub agent: Arc<Agent>,
     store: Arc<RuntimeStore>,
-    memory: Option<Arc<AssistantMemory>>,
-    context: Option<Arc<ContextCoordinator>>,
+    context: Arc<ContextCoordinator>,
     run_engine: Arc<RunEngine>,
     prompts: Arc<dyn Prompts>,
     metrics: Arc<dyn RuntimeMetrics>,
@@ -95,8 +93,7 @@ pub struct SessionRuntime {
     harness: Arc<crate::harness::AttemptCoordinator>,
     builder: Arc<AgentFactory>,
     store: Arc<RuntimeStore>,
-    memory: Option<Arc<AssistantMemory>>,
-    context: Option<Arc<ContextCoordinator>>,
+    context: Arc<ContextCoordinator>,
     run_engine: Arc<RunEngine>,
     prompts: Arc<dyn Prompts>,
     metrics: Arc<dyn RuntimeMetrics>,
@@ -108,8 +105,7 @@ pub struct SessionRuntime {
 pub(crate) struct SessionRuntimeDependencies {
     pub harness: Arc<crate::harness::AttemptCoordinator>,
     pub store: Arc<RuntimeStore>,
-    pub memory: Option<Arc<AssistantMemory>>,
-    pub context: Option<Arc<ContextCoordinator>>,
+    pub context: Arc<ContextCoordinator>,
     pub run_engine: Arc<RunEngine>,
     pub prompts: Arc<dyn Prompts>,
     pub metrics: Arc<dyn RuntimeMetrics>,
@@ -125,7 +121,6 @@ impl SessionRuntime {
         let SessionRuntimeDependencies {
             harness,
             store,
-            memory,
             context,
             run_engine,
             prompts,
@@ -135,7 +130,6 @@ impl SessionRuntime {
         let memory_enabled = builder
             .default_features()
             .contains_feature_id(KNOWLEDGE_MEMORY);
-        let memory = memory.filter(|_| memory_enabled);
         let memory_wakeup_tx = memory_wakeup_tx.filter(|_| memory_enabled);
         let default_session = Arc::new(SessionAgent {
             harness: harness.clone(),
@@ -143,7 +137,6 @@ impl SessionRuntime {
             session_id: "default".to_string(),
             agent: Arc::new(builder.build("default")),
             store: store.clone(),
-            memory: memory.clone(),
             context: context.clone(),
             run_engine: run_engine.clone(),
             prompts: prompts.clone(),
@@ -161,7 +154,6 @@ impl SessionRuntime {
             harness,
             builder,
             store,
-            memory,
             context,
             run_engine,
             prompts,
@@ -200,7 +192,6 @@ impl SessionRuntime {
                     session_id: id.to_string(),
                     agent: Arc::new(self.builder.build(id)),
                     store: self.store.clone(),
-                    memory: self.memory.clone(),
                     context: self.context.clone(),
                     run_engine: self.run_engine.clone(),
                     prompts: self.prompts.clone(),
@@ -223,19 +214,13 @@ impl SessionRuntime {
     }
 
     pub(crate) async fn drain_execution_storage(&self) {
-        if let Some(context) = &self.context {
-            context.drain_storage_jobs().await;
-        }
+        self.context.drain_storage_jobs().await;
     }
 
     pub(crate) async fn run_work(
         &self,
         start: crate::work::execution::WorkExecutionStart,
     ) -> anyhow::Result<crate::runtime::run::RunRecord> {
-        anyhow::ensure!(
-            self.context.is_some(),
-            "work execution requires persistent context"
-        );
         let crate::work::execution::WorkExecutionStart {
             review,
             run,
@@ -251,7 +236,6 @@ impl SessionRuntime {
             session_id: session_id.clone(),
             agent: Arc::new(self.builder.build_for_execution(&session_id, &scope)),
             store: self.store.clone(),
-            memory: None,
             context: self.context.clone(),
             run_engine: self.run_engine.clone(),
             prompts: self.prompts.clone(),
@@ -280,7 +264,6 @@ impl SessionRuntime {
                     human_input: None,
                     model_parts: parts.clone(),
                     canonical_user_parts: parts,
-                    canonical_user_text: String::new(),
                     initial_turn,
                     work: Some(input),
                 },
@@ -344,7 +327,6 @@ pub struct PreparedChatTurn {
 
 #[derive(Default)]
 struct TurnExecutionState {
-    prepared_memory: Option<PreparedTurnMemory>,
     recorded_turn: Option<ConversationTurnRecord>,
     terminal_event: Option<ConversationEvent>,
     model_started: bool,
@@ -356,14 +338,8 @@ struct TurnExecutionInput {
     human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
     work: Option<crate::runtime::execution::ExecutionInput>,
     model_parts: Vec<ChatContentPart>,
-    canonical_user_text: String,
     canonical_user_parts: Vec<ChatContentPart>,
     initial_turn: ConversationTurnRecord,
-}
-
-struct RecordedConversation {
-    terminal_turn: ConversationTurnRecord,
-    terminal_event: Option<ConversationEvent>,
 }
 
 impl PreparedChatTurn {
@@ -384,10 +360,6 @@ impl PreparedChatTurn {
 
     pub fn run_id(&self) -> &str {
         &self.context.run_id
-    }
-
-    pub fn initial_turn(&self) -> &ConversationTurnRecord {
-        &self.initial_turn
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -472,16 +444,12 @@ impl SessionAgent {
 
     pub async fn restore_messages(
         &self,
-        messages: &[crate::llm::types::ChatMessage],
+        _messages: &[crate::llm::types::ChatMessage],
     ) -> anyhow::Result<()> {
-        if let Some(context) = &self.context {
-            self.agent
-                .restore_model_window(context.restore_window(&self.session_id).await?)
-                .await;
-            Ok(())
-        } else {
-            self.agent.restore_history(messages).await
-        }
+        self.agent
+            .restore_model_window(self.context.restore_window(&self.session_id).await?)
+            .await;
+        Ok(())
     }
 
     pub fn subscribe_conversation(&self) -> broadcast::Receiver<ConversationEvent> {
@@ -792,7 +760,7 @@ impl SessionAgent {
             mut initial_turn,
             agent_turn,
             request_id: _,
-            canonical_user_text,
+            canonical_user_text: _,
             canonical_user_parts,
         } = prepared;
         let turn_id = context.run_id.clone();
@@ -844,7 +812,6 @@ impl SessionAgent {
                 human_input,
                 work: None,
                 model_parts: parts,
-                canonical_user_text,
                 canonical_user_parts,
                 initial_turn,
             },
@@ -914,20 +881,22 @@ impl SessionAgent {
         }
     }
 
-    async fn execute_durable_turn(
+    async fn execute_turn(
         &self,
-        coordinator: &Arc<ContextCoordinator>,
         run: &mut RunGuard,
         input: TurnExecutionInput,
         agent_turn: &AgentTurn,
         execution: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
+        if input.work.is_none() {
+            self.sync_project_workspace_tools()?;
+        }
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
         let (history, epoch) = if input.work.is_some() {
-            coordinator.restore_before_execution(run.context()).await?
+            self.context.restore_before_execution(run.context()).await?
         } else {
-            coordinator
+            self.context
                 .restore_window_at_epoch(&self.session_id)
                 .await?
         };
@@ -938,7 +907,7 @@ impl SessionAgent {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
                 .handle();
-            coordinator
+            self.context
                 .begin_execution(
                     frame,
                     &execution,
@@ -947,7 +916,7 @@ impl SessionAgent {
                 )
                 .await?
         } else {
-            coordinator
+            self.context
                 .begin_turn(
                     run.context().clone(),
                     input.canonical_user_parts.clone(),
@@ -997,7 +966,7 @@ impl SessionAgent {
         if let Ok(Some(external)) = &result {
             execution.recorded_turn = Some(external.clone());
             self.agent
-                .restore_model_window(coordinator.restore_window(&self.session_id).await?)
+                .restore_model_window(self.context.restore_window(&self.session_id).await?)
                 .await;
         } else {
             execution.recorded_turn = Some(turn);
@@ -1018,244 +987,6 @@ impl SessionAgent {
             .await?;
         run.complete_step()?;
         result?;
-        self.metrics.inc_turns();
-        Ok(())
-    }
-
-    async fn execute_turn(
-        &self,
-        run: &mut RunGuard,
-        input: TurnExecutionInput,
-        agent_turn: &AgentTurn,
-        execution_state: &mut TurnExecutionState,
-    ) -> anyhow::Result<()> {
-        if input.work.is_none() {
-            self.sync_project_workspace_tools()?;
-        }
-        if let Some(coordinator) = &self.context {
-            return self
-                .execute_durable_turn(coordinator, run, input, agent_turn, execution_state)
-                .await;
-        }
-        anyhow::ensure!(
-            input.work.is_none(),
-            "work execution requires persistent context"
-        );
-        let TurnExecutionInput {
-            selection: _,
-            review: _,
-            human_input: _,
-            work: _,
-            model_parts,
-            canonical_user_text,
-            canonical_user_parts,
-            initial_turn,
-        } = input;
-        let run_id = run.context().run_id.clone();
-        run.begin_step(RunPhase::Prepare)?;
-        ensure_turn_not_aborted(agent_turn)?;
-
-        let mut ephemeral_prefix_parts = Vec::new();
-
-        if let Some(memory) = &self.memory {
-            let prepared_memory = memory
-                .begin_turn(BeginTurn::new(
-                    &self.session_id,
-                    &run_id,
-                    canonical_user_text,
-                ))
-                .await?;
-            if !prepared_memory.context.prompt_prefix.is_empty() {
-                ephemeral_prefix_parts.push(ChatContentPart::text(
-                    prepared_memory.context.prompt_prefix.clone(),
-                ));
-            }
-            execution_state.prepared_memory = Some(prepared_memory);
-        }
-        ensure_turn_not_aborted(agent_turn)?;
-
-        let prompt = self.prompts.render(
-            self.feature_scope(),
-            &self.feature_snapshot,
-            &PromptRequest {
-                session_id: self.session_id.clone(),
-            },
-        );
-        for contribution in prompt.ephemeral.into_iter().rev() {
-            ephemeral_prefix_parts.insert(0, ChatContentPart::text(contribution));
-        }
-
-        run.complete_step()?;
-
-        let model_context = run.begin_step(RunPhase::AgentLoop)?;
-        ensure_turn_not_aborted(agent_turn)?;
-        let mut recorder_rx = agent_turn.subscribe();
-        let store = self.store.clone();
-        let progress_runs = self.run_engine.clone();
-        let session_id = self.session_id.clone();
-        let recorder_run_id = run_id.clone();
-        let conversation_tx = self.conversation_tx.clone();
-        let mut recorder = tokio::spawn(crate::runtime::blocking::inherit_round(async move {
-            let mut projector = ConversationProjector::new(initial_turn);
-            let mut terminal_event = None;
-            let mut last_flush = std::time::Instant::now();
-            let mut pending_delta_bytes = 0_usize;
-            loop {
-                let agent_event = match recorder_rx.recv().await {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(
-                            run_id = %recorder_run_id,
-                            skipped,
-                            "conversation recorder lagged behind agent events"
-                        );
-                        continue;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                let terminal = matches!(
-                    agent_event,
-                    AgentEvent::Done { .. } | AgentEvent::Error { .. }
-                );
-                let conversation_events = projector.apply_agent_event(agent_event.clone());
-                let boundary = conversation_events
-                    .iter()
-                    .any(ConversationEvent::is_boundary);
-                for event in &conversation_events {
-                    if let ConversationEvent::ItemDelta { delta, .. } = event {
-                        pending_delta_bytes = pending_delta_bytes.saturating_add(delta.len());
-                    }
-                    if matches!(event, ConversationEvent::TurnCompleted { .. }) {
-                        terminal_event = Some(event.clone());
-                        continue;
-                    }
-                    let _ = conversation_tx.send(event.clone());
-                }
-
-                match &agent_event {
-                    AgentEvent::ToolStart {
-                        tool_name,
-                        tool_call_id,
-                        arguments,
-                        effect_contract,
-                        memory_exposure,
-                    } => {
-                        store
-                            .record_tool_call_start_with_memory_exposure(
-                                &session_id,
-                                &recorder_run_id,
-                                tool_call_id,
-                                tool_name,
-                                arguments,
-                                *effect_contract,
-                                memory_exposure.clone(),
-                            )
-                            .await?;
-                    }
-                    AgentEvent::ToolEnd {
-                        tool_call_id,
-                        result,
-                        outcome,
-                        error,
-                        ..
-                    } => {
-                        store
-                            .record_tool_call_end(tool_call_id, result, *outcome, error.as_deref())
-                            .await?;
-                    }
-                    AgentEvent::Progress {
-                        epoch,
-                        model_iterations,
-                        compacted_messages,
-                        usage,
-                    } => {
-                        progress_runs.record_agent_progress(
-                            &recorder_run_id,
-                            *epoch,
-                            *model_iterations,
-                            *compacted_messages,
-                            usage,
-                        )?;
-                    }
-                    AgentEvent::HarnessDraft { .. } => continue,
-                    AgentEvent::TextDelta { .. }
-                    | AgentEvent::Reasoning { .. }
-                    | AgentEvent::TurnStart { .. }
-                    | AgentEvent::Done { .. }
-                    | AgentEvent::Error { .. } => {}
-                }
-
-                if terminal {
-                    let terminal_turn = projector.turn().clone();
-                    let mut running_turn = terminal_turn.clone();
-                    running_turn.status = ConversationStatus::Running;
-                    running_turn.completed_at_ts = None;
-                    running_turn.elapsed_ms = None;
-                    running_turn.error = None;
-                    store.upsert_conversation_turn(&running_turn).await?;
-                    return anyhow::Ok(RecordedConversation {
-                        terminal_turn,
-                        terminal_event,
-                    });
-                }
-
-                if boundary
-                    || pending_delta_bytes >= 4 * 1024
-                    || last_flush.elapsed() >= std::time::Duration::from_millis(250)
-                {
-                    store.upsert_conversation_turn(projector.turn()).await?;
-                    pending_delta_bytes = 0;
-                    last_flush = std::time::Instant::now();
-                }
-            }
-            store.upsert_conversation_turn(projector.turn()).await?;
-            anyhow::Ok(RecordedConversation {
-                terminal_turn: projector.turn().clone(),
-                terminal_event,
-            })
-        }));
-
-        // This is the provider-invocation boundary. Native memory does not yet
-        // expose an exposure ledger, so selected citations are not counted
-        // earlier during preparation.
-        execution_state.model_started = true;
-        let prompt_result = self
-            .agent
-            .prompt_parts_with_separate_model_input_for_turn(
-                canonical_user_parts,
-                model_parts,
-                ephemeral_prefix_parts,
-                model_context,
-                agent_turn,
-            )
-            .await;
-
-        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut recorder).await {
-            Ok(join_result) => {
-                let recorded = join_result??;
-                execution_state.recorded_turn = Some(recorded.terminal_turn);
-                execution_state.terminal_event = recorded.terminal_event;
-            }
-            Err(_) => {
-                recorder.abort();
-                let _ = recorder.await;
-                tracing::warn!(run_id, "tool event recorder timed out and was stopped");
-            }
-        }
-
-        match &prompt_result {
-            Ok(()) => run.complete_step()?,
-            Err(error) => run.fail_step(&error.to_string())?,
-        }
-
-        run.begin_step(RunPhase::Commit)?;
-        let messages = self.agent.messages().await;
-        self.store
-            .persist_session_messages(&self.session_id, &run_id, &messages)
-            .await?;
-        run.complete_step()?;
-
-        prompt_result?;
         self.metrics.inc_turns();
         Ok(())
     }
@@ -1313,59 +1044,7 @@ impl SessionAgent {
             terminal_error.clone(),
         );
 
-        if let Some(prepared_memory) = execution_state.prepared_memory.take() {
-            let memory = self.memory.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "turn '{}' prepared memory without an active memory service",
-                    durable_run.run_id
-                )
-            })?;
-            let state_commit = self.store.terminal_conversation_commit(&turn)?;
-            let tool_outcome_ids = self
-                .store
-                .terminal_tool_outcome_ids(&durable_run.run_id)
-                .await?;
-            let mut terminal = match status {
-                ConversationStatus::Completed => {
-                    let assistant_message_id = turn.items.iter().rev().find_map(|item| {
-                        matches!(
-                            item.content,
-                            crate::runtime::conversation::ConversationItemContent::AssistantMessage { .. }
-                        )
-                        .then(|| item.item_id.clone())
-                    });
-                    TerminalTurnRef::completed(
-                        &durable_run.run_id,
-                        state_commit,
-                        assistant_message_id,
-                    )
-                }
-                ConversationStatus::Failed => TerminalTurnRef::failed(
-                    &durable_run.run_id,
-                    state_commit,
-                    execution_state.model_started,
-                ),
-                ConversationStatus::Cancelled => TerminalTurnRef::cancelled(
-                    &durable_run.run_id,
-                    state_commit,
-                    execution_state.model_started,
-                ),
-                ConversationStatus::Running | ConversationStatus::Interrupted => unreachable!(),
-            };
-            for tool_outcome_id in tool_outcome_ids {
-                terminal = terminal.with_tool_outcome_id(tool_outcome_id);
-            }
-            memory.end_turn(prepared_memory.token, terminal).await?;
-        } else {
-            // A failure after the durable begin intent may leave an
-            // `AwaitingBegin` job without an in-process capability. Persist the
-            // canonical terminal source; `AssistantMemory::drain` will replay
-            // native capture and close the turn idempotently.
-            self.store.upsert_conversation_turn(&turn).await?;
-            if let Some(memory) = &self.memory {
-                memory.drain(std::time::Duration::ZERO).await?;
-            }
-        }
+        self.store.upsert_conversation_turn(&turn).await?;
 
         // The terminal commit is the latency boundary. A bounded, coalescing
         // wakeup lets Dream/Lawyer run after this method returns without
@@ -1708,9 +1387,6 @@ impl Runtime {
     pub fn router(&self) -> &Arc<crate::llm::router::LlmRouter> {
         &self.router
     }
-    pub fn tool_registry(&self) -> &Arc<ToolRegistry> {
-        &self.tool_registry
-    }
     pub fn harness(&self) -> &Arc<crate::harness::AttemptCoordinator> {
         &self.session_runtime.harness
     }
@@ -1754,12 +1430,6 @@ impl Runtime {
 
     pub fn skills(&self) -> &[SkillPackage] {
         self.skills.as_ref()
-    }
-
-    pub fn runtime_memory(&self) -> anyhow::Result<&RuntimeMemoryHandle> {
-        self.runtime_memory
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("knowledge/memory is not available in this bundle"))
     }
 
     pub fn graph_engine(&self) -> anyhow::Result<&Arc<GraphEngine>> {
@@ -1982,21 +1652,6 @@ impl Runtime {
                 }
             }
         }
-    }
-
-    /// Finish an operator-driven graph transition and refresh the legacy
-    /// declarative-workflow projection when this graph belongs to one.
-    ///
-    /// Graph-native runs make the reconciliation call a no-op. Keeping this
-    /// boundary in the shared runtime prevents the API, CLI, and TUI from
-    /// advancing durable graph truth without also updating workflow history
-    /// and datasource cursors.
-    pub fn continue_graph_operator_run(
-        &self,
-        run: GraphRun,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GraphRun>> + Send + 'static>> {
-        let run_id = run.run_id.clone();
-        self.own_graph_operator(run_id, async move { Ok(run) })
     }
 
     pub fn cancel_graph_operator_run(
@@ -3357,9 +3012,8 @@ mod tests {
             runtime.session_runtime.builder.clone(),
             SessionRuntimeDependencies {
                 harness: runtime.harness().clone(),
-                context: Some(runtime.context.clone()),
+                context: runtime.context.clone(),
                 store: runtime.store.clone(),
-                memory: runtime.memory.clone(),
                 run_engine: runtime.run_engine.clone(),
                 prompts: runtime.session_runtime.prompts().clone(),
                 metrics: runtime.metrics.clone(),
@@ -3635,8 +3289,7 @@ mod tests {
             session_id: "durable-session".to_string(),
             agent,
             store: runtime.store.clone(),
-            memory: runtime.memory.clone(),
-            context: Some(runtime.context.clone()),
+            context: runtime.context.clone(),
             run_engine: runtime.run_engine.clone(),
             prompts: runtime.session_runtime.prompts().clone(),
             metrics: runtime.metrics.clone(),
@@ -3721,8 +3374,7 @@ mod tests {
             session_id: "canonical-session".to_string(),
             agent: agent.clone(),
             store: runtime.store.clone(),
-            memory: runtime.memory.clone(),
-            context: Some(runtime.context.clone()),
+            context: runtime.context.clone(),
             run_engine: runtime.run_engine.clone(),
             prompts: runtime.session_runtime.prompts().clone(),
             metrics: runtime.metrics.clone(),
@@ -3809,8 +3461,7 @@ mod tests {
                 AgentConfig::default(),
             )),
             store: runtime.store.clone(),
-            memory: runtime.memory.clone(),
-            context: Some(runtime.context.clone()),
+            context: runtime.context.clone(),
             run_engine: runtime.run_engine.clone(),
             prompts: runtime.session_runtime.prompts().clone(),
             metrics: runtime.metrics.clone(),
@@ -3899,8 +3550,7 @@ mod tests {
                 AgentConfig::default(),
             )),
             store: runtime.store.clone(),
-            memory: runtime.memory.clone(),
-            context: Some(runtime.context.clone()),
+            context: runtime.context.clone(),
             run_engine: runtime.run_engine.clone(),
             prompts: runtime.session_runtime.prompts().clone(),
             metrics: runtime.metrics.clone(),
@@ -3941,8 +3591,7 @@ mod tests {
                 AgentConfig::default(),
             )),
             store: runtime.store.clone(),
-            memory: runtime.memory.clone(),
-            context: Some(runtime.context.clone()),
+            context: runtime.context.clone(),
             run_engine: runtime.run_engine.clone(),
             prompts: runtime.session_runtime.prompts().clone(),
             metrics: runtime.metrics.clone(),
@@ -4027,8 +3676,7 @@ mod tests {
                 AgentConfig::default(),
             )),
             store: runtime.store.clone(),
-            memory: runtime.memory.clone(),
-            context: Some(runtime.context.clone()),
+            context: runtime.context.clone(),
             run_engine: runtime.run_engine.clone(),
             prompts: runtime.session_runtime.prompts().clone(),
             metrics: runtime.metrics.clone(),
@@ -4119,8 +3767,7 @@ mod tests {
                 AgentConfig::default(),
             )),
             store: runtime.store.clone(),
-            memory: runtime.memory.clone(),
-            context: Some(runtime.context.clone()),
+            context: runtime.context.clone(),
             run_engine: runtime.run_engine.clone(),
             prompts: runtime.session_runtime.prompts().clone(),
             metrics: runtime.metrics.clone(),
@@ -4245,8 +3892,7 @@ mod tests {
                     AgentConfig::default(),
                 )),
                 store: runtime.store.clone(),
-                memory: runtime.memory.clone(),
-                context: Some(runtime.context.clone()),
+                context: runtime.context.clone(),
                 run_engine: runtime.run_engine.clone(),
                 prompts: runtime.session_runtime.prompts().clone(),
                 metrics: runtime.metrics.clone(),

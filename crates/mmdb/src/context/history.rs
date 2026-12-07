@@ -34,11 +34,6 @@ impl ContextStore<'_> {
         if !matches!(self.access.actor, Actor::System | Actor::Operator) {
             return Err(ContextError::AccessDenied);
         }
-        if limit == 0 || limit > 100 {
-            return Err(ContextError::InvalidInput(
-                "session page limit must be 1..=100".into(),
-            ));
-        }
         if let Some(after) = after {
             validate_name(after, "session cursor")?;
         }
@@ -48,43 +43,35 @@ impl ContextStore<'_> {
             || prefix.clone(),
             |session| session_key(&self.access.owner, session),
         );
-        let mut sessions = Vec::new();
-        let mut next = None;
-        for (scanned, entry) in self.parts.history_heads.range(start.clone()..).enumerate() {
-            let (key, value) = entry?;
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            if after.is_some() && key.as_ref() == start {
-                continue;
-            }
-            if sessions.len() == limit || scanned >= 4096 {
-                return Ok(HistorySessionPage { sessions, next });
-            }
-            let tail = &key[prefix.len()..];
-            if tail.len() < 4 {
-                return Err(ContextError::Corrupt("invalid session index".into()));
-            }
-            let length = u32::from_be_bytes(
-                tail[..4]
-                    .try_into()
-                    .map_err(|_| ContextError::Corrupt("invalid session length".into()))?,
-            ) as usize;
-            if length != tail.len() - 4 {
-                return Err(ContextError::Corrupt("invalid session key length".into()));
-            }
-            let session = String::from_utf8(tail[4..].to_vec())
-                .map_err(|_| ContextError::Corrupt("invalid session identity".into()))?;
-            let head: SessionHead = decode(&value)?;
-            next = Some(session.clone());
-            if self.check_scope(&head.scope).is_ok() {
-                sessions.push(session);
-            }
-        }
-        Ok(HistorySessionPage {
-            sessions,
-            next: None,
-        })
+        let (sessions, next) = paginate_prefix(
+            &self.parts.history_heads,
+            &prefix,
+            start,
+            after.is_some(),
+            limit,
+            "session page limit must be 1..=100",
+            |key, _| {
+                let tail = &key[prefix.len()..];
+                if tail.len() < 4 {
+                    return Err(ContextError::Corrupt("invalid session index".into()));
+                }
+                let length = u32::from_be_bytes(
+                    tail[..4]
+                        .try_into()
+                        .map_err(|_| ContextError::Corrupt("invalid session length".into()))?,
+                ) as usize;
+                if length != tail.len() - 4 {
+                    return Err(ContextError::Corrupt("invalid session key length".into()));
+                }
+                String::from_utf8(tail[4..].to_vec())
+                    .map_err(|_| ContextError::Corrupt("invalid session identity".into()))
+            },
+            |session, value| {
+                let head: SessionHead = decode(value)?;
+                Ok(self.check_scope(&head.scope).is_ok().then(|| session.clone()))
+            },
+        )?;
+        Ok(HistorySessionPage { sessions, next })
     }
 
     /// Appends an exact payload using bounded buffers. No event becomes visible

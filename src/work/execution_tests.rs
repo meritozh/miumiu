@@ -541,8 +541,7 @@ where
         crate::runtime::chat_runtime::SessionRuntimeDependencies {
             harness,
             store: f.runtime.clone(),
-            memory: None,
-            context: Some(context),
+            context,
             run_engine: runs,
             prompts,
             metrics: Arc::new(crate::runtime::metrics::Metrics::new()),

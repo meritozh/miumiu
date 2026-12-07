@@ -294,10 +294,7 @@ impl ContextStore<'_> {
             ));
         }
         if (state == RecordState::Purged
-            || matches!(
-                expected.record.kind,
-                RecordKind::History | RecordKind::ActionExecution
-            ))
+            || expected.record.kind == RecordKind::History)
             && !matches!(self.access.actor, Actor::User | Actor::Operator)
         {
             return Err(ContextError::AccessDenied);

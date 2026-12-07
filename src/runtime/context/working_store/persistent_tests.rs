@@ -23,7 +23,13 @@ fn open(dir: &Path, initial: bool) -> (Arc<MemoryDatabase>, Arc<StateStore>, Wor
         )
         .unwrap(),
     );
-    let service = WorkingContext::new(db.clone(), state.clone(), true).unwrap();
+    let service = WorkingContext::with_trace(
+        db.clone(),
+        state.clone(),
+        true,
+        Arc::new(miumiu_contracts::log::TracingSink),
+    )
+    .unwrap();
     (db, state, service)
 }
 

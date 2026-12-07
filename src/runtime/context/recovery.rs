@@ -229,16 +229,13 @@ impl ContextCoordinator {
         &self,
         session: &str,
     ) -> anyhow::Result<(Vec<Message>, u64)> {
-        for _ in 0..3 {
-            let epoch = self.availability_epoch().await?;
-            let messages = self
-                .restore_available_window(session, MAX_RESTORE_BYTES, None, None)
-                .await?;
-            if self.availability_epoch().await? == epoch {
-                return Ok((messages, epoch));
-            }
-        }
-        anyhow::bail!("context changed repeatedly during window recovery; retry after it settles")
+        self.restore_at_stable_epoch(
+            session,
+            None,
+            None,
+            "context changed repeatedly during window recovery; retry after it settles",
+        )
+        .await
     }
 
     pub(crate) async fn restore_turn_window_at_epoch(
@@ -248,42 +245,45 @@ impl ContextCoordinator {
         if run.parent_run_id.is_none() {
             return self.restore_window_at_epoch(&run.thread_id).await;
         }
-        for _ in 0..3 {
-            let epoch = self.availability_epoch().await?;
-            let messages = self
-                .restore_available_window(
-                    &run.thread_id,
-                    MAX_RESTORE_BYTES,
-                    Some(&run.run_id),
-                    None,
-                )
-                .await?;
-            if self.availability_epoch().await? == epoch {
-                return Ok((messages, epoch));
-            }
-        }
-        anyhow::bail!("context changed repeatedly during child window recovery")
+        self.restore_at_stable_epoch(
+            &run.thread_id,
+            Some(&run.run_id),
+            None,
+            "context changed repeatedly during child window recovery",
+        )
+        .await
     }
 
     pub(crate) async fn restore_before_execution(
         &self,
         run: &RunContext,
     ) -> anyhow::Result<(Vec<Message>, u64)> {
+        self.restore_at_stable_epoch(
+            &run.thread_id,
+            None,
+            Some(&run.run_id),
+            "context changed repeatedly during work input recovery",
+        )
+        .await
+    }
+
+    async fn restore_at_stable_epoch(
+        &self,
+        session: &str,
+        run: Option<&str>,
+        exclude_run: Option<&str>,
+        conflict_msg: &str,
+    ) -> anyhow::Result<(Vec<Message>, u64)> {
         for _ in 0..3 {
             let epoch = self.availability_epoch().await?;
             let messages = self
-                .restore_available_window(
-                    &run.thread_id,
-                    MAX_RESTORE_BYTES,
-                    None,
-                    Some(&run.run_id),
-                )
+                .restore_available_window(session, MAX_RESTORE_BYTES, run, exclude_run)
                 .await?;
-            if epoch == self.availability_epoch().await? {
+            if self.availability_epoch().await? == epoch {
                 return Ok((messages, epoch));
             }
         }
-        anyhow::bail!("context changed repeatedly during work input recovery")
+        anyhow::bail!("{conflict_msg}")
     }
 
     pub(super) async fn restore_available_window(

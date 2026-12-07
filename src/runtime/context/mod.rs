@@ -35,7 +35,6 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
 use history::{rejected_intent, HistoryIntent, NS_PENDING};
-const NS_ANCHORS: &str = "context.turn_anchors";
 const OWNER: &str = "local-user";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -86,7 +85,6 @@ impl ContextCoordinator {
                 // External execution facts remain in the runtime ledger.
                 for namespace in [
                     NS_PENDING,
-                    NS_ANCHORS,
                     "context.pending_checkpoints",
                     "context.compact",
                     "context.dialogue_revision",
@@ -307,7 +305,7 @@ impl ContextCoordinator {
         self: &Arc<Self>,
         run: RunContext,
         parts: Vec<ChatContentPart>,
-        turn: ConversationTurnRecord,
+        mut turn: ConversationTurnRecord,
         events: Option<broadcast::Sender<ConversationEvent>>,
     ) -> anyhow::Result<Arc<ContextTurn>> {
         anyhow::ensure!(
@@ -315,71 +313,27 @@ impl ContextCoordinator {
             "work input requires its authority"
         );
         self.runtime.claim_chat_session(&run.thread_id)?;
-        self.begin_sourced_turn(run, parts, turn, events, None)
-            .await
-    }
-
-    pub(crate) async fn begin_sourced_turn(
-        self: &Arc<Self>,
-        run: RunContext,
-        parts: Vec<ChatContentPart>,
-        mut turn: ConversationTurnRecord,
-        events: Option<broadcast::Sender<ConversationEvent>>,
-        sources: Option<Vec<RecordPin>>,
-    ) -> anyhow::Result<Arc<ContextTurn>> {
-        let delegated = sources.is_some();
-        if delegated {
-            anyhow::ensure!(
-                run.kind == crate::runtime::run::RunKind::Subagent
-                    && run.parent_run_id.is_some()
-                    && run.work.is_none()
-                    && !self.runtime.is_chat_session(&run.thread_id)?,
-                "delegated input requires a private child Run"
-            );
-            if let Some(item) = turn.items.first_mut() {
-                item.content = crate::runtime::conversation::ConversationItemContent::Notice {
-                    level: crate::runtime::conversation::NoticeLevel::Info,
-                    text: crate::llm::types::content_parts_text(&parts),
-                };
-            }
-        }
         let epoch = self.availability_epoch().await?;
         let parts = self.snapshot_parts(parts).await?;
-        let mut payload = serde_json::to_value(UserHistory {
+        let payload = serde_json::to_value(UserHistory {
             parts: parts.clone(),
             turn: turn.clone(),
         })?;
-        if delegated {
-            payload["delegated_input"] = true.into();
-        }
         let receipt = self
             .append_with_sources(
                 &run,
                 format!("{}:user", run.run_id),
-                if delegated {
-                    HistoryKind::Notice
-                } else {
-                    HistoryKind::UserMessage
-                },
+                HistoryKind::UserMessage,
                 payload,
-                sources.clone().unwrap_or_default(),
+                Vec::new(),
             )
             .await?;
-        let state = self.state.clone();
-        let key = run.run_id.clone();
-        let value = serde_json::to_value(&receipt)?;
-        self.blocking
-            .run(move || state.put(NS_ANCHORS, key, value))
-            .await??;
-        let mut turn = turn;
         if let Some(user) = turn.items.first_mut() {
             user.source = Some(receipt.pin.clone());
         }
-        if !delegated {
-            self.runtime
-                .ensure_chat_session(&run.thread_id, "chat")
-                .await?;
-        }
+        self.runtime
+            .ensure_chat_session(&run.thread_id, "chat")
+            .await?;
         self.runtime.cache_conversation_turn(&turn)?;
         self.working_boundary(
             &run,
@@ -390,11 +344,15 @@ impl ContextCoordinator {
             },
         )
         .await;
-        let context = ContextTurn::new(self.clone(), run, turn, receipt, events, parts, epoch);
-        if let Some(sources) = sources {
-            context.add_context_sources(sources).await?;
-        }
-        Ok(context)
+        Ok(ContextTurn::new(
+            self.clone(),
+            run,
+            turn,
+            receipt,
+            events,
+            parts,
+            epoch,
+        ))
     }
 
     /// A delegated prompt is a sourced execution notice in the existing work
@@ -473,12 +431,6 @@ impl ContextCoordinator {
                 input.guard_sources(),
             )
             .await?;
-        let state = self.state.clone();
-        let key = input.run.run_id.clone();
-        let value = serde_json::to_value(&receipt)?;
-        self.blocking
-            .run(move || state.put(NS_ANCHORS, key, value))
-            .await??;
         if let Some(item) = turn.items.first_mut() {
             item.source = Some(receipt.pin.clone());
         }
