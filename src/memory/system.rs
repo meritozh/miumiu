@@ -1316,8 +1316,6 @@ impl AssistantMemory {
             RecallQuery {
                 text: bounded_native_recall_query(&input.recall_query),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: DEFAULT_RECALL_CANDIDATES,
             },
@@ -2175,8 +2173,6 @@ impl AssistantMemory {
         let recalled = self.memory.recall(RecallQuery {
             text: query,
             scopes,
-            observed_from_ms: None,
-            observed_to_ms: None,
             valid_at_ms: None,
             limit,
         })?;
@@ -2518,8 +2514,6 @@ impl AssistantMemory {
             RecallQuery {
                 text: bounded_native_recall_query(&user_text),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: DEFAULT_RECALL_CANDIDATES,
             },
@@ -3431,7 +3425,7 @@ mod tests {
         let memory_path = temp.path().join("memory");
         let runtime_path = temp.path().join("runtime");
         let evidence_id = {
-            let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+            let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
             let state = Arc::new(open_test_state(&runtime_path));
             let system = AssistantMemory::new(Arc::clone(&memory), state);
 
@@ -3457,7 +3451,7 @@ mod tests {
         };
 
         let reopened = AssistantMemory::new(
-            Arc::new(MemoryDatabase::open(&memory_path).unwrap()),
+            Arc::new(MemoryDatabase::open_context(&memory_path).unwrap()),
             Arc::new(open_test_state(&runtime_path)),
         );
         let retry = reopened
@@ -3471,7 +3465,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_user_text_uses_a_nonfatal_marked_native_projection() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let system = AssistantMemory::new(memory.clone(), store.shared_state());
         let exact = format!("CANONICAL_SOURCE_SENTINEL {}", "大🫖".repeat(160_000));
@@ -3552,7 +3546,7 @@ mod tests {
     #[tokio::test]
     async fn purging_evidence_revokes_exact_runtime_source_resolution() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let bootstrap = AssistantMemory::bootstrap(memory.clone(), store.shared_state());
         let conversation = ConversationTurnRecord::new(
@@ -3628,7 +3622,7 @@ mod tests {
     #[tokio::test]
     async fn zero_timeout_drain_is_bounded_and_reports_remaining_jobs() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
         for index in 0..(MAX_DRAIN_BATCH + 5) {
@@ -3702,7 +3696,7 @@ mod tests {
     #[tokio::test]
     async fn a_busy_session_does_not_block_beginning_an_independent_session() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let state = Arc::new(
             StateStore::open_path(
                 temp.path().join("runtime"),
@@ -3741,7 +3735,7 @@ mod tests {
     #[tokio::test]
     async fn first_operation_finishes_a_deferred_runtime_era_cutover() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         state
             .put(
@@ -3788,7 +3782,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_head_batch_cannot_starve_a_later_runnable_job() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let state = Arc::new(
             StateStore::open_path(
                 temp.path().join("runtime"),
@@ -3921,7 +3915,7 @@ mod tests {
     #[tokio::test]
     async fn dead_letters_cannot_starve_a_later_schedulable_job() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
 
@@ -4022,7 +4016,7 @@ mod tests {
     #[tokio::test]
     async fn third_provider_timeout_parks_the_pipeline_job_as_dead_letter() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let bootstrap = AssistantMemory::bootstrap_with_inference(
             memory,
@@ -4101,7 +4095,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_pipeline_checkpoint_is_parked_without_blocking_the_scheduler() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let bootstrap = AssistantMemory::bootstrap_with_inference(
             memory,
@@ -4162,7 +4156,7 @@ mod tests {
         let expected_response;
 
         {
-            let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+            let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
             let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
             let bootstrap = AssistantMemory::bootstrap(memory, store.shared_state());
             create_pending_processing_job(
@@ -4246,7 +4240,7 @@ mod tests {
                 .is_none());
         }
 
-        let memory = Arc::new(MemoryDatabase::open(&memory_path).unwrap());
+        let memory = Arc::new(MemoryDatabase::open_context(&memory_path).unwrap());
         let state = Arc::new(open_test_state(&runtime_path));
         let reopened = AssistantMemory::bootstrap(memory, state);
         let replay = reopened
@@ -4282,7 +4276,7 @@ mod tests {
         let evidence_id;
 
         {
-            let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+            let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
             let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
             let bootstrap = AssistantMemory::bootstrap(memory.clone(), store.shared_state());
             evidence_id = create_pending_processing_job(
@@ -4415,7 +4409,7 @@ mod tests {
             }
         }
 
-        let memory = Arc::new(MemoryDatabase::open(&memory_path).unwrap());
+        let memory = Arc::new(MemoryDatabase::open_context(&memory_path).unwrap());
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
         let reopened = AssistantMemory::bootstrap(memory.clone(), store.shared_state());
         let MemoryResponse::OutboxJobs { jobs } = reopened
@@ -4443,7 +4437,7 @@ mod tests {
     #[tokio::test]
     async fn durable_outbox_worker_checkpoints_review_and_completes_without_activation() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let bootstrap = AssistantMemory::bootstrap_with_inference(
             memory.clone(),
@@ -4501,8 +4495,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "user prefers oolong tea".into(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 25,
             })
@@ -4517,7 +4509,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let memory_path = temp.path().join("memory");
         let runtime_path = temp.path().join("runtime");
-        let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
         let state = Arc::new(
             StateStore::open_path(
                 &runtime_path,
@@ -4578,7 +4570,7 @@ mod tests {
         drop(state);
 
         let reopened = AssistantMemory::new(
-            Arc::new(MemoryDatabase::open(&memory_path).unwrap()),
+            Arc::new(MemoryDatabase::open_context(&memory_path).unwrap()),
             Arc::new(
                 StateStore::open_path(
                     &runtime_path,
@@ -4619,7 +4611,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+            let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
             let system = AssistantMemory::new(memory, store.shared_state());
             system
                 .begin_turn(BeginTurn::new(
@@ -4638,7 +4630,7 @@ mod tests {
 
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
         let system = AssistantMemory::new(
-            Arc::new(MemoryDatabase::open(&memory_path).unwrap()),
+            Arc::new(MemoryDatabase::open_context(&memory_path).unwrap()),
             store.shared_state(),
         );
         let first = system.drain(Duration::ZERO).await.unwrap();
@@ -4710,7 +4702,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+            let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
             let system = AssistantMemory::new(Arc::clone(&memory), store.shared_state());
             system.fail_next_begin_after_native_capture();
             let failure = system
@@ -4734,7 +4726,7 @@ mod tests {
         let recovery = recovery_engine.recover_incomplete().await.unwrap();
         assert_eq!(recovery.runs, 1);
         assert_eq!(recovery.conversation_turns, 1);
-        let memory = Arc::new(MemoryDatabase::open(&memory_path).unwrap());
+        let memory = Arc::new(MemoryDatabase::open_context(&memory_path).unwrap());
         let system = AssistantMemory::new(Arc::clone(&memory), store.shared_state());
         system.drain(Duration::ZERO).await.unwrap();
         let (_, recovered_job) = get_job(store.state(), run_id).unwrap().unwrap();
@@ -4755,7 +4747,7 @@ mod tests {
     #[tokio::test]
     async fn begin_recovery_never_repins_evidence_purged_after_native_capture() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let bootstrap = AssistantMemory::bootstrap(Arc::clone(&memory), store.shared_state());
         let run_id = "purged-partial-native-begin";
@@ -4787,8 +4779,6 @@ mod tests {
                 RecallQuery {
                     text: bounded_native_recall_query(user_text),
                     scopes: vec![Scope::Personal],
-                    observed_from_ms: None,
-                    observed_to_ms: None,
                     valid_at_ms: None,
                     limit: DEFAULT_RECALL_CANDIDATES,
                 },
@@ -4847,7 +4837,7 @@ mod tests {
         let runtime_path = temp.path().join("runtime");
         let run_id = "run-pending-tool-source";
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
-        let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
         let bootstrap = AssistantMemory::bootstrap(Arc::clone(&memory), store.shared_state());
 
         let mut conversation = ConversationTurnRecord::new(
@@ -4935,7 +4925,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let memory_path = temp.path().join("memory");
         let runtime_path = temp.path().join("runtime");
-        let memory = Arc::new(MemoryDatabase::create(&memory_path).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
         let state = Arc::new(open_test_state(&runtime_path));
         let bootstrap = AssistantMemory::bootstrap(Arc::clone(&memory), state);
         let prepared = bootstrap
@@ -4959,7 +4949,7 @@ mod tests {
         drop(bootstrap);
         drop(memory);
 
-        let memory = Arc::new(MemoryDatabase::open(&memory_path).unwrap());
+        let memory = Arc::new(MemoryDatabase::open_context(&memory_path).unwrap());
         let bootstrap = AssistantMemory::bootstrap(
             Arc::clone(&memory),
             Arc::new(open_test_state(&runtime_path)),
@@ -4981,7 +4971,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_conversation_cas_conflict_leaves_outbox_uncommitted() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let state = Arc::new(
             StateStore::open_path(
                 temp.path().join("runtime"),
@@ -5027,7 +5017,7 @@ mod tests {
     #[tokio::test]
     async fn phase_one_rejects_task_scope_before_native_capture() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let system = AssistantMemory::new(
             Arc::clone(&memory),
             Arc::new(open_test_state(temp.path().join("runtime"))),
@@ -5048,7 +5038,7 @@ mod tests {
     #[tokio::test]
     async fn operator_can_remember_inspect_correct_and_retry_retraction() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let bootstrap = AssistantMemory::bootstrap(
             Arc::clone(&memory),
             Arc::new(open_test_state(temp.path().join("runtime"))),
@@ -5137,7 +5127,7 @@ mod tests {
         };
 
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let evidence = memory
             .capture_evidence(
                 OperationContext::new(Actor::User),
@@ -5154,8 +5144,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "hand-picked oolong".to_string(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 5,
             })

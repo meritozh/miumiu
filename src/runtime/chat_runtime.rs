@@ -169,8 +169,7 @@ impl SessionRuntime {
     }
 
     pub(crate) async fn restore_default_session(&self) -> anyhow::Result<()> {
-        let messages = self.store.load_chat_messages("default").await?;
-        self.default_session.restore_messages(&messages).await?;
+        self.default_session.restore_messages().await?;
         self.store.ensure_chat_session("default", "chat").await
     }
 
@@ -205,8 +204,7 @@ impl SessionRuntime {
                     scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
                     last_active: std::sync::atomic::AtomicU64::new(now),
                 });
-                let messages = self.store.load_chat_messages(id).await?;
-                session.restore_messages(&messages).await?;
+                session.restore_messages().await?;
                 self.store.ensure_chat_session(id, "chat").await?;
                 Ok(session)
             })
@@ -442,10 +440,7 @@ impl SessionAgent {
         Ok(())
     }
 
-    pub async fn restore_messages(
-        &self,
-        _messages: &[crate::llm::types::ChatMessage],
-    ) -> anyhow::Result<()> {
+    pub async fn restore_messages(&self) -> anyhow::Result<()> {
         self.agent
             .restore_model_window(self.context.restore_window(&self.session_id).await?)
             .await;
@@ -977,14 +972,11 @@ impl SessionAgent {
             Err(error) => run.fail_step(&error.to_string())?,
         }
         run.begin_step(RunPhase::Commit)?;
-        // This is a disposable working view; mmdb remains the original authority.
-        self.store
-            .persist_session_messages(
-                &self.session_id,
-                &context.run.run_id,
-                &self.agent.messages().await,
-            )
-            .await?;
+        if self.store.work_session_owner(&self.session_id)?.is_none() {
+            self.store
+                .ensure_chat_session(&self.session_id, "chat")
+                .await?;
+        }
         run.complete_step()?;
         result?;
         self.metrics.inc_turns();
@@ -2750,7 +2742,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn background_wakeup_projects_a_terminal_turn_without_shutdown() {
         let temp = tempfile::tempdir().unwrap();
-        let memory_db = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory_db = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let dream_called = Arc::new(tokio::sync::Notify::new());
         let dream_calls = Arc::new(AtomicUsize::new(0));
@@ -2812,7 +2804,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_startup_wakeup_drains_more_than_three_full_batches() {
         let temp = tempfile::tempdir().unwrap();
-        let memory_db = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory_db = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let dream_called = Arc::new(tokio::sync::Notify::new());
         let dream_calls = Arc::new(AtomicUsize::new(0));
@@ -3149,17 +3141,6 @@ mod tests {
         let runtime = build_runtime(&tmp).await;
         seed_native_session(&runtime, "default", "persisted default", None).await;
         runtime
-            .store
-            .persist_session_messages(
-                "default",
-                "seed-default",
-                &[crate::llm::types::ChatMessage::User(
-                    "stale display cache".into(),
-                )],
-            )
-            .await
-            .unwrap();
-        runtime
             .shutdown(std::time::Duration::from_secs(5))
             .await
             .unwrap();
@@ -3184,17 +3165,6 @@ mod tests {
         let runtime = build_runtime(&tmp).await;
         let _session = runtime.try_create_session("restored").await.unwrap();
         seed_native_session(&runtime, "restored", "remember me", Some("remembered")).await;
-        runtime
-            .store
-            .persist_session_messages(
-                "restored",
-                "seed-turn",
-                &[crate::llm::types::ChatMessage::User(
-                    "stale display cache".into(),
-                )],
-            )
-            .await
-            .unwrap();
 
         assert!(runtime.drop_session("restored").await);
         let restored = runtime.try_create_session("restored").await.unwrap();
@@ -3205,9 +3175,6 @@ mod tests {
         assert!(messages.iter().any(
             |message| matches!(message, crate::llm::types::ChatMessage::Assistant(text) if text == "remembered")
         ));
-        assert!(!messages
-            .iter()
-            .any(|message| message.text_for_storage().contains("stale display cache")));
     }
 
     async fn seed_native_session(
@@ -3402,11 +3369,13 @@ mod tests {
         assert!(model_text.contains("Context:"));
         assert!(model_text.contains("What is my preferred name?"));
 
-        let persisted = runtime
-            .store
-            .load_chat_messages("canonical-session")
-            .await
-            .unwrap();
+        let persisted = crate::llm::providers::convert::rig_messages_to_chat(
+            &runtime
+                .context
+                .restore_window("canonical-session")
+                .await
+                .unwrap(),
+        );
         let persisted_text = persisted
             .iter()
             .map(ChatMessage::text_for_storage)

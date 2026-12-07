@@ -92,7 +92,6 @@ pub struct AgentProgressRecord {
 pub struct RecoveryReport {
     pub runs: usize,
     pub steps: usize,
-    pub chat_turns: usize,
     pub conversation_turns: usize,
 }
 
@@ -105,8 +104,8 @@ pub struct ToolReceiptFact {
 }
 
 /// Session projections participate in the same runtime store as run facts.
-/// The application implements the ownership checks, legacy turn projection,
-/// and receipt lookup used during recovery.
+/// The application implements the ownership checks and receipt lookup used
+/// during recovery.
 #[async_trait::async_trait]
 pub trait RunProjections: Send + Sync {
     /// A host-owned dispatch may outlive its local observer. Restart cleanup
@@ -121,13 +120,5 @@ pub trait RunProjections: Send + Sync {
         run: &str,
         after: Option<&[u8]>,
     ) -> anyhow::Result<(Vec<ToolReceiptFact>, Option<Vec<u8>>)>;
-    async fn start_chat_turn(&self, session: &str, run: &str) -> anyhow::Result<()>;
-    async fn finish_chat_turn(
-        &self,
-        run: &str,
-        status: &str,
-        error: Option<&str>,
-    ) -> anyhow::Result<()>;
-    async fn interrupt_running_chat_turns(&self, error: &str) -> anyhow::Result<usize>;
     async fn interrupt_running_conversation_turns(&self, error: &str) -> anyhow::Result<usize>;
 }

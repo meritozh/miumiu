@@ -22,9 +22,6 @@ use ulid::Ulid;
 #[path = "context/mod.rs"]
 pub mod context;
 
-/// Exact outer format recognized by both native opening and reset planning.
-pub const MEMORY_STORE_FORMAT_ID: &str = "mmdb-native-memory-v1";
-
 const PART_NATIVE_METADATA: &str = "native_internal_metadata_v1";
 const NATIVE_METADATA_KEY: &[u8] = b"native-memory-metadata";
 const PART_REVISIONS: &str = "native_revisions_v2";
@@ -35,7 +32,6 @@ const PART_ARTIFACT_SNAPSHOT_BLOBS: &str = "native_artifact_snapshot_blobs_v1";
 const PART_PAYLOADS: &str = "native_erasable_payloads_v1";
 const PART_LEXICAL_DOCS: &str = "native_lexical_documents_v1";
 const PART_LEXICAL_POSTINGS: &str = "native_lexical_postings_v1";
-const PART_TIME_INDEX: &str = "native_observed_time_v1";
 const PART_DEPENDENCIES: &str = "native_dependencies_v1";
 const PART_AUDIT: &str = "native_audit_events_v1";
 const PART_OPERATIONS: &str = "native_operations_v1";
@@ -198,10 +194,8 @@ impl OperationContext {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Scope {
     Personal,
-    Workspace(Ulid),
     Session(Ulid),
     Artifact(Ulid),
-    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,15 +519,6 @@ pub enum ArtifactEvidenceProvenance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewClaim {
-    pub domain: ClaimDomain,
-    pub scope: Scope,
-    pub temporal: TemporalFacts,
-    pub proposition: String,
-    pub evidence_ids: Vec<EvidenceId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RememberUserClaim {
     pub domain: ClaimDomain,
     pub scope: Scope,
@@ -655,16 +640,6 @@ pub enum RelationKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewSemanticRelation {
-    pub from: RecordRef,
-    pub to: RecordRef,
-    pub kind: RelationKind,
-    pub scope: Scope,
-    pub evidence_ids: Vec<EvidenceId>,
-    pub qualifier: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticRelationRevisionHeader {
     pub id: RelationId,
     pub revision: u64,
@@ -711,9 +686,6 @@ pub struct RelationReceipt {
 pub struct RecallQuery {
     pub text: String,
     pub scopes: Vec<Scope>,
-    pub observed_from_ms: Option<i64>,
-    /// Exclusive upper bound.
-    pub observed_to_ms: Option<i64>,
     pub valid_at_ms: Option<i64>,
     pub limit: usize,
 }
@@ -970,7 +942,6 @@ pub enum ProposalDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdjudicationAuthority {
-    ExplicitUser,
     ExplicitOperator,
 }
 
@@ -1047,8 +1018,6 @@ pub struct RecallFeedback {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditAction {
     EvidenceCaptured,
-    ClaimCreated,
-    RelationCreated,
     RecordRetracted,
     UserClaimRemembered,
     UserClaimCorrected,
@@ -1167,7 +1136,7 @@ struct CandidateMatch {
 
 pub struct MemoryDatabase {
     keyspace: Keyspace,
-    context: Option<context::ContextPartitions>,
+    context: context::ContextPartitions,
     era_id: EraId,
     digest_key: [u8; 32],
     revisions: PartitionHandle,
@@ -1178,7 +1147,6 @@ pub struct MemoryDatabase {
     payloads: PartitionHandle,
     lexical_docs: PartitionHandle,
     lexical_postings: PartitionHandle,
-    time_index: PartitionHandle,
     dependencies: PartitionHandle,
     audit: PartitionHandle,
     operations: PartitionHandle,
@@ -1187,19 +1155,9 @@ pub struct MemoryDatabase {
 }
 
 impl MemoryDatabase {
-    /// Explicitly initialize a new store at an absent path, write the sole
-    /// outer marker, and then open it through the same validation path as every
-    /// later process.
-    pub fn create(root: impl AsRef<Path>) -> MemoryResult<Self> {
-        Self::create_format(root.as_ref(), MEMORY_STORE_FORMAT_ID)
-    }
-
     /// Create a fresh context store. Existing roots are never adopted or reset.
     pub fn create_context(root: impl AsRef<Path>) -> MemoryResult<Self> {
-        Self::create_format(root.as_ref(), context::CONTEXT_STORE_FORMAT_ID)
-    }
-
-    fn create_format(root: &Path, format_id: &str) -> MemoryResult<Self> {
+        let root = root.as_ref();
         let lease = StoreLease::acquire(root)?;
         match fs::symlink_metadata(root) {
             Ok(_) => return Err(MemoryError::StoreAlreadyExists(root.to_path_buf())),
@@ -1208,34 +1166,27 @@ impl MemoryDatabase {
         }
         fs::create_dir(root)?;
         let store_era_id = StoreEraId::new();
-        OuterStoreManifest::new(format_id, store_era_id)?.write_new(root)?;
-        Self::open_with_lease(root, lease, true, format_id)
+        OuterStoreManifest::new(context::CONTEXT_STORE_FORMAT_ID, store_era_id)?
+            .write_new(root)?;
+        Self::open_with_lease(root, lease, true)
     }
 
-    /// Open only an existing root with the exact clean-store marker and format.
+    /// Open only an existing root with the exact clean-store marker and context
+    /// format without converting or modifying an older format.
     /// The outer check happens before fjall sees the path.
-    pub fn open(root: impl AsRef<Path>) -> MemoryResult<Self> {
-        Self::open_format(root.as_ref(), MEMORY_STORE_FORMAT_ID)
-    }
-
-    /// Open the context format without converting or modifying an older format.
     pub fn open_context(root: impl AsRef<Path>) -> MemoryResult<Self> {
-        Self::open_format(root.as_ref(), context::CONTEXT_STORE_FORMAT_ID)
-    }
-
-    fn open_format(root: &Path, format_id: &str) -> MemoryResult<Self> {
+        let root = root.as_ref();
         let lease = StoreLease::acquire(root)?;
         let allow_metadata_initialization = root_contains_only_outer_manifest(root)?;
-        Self::open_with_lease(root, lease, allow_metadata_initialization, format_id)
+        Self::open_with_lease(root, lease, allow_metadata_initialization)
     }
 
     fn open_with_lease(
         root: &Path,
         lease: StoreLease,
         allow_metadata_initialization: bool,
-        format_id: &str,
     ) -> MemoryResult<Self> {
-        let managed = require_managed_store(root, format_id)?;
+        let managed = require_managed_store(root, context::CONTEXT_STORE_FORMAT_ID)?;
         let outer_store_era_id = managed.manifest().store_era_id().as_str().to_owned();
         let era_ulid = outer_store_era_id.parse::<Ulid>().map_err(|error| {
             MemoryError::Corrupt(format!("outer store era is not a ULID: {error}"))
@@ -1257,9 +1208,7 @@ impl MemoryDatabase {
             });
         }
         Ok(Self {
-            context: (format_id == context::CONTEXT_STORE_FORMAT_ID)
-                .then(|| context::ContextPartitions::open(&keyspace))
-                .transpose()?,
+            context: context::ContextPartitions::open(&keyspace)?,
             revisions: open_partition(&keyspace, PART_REVISIONS)?,
             availability: open_partition(&keyspace, PART_AVAILABILITY)?,
             heads: open_partition(&keyspace, PART_HEADS)?,
@@ -1268,7 +1217,6 @@ impl MemoryDatabase {
             payloads: open_partition(&keyspace, PART_PAYLOADS)?,
             lexical_docs: open_partition(&keyspace, PART_LEXICAL_DOCS)?,
             lexical_postings: open_partition(&keyspace, PART_LEXICAL_POSTINGS)?,
-            time_index: open_partition(&keyspace, PART_TIME_INDEX)?,
             dependencies: open_partition(&keyspace, PART_DEPENDENCIES)?,
             audit: open_partition(&keyspace, PART_AUDIT)?,
             operations: open_partition(&keyspace, PART_OPERATIONS)?,
@@ -1398,13 +1346,6 @@ impl MemoryDatabase {
         }))
     }
 
-    pub fn inspect_artifact_collection(
-        &self,
-        id: ArtifactCollectionId,
-    ) -> MemoryResult<Option<ArtifactCollectionRecord>> {
-        self.inspect_artifact_collection_at(id, None)
-    }
-
     fn inspect_artifact_collection_at(
         &self,
         id: ArtifactCollectionId,
@@ -1435,13 +1376,6 @@ impl MemoryDatabase {
             availability,
             label,
         }))
-    }
-
-    pub fn inspect_artifact_snapshot(
-        &self,
-        id: ArtifactSnapshotId,
-    ) -> MemoryResult<Option<ArtifactSnapshotRecord>> {
-        self.inspect_artifact_snapshot_at(id, None)
     }
 
     fn inspect_artifact_snapshot_at(
@@ -1501,7 +1435,7 @@ impl MemoryDatabase {
         // purge between the metadata and blob reads could either surface a
         // false corruption error or return bytes after the purge linearized.
         let _guard = self.write_lock.lock();
-        let Some(record) = self.inspect_artifact_snapshot(id)? else {
+        let Some(record) = self.inspect_artifact_snapshot_at(id, None)? else {
             return Ok(None);
         };
         if !record.payload_available {
@@ -1547,13 +1481,6 @@ impl MemoryDatabase {
             &self.indexes,
             index_id_key(IDX_ARTIFACT_BY_EVIDENCE, evidence_id.0),
         )
-    }
-
-    pub fn inspect_artifact_passage(
-        &self,
-        id: ArtifactPassageId,
-    ) -> MemoryResult<Option<ArtifactPassageRecord>> {
-        self.inspect_artifact_passage_at(id, None)
     }
 
     fn inspect_artifact_passage_at(
@@ -1659,7 +1586,7 @@ impl MemoryDatabase {
             return Ok(receipt);
         }
         let collection = self
-            .inspect_artifact_collection(input.collection_id)?
+            .inspect_artifact_collection_at(input.collection_id, None)?
             .ok_or(MemoryError::NotFound(RecordRef::ArtifactCollection(
                 input.collection_id,
             )))?;
@@ -1768,7 +1695,7 @@ impl MemoryDatabase {
             return Ok(receipt);
         }
         let snapshot =
-            self.inspect_artifact_snapshot(input.snapshot_id)?
+            self.inspect_artifact_snapshot_at(input.snapshot_id, None)?
                 .ok_or(MemoryError::NotFound(RecordRef::ArtifactSnapshot(
                     input.snapshot_id,
                 )))?;
@@ -2073,7 +2000,7 @@ impl MemoryDatabase {
         }
 
         let current = self
-            .inspect_claim(input.target)?
+            .inspect_claim_at(input.target, None)?
             .ok_or(MemoryError::NotFound(RecordRef::Claim(input.target)))?;
         if current.header.revision != input.expected_revision {
             return Err(MemoryError::RevisionConflict {
@@ -2201,92 +2128,6 @@ impl MemoryDatabase {
         Ok(receipt)
     }
 
-    pub fn create_claim(
-        &self,
-        operation: OperationContext,
-        mut input: NewClaim,
-    ) -> MemoryResult<ClaimReceipt> {
-        if operation.actor == Actor::Assistant {
-            return Err(MemoryError::Unauthorized);
-        }
-        input.temporal.validate()?;
-        input.proposition = validate_text(input.proposition, "claim proposition")?;
-        input.evidence_ids.sort();
-        input.evidence_ids.dedup();
-        if input.evidence_ids.is_empty() {
-            return Err(MemoryError::InvalidInput(
-                "a claim requires at least one evidence source".into(),
-            ));
-        }
-        if input.evidence_ids.len() > MAX_EVIDENCE_SOURCES {
-            return Err(MemoryError::InvalidInput(format!(
-                "a claim cannot cite more than {MAX_EVIDENCE_SOURCES} evidence sources"
-            )));
-        }
-        let digest = self.mutation_digest("create_claim", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
-        if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
-            return Ok(receipt);
-        }
-
-        let mut source_classes = Vec::with_capacity(input.evidence_ids.len());
-        for evidence_id in &input.evidence_ids {
-            let evidence = self
-                .inspect_evidence(*evidence_id)?
-                .ok_or(MemoryError::SourceUnavailable(*evidence_id))?;
-            if evidence.availability.state != RecordState::Active {
-                return Err(MemoryError::SourceUnavailable(*evidence_id));
-            }
-            if evidence.header.scope != input.scope {
-                return Err(MemoryError::ScopeMismatch);
-            }
-            if !source_is_admissible(evidence.header.class, input.domain) {
-                return Err(MemoryError::InadmissibleSource {
-                    evidence_id: *evidence_id,
-                    class: evidence.header.class,
-                    domain: input.domain,
-                });
-            }
-            source_classes.push(evidence.header.class);
-        }
-        validate_claim_activation(operation.actor, input.domain, &source_classes)?;
-
-        let recorded_at_ms = now_ms();
-        let id = ClaimId::new();
-        let header = ClaimRevisionHeader {
-            id,
-            revision: 1,
-            previous_revision: None,
-            domain: input.domain,
-            scope: input.scope.clone(),
-            temporal: input.temporal,
-            evidence_ids: input.evidence_ids.clone(),
-            state: RecordState::Active,
-            recorded_at_ms,
-            operation_id: operation.id,
-        };
-        let receipt = ClaimReceipt {
-            id,
-            revision: 1,
-            state: RecordState::Active,
-        };
-        let audit = self.new_audit_event(
-            operation,
-            AuditAction::ClaimCreated,
-            vec![RecordRef::Claim(id)],
-            recorded_at_ms,
-        );
-
-        let mut batch = self.durable_batch();
-        self.stage_claim(&mut batch, &header, &input.proposition)?;
-        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
-        Ok(receipt)
-    }
-
-    pub fn inspect_claim(&self, id: ClaimId) -> MemoryResult<Option<ClaimRecord>> {
-        self.inspect_claim_at(id, None)
-    }
-
     fn inspect_claim_at(
         &self,
         id: ClaimId,
@@ -2318,131 +2159,6 @@ impl MemoryDatabase {
             header,
             proposition,
         }))
-    }
-
-    pub fn create_semantic_relation(
-        &self,
-        operation: OperationContext,
-        mut input: NewSemanticRelation,
-    ) -> MemoryResult<RelationReceipt> {
-        if operation.actor == Actor::Assistant {
-            return Err(MemoryError::Unauthorized);
-        }
-        if input.from == input.to {
-            return Err(MemoryError::InvalidInput(
-                "a semantic relation requires distinct endpoints".into(),
-            ));
-        }
-        if matches!(
-            input.from,
-            RecordRef::SemanticRelation(_) | RecordRef::Proposal(_) | RecordRef::ProposalReview(_)
-        ) || matches!(
-            input.to,
-            RecordRef::SemanticRelation(_) | RecordRef::Proposal(_) | RecordRef::ProposalReview(_)
-        ) {
-            return Err(MemoryError::InvalidInput(
-                "semantic relations cannot use another relation as an endpoint".into(),
-            ));
-        }
-        let from_kind = semantic_endpoint_kind(input.from).ok_or_else(|| {
-            MemoryError::InvalidInput("unsupported semantic relation endpoint".into())
-        })?;
-        let to_kind = semantic_endpoint_kind(input.to).ok_or_else(|| {
-            MemoryError::InvalidInput("unsupported semantic relation endpoint".into())
-        })?;
-        validate_relation_endpoint_kinds(input.kind, from_kind, to_kind)?;
-        if let Some(qualifier) = input.qualifier.take() {
-            input.qualifier = Some(validate_text(qualifier, "relation qualifier")?);
-        }
-        input.evidence_ids.sort();
-        input.evidence_ids.dedup();
-        if input.evidence_ids.is_empty() {
-            return Err(MemoryError::InvalidInput(
-                "a semantic relation requires at least one evidence source".into(),
-            ));
-        }
-        if input.evidence_ids.len() > MAX_EVIDENCE_SOURCES {
-            return Err(MemoryError::InvalidInput(format!(
-                "a semantic relation cannot cite more than {MAX_EVIDENCE_SOURCES} evidence sources"
-            )));
-        }
-        let digest = self.mutation_digest("create_semantic_relation", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
-        if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
-            return Ok(receipt);
-        }
-
-        for endpoint in [input.from, input.to] {
-            let (scope, state, _) = self.record_scope_state_revision(endpoint)?;
-            if scope != input.scope {
-                return Err(MemoryError::ScopeMismatch);
-            }
-            if state != RecordState::Active {
-                return Err(MemoryError::InvalidInput(
-                    "semantic relation endpoints must be active".into(),
-                ));
-            }
-        }
-        let mut source_classes = Vec::with_capacity(input.evidence_ids.len());
-        for evidence_id in &input.evidence_ids {
-            let evidence = self
-                .inspect_evidence(*evidence_id)?
-                .ok_or(MemoryError::SourceUnavailable(*evidence_id))?;
-            if evidence.availability.state != RecordState::Active {
-                return Err(MemoryError::SourceUnavailable(*evidence_id));
-            }
-            if evidence.header.scope != input.scope {
-                return Err(MemoryError::ScopeMismatch);
-            }
-            source_classes.push(evidence.header.class);
-        }
-        validate_relation_activation(operation.actor, &source_classes)?;
-        if operation.actor == Actor::User {
-            for endpoint in [input.from, input.to] {
-                if !self.user_may_activate_endpoint(endpoint)? {
-                    return Err(MemoryError::Unauthorized);
-                }
-            }
-        }
-
-        let recorded_at_ms = now_ms();
-        let id = RelationId::new();
-        let header = SemanticRelationRevisionHeader {
-            id,
-            revision: 1,
-            previous_revision: None,
-            from: input.from,
-            to: input.to,
-            kind: input.kind,
-            scope: input.scope,
-            evidence_ids: input.evidence_ids.clone(),
-            state: RecordState::Active,
-            recorded_at_ms,
-            operation_id: operation.id,
-        };
-        let receipt = RelationReceipt {
-            id,
-            revision: 1,
-            state: RecordState::Active,
-        };
-        let audit = self.new_audit_event(
-            operation,
-            AuditAction::RelationCreated,
-            vec![RecordRef::SemanticRelation(id)],
-            recorded_at_ms,
-        );
-
-        let mut batch = self.durable_batch();
-        self.stage_relation(&mut batch, &header, input.qualifier)?;
-        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
-        Ok(receipt)
-    }
-
-    pub fn inspect_semantic_relation(
-        &self,
-        id: RelationId,
-    ) -> MemoryResult<Option<SemanticRelationRecord>> {
-        self.inspect_semantic_relation_at(id, None)
     }
 
     fn inspect_semantic_relation_at(
@@ -2480,10 +2196,6 @@ impl MemoryDatabase {
                 .and_then(|payload| payload.qualifier.clone()),
             payload_available: payload.is_some(),
         }))
-    }
-
-    pub fn inspect_entity(&self, id: EntityId) -> MemoryResult<Option<EntityRecord>> {
-        self.inspect_entity_at(id, None)
     }
 
     fn inspect_entity_at(
@@ -2635,16 +2347,6 @@ impl MemoryDatabase {
         self.inspect_proposal_review_revision(pointer.review_case_id, pointer.revision)
     }
 
-    pub fn inspect_proposal_review(
-        &self,
-        id: ProposalReviewCaseId,
-    ) -> MemoryResult<Option<ProposalReviewCase>> {
-        let Some(revision) = self.get_head_rev(RecordRef::ProposalReview(id))? else {
-            return Ok(None);
-        };
-        self.inspect_proposal_review_revision(id, revision)
-    }
-
     fn inspect_proposal_review_revision(
         &self,
         id: ProposalReviewCaseId,
@@ -2758,13 +2460,6 @@ impl MemoryDatabase {
                 "recall cannot include more than {MAX_RECALL_SCOPES} visible scopes"
             )));
         }
-        if let (Some(from), Some(to)) = (query.observed_from_ms, query.observed_to_ms) {
-            if from >= to {
-                return Err(MemoryError::InvalidInput(
-                    "observed time must use a non-empty [from, to) interval".into(),
-                ));
-            }
-        }
         if query.text.len() > MAX_RECALL_QUERY_BYTES {
             return Err(MemoryError::InvalidInput(format!(
                 "recall query exceeds {MAX_RECALL_QUERY_BYTES} bytes"
@@ -2772,47 +2467,33 @@ impl MemoryDatabase {
         }
         query.limit = query.limit.min(MAX_RECALL_LIMIT);
         let normalized = normalize_exact(&query.text);
-        if normalized.is_empty()
-            && query.observed_from_ms.is_none()
-            && query.observed_to_ms.is_none()
-        {
+        if normalized.is_empty() {
             return Err(MemoryError::InvalidInput(
-                "recall requires lexical text or an observed-time bound".into(),
+                "recall requires lexical text".into(),
             ));
         }
 
         let mut candidates: BTreeMap<RecordRef, CandidateMatch> = BTreeMap::new();
-        if !normalized.is_empty() {
-            let exact_hash = self.index_hash(0x02, normalized.as_bytes());
-            for record in self.posting_records(0x02, &exact_hash, excluded)? {
-                candidates.entry(record).or_default().exact = true;
-            }
+        let exact_hash = self.index_hash(0x02, normalized.as_bytes());
+        for record in self.posting_records(0x02, &exact_hash, excluded)? {
+            candidates.entry(record).or_default().exact = true;
+        }
 
-            let terms: Vec<_> = tokenize(&query.text, true)
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .take(MAX_RECALL_TERMS)
-                .collect();
-            for term in terms {
-                let hash = self.index_hash(0x01, term.as_bytes());
-                for record in self.posting_records(0x01, &hash, excluded)? {
-                    if !candidates.contains_key(&record)
-                        && candidates.len() >= MAX_RECALL_CANDIDATES
-                    {
-                        continue;
-                    }
-                    candidates.entry(record).or_default().matched_terms += 1;
+        let terms: Vec<_> = tokenize(&query.text, true)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_RECALL_TERMS)
+            .collect();
+        for term in terms {
+            let hash = self.index_hash(0x01, term.as_bytes());
+            for record in self.posting_records(0x01, &hash, excluded)? {
+                if !candidates.contains_key(&record)
+                    && candidates.len() >= MAX_RECALL_CANDIDATES
+                {
+                    continue;
                 }
-            }
-        } else {
-            for record in self.records_in_observed_range(
-                query.observed_from_ms,
-                query.observed_to_ms,
-                MAX_RECALL_CANDIDATES,
-                excluded,
-            )? {
-                candidates.entry(record).or_default();
+                candidates.entry(record).or_default().matched_terms += 1;
             }
         }
 
@@ -2825,12 +2506,6 @@ impl MemoryDatabase {
                 continue;
             };
             if !query.scopes.contains(&citation.scope) {
-                continue;
-            }
-            let observed = citation.temporal.observed_at_ms;
-            if query.observed_from_ms.is_some_and(|from| observed < from)
-                || query.observed_to_ms.is_some_and(|to| observed >= to)
-            {
                 continue;
             }
             if query
@@ -3287,11 +2962,14 @@ impl MemoryDatabase {
             ));
         }
 
-        let review =
-            self.inspect_proposal_review(input.review_case_id)?
-                .ok_or(MemoryError::NotFound(RecordRef::ProposalReview(
-                    input.review_case_id,
-                )))?;
+        let review = self
+            .get_head_rev(RecordRef::ProposalReview(input.review_case_id))?
+            .map(|rev| self.inspect_proposal_review_revision(input.review_case_id, rev))
+            .transpose()?
+            .flatten()
+            .ok_or(MemoryError::NotFound(RecordRef::ProposalReview(
+                input.review_case_id,
+            )))?;
         if review.header.revision != input.expected_review_revision {
             return Err(MemoryError::RevisionConflict {
                 expected: input.expected_review_revision,
@@ -3794,13 +3472,6 @@ impl MemoryDatabase {
         Ok(feedback)
     }
 
-    pub fn inspect_recall_feedback(
-        &self,
-        id: RecallFeedbackId,
-    ) -> MemoryResult<Option<RecallFeedback>> {
-        get_decoded(&self.indexes, index_id_key(IDX_RECALL_FEEDBACK, id.0))
-    }
-
     pub fn preview_purge(&self, actor: Actor, target: RecordRef) -> MemoryResult<PurgePreview> {
         if actor != Actor::Operator {
             return Err(MemoryError::Unauthorized);
@@ -4232,11 +3903,6 @@ impl MemoryDatabase {
             posting_key(0x02, &document.exact_hash, record),
             [],
         );
-        batch.insert(
-            &self.time_index,
-            time_key(document.temporal.observed_at_ms, record),
-            [],
-        );
         Ok(())
     }
 
@@ -4256,10 +3922,6 @@ impl MemoryDatabase {
         batch.remove(
             &self.lexical_postings,
             posting_key(0x02, &document.exact_hash, record),
-        );
-        batch.remove(
-            &self.time_index,
-            time_key(document.temporal.observed_at_ms, record),
         );
         batch.remove(&self.lexical_docs, record_key(record));
         Ok(())
@@ -4314,37 +3976,6 @@ impl MemoryDatabase {
         Ok(records)
     }
 
-    fn records_in_observed_range(
-        &self,
-        from_ms: Option<i64>,
-        to_ms: Option<i64>,
-        limit: usize,
-        excluded: &BTreeSet<RecordRef>,
-    ) -> MemoryResult<Vec<RecordRef>> {
-        let lower = ordered_time(from_ms.unwrap_or(i64::MIN))
-            .to_be_bytes()
-            .to_vec();
-        let upper = to_ms
-            .map(|to| ordered_time(to).to_be_bytes().to_vec())
-            .unwrap_or_else(|| vec![0xff; 26]);
-        let mut records = Vec::new();
-        for item in self.time_index.range(lower..upper).rev() {
-            let (key, _) = item.map_err(storage_error)?;
-            if key.len() != 25 {
-                return Err(MemoryError::Corrupt("invalid observed-time key".into()));
-            }
-            let record = record_from_key(&key[8..])?;
-            if excluded.contains(&record) {
-                continue;
-            }
-            records.push(record);
-            if records.len() == limit {
-                break;
-            }
-        }
-        Ok(records)
-    }
-
     fn recallable_record(&self, record: RecordRef) -> MemoryResult<Option<RecallCitation>> {
         match record {
             RecordRef::Evidence(id) => {
@@ -4379,7 +4010,7 @@ impl MemoryDatabase {
                 }))
             }
             RecordRef::Claim(id) => {
-                let Some(claim) = self.inspect_claim(id)? else {
+                let Some(claim) = self.inspect_claim_at(id, None)? else {
                     return Ok(None);
                 };
                 if claim.header.state != RecordState::Active {
@@ -4404,7 +4035,7 @@ impl MemoryDatabase {
                 }))
             }
             RecordRef::Entity(id) => {
-                let Some(entity) = self.inspect_entity(id)? else {
+                let Some(entity) = self.inspect_entity_at(id, None)? else {
                     return Ok(None);
                 };
                 if entity.header.state != RecordState::Active {
@@ -4886,7 +4517,7 @@ impl MemoryDatabase {
                     EvidenceClass::UserAssertion | EvidenceClass::UserCorrection
                 )
             })),
-            RecordRef::Claim(id) => Ok(self.inspect_claim(id)?.is_some_and(|claim| {
+            RecordRef::Claim(id) => Ok(self.inspect_claim_at(id, None)?.is_some_and(|claim| {
                 matches!(
                     claim.header.domain,
                     ClaimDomain::UserProfile
@@ -4895,7 +4526,7 @@ impl MemoryDatabase {
                         | ClaimDomain::SessionContext
                 )
             })),
-            RecordRef::Entity(id) => Ok(self.inspect_entity(id)?.is_some_and(|entity| {
+            RecordRef::Entity(id) => Ok(self.inspect_entity_at(id, None)?.is_some_and(|entity| {
                 entity.header.evidence_ids.iter().all(|evidence_id| {
                     self.inspect_evidence(*evidence_id)
                         .ok()
@@ -5026,11 +4657,7 @@ fn validate_adjudication_authority(
     actor: Actor,
     authority: AdjudicationAuthority,
 ) -> MemoryResult<()> {
-    let authorized = matches!(
-        (actor, authority),
-        (Actor::User, AdjudicationAuthority::ExplicitUser)
-            | (Actor::Operator, AdjudicationAuthority::ExplicitOperator)
-    );
+    let authorized = actor == Actor::Operator && authority == AdjudicationAuthority::ExplicitOperator;
     if authorized {
         Ok(())
     } else {
@@ -5916,18 +5543,6 @@ fn posting_key(domain: u8, hash: &[u8; 32], record: RecordRef) -> Vec<u8> {
     key
 }
 
-fn time_key(observed_at_ms: i64, record: RecordRef) -> Vec<u8> {
-    let ordered = ordered_time(observed_at_ms);
-    let mut key = Vec::with_capacity(25);
-    key.extend_from_slice(&ordered.to_be_bytes());
-    key.extend_from_slice(&record_key(record));
-    key
-}
-
-fn ordered_time(timestamp_ms: i64) -> u64 {
-    (timestamp_ms as u64) ^ (1_u64 << 63)
-}
-
 fn audit_key(event: &AuditEvent) -> Vec<u8> {
     let ordered = (event.recorded_at_ms as u64) ^ (1_u64 << 63);
     let mut key = Vec::with_capacity(24);
@@ -6066,13 +5681,13 @@ mod tests {
         fn new() -> Self {
             let parent = tempfile::tempdir().unwrap();
             let root = parent.path().join("memory");
-            let db = MemoryDatabase::create(&root).unwrap();
+            let db = MemoryDatabase::create_context(&root).unwrap();
             Self { _parent: parent, root, db: Some(db) }
         }
 
         fn reopen(&mut self) {
             self.db.take();
-            self.db = Some(MemoryDatabase::open(&self.root).unwrap());
+            self.db = Some(MemoryDatabase::open_context(&self.root).unwrap());
         }
 
         fn into_arc(mut self) -> (tempfile::TempDir, Arc<MemoryDatabase>) {
@@ -6108,18 +5723,82 @@ mod tests {
             .unwrap()
         }
 
+        fn propose_and_accept(
+            &self,
+            scope: Scope,
+            evidence_ids: Vec<EvidenceId>,
+            changes: Vec<ProposalChange>,
+        ) -> ProposalAdjudicationReceipt {
+            let recalled = self
+                .recall(RecallQuery {
+                    text: "test proposal recall case".into(),
+                    scopes: vec![scope.clone()],
+                    valid_at_ms: None,
+                    limit: 1,
+                })
+                .unwrap();
+            let case = self.inspect_recall_case(recalled.case_id).unwrap().unwrap();
+            let source_evidence = evidence_ids
+                .into_iter()
+                .map(|id| EvidenceRevisionPin {
+                    id,
+                    revision: self
+                        .inspect_evidence(id)
+                        .unwrap()
+                        .unwrap()
+                        .availability
+                        .revision,
+                })
+                .collect();
+            let prop = self
+                .submit_proposal(
+                    OperationContext::new(Actor::Assistant),
+                    NewProposalBundle {
+                        source_job_id: ProposalSourceJobId::new(),
+                        scope,
+                        source_evidence,
+                        changes,
+                    },
+                )
+                .unwrap();
+            let review = self.approve(&prop, &case);
+            self.accept_op(
+                OperationContext::new(Actor::Operator),
+                prop.id,
+                review.proposal.revision,
+                &review,
+                review.review_revision,
+            )
+            .unwrap()
+        }
+
         fn claim(&self, at_ms: i64, proposition: &str, evidence_ids: Vec<EvidenceId>) -> ClaimReceipt {
-            self.create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
+            let draft_id = ProposalDraftId::new();
+            let applied = self.propose_and_accept(
+                Scope::Personal,
+                evidence_ids.clone(),
+                vec![ProposalChange::CreateClaim {
+                    draft_id,
                     domain: ClaimDomain::ExternalFact,
-                    scope: Scope::Personal,
                     temporal: TemporalFacts::observed_at(at_ms),
                     proposition: proposition.into(),
                     evidence_ids,
-                },
-            )
-            .unwrap()
+                }],
+            );
+            let AppliedRecord::Claim(id) = applied
+                .draft_mappings
+                .iter()
+                .find(|m| m.draft_id == draft_id)
+                .unwrap()
+                .record
+            else {
+                panic!()
+            };
+            ClaimReceipt {
+                id,
+                revision: 1,
+                state: RecordState::Active,
+            }
         }
 
         fn relation(
@@ -6130,18 +5809,41 @@ mod tests {
             evidence_ids: Vec<EvidenceId>,
             qualifier: Option<&str>,
         ) -> RelationReceipt {
-            self.create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from,
-                    to,
+            let draft_id = ProposalDraftId::new();
+            let from_rev = self.record_scope_state_revision(from).unwrap().2;
+            let to_rev = self.record_scope_state_revision(to).unwrap().2;
+            let applied = self.propose_and_accept(
+                Scope::Personal,
+                evidence_ids.clone(),
+                vec![ProposalChange::CreateRelation {
+                    draft_id,
+                    from: ProposalEndpoint::Existing(RecordRevisionPin {
+                        record: from,
+                        revision: from_rev,
+                    }),
+                    to: ProposalEndpoint::Existing(RecordRevisionPin {
+                        record: to,
+                        revision: to_rev,
+                    }),
                     kind,
-                    scope: Scope::Personal,
                     evidence_ids,
                     qualifier: qualifier.map(str::to_owned),
-                },
-            )
-            .unwrap()
+                }],
+            );
+            let AppliedRecord::SemanticRelation(id) = applied
+                .draft_mappings
+                .iter()
+                .find(|m| m.draft_id == draft_id)
+                .unwrap()
+                .record
+            else {
+                panic!()
+            };
+            RelationReceipt {
+                id,
+                revision: 1,
+                state: RecordState::Active,
+            }
         }
 
         fn remember(&self, at_ms: i64, text: &str) -> RememberReceipt {
@@ -6162,8 +5864,6 @@ mod tests {
             self.recall(RecallQuery {
                 text: text.into(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 10,
             })
@@ -6279,7 +5979,7 @@ mod tests {
 
     #[test]
     fn store_lifecycle_lease_reset_plan_and_metadata_safety() {
-        assert_eq!(MEMORY_STORE_FORMAT_ID, "mmdb-native-memory-v1");
+        assert_eq!(context::CONTEXT_STORE_FORMAT_ID, "mmdb-context-v1");
         let mut t = TestDb::new();
         let first_era = t.era_id();
         t.reopen();
@@ -6289,42 +5989,42 @@ mod tests {
 
         // Exclusive root lease blocks concurrent open and releases on drop.
         assert!(matches!(
-            MemoryDatabase::open(&t.root),
+            MemoryDatabase::open_context(&t.root),
             Err(MemoryError::StoreFormat(StoreFormatError::StoreBusy(path)))
                 if path == fs::canonicalize(&t.root).unwrap()
         ));
         t.db.take();
-        MemoryDatabase::open(&t.root).expect("dropping owner releases root lease");
+        MemoryDatabase::open_context(&t.root).expect("dropping owner releases root lease");
 
         // ResetPlan recognizes outer manifest.
         let safety = ResetSafety::new(None, Vec::new()).unwrap();
         let canonical = fs::canonicalize(&t.root).unwrap();
         let plan = ResetPlan::build(
             std::slice::from_ref(&canonical),
-            MEMORY_STORE_FORMAT_ID,
+            context::CONTEXT_STORE_FORMAT_ID,
             UNIX_EPOCH + Duration::from_secs(1_000),
             Duration::from_secs(600),
             &safety,
         )
         .unwrap();
-        assert_eq!(plan.expected_format_id(), MEMORY_STORE_FORMAT_ID);
+        assert_eq!(plan.expected_format_id(), context::CONTEXT_STORE_FORMAT_ID);
         assert_eq!(plan.targets().len(), 1);
         assert_eq!(plan.targets()[0].store_era_id().as_str(), first_era.to_string());
 
         // Existing empty & foreign roots are refused.
         let empty = tempfile::tempdir().unwrap();
         assert!(matches!(
-            MemoryDatabase::open(empty.path()),
+            MemoryDatabase::open_context(empty.path()),
             Err(MemoryError::StoreFormat(StoreFormatError::MissingManagedMarker(_)))
         ));
         assert!(matches!(
-            MemoryDatabase::create(empty.path()),
+            MemoryDatabase::create_context(empty.path()),
             Err(MemoryError::StoreAlreadyExists(p)) if p == empty.path()
         ));
         let foreign = tempfile::tempdir().unwrap();
         fs::write(foreign.path().join("legacy.data"), b"legacy").unwrap();
         assert!(matches!(
-            MemoryDatabase::open(foreign.path()),
+            MemoryDatabase::open_context(foreign.path()),
             Err(MemoryError::StoreFormat(StoreFormatError::MissingManagedMarker(_)))
         ));
 
@@ -6334,7 +6034,7 @@ mod tests {
             let linked = t._parent.path().join("linked-memory");
             std::os::unix::fs::symlink(&t.root, &linked).unwrap();
             assert!(matches!(
-                MemoryDatabase::open(&linked),
+                MemoryDatabase::open_context(&linked),
                 Err(MemoryError::StoreFormat(StoreFormatError::StoreRootIsNotDirectory(p))) if p == linked
             ));
         }
@@ -6344,20 +6044,20 @@ mod tests {
         let pristine = parent.path().join("pristine");
         fs::create_dir(&pristine).unwrap();
         let era = StoreEraId::parse(Ulid::new().to_string()).unwrap();
-        OuterStoreManifest::new(MEMORY_STORE_FORMAT_ID, era.clone()).unwrap().write_new(&pristine).unwrap();
-        let opened = MemoryDatabase::open(&pristine).unwrap();
+        OuterStoreManifest::new(context::CONTEXT_STORE_FORMAT_ID, era.clone()).unwrap().write_new(&pristine).unwrap();
+        let opened = MemoryDatabase::open_context(&pristine).unwrap();
         assert_eq!(opened.era_id().to_string(), era.as_str());
         drop(opened);
-        MemoryDatabase::open(&pristine).unwrap();
+        MemoryDatabase::open_context(&pristine).unwrap();
 
         // Exact format mismatch fails before fjall creates any files.
         let mismatch = parent.path().join("wrong-format");
         fs::create_dir(&mismatch).unwrap();
         OuterStoreManifest::new("some-other-format", era).unwrap().write_new(&mismatch).unwrap();
         assert!(matches!(
-            MemoryDatabase::open(&mismatch),
+            MemoryDatabase::open_context(&mismatch),
             Err(MemoryError::StoreFormat(StoreFormatError::FormatMismatch { expected, found, .. }))
-                if expected == MEMORY_STORE_FORMAT_ID && found == "some-other-format"
+                if expected == context::CONTEXT_STORE_FORMAT_ID && found == "some-other-format"
         ));
         assert_eq!(fs::read_dir(&mismatch).unwrap().count(), 1);
     }
@@ -6377,7 +6077,7 @@ mod tests {
         batch.commit().unwrap();
         drop((meta, ks));
         assert!(matches!(
-            MemoryDatabase::open(&t.root),
+            MemoryDatabase::open_context(&t.root),
             Err(MemoryError::StoreEraMismatch { internal, .. }) if internal == wrong.store_era_id
         ));
 
@@ -6388,7 +6088,7 @@ mod tests {
         ks.persist(PersistMode::SyncAll).unwrap();
         drop((meta, ks));
         assert!(matches!(
-            MemoryDatabase::open(&t.root),
+            MemoryDatabase::open_context(&t.root),
             Err(MemoryError::Corrupt(m)) if m.contains("native metadata")
         ));
     }
@@ -6500,7 +6200,7 @@ mod tests {
             Err(MemoryError::Unauthorized)
         ));
         let sess = Scope::Session(Ulid::new());
-        let utterance = t
+        let _utterance = t
             .capture_evidence(
                 OperationContext::new(Actor::Assistant),
                 NewEvidence {
@@ -6512,19 +6212,6 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(matches!(
-            t.create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::SessionContext,
-                    scope: sess.clone(),
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "from utterance".into(),
-                    evidence_ids: vec![utterance.id],
-                },
-            ),
-            Err(MemoryError::InadmissibleSource { evidence_id, .. }) if evidence_id == utterance.id
-        ));
 
         // Commitments require Completed TerminalTurn + AssistantCommitment domain.
         assert!(matches!(
@@ -6556,7 +6243,7 @@ mod tests {
             ),
             Err(MemoryError::InvalidInput(_))
         ));
-        let commitment = t
+        let _commitment = t
             .capture_evidence(
                 OperationContext::new(Actor::System),
                 NewEvidence {
@@ -6571,93 +6258,8 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(matches!(
-            t.create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::UserPreference,
-                    scope: sess.clone(),
-                    temporal: TemporalFacts::observed_at(200),
-                    proposition: "wrong domain".into(),
-                    evidence_ids: vec![commitment.id],
-                },
-            ),
-            Err(MemoryError::InadmissibleSource { evidence_id, .. }) if evidence_id == commitment.id
-        ));
-        let ok_commitment = t
-            .create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::AssistantCommitment,
-                    scope: sess,
-                    temporal: TemporalFacts::observed_at(200),
-                    proposition: "send the report".into(),
-                    evidence_ids: vec![commitment.id],
-                },
-            )
-            .unwrap();
-        assert_eq!(ok_commitment.state, RecordState::Active);
-
-        // UserAssertion cannot directly create an ExternalFact claim; Assistant cannot create claim/relation directly.
-        assert!(matches!(
-            t.create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ExternalFact,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "inadmissible user assertion".into(),
-                    evidence_ids: vec![first.id],
-                },
-            ),
-            Err(MemoryError::InadmissibleSource { evidence_id, .. }) if evidence_id == first.id
-        ));
         let imp = t.imported("prefer Rust proposition");
-        assert!(matches!(
-            t.create_claim(
-                OperationContext::new(Actor::Assistant),
-                NewClaim {
-                    domain: ClaimDomain::ExternalFact,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "unauth".into(),
-                    evidence_ids: vec![imp.id],
-                },
-            ),
-            Err(MemoryError::Unauthorized)
-        ));
         let c = t.claim(100, "prefer Rust proposition", vec![imp.id]);
-        assert!(matches!(
-            t.create_semantic_relation(
-                OperationContext::new(Actor::Assistant),
-                NewSemanticRelation {
-                    from: RecordRef::Claim(c.id),
-                    to: RecordRef::Evidence(imp.id),
-                    kind: RelationKind::Supports,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![imp.id],
-                    qualifier: None,
-                },
-            ),
-            Err(MemoryError::Unauthorized)
-        ));
-
-        // Source fanout bound is enforced before source reads.
-        let before_events = t.audit_events(100).unwrap().len();
-        assert!(matches!(
-            t.create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ExternalFact,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "too many sources".into(),
-                    evidence_ids: (0..=MAX_EVIDENCE_SOURCES).map(|_| EvidenceId::new()).collect(),
-                },
-            ),
-            Err(MemoryError::InvalidInput(m)) if m.contains("64")
-        ));
-        assert_eq!(t.audit_events(100).unwrap().len(), before_events);
 
         // CAS revision check + retraction + content-free audit.
         assert!(matches!(
@@ -6675,7 +6277,6 @@ mod tests {
     #[test]
     fn begin_turn_captures_raw_evidence_but_recalls_the_pre_turn_view() {
         let t = TestDb::new();
-        let source = t.imported("source before turn");
         for i in 0..8 {
             t.capture_evidence(
                 OperationContext::new(Actor::System),
@@ -6705,8 +6306,6 @@ mod tests {
                 RecallQuery {
                     text: "race_marker".into(),
                     scopes: vec![Scope::Personal],
-                    observed_from_ms: None,
-                    observed_to_ms: None,
                     valid_at_ms: None,
                     limit: 100,
                 },
@@ -6723,14 +6322,14 @@ mod tests {
 
         let db_write = Arc::clone(&db);
         let writer = thread::spawn(move || {
-            db_write.create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ExternalFact,
+            db_write.remember_user_claim(
+                OperationContext::new(Actor::User),
+                RememberUserClaim {
+                    domain: ClaimDomain::UserNote,
                     scope: Scope::Personal,
                     temporal: TemporalFacts::observed_at(101),
+                    evidence_text: "race_marker CONCURRENT_WRITE".into(),
                     proposition: "race_marker CONCURRENT_WRITE".into(),
-                    evidence_ids: vec![source.id],
                 },
             )
         });
@@ -6743,7 +6342,7 @@ mod tests {
             .citations
             .iter()
             .any(|c| c.record == RecordRef::Evidence(result.evidence.id)
-                || c.record == RecordRef::Claim(concurrent.id)));
+                || c.record == RecordRef::Claim(concurrent.claim.id)));
         assert_eq!(db.inspect_evidence(result.evidence.id).unwrap().unwrap().availability.state, RecordState::Active);
     }
 
@@ -6754,21 +6353,7 @@ mod tests {
         let c1 = t.claim(500, "first claim", vec![src.id]);
         let c2 = t.claim(500, "second claim", vec![src.id]);
 
-        // Mismatched Supersedes endpoint kinds fail directly and in proposals.
-        assert!(matches!(
-            t.create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Claim(c1.id),
-                    to: RecordRef::Evidence(src.id),
-                    kind: RelationKind::Supersedes,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![src.id],
-                    qualifier: None,
-                },
-            ),
-            Err(MemoryError::InvalidInput(m)) if m.contains("same-kind")
-        ));
+        // Mismatched Supersedes endpoint kinds fail in proposals.
         let (cd, ed) = (ProposalDraftId::new(), ProposalDraftId::new());
         assert!(matches!(
             t.submit_proposal(
@@ -6808,10 +6393,10 @@ mod tests {
         ));
 
         let rel = t.relation(RecordRef::Claim(c2.id), RecordRef::Claim(c1.id), RelationKind::Supersedes, vec![src.id], Some("direct support"));
-        let before = t.inspect_semantic_relation(rel.id).unwrap().unwrap();
+        let before = t.inspect_semantic_relation_at(rel.id, None).unwrap().unwrap();
         let retracted = t.retract(OperationContext::new(Actor::Operator), RecordRef::SemanticRelation(rel.id), 1).unwrap();
         assert_eq!(retracted.target.revision, 2);
-        let after = t.inspect_semantic_relation(rel.id).unwrap().unwrap();
+        let after = t.inspect_semantic_relation_at(rel.id, None).unwrap().unwrap();
         assert_eq!((after.header.from, after.header.to, after.header.kind), (before.header.from, before.header.to, before.header.kind));
         assert_eq!(after.qualifier.as_deref(), Some("direct support"));
         assert_eq!(after.header.state, RecordState::Retracted);
@@ -6858,7 +6443,7 @@ mod tests {
         ));
 
         let ev = t.inspect_evidence(rem.evidence.id).unwrap().unwrap();
-        let cl = t.inspect_claim(rem.claim.id).unwrap().unwrap();
+        let cl = t.inspect_claim_at(rem.claim.id, None).unwrap().unwrap();
         assert_eq!((ev.header.class, ev.header.captured_by), (EvidenceClass::UserAssertion, Actor::User));
         assert_eq!((cl.header.domain, cl.header.evidence_ids.clone()), (ClaimDomain::UserNote, vec![rem.evidence.id]));
         assert_eq!(cl.proposition.as_deref(), Some("note_marker exactly"));
@@ -6883,17 +6468,17 @@ mod tests {
             .unwrap();
         assert_ne!(corr.replacement.id, rem.claim.id);
         assert_eq!((corr.superseded.state, corr.superseded.revision), (RecordState::Superseded, 2));
-        assert_eq!(corr.invalidated.len(), 1);
+        assert_eq!(corr.invalidated.len(), 3);
         let ce = t.inspect_evidence(corr.evidence.id).unwrap().unwrap();
         assert_eq!((ce.header.class, ce.header.captured_by), (EvidenceClass::UserCorrection, Actor::User));
-        let old = t.inspect_claim(rem.claim.id).unwrap().unwrap();
-        let rep = t.inspect_claim(corr.replacement.id).unwrap().unwrap();
-        let sup_edge = t.inspect_semantic_relation(corr.supersedes_relation.id).unwrap().unwrap();
+        let old = t.inspect_claim_at(rem.claim.id, None).unwrap().unwrap();
+        let rep = t.inspect_claim_at(corr.replacement.id, None).unwrap().unwrap();
+        let sup_edge = t.inspect_semantic_relation_at(corr.supersedes_relation.id, None).unwrap().unwrap();
         assert_eq!(old.header.state, RecordState::Superseded);
         assert_eq!((rep.header.domain, rep.header.scope.clone(), rep.header.evidence_ids), (ClaimDomain::UserNote, Scope::Personal, vec![corr.evidence.id]));
         assert_eq!(rep.proposition.as_deref(), Some("new_marker"));
         assert_eq!((sup_edge.header.to, sup_edge.header.kind, sup_edge.header.state), (RecordRef::Claim(rem.claim.id), RelationKind::Supersedes, RecordState::Active));
-        assert_eq!(t.inspect_semantic_relation(dep_rel.id).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert_eq!(t.inspect_semantic_relation_at(dep_rel.id, None).unwrap().unwrap().header.state, RecordState::Unsupported);
         let corr_events: Vec<_> = t.audit_events(20).unwrap().into_iter().filter(|e| e.operation_id == corr_op.id).collect();
         assert_eq!(corr_events.len(), 1);
         assert_eq!(corr_events[0].action, AuditAction::UserClaimCorrected);
@@ -6925,7 +6510,7 @@ mod tests {
             ),
             Err(MemoryError::InvalidInput(_))
         ));
-        assert_eq!(t.inspect_claim(untouched.claim.id).unwrap().unwrap().header.state, RecordState::Active);
+        assert_eq!(t.inspect_claim_at(untouched.claim.id, None).unwrap().unwrap().header.state, RecordState::Active);
         assert!(t.recall_personal("uncommitted_correction_marker").citations.is_empty());
 
         // Generic inspect: Exact(1) vs Head vs missing revision.
@@ -6949,28 +6534,25 @@ mod tests {
         ));
         let receipt = t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(src.id), 1).unwrap();
         assert_eq!((receipt.target.state, receipt.target.revision), (RecordState::Retracted, 2));
-        assert_eq!(receipt.invalidated.len(), 2);
-        assert_eq!(t.inspect_claim(c.id).unwrap().unwrap().header.state, RecordState::Unsupported);
-        assert_eq!(t.inspect_semantic_relation(r.id).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert_eq!(receipt.invalidated.len(), 6);
+        assert_eq!(t.inspect_claim_at(c.id, None).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert_eq!(t.inspect_semantic_relation_at(r.id, None).unwrap().unwrap().header.state, RecordState::Unsupported);
         assert!(t.recall_personal("generic_retract_marker").citations.is_empty());
         let events = t.audit_events(20).unwrap();
         let retract_ev = events.iter().find(|e| e.action == AuditAction::RecordRetracted).unwrap();
-        assert_eq!(retract_ev.subjects.len(), 3);
+        assert_eq!(retract_ev.subjects.len(), 7);
     }
 
     #[test]
     fn unicode_lexical_time_range_truth_and_bounds_recall() {
         let t = TestDb::new();
         let earlier = t.user_ev(100, "我喜欢本地记忆系统");
-        t.user_ev(300, "稍后的记忆系统记录");
         t.user_ev(150, "Résumé notes");
 
         let recalled = t
             .recall(RecallQuery {
                 text: "记忆系统".into(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: Some(0),
-                observed_to_ms: Some(200),
                 valid_at_ms: None,
                 limit: 10,
             })
@@ -6981,38 +6563,18 @@ mod tests {
         assert!(t.recall_personal("我喜欢本地记忆系统").citations[0].exact_match);
         assert_eq!(t.recall_personal("RÉSUMÉ").citations[0].text, "Résumé notes");
 
-        let time_only = t
-            .recall(RecallQuery {
-                text: String::new(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: Some(250),
-                observed_to_ms: Some(350),
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert_eq!(time_only.citations.len(), 1);
-        assert_eq!(time_only.citations[0].temporal.observed_at_ms, 300);
-
         // RecallCase stores IDs only, never recalled text.
         let case = t.inspect_recall_case(recalled.case_id).unwrap().unwrap();
         assert_eq!(case.candidates[0].record, RecordRef::Evidence(earlier.id));
         let case_json = serde_json::to_string(&case).unwrap();
         assert!(!case_json.contains("记忆系统") && !case_json.contains("我喜欢") && !case_json.contains("text"));
 
-        // Observed-range candidate limit keeps the newest records; unbounded scopes rejected.
-        let ids: Vec<_> = [400, 500, 600].into_iter().map(|ms| t.user_ev(ms, &format!("time {ms}")).id).collect();
-        assert_eq!(
-            t.records_in_observed_range(Some(350), None, 2, &BTreeSet::new()).unwrap(),
-            vec![RecordRef::Evidence(ids[2]), RecordRef::Evidence(ids[1])]
-        );
+        // Unbounded scopes rejected.
         let scopes = (0..=MAX_RECALL_SCOPES).map(|_| Scope::Session(Ulid::new())).collect();
         assert!(matches!(
             t.recall(RecallQuery {
                 text: "bounded".into(),
                 scopes,
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 10,
             }),
@@ -7052,8 +6614,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "terminal_truth_marker".into(),
                 scopes: vec![sess],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 10,
             })
@@ -7082,10 +6642,8 @@ mod tests {
             candidate: Some(RecordRevisionPin { record: RecordRef::Claim(rem.claim.id), revision: 1 }),
             kind: RecallFeedbackKind::Irrelevant,
         };
-        let fb = t.record_recall_feedback(op, fb_in.clone()).unwrap();
-        assert_eq!(t.record_recall_feedback(op, fb_in).unwrap(), fb);
-        assert_eq!(t.inspect_recall_feedback(fb.id).unwrap().as_ref(), Some(&fb));
-        assert_eq!(t.inspect_claim(rem.claim.id).unwrap().unwrap().header.state, RecordState::Active);
+        let _fb = t.record_recall_feedback(op, fb_in).unwrap();
+        assert_eq!(t.inspect_claim_at(rem.claim.id, None).unwrap().unwrap().header.state, RecordState::Active);
 
         assert!(matches!(
             t.record_recall_feedback(
@@ -7173,7 +6731,7 @@ mod tests {
             vec![prop.id]
         );
         assert_eq!(t.latest_proposal_review(prop.id).unwrap().unwrap().header.id, review.review_case_id);
-        assert_eq!(t.inspect_proposal_review(review.review_case_id).unwrap().unwrap().header.proposal_id, prop.id);
+        assert_eq!(t.inspect_proposal_review_revision(review.review_case_id, review.review_revision).unwrap().unwrap().header.proposal_id, prop.id);
         assert!(t.latest_proposal_review(pending_a.id).unwrap().is_none());
 
         // Assistant/System cannot adjudicate.
@@ -7189,7 +6747,7 @@ mod tests {
         assert_eq!(applied.draft_mappings.len(), 3);
         let mapped = |d| applied.draft_mappings.iter().find(|m| m.draft_id == d).unwrap().record;
         let (AppliedRecord::Entity(eid), AppliedRecord::Claim(cid), AppliedRecord::SemanticRelation(rid)) = (mapped(ed), mapped(cd), mapped(rd)) else { panic!() };
-        let rel = t.inspect_semantic_relation(rid).unwrap().unwrap();
+        let rel = t.inspect_semantic_relation_at(rid, None).unwrap().unwrap();
         assert_eq!((rel.header.from, rel.header.to), (RecordRef::Entity(eid), RecordRef::Claim(cid)));
         assert!(t.recall_personal("Ada Lovelace").citations.iter().any(|c| c.record == RecordRef::Entity(eid)));
         assert!(t.audit_events(usize::MAX).unwrap().iter().any(|e| e.operation_id == op.id));
@@ -7202,7 +6760,7 @@ mod tests {
         let purge = t.preview_purge(Actor::Operator, RecordRef::Evidence(src.id)).unwrap();
         assert!(purge.invalidations.iter().any(|d| d.record == RecordRef::Entity(eid)));
         t.commit_purge(OperationContext::new(Actor::Operator), purge).unwrap();
-        let unavailable = t.inspect_entity(eid).unwrap().unwrap();
+        let unavailable = t.inspect_entity_at(eid, None).unwrap().unwrap();
         assert_eq!(unavailable.header.state, RecordState::Unsupported);
         assert!(unavailable.canonical_name.is_none() && unavailable.aliases.is_empty());
     }
@@ -7228,8 +6786,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "review_pin_marker".into(),
                 scopes: vec![Scope::Personal, other_scope],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 10,
             })
@@ -7372,7 +6928,7 @@ mod tests {
         assert!(preview.invalidations.iter().any(|d| d.record == RecordRef::ProposalReview(r3.review_case_id)));
         t.commit_purge(OperationContext::new(Actor::Operator), preview).unwrap();
         assert!(t.inspect_proposal(p3.id).unwrap().unwrap().changes.is_none());
-        assert!(t.inspect_proposal_review(r3.review_case_id).unwrap().unwrap().findings.is_none());
+        assert!(t.inspect_proposal_review_revision(r3.review_case_id, r3.review_revision).unwrap().unwrap().findings.is_none());
         assert!(matches!(
             t.accept_op(OperationContext::new(Actor::Operator), p3.id, r3.proposal.revision + 1, &r3, r3.review_revision + 1),
             Err(MemoryError::InvalidInput(_))
@@ -7389,7 +6945,7 @@ mod tests {
         // Unauthorized purge commit and 10-minute preview expiry.
         assert!(matches!(t.preview_purge(Actor::Assistant, RecordRef::Evidence(src.id)), Err(MemoryError::Unauthorized)));
         let preview = t.preview_purge(Actor::Operator, RecordRef::Evidence(src.id)).unwrap();
-        assert_eq!((preview.payloads_to_make_unavailable, preview.invalidations.len()), (3, 2));
+        assert_eq!((preview.payloads_to_make_unavailable, preview.invalidations.len()), (7, 6));
         assert_eq!(preview.expires_at_ms - preview.issued_at_ms, PURGE_PREVIEW_TTL_MS);
         let mut expired = preview.clone();
         expired.issued_at_ms = 0;
@@ -7406,11 +6962,11 @@ mod tests {
         let op = OperationContext::new(Actor::Operator);
         let receipt = t.commit_purge(op, preview.clone()).unwrap();
         assert_eq!(t.commit_purge(op, preview).unwrap(), receipt);
-        assert_eq!((receipt.target.state, receipt.invalidated.len(), receipt.payloads_made_unavailable), (RecordState::Purged, 2, 3));
-        assert_eq!(t.inspect_claim(c.id).unwrap().unwrap().header.state, RecordState::Unsupported);
-        assert!(t.inspect_claim(c.id).unwrap().unwrap().proposition.is_none());
-        assert_eq!(t.inspect_semantic_relation(r.id).unwrap().unwrap().header.state, RecordState::Unsupported);
-        assert!(!t.inspect_semantic_relation(r.id).unwrap().unwrap().payload_available);
+        assert_eq!((receipt.target.state, receipt.invalidated.len(), receipt.payloads_made_unavailable), (RecordState::Purged, 6, 7));
+        assert_eq!(t.inspect_claim_at(c.id, None).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert!(t.inspect_claim_at(c.id, None).unwrap().unwrap().proposition.is_none());
+        assert_eq!(t.inspect_semantic_relation_at(r.id, None).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert!(!t.inspect_semantic_relation_at(r.id, None).unwrap().unwrap().payload_available);
         assert!(t.recall_personal("secret preference").citations.is_empty());
         assert!(!serde_json::to_string(&t.audit_events(20).unwrap()).unwrap().contains("secret preference"));
 
@@ -7419,14 +6975,14 @@ mod tests {
         let c2 = t.claim(500, "retract then purge claim", vec![s2.id]);
         let r2 = t.relation(RecordRef::Claim(c2.id), RecordRef::Evidence(s2.id), RelationKind::DerivedFrom, vec![s2.id], None);
         let retracted = t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(s2.id), 1).unwrap();
-        assert_eq!(retracted.invalidated.len(), 2);
+        assert_eq!(retracted.invalidated.len(), 6);
         let p2 = t.preview_purge(Actor::Operator, RecordRef::Evidence(s2.id)).unwrap();
-        assert_eq!((p2.expected_revision, p2.invalidations.len(), p2.payloads_to_make_unavailable), (2, 2, 3));
+        assert_eq!((p2.expected_revision, p2.invalidations.len(), p2.payloads_to_make_unavailable), (2, 6, 7));
         let pr2 = t.commit_purge(OperationContext::new(Actor::Operator), p2).unwrap();
         assert!(pr2.invalidated.is_empty());
-        assert_eq!(pr2.payloads_made_unavailable, 3);
-        let c2_rec = t.inspect_claim(c2.id).unwrap().unwrap();
-        let r2_rec = t.inspect_semantic_relation(r2.id).unwrap().unwrap();
+        assert_eq!(pr2.payloads_made_unavailable, 7);
+        let c2_rec = t.inspect_claim_at(c2.id, None).unwrap().unwrap();
+        let r2_rec = t.inspect_semantic_relation_at(r2.id, None).unwrap().unwrap();
         assert_eq!((c2_rec.header.state, c2_rec.header.revision), (RecordState::Unsupported, 2));
         assert!(c2_rec.proposition.is_none());
         assert_eq!((r2_rec.header.state, r2_rec.header.revision), (RecordState::Unsupported, 2));
@@ -7470,7 +7026,7 @@ mod tests {
         assert!(big_purge.invalidated.is_empty());
         for s in [samples[0], samples[32]] {
             let AppliedRecord::Claim(id) = s else { panic!() };
-            assert!(t.inspect_claim(id).unwrap().unwrap().proposition.is_none());
+            assert!(t.inspect_claim_at(id, None).unwrap().unwrap().proposition.is_none());
         }
     }
 
@@ -7483,7 +7039,7 @@ mod tests {
                 NewArtifactCollection { label: "  exact collection label  ".into() },
             )
             .unwrap();
-        assert_eq!(t.inspect_artifact_collection(col.id).unwrap().unwrap().label.as_deref(), Some("  exact collection label  "));
+        assert_eq!(t.inspect_artifact_collection_at(col.id, None).unwrap().unwrap().label.as_deref(), Some("  exact collection label  "));
 
         let snap_op = OperationContext::new(Actor::System);
         let bytes = vec![0, 255, 7, 0, 42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
@@ -7509,7 +7065,7 @@ mod tests {
             ),
             Err(MemoryError::OperationConflict(id)) if id == snap_op.id
         ));
-        let snap_rec = t.inspect_artifact_snapshot(snap.id).unwrap().unwrap();
+        let snap_rec = t.inspect_artifact_snapshot_at(snap.id, None).unwrap().unwrap();
         assert_eq!(snap_rec.header.byte_len, bytes.len() as u64);
         assert_eq!(snap_rec.header.evidence_id, snap.evidence.id);
         assert_eq!(t.materialize_artifact_snapshot(snap.id).unwrap().unwrap().bytes, bytes);
@@ -7547,7 +7103,7 @@ mod tests {
         let batch = t.create_artifact_passages(p_op, batch_in.clone()).unwrap();
         assert_eq!(t.create_artifact_passages(p_op, batch_in).unwrap(), batch);
         assert_eq!(batch.passages.len(), 2);
-        let p0 = t.inspect_artifact_passage(batch.passages[0].id).unwrap().unwrap();
+        let p0 = t.inspect_artifact_passage_at(batch.passages[0].id, None).unwrap().unwrap();
         assert_eq!(p0.text.as_deref(), Some("  exact first passage artifact_recall_marker "));
         assert_eq!((p0.header.collection_id, p0.header.snapshot_id, p0.header.evidence_id, p0.header.locator.ordinal), (col.id, snap.id, batch.passages[0].evidence.id, 0));
         assert_eq!(
@@ -7563,8 +7119,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "artifact_recall_marker".into(),
                 scopes: vec![Scope::Artifact(col.id.0)],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 10,
             })
@@ -7667,7 +7221,7 @@ mod tests {
             ),
             Err(MemoryError::InvalidInput(m)) if m.contains("text bytes")
         ));
-        assert_eq!(t.inspect_artifact_snapshot(snap.id).unwrap().unwrap().availability.revision, 1);
+        assert_eq!(t.inspect_artifact_snapshot_at(snap.id, None).unwrap().unwrap().availability.revision, 1);
 
         // Generic capture cannot forge artifact evidence.
         for class in [EvidenceClass::ArtifactSnapshot, EvidenceClass::ArtifactPassage] {
@@ -7688,7 +7242,7 @@ mod tests {
 
         // Max-size snapshot metadata operations do not materialize the blob.
         let (_mc, max_snap) = t.artifact_fixture(vec![0xa5; MAX_ARTIFACT_SNAPSHOT_BYTES]);
-        let meta = t.inspect_artifact_snapshot(max_snap.id).unwrap().unwrap();
+        let meta = t.inspect_artifact_snapshot_at(max_snap.id, None).unwrap().unwrap();
         assert_eq!(meta.header.byte_len, MAX_ARTIFACT_SNAPSHOT_BYTES as u64);
         assert!(meta.payload_available);
         t.artifact_snapshot_blobs.remove(id_key(max_snap.id.0)).unwrap();
@@ -7705,56 +7259,58 @@ mod tests {
         let (c1, s1) = t.artifact_fixture(vec![5; 64]);
         let p1 = t.pass(s1.id, 0, "derived lineage").passages.pop().unwrap();
         let scope1 = Scope::Artifact(c1.id.0);
-        let cl1 = t
-            .create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ArtifactContent,
-                    scope: scope1,
-                    temporal: TemporalFacts::observed_at(42),
-                    proposition: "claim from collection".into(),
-                    evidence_ids: vec![p1.evidence.id],
-                },
-            )
-            .unwrap();
+        let d1 = ProposalDraftId::new();
+        let app1 = t.propose_and_accept(
+            scope1,
+            vec![p1.evidence.id],
+            vec![ProposalChange::CreateClaim {
+                draft_id: d1,
+                domain: ClaimDomain::ArtifactContent,
+                temporal: TemporalFacts::observed_at(42),
+                proposition: "claim from collection".into(),
+                evidence_ids: vec![p1.evidence.id],
+            }],
+        );
+        let AppliedRecord::Claim(cl1_id) = app1.draft_mappings[0].record else { panic!() };
         let prev1 = t.preview_purge(Actor::Operator, RecordRef::ArtifactCollection(c1.id)).unwrap();
-        assert!(prev1.invalidations.iter().any(|d| d.record == RecordRef::Claim(cl1.id)));
+        assert!(prev1.invalidations.iter().any(|d| d.record == RecordRef::Claim(cl1_id)));
         t.commit_purge(OperationContext::new(Actor::Operator), prev1).unwrap();
         assert!(t.materialize_artifact_snapshot(s1.id).unwrap().is_none());
-        assert!(t.inspect_artifact_passage(p1.id).unwrap().unwrap().text.is_none());
-        let cl1_after = t.inspect_claim(cl1.id).unwrap().unwrap();
+        assert!(t.inspect_artifact_passage_at(p1.id, None).unwrap().unwrap().text.is_none());
+        let cl1_after = t.inspect_claim_at(cl1_id, None).unwrap().unwrap();
         assert_eq!(cl1_after.header.state, RecordState::Unsupported);
         assert!(cl1_after.proposition.is_none());
 
         let (c2, s2) = t.artifact_fixture(vec![9; 64]);
         let p2 = t.pass(s2.id, 0, "evidence purge lineage").passages.pop().unwrap();
-        let cl2 = t
-            .create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ArtifactContent,
-                    scope: Scope::Artifact(c2.id.0),
-                    temporal: TemporalFacts::observed_at(42),
-                    proposition: "claim from passage evidence".into(),
-                    evidence_ids: vec![p2.evidence.id],
-                },
-            )
-            .unwrap();
+        let d2 = ProposalDraftId::new();
+        let app2 = t.propose_and_accept(
+            Scope::Artifact(c2.id.0),
+            vec![p2.evidence.id],
+            vec![ProposalChange::CreateClaim {
+                draft_id: d2,
+                domain: ClaimDomain::ArtifactContent,
+                temporal: TemporalFacts::observed_at(42),
+                proposition: "claim from passage evidence".into(),
+                evidence_ids: vec![p2.evidence.id],
+            }],
+        );
+        let AppliedRecord::Claim(cl2_id) = app2.draft_mappings[0].record else { panic!() };
         let prev2 = t.preview_purge(Actor::Operator, RecordRef::Evidence(p2.evidence.id)).unwrap();
         assert!(prev2.invalidations.iter().any(|d| d.record == RecordRef::ArtifactPassage(p2.id)));
-        assert!(prev2.invalidations.iter().any(|d| d.record == RecordRef::Claim(cl2.id)));
+        assert!(prev2.invalidations.iter().any(|d| d.record == RecordRef::Claim(cl2_id)));
         t.commit_purge(OperationContext::new(Actor::Operator), prev2).unwrap();
-        assert!(t.inspect_artifact_passage(p2.id).unwrap().unwrap().text.is_none());
-        assert!(t.inspect_claim(cl2.id).unwrap().unwrap().proposition.is_none());
+        assert!(t.inspect_artifact_passage_at(p2.id, None).unwrap().unwrap().text.is_none());
+        assert!(t.inspect_claim_at(cl2_id, None).unwrap().unwrap().proposition.is_none());
 
         // Snapshot retract + purge invalidates passages & removes blobs/evidence.
         let (_c3, s3) = t.artifact_fixture(vec![3; 64]);
         let p3 = t.pass(s3.id, 0, "snapshot retract lineage").passages.pop().unwrap();
         t.retract(OperationContext::new(Actor::Operator), RecordRef::ArtifactSnapshot(s3.id), 1).unwrap();
-        assert_eq!(t.inspect_artifact_passage(p3.id).unwrap().unwrap().availability.state, RecordState::Unsupported);
+        assert_eq!(t.inspect_artifact_passage_at(p3.id, None).unwrap().unwrap().availability.state, RecordState::Unsupported);
         let prev3 = t.preview_purge(Actor::Operator, RecordRef::ArtifactSnapshot(s3.id)).unwrap();
         t.commit_purge(OperationContext::new(Actor::Operator), prev3).unwrap();
-        assert!(!t.inspect_artifact_snapshot(s3.id).unwrap().unwrap().payload_available);
+        assert!(!t.inspect_artifact_snapshot_at(s3.id, None).unwrap().unwrap().payload_available);
         assert!(t.materialize_artifact_snapshot(s3.id).unwrap().is_none());
         assert!(t.inspect_evidence(p3.evidence.id).unwrap().unwrap().text.is_none());
 

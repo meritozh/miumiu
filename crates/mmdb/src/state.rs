@@ -706,7 +706,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("memory");
         let format = StoreFormatDescriptor::new("example.runtime-state-v1").unwrap();
-        let memory = MemoryDatabase::create(&root).unwrap();
+        let memory = MemoryDatabase::create_context(&root).unwrap();
         drop(memory);
 
         let error = match StateStore::open_path(&root, 0, &format) {

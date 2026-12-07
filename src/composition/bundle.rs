@@ -408,14 +408,12 @@ async fn start_services<B: Bundle>(
     let native_recovery = context.recover_interrupted().await?;
     if recovery.runs > 0
         || recovery.steps > 0
-        || recovery.chat_turns > 0
         || recovery.conversation_turns > 0
         || native_recovery > 0
     {
         tracing::warn!(
             runs = recovery.runs,
             steps = recovery.steps,
-            chat_turns = recovery.chat_turns,
             conversation_turns = recovery.conversation_turns,
             native_operations = native_recovery,
             "recovered incomplete executions"
@@ -520,7 +518,6 @@ async fn start_services<B: Bundle>(
             start_skills(
                 paths,
                 &config,
-                &store,
                 &tools,
                 extension_skills,
                 graph.as_deref(),
@@ -566,7 +563,6 @@ async fn start_services<B: Bundle>(
         Some(
             start_mcp(
                 &config,
-                &store,
                 &tools,
                 graph_services,
                 &default_features,
@@ -954,7 +950,6 @@ async fn start_graph(
 async fn start_skills(
     paths: &RuntimePaths,
     config: &AppConfig,
-    store: &RuntimeStore,
     tools: &ToolRegistry,
     extension_skills: Vec<SkillPackage>,
     graph: Option<&GraphRuntimeServices>,
@@ -986,14 +981,12 @@ async fn start_skills(
             .set_tool_snapshot(tools.generation(), tool_contracts(tools, features)?)
             .await;
     }
-    store.upsert_skill_packages(&packages).await?;
     Ok(packages)
 }
 
 #[cfg(feature = "feature-mcp")]
 async fn start_mcp(
     config: &AppConfig,
-    store: &RuntimeStore,
     tools: &Arc<ToolRegistry>,
     graph: &GraphRuntimeServices,
     features: &Arc<crate::features::FeatureSnapshot>,
@@ -1025,10 +1018,6 @@ async fn start_mcp(
             }
         }
     }
-    store
-        .upsert_mcp_statuses(&manager.get_statuses().await)
-        .await?;
-    store.upsert_mcp_tools(&manager.list_tools().await).await?;
     let bridge = Arc::new(McpToolBridge::new(manager.clone(), FeatureScopeId::GLOBAL));
     bridge.reconcile(tools).await?;
     graph

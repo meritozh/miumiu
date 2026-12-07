@@ -424,7 +424,7 @@ mod tests {
         let llm_registry = Arc::new(Registry::build(Vec::new(), &llm_config).unwrap());
         let router = Arc::new(LlmRouter::new(llm_registry));
         let memory = crate::memory::system::AssistantMemory::bootstrap(
-            Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap()),
+            Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap()),
             store.shared_state(),
         )
         .runtime;

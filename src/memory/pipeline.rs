@@ -1489,7 +1489,7 @@ mod tests {
         DurablePipelineState,
     ) {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let runtime = Arc::new(RuntimeStore::new(Arc::new(
             StateStore::open_path(
                 temp.path().join("runtime"),
@@ -1514,8 +1514,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "jasmine tea".into(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 25,
             })
@@ -1646,8 +1644,6 @@ mod tests {
                 .recall(RecallQuery {
                     text: "user prefers jasmine tea".into(),
                     scopes: vec![Scope::Personal],
-                    observed_from_ms: None,
-                    observed_to_ms: None,
                     valid_at_ms: None,
                     limit: 25,
                 })
@@ -1734,8 +1730,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "user prefers jasmine tea".into(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 25,
             })
@@ -1763,10 +1757,15 @@ mod tests {
 
     #[test]
     fn relation_candidates_expose_tokenized_endpoints_and_temporal_state() {
-        use mmdb::native_memory::{NewSemanticRelation, RememberUserClaim};
+        use mmdb::native_memory::{
+            AdjudicationAuthority, AppliedRecord, EvidenceRevisionPin, NewProposalBundle,
+            NewProposalReview, ProposalAdjudication, ProposalChange, ProposalDecision,
+            ProposalDraftId, ProposalEndpoint, ProposalReviewVerdict, ProposalSourceJobId,
+            RecallQuery, RecordRevisionPin, RememberUserClaim,
+        };
 
         let temp = tempfile::tempdir().unwrap();
-        let memory = MemoryDatabase::create(temp.path().join("memory")).unwrap();
+        let memory = MemoryDatabase::create_context(temp.path().join("memory")).unwrap();
         let first = memory
             .remember_user_claim(
                 OperationContext::new(Actor::User),
@@ -1791,23 +1790,87 @@ mod tests {
                 },
             )
             .unwrap();
-        let relation = memory
-            .create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Claim(first.claim.id),
-                    to: RecordRef::Claim(second.claim.id),
-                    kind: RelationKind::Contradicts,
+        let recalled = memory
+            .recall(RecallQuery {
+                text: "first note".into(),
+                scopes: vec![Scope::Personal],
+                valid_at_ms: None,
+                limit: 10,
+            })
+            .unwrap();
+        let draft_id = ProposalDraftId::new();
+        let proposal = memory
+            .submit_proposal(
+                OperationContext::new(Actor::Assistant),
+                NewProposalBundle {
+                    source_job_id: ProposalSourceJobId::new(),
                     scope: Scope::Personal,
-                    evidence_ids: vec![first.evidence.id, second.evidence.id],
-                    qualifier: Some("notes conflict".into()),
+                    source_evidence: vec![
+                        EvidenceRevisionPin {
+                            id: first.evidence.id,
+                            revision: first.evidence.availability_revision,
+                        },
+                        EvidenceRevisionPin {
+                            id: second.evidence.id,
+                            revision: second.evidence.availability_revision,
+                        },
+                    ],
+                    changes: vec![ProposalChange::CreateRelation {
+                        draft_id,
+                        from: ProposalEndpoint::Existing(RecordRevisionPin {
+                            record: RecordRef::Claim(first.claim.id),
+                            revision: first.claim.revision,
+                        }),
+                        to: ProposalEndpoint::Existing(RecordRevisionPin {
+                            record: RecordRef::Claim(second.claim.id),
+                            revision: second.claim.revision,
+                        }),
+                        kind: RelationKind::Contradicts,
+                        evidence_ids: vec![first.evidence.id, second.evidence.id],
+                        qualifier: Some("notes conflict".into()),
+                    }],
                 },
             )
             .unwrap();
+        let review = memory
+            .review_proposal(
+                OperationContext::new(Actor::Assistant),
+                NewProposalReview {
+                    proposal_id: proposal.id,
+                    proposal_revision: proposal.revision,
+                    recall_case_id: recalled.case_id,
+                    recall_case_revision: 1,
+                    verdict: ProposalReviewVerdict::Approve,
+                    findings: Vec::new(),
+                },
+            )
+            .unwrap();
+        let applied = memory
+            .adjudicate_proposal(
+                OperationContext::new(Actor::Operator),
+                ProposalAdjudication {
+                    proposal_id: proposal.id,
+                    expected_proposal_revision: review.proposal.revision,
+                    review_case_id: review.review_case_id,
+                    expected_review_revision: review.review_revision,
+                    decision: ProposalDecision::Accept,
+                    authority: AdjudicationAuthority::ExplicitOperator,
+                },
+            )
+            .unwrap();
+        let AppliedRecord::SemanticRelation(relation_id) = applied
+            .draft_mappings
+            .iter()
+            .find(|mapping| mapping.draft_id == draft_id)
+            .unwrap()
+            .record
+        else {
+            panic!("expected semantic relation mapping");
+        };
         let record = memory
             .inspect(
-                RecordRef::SemanticRelation(relation.id),
-                RevisionSelector::Exact(relation.revision),
+                RecordRef::SemanticRelation(relation_id),
+                RevisionSelector::Exact(1),
             )
             .unwrap()
             .unwrap();
@@ -1963,8 +2026,6 @@ mod tests {
             .recall(RecallQuery {
                 text: "bounded unicode model view".into(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 25,
             })

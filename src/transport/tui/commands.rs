@@ -2876,7 +2876,7 @@ mod tests {
             .unwrap();
         runtime
             .default_session()
-            .restore_messages(&[])
+            .restore_messages()
             .await
             .unwrap();
         let model_history = message_snapshot(&runtime.default_session().agent.messages().await);
@@ -2957,8 +2957,8 @@ mod tests {
 
         app.handle_command("/clear").await.unwrap();
         assert!(runtime
-            .store
-            .load_chat_messages("default")
+            .context
+            .restore_window("default")
             .await
             .unwrap()
             .is_empty());

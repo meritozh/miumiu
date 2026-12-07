@@ -40,8 +40,6 @@ pub enum ContextError {
     InvalidInput(String),
     #[error("corrupt context: {0}")]
     Corrupt(String),
-    #[error("context operations require a fresh {CONTEXT_STORE_FORMAT_ID} store; reset rather than migrate legacy data")]
-    UnsupportedFormat,
     #[error("context reference is outside the allowed owner or scope")]
     AccessDenied,
     #[error("context record not found: {}", .0.id)]
@@ -172,10 +170,7 @@ impl MemoryDatabase {
         }
         Ok(ContextStore {
             db: self,
-            parts: self
-                .context
-                .as_ref()
-                .ok_or(ContextError::UnsupportedFormat)?,
+            parts: &self.context,
             access,
         })
     }

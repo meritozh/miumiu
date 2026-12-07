@@ -15,27 +15,19 @@ pub(crate) fn open_state_store(path: impl AsRef<Path>) -> anyhow::Result<StateSt
 }
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::llm::types::ChatMessage;
-use crate::mcp::client::{McpConnectionStatus, McpToolInfo};
 use crate::runtime::conversation::{
     ConversationDisposition, ConversationItemContent, ConversationStatus, ConversationTurnRecord,
 };
-use crate::runtime::run::{RunPhase, RunRecord, RunStatus};
-use crate::skills::SkillPackage;
+use crate::runtime::run::{RunKind, RunPhase, RunRecord, RunStatus};
 use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
 
 const NS_CHAT_SESSIONS: &str = "runtime.chat_sessions";
-const NS_CHAT_TURNS: &str = "runtime.chat_turns";
-const NS_CHAT_MESSAGES: &str = "runtime.chat_messages";
 const NS_TOOL_CALLS: &str = "runtime.tool_calls";
 const NS_TOOL_CALLS_BY_TURN: &str = "runtime.tool_calls_by_turn";
 const NS_CONVERSATION_TURNS: &str = "runtime.conversation_turns";
 const NS_RUNS: &str = "runtime.runs";
-const NS_MCP_SERVERS: &str = "runtime.mcp_servers";
-const NS_MCP_TOOLS: &str = "runtime.mcp_tools";
-const NS_SKILLS: &str = "runtime.skills";
 
 pub use miumiu_contracts::log::ChatTurnEntry;
 
@@ -150,18 +142,8 @@ struct ChatSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
     source: String,
-    first_user: String,
-    last_assistant: String,
-    last_status: String,
-    turn_count: usize,
     created_at_ts: u64,
     updated_at_ts: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredMessage {
-    turn_id: String,
-    message: ChatMessage,
 }
 
 /// Durable operational state for the assistant runtime.
@@ -231,7 +213,7 @@ impl RuntimeStore {
     /// Content projections cannot survive a reset of their original authority.
     /// Run identities, effects and execution outcomes remain traceable.
     pub(crate) fn invalidate_context_projections(&self) -> anyhow::Result<()> {
-        for namespace in [NS_CHAT_MESSAGES, NS_CONVERSATION_TURNS, NS_CHAT_SESSIONS] {
+        for namespace in [NS_CONVERSATION_TURNS, NS_CHAT_SESSIONS] {
             self.state.replace_prefix(namespace, [], Vec::new())?;
         }
         for mut call in self.scan_state::<ToolCallEntry>(NS_TOOL_CALLS)? {
@@ -721,10 +703,6 @@ impl RuntimeStore {
                 title: None,
                 project_id: None,
                 source: source.to_string(),
-                first_user: String::new(),
-                last_assistant: String::new(),
-                last_status: "idle".to_string(),
-                turn_count: 0,
                 created_at_ts: now,
                 updated_at_ts: now,
             });
@@ -754,151 +732,10 @@ impl RuntimeStore {
         Ok(())
     }
 
-    pub async fn start_chat_turn(&self, session_id: &str, turn_id: &str) -> anyhow::Result<()> {
-        self.ensure_chat_session(session_id, "chat").await?;
-        let existing: Option<ChatTurnEntry> = self.get_state(NS_CHAT_TURNS, turn_id.as_bytes())?;
-        let now = now_u64();
-        let turn = ChatTurnEntry {
-            turn_id: turn_id.to_string(),
-            session_id: session_id.to_string(),
-            status: "running".to_string(),
-            error: None,
-            started_at_ts: existing.as_ref().map_or(now, |turn| turn.started_at_ts),
-            completed_at_ts: None,
-        };
-        self.put_state(NS_CHAT_TURNS, turn_id.as_bytes(), &turn)?;
-
-        if let Some(mut session) =
-            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
-        {
-            if existing.is_none() {
-                session.turn_count = session.turn_count.saturating_add(1);
-            }
-            session.last_status = "running".to_string();
-            session.updated_at_ts = now;
-            self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &session)?;
-        }
-        Ok(())
-    }
-
-    pub async fn finish_chat_turn(
-        &self,
-        turn_id: &str,
-        status: &str,
-        error: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let Some(mut turn): Option<ChatTurnEntry> =
-            self.get_state(NS_CHAT_TURNS, turn_id.as_bytes())?
-        else {
-            return Ok(());
-        };
-        let now = now_u64();
-        turn.status = status.to_string();
-        turn.error = error.map(str::to_string);
-        turn.completed_at_ts = Some(now);
-        self.put_state(NS_CHAT_TURNS, turn_id.as_bytes(), &turn)?;
-
-        if let Some(mut session) =
-            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, turn.session_id.as_bytes())?
-        {
-            session.last_status = status.to_string();
-            session.updated_at_ts = now;
-            self.put_state(NS_CHAT_SESSIONS, turn.session_id.as_bytes(), &session)?;
-        }
-        Ok(())
-    }
-
-    pub async fn persist_session_messages(
-        &self,
-        session_id: &str,
-        turn_id: &str,
-        messages: &[ChatMessage],
-    ) -> anyhow::Result<()> {
-        let work_owner = self.work_session_owner(session_id)?;
-        if let Some(owner) = work_owner {
-            let run = runtime_run(&self.state, turn_id)?
-                .ok_or_else(|| anyhow::anyhow!("work run missing"))?;
-            anyhow::ensure!(
-                run.thread_id == session_id
-                    && run.kind == crate::runtime::run::RunKind::Work
-                    && run.work.is_some_and(|binding| binding.work_id == owner),
-                "message write is not owned by this work"
-            );
-        }
-        if work_owner.is_none() {
-            self.claim_chat_session(session_id)?;
-        }
-        let prefix = scoped_prefix(session_id);
-        let entries = messages
-            .iter()
-            .enumerate()
-            .map(|(index, message)| {
-                let mut key = prefix.clone();
-                key.extend_from_slice(&(index as u64).to_be_bytes());
-                Ok((
-                    key,
-                    serde_json::to_value(StoredMessage {
-                        turn_id: turn_id.to_string(),
-                        message: message.clone(),
-                    })?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        self.state
-            .replace_prefix(NS_CHAT_MESSAGES, &prefix, entries)?;
-
-        if work_owner.is_some() {
-            return Ok(());
-        }
-        self.ensure_chat_session(session_id, "chat").await?;
-        if let Some(mut session) =
-            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
-        {
-            if let Some(first_user) = messages
-                .iter()
-                .find(|message| message.role() == "user")
-                .map(ChatMessage::text_for_storage)
-            {
-                session.first_user = strip_dynamic_context(&first_user).to_string();
-            }
-            if let Some(last_assistant) = messages
-                .iter()
-                .rev()
-                .filter(|message| message.role() == "assistant")
-                .map(ChatMessage::text_for_storage)
-                .find(|text| !text.starts_with("[tool call:"))
-            {
-                session.last_assistant = last_assistant;
-            }
-            session.updated_at_ts = now_u64();
-            self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &session)?;
-        }
-        Ok(())
-    }
-
-    pub async fn persisted_chat_history_turn_id(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let entry = self
-            .state
-            .scan_prefix(NS_CHAT_MESSAGES, scoped_prefix(session_id), 1)?
-            .into_iter()
-            .next();
-        entry
-            .map(|entry| {
-                serde_json::from_value::<StoredMessage>(entry.value)
-                    .map(|stored| stored.turn_id)
-                    .map_err(Into::into)
-            })
-            .transpose()
-    }
-
     pub async fn commit_session_undo(
         &self,
         session_id: &str,
         run_id: &str,
-        messages: Option<(&str, &[ChatMessage])>,
     ) -> anyhow::Result<bool> {
         self.claim_chat_session(session_id)?;
         let turn_key = conversation_turn_key_from_ids(session_id, run_id);
@@ -914,50 +751,17 @@ impl RuntimeStore {
             return Ok(false);
         }
         turn.disposition = ConversationDisposition::Undone;
-        let mut mutations = vec![NamespacedStateMutation::new(
-            NS_CONVERSATION_TURNS,
-            StateMutation::Put {
-                key: turn_key,
-                value: serde_json::to_value(turn)?,
-                expected_revision: Some(turn_entry.revision),
-            },
-        )];
-
-        mutations.push(turn_view_changed(session_id));
-        if let Some((history_turn_id, messages)) = messages {
-            let prefix = scoped_prefix(session_id);
-            let mut existing = self
-                .state
-                .scan_prefix(NS_CHAT_MESSAGES, &prefix, usize::MAX)?
-                .into_iter()
-                .map(|entry| (entry.key, entry.revision))
-                .collect::<BTreeMap<_, _>>();
-            for (index, message) in messages.iter().enumerate() {
-                let mut key = prefix.clone();
-                key.extend_from_slice(&(index as u64).to_be_bytes());
-                let expected_revision = existing.remove(&key).unwrap_or(0);
-                mutations.push(NamespacedStateMutation::new(
-                    NS_CHAT_MESSAGES,
-                    StateMutation::Put {
-                        key,
-                        value: serde_json::to_value(StoredMessage {
-                            turn_id: history_turn_id.to_string(),
-                            message: message.clone(),
-                        })?,
-                        expected_revision: Some(expected_revision),
-                    },
-                ));
-            }
-            mutations.extend(existing.into_iter().map(|(key, revision)| {
-                NamespacedStateMutation::new(
-                    NS_CHAT_MESSAGES,
-                    StateMutation::Delete {
-                        key,
-                        expected_revision: Some(revision),
-                    },
-                )
-            }));
-        }
+        let mutations = vec![
+            NamespacedStateMutation::new(
+                NS_CONVERSATION_TURNS,
+                StateMutation::Put {
+                    key: turn_key,
+                    value: serde_json::to_value(turn)?,
+                    expected_revision: Some(turn_entry.revision),
+                },
+            ),
+            turn_view_changed(session_id),
+        ];
 
         // Native history owns the model view. Persist its disposition before
         // publishing the cache change, so restart cannot restore an undone turn.
@@ -1162,29 +966,22 @@ impl RuntimeStore {
     }
 
     pub async fn list_recent_turns(&self, limit: usize) -> anyhow::Result<Vec<ChatTurnEntry>> {
-        let mut turns = self.scan_state(NS_CHAT_TURNS)?;
-        turns.sort_by_key(|turn: &ChatTurnEntry| std::cmp::Reverse(turn.started_at_ts));
+        let mut turns = self
+            .scan_state::<RunRecord>(NS_RUNS)?
+            .into_iter()
+            .filter(|run| run.kind == RunKind::Chat)
+            .map(|run| ChatTurnEntry {
+                turn_id: run.run_id,
+                session_id: run.thread_id,
+                status: run.status.legacy_status().to_string(),
+                error: run.error,
+                started_at_ts: run.started_at_ts,
+                completed_at_ts: run.completed_at_ts,
+            })
+            .collect::<Vec<_>>();
+        turns.sort_by_key(|turn| std::cmp::Reverse(turn.started_at_ts));
         turns.truncate(limit);
         Ok(turns)
-    }
-
-    pub(crate) async fn interrupt_running_chat_turns(&self, error: &str) -> anyhow::Result<usize> {
-        let running = self
-            .scan_state::<ChatTurnEntry>(NS_CHAT_TURNS)?
-            .into_iter()
-            .filter(|turn| turn.status == "running")
-            .map(|turn| turn.turn_id)
-            .collect::<Vec<_>>();
-        let mut interrupted = 0;
-        for turn_id in &running {
-            if crate::harness::ledger::AttemptLedger::preserve_run(&self.state, turn_id)? {
-                continue;
-            }
-            interrupted += 1;
-            self.finish_chat_turn(turn_id, "interrupted", Some(error))
-                .await?;
-        }
-        Ok(interrupted)
     }
 
     pub async fn list_chat_sessions(
@@ -1205,27 +1002,17 @@ impl RuntimeStore {
                     explicit_titles.insert(session_id.clone());
                 }
                 (
-                    session_id,
+                    session_id.clone(),
                     ChatSessionSummary {
                         title: session
                             .title
                             .filter(|title| !title.trim().is_empty())
-                            .unwrap_or_else(|| {
-                                if session.first_user.is_empty() {
-                                    session.session_id.clone()
-                                } else {
-                                    session.first_user.clone()
-                                }
-                            }),
-                        preview: if session.last_assistant.trim().is_empty() {
-                            session.first_user.clone()
-                        } else {
-                            session.last_assistant.clone()
-                        },
-                        session_id: session.session_id,
+                            .unwrap_or_else(|| session_id.clone()),
+                        preview: String::new(),
+                        session_id,
                         source: session.source,
-                        status: session.last_status,
-                        turn_count: session.turn_count,
+                        status: "idle".to_string(),
+                        turn_count: 0,
                         created_at_ts: session.created_at_ts,
                         updated_at_ts: session.updated_at_ts,
                         project_id: session.project_id,
@@ -1234,7 +1021,6 @@ impl RuntimeStore {
             })
             .collect::<BTreeMap<_, _>>();
 
-        let mut typed_counts = BTreeMap::<String, usize>::new();
         let mut turns = self.scan_state::<ConversationTurnRecord>(NS_CONVERSATION_TURNS)?;
         turns.sort_by_key(|turn| turn.started_at_ts);
         for turn in turns {
@@ -1258,18 +1044,12 @@ impl RuntimeStore {
                 .updated_at_ts
                 .max(turn.completed_at_ts.unwrap_or(turn.started_at_ts));
             summary.status = conversation_status_label(turn.status).to_string();
-            let typed_count = typed_counts.entry(session_id).or_insert_with(|| {
-                summary.turn_count = 0;
-                summary.preview.clear();
-                0
-            });
 
             if turn.disposition != ConversationDisposition::Visible {
                 continue;
             }
             if let Some(user) = conversation_user_text(&turn) {
-                *typed_count += 1;
-                summary.turn_count = *typed_count;
+                summary.turn_count += 1;
                 if summary.title == summary.session_id || summary.title.trim().is_empty() {
                     summary.title = strip_dynamic_context(user).to_string();
                 }
@@ -1313,23 +1093,6 @@ impl RuntimeStore {
             }
         }
         Ok(sessions)
-    }
-
-    pub async fn load_chat_messages(&self, session_id: &str) -> anyhow::Result<Vec<ChatMessage>> {
-        if let Some(context) = self.context() {
-            return Ok(crate::llm::providers::convert::rig_messages_to_chat(
-                &context.restore_window(session_id).await?,
-            ));
-        }
-        Ok(self
-            .state
-            .scan_prefix(NS_CHAT_MESSAGES, scoped_prefix(session_id), usize::MAX)?
-            .into_iter()
-            .map(|entry| serde_json::from_value::<StoredMessage>(entry.value))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .map(|stored| stored.message)
-            .collect())
     }
 
     pub async fn list_recent_tool_calls(&self, limit: usize) -> anyhow::Result<Vec<ToolCallEntry>> {
@@ -1749,10 +1512,6 @@ impl RuntimeStore {
             anyhow::bail!("turn '{run_id}' not found in session '{session_id}'");
         };
         let truncated_indices = &visible_indices[pos..];
-        let kept_turns: Vec<&ConversationTurnRecord> = visible_indices[..pos]
-            .iter()
-            .map(|&idx| &turns[idx])
-            .collect();
 
         // Persist native disposition notices before updating cache projections.
         if let Some(context) = self.context() {
@@ -1781,84 +1540,10 @@ impl RuntimeStore {
                 },
             ));
         }
-
-        let prefix = scoped_prefix(session_id);
-        let mut existing_messages = self
-            .state
-            .scan_prefix(NS_CHAT_MESSAGES, &prefix, usize::MAX)?
-            .into_iter()
-            .map(|entry| (entry.key, entry.revision))
-            .collect::<BTreeMap<_, _>>();
-        let kept_messages = turns_to_chat_messages(&kept_turns);
-        let last_kept_run = kept_turns
-            .last()
-            .map(|t| t.run_id.as_str())
-            .unwrap_or("truncated-empty");
-        for (index, message) in kept_messages.iter().enumerate() {
-            let mut key = prefix.clone();
-            key.extend_from_slice(&(index as u64).to_be_bytes());
-            let expected_revision = existing_messages.remove(&key).unwrap_or(0);
-            mutations.push(NamespacedStateMutation::new(
-                NS_CHAT_MESSAGES,
-                StateMutation::Put {
-                    key,
-                    value: serde_json::to_value(StoredMessage {
-                        turn_id: last_kept_run.to_owned(),
-                        message: message.clone(),
-                    })?,
-                    expected_revision: Some(expected_revision),
-                },
-            ));
-        }
-        mutations.extend(existing_messages.into_iter().map(|(key, revision)| {
-            NamespacedStateMutation::new(
-                NS_CHAT_MESSAGES,
-                StateMutation::Delete {
-                    key,
-                    expected_revision: Some(revision),
-                },
-            )
-        }));
         mutations.push(turn_view_changed(session_id));
 
         self.state.apply_namespaced(mutations)?;
-
-        let existing =
-            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?;
-        let now = now_u64();
-        let first_user = kept_turns
-            .iter()
-            .find_map(|turn| conversation_user_text(turn))
-            .map(|text| strip_dynamic_context(text).to_owned())
-            .unwrap_or_default();
-        let last_assistant = kept_turns
-            .iter()
-            .rev()
-            .find_map(|turn| conversation_preview(turn))
-            .map(str::to_owned)
-            .unwrap_or_default();
-        let last_status = kept_turns
-            .last()
-            .map(|turn| conversation_status_label(turn.status).to_owned())
-            .unwrap_or_else(|| "idle".to_owned());
-        self.put_state(
-            NS_CHAT_SESSIONS,
-            session_id.as_bytes(),
-            &ChatSessionRecord {
-                session_id: session_id.to_owned(),
-                title: existing.as_ref().and_then(|s| s.title.clone()),
-                project_id: existing.as_ref().and_then(|s| s.project_id.clone()),
-                source: existing
-                    .as_ref()
-                    .map_or_else(|| "chat".to_owned(), |s| s.source.clone()),
-                first_user,
-                last_assistant,
-                last_status,
-                turn_count: kept_turns.len(),
-                created_at_ts: existing.map_or(now, |s| s.created_at_ts),
-                updated_at_ts: now,
-            },
-        )?;
+        self.ensure_chat_session(session_id, "chat").await?;
         Ok(truncated_indices.len())
     }
 
@@ -1877,14 +1562,13 @@ impl RuntimeStore {
             .unwrap_or_else(|| format!("{} (Fork)", source_summary.title));
         let new_session_id = uuid::Uuid::new_v4().to_string();
 
-        let copied_turns = if let Some(context) = self.context() {
+        if let Some(context) = self.context() {
             let turns = context
                 .fork_session_history(source_session, &new_session_id, up_to_run_id)
                 .await?;
             for turn in &turns {
                 self.cache_conversation_turn(turn)?;
             }
-            turns
         } else {
             self.claim_chat_session(&new_session_id)?;
             let source_turns = self.load_conversation_turns(source_session).await?;
@@ -1914,45 +1598,15 @@ impl RuntimeStore {
                     .any(|turn| turn.status == ConversationStatus::Running),
                 "cannot fork while a selected turn is still running"
             );
-            let mut out = Vec::with_capacity(slice.len());
             for (index, orig) in slice.iter().enumerate() {
                 let mut cloned = (*orig).clone();
                 cloned.session_id = new_session_id.clone();
                 cloned.run_id = format!("fork-{}-{}", &new_session_id[..8], index);
                 self.upsert_conversation_turn(&cloned).await?;
-                out.push(cloned);
             }
-            out
-        };
-
-        let refs: Vec<&ConversationTurnRecord> = copied_turns
-            .iter()
-            .filter(|turn| turn.disposition == ConversationDisposition::Visible)
-            .collect();
-        let messages = turns_to_chat_messages(&refs);
-        let last_run_id = refs
-            .last()
-            .map(|t| t.run_id.as_str())
-            .unwrap_or("fork-empty");
-        self.persist_session_messages(&new_session_id, last_run_id, &messages)
-            .await?;
+        }
 
         let now = now_u64();
-        let first_user = refs
-            .iter()
-            .find_map(|turn| conversation_user_text(turn))
-            .map(|text| strip_dynamic_context(text).to_owned())
-            .unwrap_or_default();
-        let last_assistant = refs
-            .iter()
-            .rev()
-            .find_map(|turn| conversation_preview(turn))
-            .map(str::to_owned)
-            .unwrap_or_default();
-        let last_status = refs
-            .last()
-            .map(|turn| conversation_status_label(turn.status).to_owned())
-            .unwrap_or_else(|| "idle".to_owned());
         self.put_state(
             NS_CHAT_SESSIONS,
             new_session_id.as_bytes(),
@@ -1961,10 +1615,6 @@ impl RuntimeStore {
                 title: Some(derived_title),
                 project_id: source_summary.project_id,
                 source: "chat".to_owned(),
-                first_user,
-                last_assistant,
-                last_status,
-                turn_count: refs.len(),
                 created_at_ts: now,
                 updated_at_ts: now,
             },
@@ -1981,20 +1631,7 @@ impl RuntimeStore {
         }
         let prefix = scoped_prefix(session_id);
         self.state
-            .replace_prefix(NS_CHAT_MESSAGES, &prefix, Vec::new())?;
-        self.state
             .replace_prefix(NS_CONVERSATION_TURNS, &prefix, Vec::new())?;
-
-        let chat_turns = self
-            .scan_state::<ChatTurnEntry>(NS_CHAT_TURNS)?
-            .into_iter()
-            .filter(|turn| turn.session_id == session_id)
-            .map(|turn| StateMutation::Delete {
-                key: turn.turn_id.into_bytes(),
-                expected_revision: None,
-            })
-            .collect();
-        self.state.apply(NS_CHAT_TURNS, chat_turns)?;
 
         let tool_calls = self
             .scan_state::<ToolCallEntry>(NS_TOOL_CALLS)?
@@ -2028,28 +1665,8 @@ impl RuntimeStore {
         &self,
         session_id: &str,
     ) -> anyhow::Result<()> {
-        let existing =
-            self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?;
         self.clear_session_entries_only(session_id).await?;
-        let now = now_u64();
-        self.put_state(
-            NS_CHAT_SESSIONS,
-            session_id.as_bytes(),
-            &ChatSessionRecord {
-                session_id: session_id.to_string(),
-                title: existing.as_ref().and_then(|s| s.title.clone()),
-                project_id: existing.as_ref().and_then(|s| s.project_id.clone()),
-                source: existing
-                    .as_ref()
-                    .map_or_else(|| "chat".to_string(), |s| s.source.clone()),
-                first_user: String::new(),
-                last_assistant: String::new(),
-                last_status: "idle".to_string(),
-                turn_count: 0,
-                created_at_ts: existing.map_or(now, |s| s.created_at_ts),
-                updated_at_ts: now,
-            },
-        )
+        self.ensure_chat_session(session_id, "chat").await
     }
 
     pub(crate) async fn interrupt_running_conversation_turns(
@@ -2078,51 +1695,6 @@ impl RuntimeStore {
             interrupted += 1;
         }
         Ok(interrupted)
-    }
-
-    pub async fn upsert_mcp_statuses(
-        &self,
-        statuses: &[McpConnectionStatus],
-    ) -> anyhow::Result<()> {
-        for status in statuses {
-            self.state.put(
-                NS_MCP_SERVERS,
-                status.server_name.as_bytes(),
-                json!({
-                    "serverName": status.server_name,
-                    "connected": status.connected,
-                    "error": status.error,
-                    "toolCount": status.tool_count,
-                    "updatedAtTs": chrono::Utc::now().timestamp_millis(),
-                }),
-            )?;
-        }
-        Ok(())
-    }
-
-    pub async fn upsert_mcp_tools(&self, tools: &[McpToolInfo]) -> anyhow::Result<()> {
-        for tool in tools {
-            self.state.put(
-                NS_MCP_TOOLS,
-                tool.qualified_name.as_bytes(),
-                json!({
-                    "qualifiedName": tool.qualified_name,
-                    "serverName": tool.server_name,
-                    "toolName": tool.tool_name,
-                    "description": tool.description,
-                    "inputSchema": tool.input_schema,
-                    "updatedAtTs": chrono::Utc::now().timestamp_millis(),
-                }),
-            )?;
-        }
-        Ok(())
-    }
-
-    pub async fn upsert_skill_packages(&self, packages: &[SkillPackage]) -> anyhow::Result<()> {
-        for package in packages {
-            self.put_state(NS_SKILLS, package.id.as_bytes(), package)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn put_state<T: Serialize>(
@@ -2383,24 +1955,6 @@ fn normalize_project_workspace_root(root: Option<String>) -> anyhow::Result<Opti
         }
         None => Ok(None),
     }
-}
-
-fn turns_to_chat_messages(turns: &[&ConversationTurnRecord]) -> Vec<ChatMessage> {
-    let mut messages = Vec::new();
-    for turn in turns {
-        for item in &turn.items {
-            match &item.content {
-                ConversationItemContent::UserMessage { text, .. } if !text.is_empty() => {
-                    messages.push(ChatMessage::User(text.clone()));
-                }
-                ConversationItemContent::AssistantMessage { text } if !text.is_empty() => {
-                    messages.push(ChatMessage::Assistant(text.clone()));
-                }
-                _ => {}
-            }
-        }
-    }
-    messages
 }
 
 fn strip_dynamic_context(text: &str) -> &str {

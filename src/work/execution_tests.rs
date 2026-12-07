@@ -234,7 +234,7 @@ async fn input_notice_recovers_lost_delivery_ack_and_remains_non_authoritative()
         .is_err());
     assert!(f
         .runtime
-        .commit_session_undo(&input.run.thread_id, &input.run.run_id, None)
+        .commit_session_undo(&input.run.thread_id, &input.run.run_id)
         .await
         .is_err());
     start.scope.handle().finish_active(12).await.unwrap();

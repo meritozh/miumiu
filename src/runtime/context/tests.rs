@@ -1762,14 +1762,7 @@ async fn purged_call_cannot_return_through_aggregate_cache_or_loaded_window() {
                 .unwrap(),
         )
         .unwrap(),
-        serde_json::to_value(
-            coordinator
-                .runtime
-                .load_chat_messages("tool-purge")
-                .await
-                .unwrap(),
-        )
-        .unwrap(),
+        serde_json::to_value(coordinator.restore_window("tool-purge").await.unwrap()).unwrap(),
     ] {
         assert!(!value.to_string().contains("private-call-copy"));
     }
@@ -2252,7 +2245,6 @@ async fn presentation_previews_reference_the_readable_original_after_later_sourc
 
 #[tokio::test]
 async fn committed_session_undo_excludes_native_turn_after_restart_and_keeps_originals() {
-    use crate::llm::types::ChatMessage;
     let (tmp, coordinator) = coordinator();
     let mut turns = Vec::new();
     for (input, answer) in [
@@ -2283,20 +2275,6 @@ async fn committed_session_undo_excludes_native_turn_after_restart_and_keeps_ori
         finish(&active).await;
         turns.push(active);
     }
-    let kept = vec![
-        ChatMessage::User("keep this question".into()),
-        ChatMessage::Assistant("keep this answer".into()),
-    ];
-    let mut all = kept.clone();
-    all.extend([
-        ChatMessage::User("undo this question".into()),
-        ChatMessage::Assistant("undo this answer".into()),
-    ]);
-    coordinator
-        .runtime
-        .persist_session_messages("committed-undo", &turns[1].run.run_id, &all)
-        .await
-        .unwrap();
     let run_id = turns[1].run.run_id.clone();
     let source = turns[1].user.pin.clone();
     let original = coordinator
@@ -2311,16 +2289,12 @@ async fn committed_session_undo_excludes_native_turn_after_restart_and_keeps_ori
     );
     assert!(coordinator
         .runtime
-        .commit_session_undo(
-            "committed-undo",
-            &run_id,
-            Some((&turns[0].run.run_id, &kept))
-        )
+        .commit_session_undo("committed-undo", &run_id)
         .await
         .unwrap());
     assert!(!coordinator
         .runtime
-        .commit_session_undo("committed-undo", &run_id, None)
+        .commit_session_undo("committed-undo", &run_id)
         .await
         .unwrap());
     let restored =

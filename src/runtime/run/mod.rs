@@ -84,23 +84,8 @@ impl RunEngine {
                 .is_none_or(|r| r.work.is_none()),
             "ordinary run cannot replace a work run"
         );
-        let mut record = initial_record(&context);
+        let record = initial_record(&context);
         self.put_run(&record)?;
-
-        if context.kind == RunKind::Chat {
-            if let Err(error) = self
-                .projections
-                .start_chat_turn(&context.thread_id, &context.run_id)
-                .await
-            {
-                record.status = RunStatus::Failed;
-                record.completed_at_ts = Some(now_u64());
-                record.updated_at_ts = now_u64();
-                record.error = Some(error.to_string());
-                let _ = self.put_run(&record);
-                return Err(error);
-            }
-        }
 
         Ok(RunGuard {
             engine: self.clone(),
@@ -237,11 +222,6 @@ impl RunEngine {
             }
             self.put_run(&run)?;
         }
-        if run.kind == RunKind::Chat {
-            self.projections
-                .finish_chat_turn(id, status.legacy_status(), error)
-                .await?;
-        }
         Ok(())
     }
 
@@ -276,10 +256,6 @@ impl RunEngine {
             recovered_runs += 1;
         }
 
-        let recovered_turns = self
-            .projections
-            .interrupt_running_chat_turns("turn interrupted by process restart")
-            .await?;
         let recovered_conversation_turns = self
             .projections
             .interrupt_running_conversation_turns("turn interrupted by process restart")
@@ -288,7 +264,6 @@ impl RunEngine {
         Ok(RecoveryReport {
             runs: recovered_runs,
             steps: recovered_steps,
-            chat_turns: recovered_turns,
             conversation_turns: recovered_conversation_turns,
         })
     }
@@ -428,16 +403,7 @@ impl RunGuard {
         self.record.error = error.map(str::to_string);
         self.engine.put_run(&self.record)?;
         self.finalized = true;
-
-        let legacy_result = if self.context.kind == RunKind::Chat {
-            self.engine
-                .projections
-                .finish_chat_turn(&self.context.run_id, status.legacy_status(), error)
-                .await
-        } else {
-            Ok(())
-        };
-        legacy_result
+        Ok(())
     }
 }
 
@@ -468,18 +434,6 @@ impl Drop for RunGuard {
                 run_id = %self.context.run_id,
                 "failed to persist dropped run: {persist_error}"
             );
-        }
-
-        let store = self.engine.projections.clone();
-        let context = self.context.clone();
-        if context.kind == RunKind::Chat {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = store
-                        .finish_chat_turn(&context.run_id, "cancelled", Some(error))
-                        .await;
-                });
-            }
         }
     }
 }
@@ -537,20 +491,6 @@ impl miumiu_contracts::run::RunProjections for RuntimeStore {
         after: Option<&[u8]>,
     ) -> anyhow::Result<(Vec<ToolReceiptFact>, Option<Vec<u8>>)> {
         RuntimeStore::tool_receipts(self, run, after)
-    }
-    async fn start_chat_turn(&self, session: &str, run: &str) -> anyhow::Result<()> {
-        RuntimeStore::start_chat_turn(self, session, run).await
-    }
-    async fn finish_chat_turn(
-        &self,
-        run: &str,
-        status: &str,
-        error: Option<&str>,
-    ) -> anyhow::Result<()> {
-        RuntimeStore::finish_chat_turn(self, run, status, error).await
-    }
-    async fn interrupt_running_chat_turns(&self, error: &str) -> anyhow::Result<usize> {
-        RuntimeStore::interrupt_running_chat_turns(self, error).await
     }
     async fn interrupt_running_conversation_turns(&self, error: &str) -> anyhow::Result<usize> {
         RuntimeStore::interrupt_running_conversation_turns(self, error).await
@@ -653,7 +593,6 @@ mod tests {
         let report = engine.recover_incomplete().await.unwrap();
         assert_eq!(report.runs, 1);
         assert_eq!(report.steps, 0);
-        assert_eq!(report.chat_turns, 1);
         assert_eq!(
             engine.get_run(&run_id).unwrap().unwrap().status,
             RunStatus::Interrupted

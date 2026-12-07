@@ -214,7 +214,7 @@ mod operator_source_tests {
             &StoreFormatDescriptor::new("test-state-v1").unwrap(),
         )
         .unwrap();
-        let memory = MemoryDatabase::create(dir.path().join("memory")).unwrap();
+        let memory = MemoryDatabase::create_context(dir.path().join("memory")).unwrap();
         let original = b"only accessible to the operator";
         let id = memory
             .capture_evidence(

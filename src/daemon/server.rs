@@ -1135,7 +1135,7 @@ async fn session_history_handler(
                 Ok(turns) => turns,
                 Err(error) => return internal_error("loadConversation", &error),
             };
-            let Some(turn_index) = turns.iter().rposition(|turn| {
+            let Some(turn) = turns.iter().rev().find(|turn| {
                 turn.disposition
                     == crate::runtime::conversation::ConversationDisposition::Visible
                     && turn.items.iter().any(|item| {
@@ -1152,98 +1152,36 @@ async fn session_history_handler(
                 })
                 .into_response();
             };
-            let turn = &turns[turn_index];
             let input = turn.items.iter().find_map(|item| match &item.content {
                 crate::runtime::conversation::ConversationItemContent::UserMessage { text, .. } => {
                     Some(text.clone())
                 }
                 _ => None,
             });
-            let persisted_turn_id = match runtime
-                .store
-                .persisted_chat_history_turn_id(&session_id)
-                .await
-            {
-                Ok(turn_id) => turn_id,
-                Err(error) => return internal_error("loadModelHistory", &error),
-            };
-            let current_messages = session.agent.messages().await;
-            let last_user_text = current_messages
-                .iter()
-                .rev()
-                .find(|message| message.role() == "user")
-                .map(crate::llm::types::ChatMessage::text_for_storage);
-            let original_history = session.agent.snapshot_history_state().await;
-            let removed = if turn.run_kind == crate::runtime::run::RunKind::Chat
-                && persisted_turn_id.as_deref() == Some(turn.run_id.as_str())
-                && input.as_deref() == last_user_text.as_deref()
-            {
-                session.agent.remove_last_user_turn().await
-            } else {
-                false
-            };
-            let messages = if removed {
-                Some(session.agent.messages().await)
-            } else {
-                None
-            };
-            let remaining_last_user = messages.as_deref().and_then(|messages| {
-                messages
-                    .iter()
-                    .rev()
-                    .find(|message| message.role() == "user")
-                    .map(crate::llm::types::ChatMessage::text_for_storage)
-            });
-            let previous_turn_id = remaining_last_user
-                .as_deref()
-                .and_then(|last_user| {
-                    turns[..turn_index].iter().rev().find(|candidate| {
-                        candidate.disposition
-                            == crate::runtime::conversation::ConversationDisposition::Visible
-                            && candidate.run_kind == crate::runtime::run::RunKind::Chat
-                            && candidate.items.iter().any(|item| {
-                                matches!(
-                                    &item.content,
-                                    crate::runtime::conversation::ConversationItemContent::UserMessage { text, .. }
-                                        if text == last_user
-                                )
-                            })
-                    })
-                })
-                .map(|candidate| candidate.run_id.as_str())
-                .unwrap_or("undo-empty");
             match runtime
                 .store
-                .commit_session_undo(
-                    &session_id,
-                    &turn.run_id,
-                    messages
-                        .as_deref()
-                        .map(|messages| (previous_turn_id, messages)),
-                )
+                .commit_session_undo(&session_id, &turn.run_id)
                 .await
             {
                 Ok(true) => {}
                 Ok(false) => {
-                    if removed {
-                        session.agent.restore_history_state(original_history).await;
-                    }
                     return (
                         StatusCode::CONFLICT,
                         Json(json!({ "ok": false, "error": "conversation turn changed" })),
                     )
                         .into_response();
                 }
-                Err(error) => {
-                    if removed {
-                        session.agent.restore_history_state(original_history).await;
-                    }
-                    return internal_error("persistUndo", &error);
-                }
+                Err(error) => return internal_error("persistUndo", &error),
             }
+            let before_len = session.agent.messages().await.len();
+            match runtime.context.restore_window(&session_id).await {
+                Ok(window) => session.agent.restore_model_window(window).await,
+                Err(error) => return internal_error("restoreUndoWindow", &error),
+            }
+            let after_len = session.agent.messages().await.len();
             Json(SessionHistoryResponse {
                 input,
-                removed_messages: usize::from(removed),
+                removed_messages: usize::from(after_len < before_len),
                 compaction_requested: false,
             })
             .into_response()

@@ -813,15 +813,6 @@ fn chinese_terms_find_curated_context_without_embeddings() {
 #[test]
 fn format_and_store_identity_prevent_accidental_adoption() {
     let dir = tempfile::tempdir().unwrap();
-    let legacy = dir.path().join("legacy");
-    {
-        let db = MemoryDatabase::create(&legacy).unwrap();
-        assert!(matches!(
-            db.context(access("owner")),
-            Err(ContextError::UnsupportedFormat)
-        ));
-    }
-    assert!(MemoryDatabase::open_context(&legacy).is_err());
     let first = MemoryDatabase::create_context(dir.path().join("first")).unwrap();
     let pin = source(&first.context(access("owner")).unwrap(), "raw", "one era");
     let second = MemoryDatabase::create_context(dir.path().join("second")).unwrap();
