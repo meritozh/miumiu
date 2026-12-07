@@ -1366,71 +1366,57 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_work_storage_is_rejected_before_context_recovery_even_without_work_grants() {
-        for future_inbox in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
-            paths.bootstrap_directories().unwrap();
-            let profile = crate::features::legacy_profile(DefaultBundle::name()).unwrap();
-            assert!(!profile
-                .snapshot()
-                .unwrap()
-                .contains_feature_id(crate::features::ORCHESTRATION_WORK));
-            let route = json!({"provider":"openrouter","model":"test/model"});
-            std::fs::write(&paths.config, json!({
-                "agents":crate::runtime::config::AgentProfilesConfig::from_profile(profile),
-                "llm":{"providers":{"openrouter":{"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
-                    "routing":{"chat":route,"general":route,"memory_dream":route,"memory_lawyer":route}}
-            }).to_string()).unwrap();
-            let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
-            let header = json!({"version":if future_inbox {1} else {u32::MAX},"owner":"local-user"});
-            state
-                .state()
-                .put("runtime.work_v1", "meta/schema", header.clone())
-                .unwrap();
-            if future_inbox {
-                state
-                    .state()
-                    .put(
-                        "runtime.work_inbox_v1",
-                        "meta",
-                        json!({"version":2,"futureLayout":true}),
-                    )
-                    .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let profile = crate::features::legacy_profile(DefaultBundle::name()).unwrap();
+        assert!(!profile
+            .snapshot()
+            .unwrap()
+            .contains_feature_id(crate::features::ORCHESTRATION_WORK));
+        let route = json!({"provider":"openrouter","model":"test/model"});
+        std::fs::write(&paths.config, json!({
+            "agents":crate::runtime::config::AgentProfilesConfig::from_profile(profile),
+            "llm":{"providers":{"openrouter":{"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
+                "routing":{"chat":route,"general":route,"memory_dream":route,"memory_lawyer":route}}
+        }).to_string()).unwrap();
+        let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
+        let header = json!({"version":u32::MAX,"owner":"local-user"});
+        state
+            .state()
+            .put("runtime.work_v1", "meta/schema", header.clone())
+            .unwrap();
+        drop(state);
+        let error = match CoreComposition::start::<DefaultBundle>(&paths).await {
+            Err(error) => error,
+            Ok(core) => {
+                core.shutdown().await.unwrap();
+                panic!("future work data must reject startup");
             }
-            drop(state);
-            let error = match CoreComposition::start::<DefaultBundle>(&paths).await {
-                Err(error) => error,
-                Ok(core) => {
-                    core.shutdown().await.unwrap();
-                    panic!("future work data must reject startup");
-                }
-            };
-            assert!(
-                error.to_string().contains(if future_inbox {
-                    "work schema 2 is unsupported"
-                } else {
-                    "work schema 4294967295 is unsupported"
-                }),
-                "{error}"
-            );
-            assert!(
-                !Path::new(&paths.memory_store_dir).exists(),
-                "context must not open before work compatibility is known"
-            );
-            let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
-            let unchanged = state
-                .state()
-                .get("runtime.work_v1", "meta/schema")
-                .unwrap()
-                .unwrap();
-            assert_eq!(unchanged.value, header);
-            assert_eq!(unchanged.revision, 1);
-            assert!(state
-                .state()
-                .get("runtime.work_v1", "meta/dispatch_indices_v2")
-                .unwrap()
-                .is_none());
-        }
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("work schema 4294967295 is unsupported"),
+            "{error}"
+        );
+        assert!(
+            !Path::new(&paths.memory_store_dir).exists(),
+            "context must not open before work compatibility is known"
+        );
+        let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
+        let unchanged = state
+            .state()
+            .get("runtime.work_v1", "meta/schema")
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.value, header);
+        assert_eq!(unchanged.revision, 1);
+        assert!(state
+            .state()
+            .get("runtime.work_v1", "meta/dispatch_indices_v2")
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

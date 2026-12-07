@@ -203,8 +203,7 @@ impl ChatTuiApp {
                             DaemonEventPayload::HarnessChanged(view) => {
                                 AppEvent::Harness(session_id.clone(), view)
                             }
-                            DaemonEventPayload::WorkChanged(_)
-                            | DaemonEventPayload::ProjectsChanged(_)
+                            DaemonEventPayload::ProjectsChanged(_)
                             | DaemonEventPayload::SessionsChanged(_) => continue,
                             DaemonEventPayload::ResyncRequired => {
                                 let (session, bootstrap) =

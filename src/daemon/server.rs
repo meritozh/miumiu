@@ -3001,9 +3001,6 @@ async fn event_stream_handler(
     State(runtime): State<Arc<Runtime>>,
     Query(query): Query<EventStreamQuery>,
 ) -> Response {
-    if query.scope.as_deref() == Some("work") {
-        return work_event_stream(runtime).await;
-    }
     if query.scope.as_deref().is_some_and(|scope| scope != "chat") {
         return (
             StatusCode::BAD_REQUEST,
@@ -3098,72 +3095,6 @@ async fn event_stream_handler(
                 };
                 if tx.send(Ok(Event::default().event("runtime").data(data))).await.is_err() {
                     break;
-                }
-            }
-        })
-        .await;
-    Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response()
-}
-
-async fn work_event_stream(runtime: Arc<Runtime>) -> Response {
-    let work = match runtime.work() {
-        Ok(work) => work.clone(),
-        Err(error) => return super::work::failure(error),
-    };
-    // Subscribe before the first durable position. The watch is coalesced;
-    // durable Changes, not stream sequence, is the recovery authority.
-    let mut changed = work.subscribe_changes();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
-    runtime
-        .spawn_tracked(async move {
-            let mut previous = None;
-            let mut sequence = 0_u64;
-            let mut repair = tokio::time::interval(std::time::Duration::from_secs(5));
-            repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let initial = DaemonEvent {
-                sequence,
-                payload: DaemonEventPayload::ResyncRequired,
-            };
-            if tx
-                .send(Ok(Event::default()
-                    .event("runtime")
-                    .data(serde_json::to_string(&initial).unwrap_or_default())))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            loop {
-                tokio::select! {
-                    _ = tx.closed() => return,
-                    change = changed.changed() => if change.is_err() { return; },
-                    _ = repair.tick() => {}
-                }
-                let owner = work.clone();
-                let position = work
-                    .blocking(move || owner.sync().map_err(Into::into))
-                    .await;
-                let payload = match position {
-                    Ok(sync) if previous.as_ref() == Some(&sync) => continue,
-                    Ok(sync) => {
-                        previous = Some(sync.clone());
-                        DaemonEventPayload::WorkChanged(sync)
-                    }
-                    Err(_) => {
-                        previous = None;
-                        DaemonEventPayload::ResyncRequired
-                    }
-                };
-                sequence = sequence.saturating_add(1);
-                let event = DaemonEvent { sequence, payload };
-                if tx
-                    .send(Ok(Event::default()
-                        .event("runtime")
-                        .data(serde_json::to_string(&event).unwrap_or_default())))
-                    .await
-                    .is_err()
-                {
-                    return;
                 }
             }
         })

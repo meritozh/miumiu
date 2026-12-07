@@ -535,17 +535,3 @@ pub enum WorkUserAction {
         spec: Option<ResearchSpec>,
     },
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum WorkOperationStatus {
-    Accepted {
-        receipt: WorkReceipt,
-    },
-    Rejected {
-        message: String,
-    },
-    Pending,
-    /// Absence is not proof that a request had no effect.
-    Unknown,
-}

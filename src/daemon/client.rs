@@ -1209,24 +1209,6 @@ impl DaemonClient {
         self.runtime_event_connection(response)
     }
 
-    pub async fn owned_work_events(&self) -> anyhow::Result<OwnedRuntimeEvents> {
-        let response = self
-            .request(
-                self.client
-                    .get(format!("{}/v1/events", self.base_url))
-                    .query(&[("scope", "work")]),
-            )
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            anyhow::bail!(
-                "daemon work event stream failed with HTTP {}",
-                response.status()
-            );
-        }
-        self.runtime_event_connection(response)
-    }
-
     fn runtime_event_connection(
         &self,
         response: reqwest::Response,
@@ -1283,15 +1265,7 @@ impl DaemonClient {
         &self,
         body: &crate::work::WorkCreateRequest,
     ) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.work_post("/v1/work-items", body.operation_id, body, None)
-            .await
-    }
-    pub async fn work_create_at(
-        &self,
-        body: &crate::work::WorkCreateRequest,
-        binding: &crate::work::WorkStoreBinding,
-    ) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.work_post("/v1/work-items", body.operation_id, body, Some(binding))
+        self.work_post("/v1/work-items", body.operation_id, body)
             .await
     }
     pub async fn work_command(
@@ -1303,67 +1277,19 @@ impl DaemonClient {
             &format!("/v1/work-items/{id}/commands"),
             body.operation_id,
             body,
-            None,
         )
         .await
-    }
-    pub async fn work_command_at(
-        &self,
-        id: miumiu_core::WorkId,
-        body: &crate::work::WorkCommandRequest,
-        binding: &crate::work::WorkStoreBinding,
-    ) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.work_post(
-            &format!("/v1/work-items/{id}/commands"),
-            body.operation_id,
-            body,
-            Some(binding),
-        )
-        .await
-    }
-    pub async fn read_work_notifications(
-        &self,
-        body: &crate::work::ReadNotifications,
-    ) -> anyhow::Result<crate::work::ReadNotificationsResult> {
-        self.read_work_notifications_at(body, None).await
-    }
-    pub async fn read_work_notifications_at(
-        &self,
-        body: &crate::work::ReadNotifications,
-        binding: Option<&crate::work::WorkStoreBinding>,
-    ) -> anyhow::Result<crate::work::ReadNotificationsResult> {
-        let mut request = self
-            .request(
-                self.client
-                    .post(format!("{}/v1/work-notifications/read", self.base_url)),
-            )
-            .header(DAEMON_REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
-            .json(body);
-        if let Some(binding) = binding {
-            request = request.header(
-                super::work_wire::WORK_STORE_HEADER,
-                serde_json::to_string(binding)?,
-            );
-        }
-        self.decode_json(request.send().await?).await
     }
     async fn work_post(
         &self,
         path: &str,
         operation: OperationId,
         body: &impl serde::Serialize,
-        binding: Option<&crate::work::WorkStoreBinding>,
     ) -> anyhow::Result<crate::work::WorkReceipt> {
-        let mut request = self
+        let request = self
             .request(self.client.post(format!("{}{}", self.base_url, path)))
             .header(DAEMON_REQUEST_ID_HEADER, operation.to_string())
             .json(body);
-        if let Some(binding) = binding {
-            request = request.header(
-                super::work_wire::WORK_STORE_HEADER,
-                serde_json::to_string(binding)?,
-            );
-        }
         self.decode_json(request.send().await?).await
     }
 

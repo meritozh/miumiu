@@ -106,7 +106,7 @@ impl WorkRuntime {
         session: &str,
         after: Option<&str>,
         limit: usize,
-        features: &miumiu_core::FeatureSnapshot,
+        _features: &miumiu_core::FeatureSnapshot,
     ) -> WorkResult<Page<SessionGoal>> {
         let page = self
             .engine
@@ -121,12 +121,23 @@ impl WorkRuntime {
                 .personal_goal
                 .as_ref()
                 .ok_or(WorkError::NotFound)?;
-            let detail = self.detail(work.work_id, features)?;
-            if detail.view.revision != work.revision {
+            let delivery = work
+                .current_delivery
+                .map(|number| {
+                    self.engine
+                        .store
+                        .require::<Delivery>(&super::store::numbered(
+                            work.work_id,
+                            "delivery",
+                            number,
+                        ))
+                        .map(|v| v.value)
+                })
+                .transpose()?;
+            if self.engine.store.work(work.work_id)?.revision != work.revision {
                 continue;
             }
-            let delivered: BTreeSet<_> = detail
-                .delivery
+            let delivered: BTreeSet<_> = delivery
                 .iter()
                 .filter(|d| d.spec_revision == work.spec_revision)
                 .flat_map(|d| d.artifacts.iter().map(|a| a.requirement.as_str()))
@@ -135,19 +146,20 @@ impl WorkRuntime {
                 .definition
                 .requirements
                 .iter()
-                .zip(detail.requirements)
-                .map(|(r, text)| GoalTodo {
-                    requirement: r.key.clone(),
-                    text,
-                    delivered: delivered.contains(r.key.as_str()),
+                .map(|r| {
+                    Ok(GoalTodo {
+                        requirement: r.key.clone(),
+                        text: self.text_preview(work.work_id, &r.description, 4096)?,
+                        delivered: delivered.contains(r.key.as_str()),
+                    })
                 })
-                .collect();
+                .collect::<WorkResult<_>>()?;
             items.push(SessionGoal {
                 work_id: work.work_id,
                 revision: work.revision,
                 state,
                 work_phase: work.phase(),
-                goal: detail.goal,
+                goal: self.text_preview(work.work_id, &spec.definition.goal, 4096)?,
                 completion: spec.definition.completion,
                 schedule: goal.schedule.clone(),
                 plan: self.text_preview(work.work_id, &goal.plan, 4096)?,

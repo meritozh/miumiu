@@ -18,24 +18,13 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .route("/v1/work-items", get(list).post(create))
         .route("/v1/sessions/{session}/goals", get(goals))
         .route("/v1/work-items/changes", get(changes))
-        .route("/v1/work-items/summaries", get(summaries))
-        .route("/v1/work-operations/{operation}", get(operation_status))
-        .route("/v1/work-notifications", get(notifications))
-        .route("/v1/work-notifications/read", post(read_notifications))
         .route("/v1/attention", get(pending_attention))
         .route("/v1/work-items/{id}", get(show))
-        .route("/v1/work-items/{id}/detail", get(detail))
-        .route("/v1/work-items/{id}/runs/{run}", get(execution_detail))
         .route("/v1/work-items/{id}/commands", post(command))
         .route("/v1/work-items/{id}/events", get(events))
         .route("/v1/work-items/{id}/inputs", get(inputs))
         .route("/v1/work-items/{id}/attention", get(attention))
         .route("/v1/work-items/{id}/deliveries", get(deliveries))
-        .route("/v1/work-items/{id}/deliveries/{version}", get(delivery))
-        .route(
-            "/v1/work-items/{id}/attention/{attention}",
-            get(attention_version),
-        )
         .route("/v1/work-items/{id}/cycles", get(cycles))
         .route("/v1/work-items/{id}/artifacts", get(artifacts))
         .route("/v1/work-items/{id}/artifacts/{artifact}", get(artifact))
@@ -108,34 +97,6 @@ fn request_id(headers: &HeaderMap) -> WorkResult<()> {
     super::memory_wire::validate_request_id(id)
         .map_err(|_| WorkError::Invalid("invalid x-miumiu-request-id"))
 }
-async fn execute_bound<T: Serialize + Send + 'static>(
-    runtime: Arc<Runtime>,
-    headers: &HeaderMap,
-    call: impl FnOnce(&WorkRuntime) -> WorkResult<T> + Send + 'static,
-) -> Response {
-    let binding = match headers
-        .get(WORK_STORE_HEADER)
-        .map(|value| serde_json::from_slice::<WorkStoreBinding>(value.as_bytes()))
-        .transpose()
-    {
-        Ok(binding) => binding,
-        Err(_) => return failure(WorkError::Invalid("invalid work store binding")),
-    };
-    execute(runtime, move |work| {
-        if let Some(binding) = binding {
-            let sync = work.sync()?;
-            if sync.store_identity != binding.store_identity
-                || sync.change_cursor < binding.minimum_change_cursor
-            {
-                return Err(WorkError::Blocked(
-                    "工作存储或历史已变化，请重新核对当前工作",
-                ));
-            }
-        }
-        call(work)
-    })
-    .await
-}
 async fn create(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
@@ -155,7 +116,7 @@ async fn create(
         }
     };
     let features = runtime.feature_snapshot().clone();
-    execute_bound(runtime, &headers, move |work| work.create(features, body)).await
+    execute(runtime, move |work| work.create(features, body)).await
 }
 async fn command(
     State(runtime): State<Arc<Runtime>>,
@@ -177,65 +138,12 @@ async fn command(
         }
     };
     let features = runtime.feature_snapshot().clone();
-    execute_bound(runtime, &headers, move |work| {
-        work.command(features, id, body)
-    })
-    .await
+    execute(runtime, move |work| work.command(features, id, body)).await
 }
 async fn show(State(runtime): State<Arc<Runtime>>, Path(id): Path<WorkId>) -> Response {
     execute(runtime, move |work| work.query(WorkQuery::Get(id))).await
 }
 
-async fn summaries(
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<ListQuery>,
-) -> Response {
-    execute(runtime, move |work| {
-        work.summaries(query.phase, query.after, query.limit)
-    })
-    .await
-}
-async fn detail(State(runtime): State<Arc<Runtime>>, Path(id): Path<WorkId>) -> Response {
-    let features = runtime.feature_snapshot().clone();
-    execute(runtime, move |work| work.detail(id, &features)).await
-}
-async fn operation_status(
-    State(runtime): State<Arc<Runtime>>,
-    Path(operation): Path<mmdb::native_memory::OperationId>,
-) -> Response {
-    execute(runtime, move |work| work.operation_status(operation)).await
-}
-async fn notifications(
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<NotificationQuery>,
-) -> Response {
-    execute(runtime, move |work| {
-        work.notifications(query.unread, query.after.as_deref(), query.limit)
-    })
-    .await
-}
-async fn read_notifications(
-    State(runtime): State<Arc<Runtime>>,
-    headers: HeaderMap,
-    Json(body): Json<ReadNotifications>,
-) -> Response {
-    if let Err(error) = request_id(&headers) {
-        return failure(error);
-    }
-    execute_bound(runtime, &headers, move |work| work.read_notifications(body)).await
-}
-async fn delivery(
-    State(runtime): State<Arc<Runtime>>,
-    Path((id, version)): Path<(WorkId, u64)>,
-) -> Response {
-    execute(runtime, move |work| work.delivery(id, version)).await
-}
-async fn attention_version(
-    State(runtime): State<Arc<Runtime>>,
-    Path((id, attention)): Path<(WorkId, u64)>,
-) -> Response {
-    execute(runtime, move |work| work.attention_version(id, attention)).await
-}
 async fn goals(
     State(runtime): State<Arc<Runtime>>,
     Path(session): Path<String>,
@@ -302,23 +210,6 @@ async fn changes(
             after: query.after,
             limit: query.limit,
         })
-    })
-    .await
-}
-async fn execution_detail(
-    State(runtime): State<Arc<Runtime>>,
-    Path((id, run)): Path<(WorkId, String)>,
-    Query(query): Query<SequenceQuery>,
-) -> Response {
-    let coordinator = runtime.harness().clone();
-    execute(runtime, move |work| {
-        let detail = work.execution_detail(id, &run, query.after, query.limit)?;
-        let harness = coordinator
-            .ledger()
-            .snapshot(&run)
-            .and_then(|s| s.map(super::harness::HarnessRunView::project).transpose())
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        Ok(WorkExecutionView { detail, harness })
     })
     .await
 }
@@ -494,7 +385,3 @@ mod tests {
         disabled.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 }
-
-#[cfg(all(test, feature = "feature-work"))]
-#[path = "work_tests.rs"]
-mod a5_tests;

@@ -31,11 +31,6 @@ pub(crate) fn validate_existing_storage(state: &StateStore) -> WorkResult<()> {
     } else {
         require_empty_namespace(state, NAMESPACE, "missing work schema header")?;
     }
-    if super::inbox::WorkInbox::validate_existing(state)? && header.is_none() {
-        return Err(WorkError::Corrupt(
-            "inbox exists without work schema header".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -130,7 +125,6 @@ pub(crate) enum CommitResult {
 
 pub(crate) struct WorkStore {
     pub(super) state: Arc<StateStore>,
-    pub(super) inbox: super::inbox::WorkInbox,
     #[cfg(test)]
     pub fail_commit_ack: std::sync::atomic::AtomicBool,
 }
@@ -175,13 +169,11 @@ impl WorkStore {
             return Err(WorkError::Unauthorized);
         }
         let store = Self {
-            inbox: super::inbox::WorkInbox::open(state.clone())?,
             state,
             #[cfg(test)]
             fail_commit_ack: std::sync::atomic::AtomicBool::new(false),
         };
         store.upgrade_dispatch_indices()?;
-        store.inbox.initialize(&store)?;
         Ok(store)
     }
 
@@ -209,21 +201,6 @@ impl WorkStore {
         self.state
             .apply_namespaced(writes)
             .map_err(WorkError::Storage)
-    }
-
-    pub(super) fn change_cursor(&self) -> WorkResult<u64> {
-        Ok(self.get::<u64>(CURSOR_KEY)?.map_or(0, |v| v.value))
-    }
-
-    pub(super) fn operation_receipt(
-        &self,
-        operation: OperationId,
-    ) -> WorkResult<Option<WorkReceipt>> {
-        let receipt = self.get::<OperationRecord>(&operation_key(operation))?;
-        self.state
-            .confirm_durable()
-            .map_err(|_| WorkError::CommitUnknown { operation })?;
-        Ok(receipt.map(|r| r.value.receipt))
     }
 
     fn upgrade_dispatch_indices(&self) -> WorkResult<()> {
@@ -520,7 +497,6 @@ impl WorkStore {
             }
         }
         mutations.extend(change.child_checkpoint.iter().cloned());
-        mutations.extend(self.inbox.prepare_change(self, previous, change)?);
         let result = match reservation {
             Some(reservation) => reservation.apply_with(&self.state, mutations),
             None => self.state.apply_namespaced(mutations),
@@ -534,7 +510,6 @@ impl WorkStore {
                 {
                     return Err(WorkError::CommitUnknown { operation });
                 }
-                self.inbox.wake();
                 Ok(CommitResult::Committed(receipt))
             }
             Err(mmdb::core::Error::StateRevisionConflict {
@@ -543,11 +518,7 @@ impl WorkStore {
                 actual,
                 namespace,
             }) => {
-                if namespace == super::inbox::NS {
-                    // Reading can race with a work transition. Rebuild only
-                    // the projection writes; the work CAS still comes first.
-                    Ok(CommitResult::CursorConflict)
-                } else if namespace != NAMESPACE {
+                if namespace != NAMESPACE {
                     Err(WorkError::Invalid("run or session reservation conflict"))
                 } else if key == operation_key(operation).as_bytes() {
                     Ok(CommitResult::OperationConflict)

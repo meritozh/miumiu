@@ -3,8 +3,6 @@ use crate::work::{ContentRecord, WorkPhase};
 use mmdb::context::{PayloadPage, RecordPin};
 use serde::{Deserialize, Serialize};
 
-pub const WORK_STORE_HEADER: &str = "x-miumiu-work-store";
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListQuery {
@@ -18,15 +16,6 @@ pub struct ListQuery {
 pub struct SequenceQuery {
     #[serde(default)]
     pub after: u64,
-    #[serde(default)]
-    pub limit: usize,
-}
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NotificationQuery {
-    #[serde(default)]
-    pub unread: bool,
-    pub after: Option<String>,
     #[serde(default)]
     pub limit: usize,
 }
@@ -53,12 +42,4 @@ pub struct ContentRequest {
     pub pin: RecordPin,
     pub offset: u64,
     pub limit: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkExecutionView {
-    #[serde(flatten)]
-    pub detail: crate::work::WorkExecutionDetail,
-    #[serde(default)]
-    pub harness: Option<super::harness::HarnessRunView>,
 }

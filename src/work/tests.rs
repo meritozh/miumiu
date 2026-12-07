@@ -1010,10 +1010,6 @@ fn storage_preflight_does_not_initialize_empty_or_repair_incomplete_work_storage
         .get(super::store::NAMESPACE, "meta/schema")
         .unwrap()
         .is_none());
-    assert!(state
-        .get("runtime.work_inbox_v1", "meta")
-        .unwrap()
-        .is_none());
 
     state
         .put(
@@ -1028,10 +1024,6 @@ fn storage_preflight_does_not_initialize_empty_or_repair_incomplete_work_storage
     ));
     assert!(state
         .get(super::store::NAMESPACE, "meta/schema")
-        .unwrap()
-        .is_none());
-    assert!(state
-        .get("runtime.work_inbox_v1", "meta")
         .unwrap()
         .is_none());
 
@@ -1407,16 +1399,6 @@ fn follow_up_continues_settled_interruptions_and_waits_for_superseded_rounds() {
         .contains(&RecoveryReason::UnknownEffects));
 }
 
-#[path = "inbox_tests.rs"]
-mod inbox_tests;
-
-#[cfg(feature = "feature-work")]
-#[path = "compatibility_tests.rs"]
-mod compatibility_tests;
-
 #[cfg(all(feature = "feature-work", feature = "feature-workspace-write"))]
 #[path = "b1_tests.rs"]
 mod b1_tests;
-#[cfg(feature = "feature-work")]
-#[path = "presentation_tests.rs"]
-mod presentation_tests;

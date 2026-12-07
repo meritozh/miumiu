@@ -22,26 +22,17 @@ pub use amendment::{AttentionVersion, BudgetAmendment, SpecAmendment, TextAmendm
 pub(crate) mod driver;
 mod runtime;
 mod tools;
+#[cfg(feature = "feature-work")]
 pub(crate) use context::WorkContext;
 pub use context::{ContentKind, ContentRecord};
 pub use runtime::{
-    ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkOperationStatus, WorkRuntime,
-    WorkUserAction,
+    ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkRuntime, WorkUserAction,
 };
 mod engine;
 pub(crate) mod execution;
-mod inbox;
 mod model;
-mod presentation;
 mod text;
-pub use inbox::{
-    NotificationKind, NotificationState, NotificationTarget, ReadNotifications,
-    ReadNotificationsResult, WorkNotification, WorkNotifications, WorkStoreBinding, WorkSync,
-};
-pub use presentation::{
-    WorkActionHint, WorkActionKind, WorkDetail, WorkExecutionDetail, WorkSummaries, WorkSummary,
-    WorkText,
-};
+pub use text::WorkText;
 mod settlement;
 mod store;
 pub(crate) use store::{

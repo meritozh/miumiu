@@ -77,7 +77,6 @@ struct RejectedIntake {
     error: IntakeRejection,
 }
 
-pub use miumiu_contracts::work::WorkOperationStatus;
 #[derive(Serialize, Deserialize)]
 enum IntakeRejection {
     Revision { expected: u64, actual: u64 },
@@ -235,90 +234,6 @@ impl WorkRuntime {
     }
     pub fn query(&self, query: WorkQuery) -> WorkResult<WorkQueryResult> {
         self.engine.query(query)
-    }
-    pub fn sync(&self) -> WorkResult<WorkSync> {
-        self.engine.store.inbox.sync(&self.engine.store)
-    }
-    pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<()> {
-        self.engine.store.inbox.subscribe()
-    }
-    pub fn notifications(
-        &self,
-        unread: bool,
-        after: Option<&str>,
-        limit: usize,
-    ) -> WorkResult<WorkNotifications> {
-        let mut page = self
-            .engine
-            .store
-            .inbox
-            .list(&self.engine.store, unread, after, limit)?;
-        // Names are a bounded presentation, never notification identity. Their
-        // current spelling may evolve while the exact target remains frozen.
-        for item in page.page.items.iter().chain(page.latest.iter()) {
-            if !page.goals.contains_key(&item.work_id) {
-                let state = self.engine.store.work(item.work_id)?;
-                let spec = self.engine.store.spec(item.work_id, state.spec_revision)?;
-                let text = self.text_preview(item.work_id, &spec.definition.goal, 512)?;
-                page.goals.insert(
-                    item.work_id,
-                    if text.unavailable.is_some() {
-                        "工作目标暂时不可读取".into()
-                    } else {
-                        text.text
-                    },
-                );
-            }
-        }
-        Ok(page)
-    }
-    pub fn read_notifications(
-        &self,
-        request: ReadNotifications,
-    ) -> WorkResult<ReadNotificationsResult> {
-        self.engine
-            .store
-            .inbox
-            .mark_read(&self.engine.store, &request)
-    }
-    /// Read-only reconciliation: never finishes a pending intake or executes a
-    /// command merely because a desktop reopened after losing its response.
-    pub fn operation_status(&self, operation: OperationId) -> WorkResult<WorkOperationStatus> {
-        if let Some(receipt) = self.accepted_receipt(operation)? {
-            return Ok(WorkOperationStatus::Accepted { receipt });
-        }
-        let state = &self.engine.store.state;
-        if let Some(entry) = state
-            .get(NS, format!("rejected/{operation}"))
-            .map_err(WorkError::Storage)?
-        {
-            let rejection: RejectedIntake = serde_json::from_value(entry.value)?;
-            state
-                .confirm_durable()
-                .map_err(|_| WorkError::CommitUnknown { operation })?;
-            return Ok(WorkOperationStatus::Rejected {
-                message: rejection.error.into_error().to_string(),
-            });
-        }
-        if state
-            .get(NS, format!("pending/{operation}"))
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            // Intake and domain commands use separate stable identities. The
-            // domain receipt can precede the intake receipt after an uncertain
-            // acknowledgement. Reading it does not replay/finalize the intake.
-            if let Some(mut receipt) = self
-                .engine
-                .store
-                .operation_receipt(command_operation(operation))?
-            {
-                receipt.operation_id = operation;
-                return Ok(WorkOperationStatus::Accepted { receipt });
-            }
-            return Ok(WorkOperationStatus::Pending);
-        }
-        Ok(WorkOperationStatus::Unknown)
     }
     pub fn artifacts(
         &self,

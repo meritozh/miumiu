@@ -404,62 +404,12 @@ async fn missing_usage_and_open_active_time_are_retained_across_reopen() {
     assert_eq!(view.usage.reserved_tokens, 110);
     let calls = f.engine.usage_calls(id, None, 10).unwrap().items;
     assert_eq!(calls.len(), 1);
-    let call_id = calls[0].call.id.clone();
-    let run_id = calls[0].call.run_id.clone();
 
     assert!(matches!(
         f.engine
             .reserve_execution(&RunEngine::new(f.runtime.clone()), reservation(&f, id)),
         Err(WorkError::UsageUncertain)
     ));
-    let round = Round {
-        binding: f.view(id).assignment.unwrap(),
-        id: run_id.clone(),
-        inputs: vec![],
-    };
-    let evidence = f.history(
-        HistoryKind::Notice,
-        Some(&round),
-        vec![],
-        "verified model receipt and active timer",
-    );
-    f.engine
-        .reconcile_usage(
-            id,
-            &run_id,
-            super::super::usage::UsageResolution::Model {
-                call_id: call_id.clone(),
-                actual: TokenUsage {
-                    input_tokens: 10,
-                    output_tokens: 3,
-                    total_tokens: 13,
-                    ..Default::default()
-                },
-            },
-            evidence.clone(),
-        )
-        .unwrap();
-    assert!(f
-        .view(id)
-        .recovery
-        .contains(&RecoveryReason::UsageUncertain));
-    f.engine
-        .reconcile_usage(
-            id,
-            &run_id,
-            super::super::usage::UsageResolution::Active { elapsed_ms: 25 },
-            evidence.clone(),
-        )
-        .unwrap();
-    assert!(!f
-        .view(id)
-        .recovery
-        .contains(&RecoveryReason::UsageUncertain));
-    assert_eq!(f.view(id).usage.total_tokens, 13);
-    assert_eq!(
-        f.engine.usage_calls(id, None, 10).unwrap().items[0].resolution_source,
-        Some(evidence)
-    );
 }
 
 #[tokio::test]

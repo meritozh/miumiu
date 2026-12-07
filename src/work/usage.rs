@@ -312,12 +312,7 @@ fn put(key: String, value: &impl Serialize, revision: u64) -> WorkResult<Namespa
     ))
 }
 
-/// Recovery provides a real persisted receipt. Neither retry nor elapsed wall
-/// time is sufficient evidence to clear an uncertain resource record.
-pub(crate) enum UsageResolution {
-    Model { call_id: String, actual: TokenUsage },
-    Active { elapsed_ms: u64 },
-}
+#[cfg(test)]
 impl super::WorkEngine {
     pub(crate) fn usage_calls(
         &self,
@@ -338,52 +333,6 @@ impl super::WorkEngine {
         self.store.work(id)?;
         self.store
             .page(&format!("work/{id}/usage/active/"), after, limit)
-    }
-    pub(crate) fn reconcile_usage(
-        &self,
-        id: WorkId,
-        run_id: &str,
-        resolution: UsageResolution,
-        evidence: mmdb::context::RecordPin,
-    ) -> WorkResult<()> {
-        let gate = self.gate(id);
-        let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let _: Stored<super::model::ExecutionRound> =
-            self.store.require(&super::store::round_key(id, run_id))?;
-        let context = self
-            .context
-            .context(self.access.clone())
-            .map_err(WorkError::SourceUnavailable)?;
-        let header = context
-            .inspect_header(&evidence)
-            .map_err(WorkError::SourceUnavailable)?;
-        if header.provenance.run.as_deref() != Some(run_id) {
-            return Err(WorkError::Invalid("usage evidence belongs to another run"));
-        }
-        let _source = context
-            .validate_current_guard(std::slice::from_ref(&evidence), None, None)
-            .map_err(WorkError::SourceUnavailable)?;
-        let (operation, result) = match resolution {
-            UsageResolution::Model { call_id, actual } => (
-                usage_operation(run_id, &call_id),
-                self.store.settle_model_evidence(
-                    id,
-                    &call_id,
-                    run_id,
-                    Some(actual),
-                    Some(evidence),
-                ),
-            ),
-            UsageResolution::Active { elapsed_ms } => (
-                active_operation(run_id),
-                self.store
-                    .finish_active_evidence(id, run_id, elapsed_ms, Some(evidence)),
-            ),
-        };
-        if result.is_ok() && control.uncertain == Some(operation) {
-            control.uncertain = None;
-        }
-        result
     }
 }
 

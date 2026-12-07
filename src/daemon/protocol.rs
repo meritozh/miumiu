@@ -406,7 +406,6 @@ pub enum DaemonEventPayload {
     Conversation(ConversationEvent),
     Task(TaskEvent),
     SubAgent(SubAgentEvent),
-    WorkChanged(crate::work::WorkSync),
     HarnessChanged(crate::daemon::harness::SessionHarnessView),
     ProjectsChanged(Vec<ProjectRecord>),
     SessionsChanged(Vec<ChatSessionSummary>),
