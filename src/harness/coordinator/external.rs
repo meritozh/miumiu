@@ -2,6 +2,7 @@
 use super::*;
 use crate::agent::types::TokenUsage;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 impl AttemptCoordinator {
     pub(in crate::harness) async fn external(
@@ -105,7 +106,31 @@ impl AttemptCoordinator {
                 }
                 let artifact = self.ledger.artifact(key, "answer", &text)?;
                 let proposal = if let (Some(review), Some(work)) = (req.review, req.work) {
-                    match review.prepare_report(work,&key.attempt_id,&text,driver,rev,&self.registry.state_root,root).await {
+                    let expected_commit = decision
+                        .candidates
+                        .iter()
+                        .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
+                        .and_then(|c| c.checkout_revision.as_deref());
+                    let checkout = match checkout::Checkout::open(root).await {
+                        Ok(checkout) if expected_commit == Some(checkout.commit.as_str()) => {
+                            checkout
+                        }
+                        Ok(_) => {
+                            return self.ledger.finish(
+                                key,
+                                AttemptPhase::Failed,
+                                json!({"error":"invalid work report: checkout changed since dispatch","artifact":artifact,"projection":"external","usage":usage}),
+                            )
+                        }
+                        Err(e) => {
+                            return self.ledger.finish(
+                                key,
+                                AttemptPhase::Failed,
+                                json!({"error":format!("invalid work report: {e}"),"artifact":artifact,"projection":"external","usage":usage}),
+                            )
+                        }
+                    };
+                    match review.prepare_report(work, &key.attempt_id, &text, &checkout).await {
                         Ok(draft)=>Some(draft),
                         Err(e)=>return self.ledger.finish(key,AttemptPhase::Failed,json!({"error":format!("invalid work report: {e}"),"artifact":artifact,"projection":"external","usage":usage})),
                     }

@@ -74,44 +74,6 @@ impl AttemptLedger {
         }).collect()
     }
 
-    pub fn acknowledged_reconnect(
-        &self,
-        key: &AttemptKey,
-        native: &Value,
-    ) -> Result<AttemptRecord> {
-        self.transaction(&key.run_id, None, |tx| {
-            let a = tx.current_mut(key)?;
-            ensure!(
-                !native.is_null() && a.native.as_ref() == Some(native),
-                "unverified native locator"
-            );
-            if matches!(a.phase, AttemptPhase::Running | AttemptPhase::Stopping) {
-                return Ok(a.clone());
-            }
-            ensure!(
-                a.phase == AttemptPhase::NeedsReconciliation,
-                "attempt is no longer reconnectable"
-            );
-            // Re-observing the original execution does not reopen the action
-            // gate following a cancel or a handoff request.
-            let stopped = a
-                .report
-                .as_ref()
-                .and_then(|r| r.get("previous_phase"))
-                .is_some_and(|p| p == "stopping")
-                || a.handoff.is_some()
-                || a.stop_requested;
-            a.phase = if stopped {
-                AttemptPhase::Stopping
-            } else {
-                AttemptPhase::Running
-            };
-            tx.save_attempt()?;
-            tx.event(Some(key), "reconnected", None, Value::Null)?;
-            Ok(tx.current(key)?.clone())
-        })
-    }
-
     pub fn pending_projections(&self) -> Result<Vec<AttemptRecord>> {
         self.index::<(AttemptKey, u64)>("projection/")?
             .into_iter()

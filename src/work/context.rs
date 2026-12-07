@@ -30,11 +30,6 @@ pub enum ContentKind {
     },
     Report,
     Note,
-    Relation {
-        from: RecordPin,
-        to: RecordPin,
-        name: String,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,16 +281,9 @@ impl WorkContext {
             .context(intent.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
         let receipt = match &intent.kind {
-            ContentKind::Note | ContentKind::Relation { .. } => {
+            ContentKind::Note => {
                 let mut definition = TypeDefinition::note(Scope::Personal);
                 definition.name = "miumiu.work.note".into();
-                if matches!(intent.kind, ContentKind::Relation { .. }) {
-                    definition.name = "miumiu.work.relation".into();
-                    definition.kind = TypeKind::Relation {
-                        from_types: vec![],
-                        to_types: vec![],
-                    };
-                }
                 // Type registration belongs to the application, not the run
                 // writing this inference. MMDB includes provenance in its
                 // idempotency digest, so a global type operation must have
@@ -320,21 +308,8 @@ impl WorkContext {
                 .collect();
                 let temporal =
                     mmdb::native_memory::TemporalFacts::observed_at(intent.input.occurred_at_ms);
-                match &intent.kind {
-                    ContentKind::Relation { from, to, .. } => context.save_relation(
-                        intent.operation,
-                        RelationInput {
-                            type_pin,
-                            scope: Scope::Personal,
-                            from: from.record.clone(),
-                            to: to.record.clone(),
-                            properties,
-                            sources: intent.input.sources.clone(),
-                            information: InformationKind::Inference,
-                            temporal,
-                        },
-                    ),
-                    _ => context.save_object(
+                context
+                    .save_object(
                         intent.operation,
                         ObjectInput {
                             type_pin,
@@ -344,9 +319,8 @@ impl WorkContext {
                             information: InformationKind::Inference,
                             temporal,
                         },
-                    ),
-                }
-                .map_err(WorkError::SourceUnavailable)?
+                    )
+                    .map_err(WorkError::SourceUnavailable)?
             }
             _ => context
                 .append_history(
@@ -366,9 +340,7 @@ impl WorkContext {
             });
         }
         let payload = match intent.kind {
-            ContentKind::Note | ContentKind::Relation { .. } => {
-                serde_json::to_vec(&serde_json::json!({"text":intent.body}))?
-            }
+            ContentKind::Note => serde_json::to_vec(&serde_json::json!({"text":intent.body}))?,
             _ => intent.body.as_bytes().to_vec(),
         };
         let record = ContentRecord {

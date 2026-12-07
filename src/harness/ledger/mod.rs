@@ -407,8 +407,7 @@ impl AttemptLedger {
         })
     }
 
-    /// Retrying the same stable source event reuses its original host cursor.
-    /// Conflicts and late events are retained as diagnostics and cannot settle a run.
+    /// Record one bounded observation on an active attempt.
     pub fn record_event(
         &self,
         key: &AttemptKey,
@@ -418,40 +417,14 @@ impl AttemptLedger {
     ) -> Result<AttemptEvent> {
         bounded_id(source_event_id)?;
         bounded_id(kind)?;
-        let sum = digest(&(kind, &payload))?;
-        let dedup_key = format!("source/{}/{}", hash(&key.attempt_id), hash(source_event_id));
-        let (event, conflict) = self.transaction(&key.run_id, None, |tx| {
-            ensure!(self.attempt(key)?.is_some(), "unknown attempt identity");
-            if let Some(((prior, stored), _)) =
-                get::<(String, AttemptEvent)>(&self.state, &dedup_key)?
-            {
-                if prior == sum {
-                    return Ok((stored, false));
-                }
-                let diagnostic = tx.event(
-                    Some(key),
-                    "source_event_conflict",
-                    None,
-                    json!({"source_event_id":source_event_id,"received_digest":sum}),
-                )?;
-                return Ok((diagnostic, true));
-            }
-            let event = if tx.current(key).is_ok_and(|a| !a.phase.is_terminal()) {
-                tx.event(Some(key), kind, Some(source_event_id), payload.clone())?
-            } else {
-                tx.event(
-                    Some(key),
-                    "late_driver_event",
-                    Some(source_event_id),
-                    json!({"kind":kind,"payload":payload}),
-                )?
-            };
-            tx.writes
-                .push(put(dedup_key.clone(), &(sum.clone(), event.clone()), 0)?);
-            Ok((event, false))
-        })?;
-        ensure!(!conflict, "source_event_conflict");
-        Ok(event)
+        digest(&payload)?;
+        self.transaction(&key.run_id, None, |tx| {
+            ensure!(
+                tx.current(key).is_ok_and(|a| !a.phase.is_terminal()),
+                "attempt closed"
+            );
+            tx.event(Some(key), kind, Some(source_event_id), payload.clone())
+        })
     }
 
     pub fn events(&self, run_id: &str, after: u64, limit: usize) -> Result<Vec<AttemptEvent>> {

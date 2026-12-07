@@ -15,7 +15,6 @@ const OUTPUT_LIMIT: usize = 768 * 1024;
 pub use miumiu_contracts::work::CodingProject;
 pub(super) trait ResolveCodingProject {
     fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()>;
-    fn authorize_chat(&self, text: &str) -> anyhow::Result<()>;
 }
 impl ResolveCodingProject for CodingProject {
     fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()> {
@@ -45,37 +44,6 @@ impl ResolveCodingProject for CodingProject {
             ],
         )?;
         anyhow::ensure!(self.valid_resolved(), "invalid resolved base");
-        Ok(())
-    }
-    fn authorize_chat(&self, text: &str) -> anyhow::Result<()> {
-        let repo = self
-            .repository
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("UTF-8 repo required"))?;
-        let verb = if self.shell {
-            "修改并运行测试"
-        } else {
-            "修改文件"
-        };
-        let en = if self.shell {
-            "edit and run tests"
-        } else {
-            "edit files"
-        };
-        let base = if self.base == "HEAD" || self.base.is_empty() {
-            String::new()
-        } else {
-            format!(" @{}", self.base)
-        };
-        let line = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(['。', '.'])
-            .trim();
-        anyhow::ensure!(line==format!("在 {repo}{base} {verb}") || line==format!("请在 {repo}{base} {verb}") || line == format!("{en} in {repo}{base}"),
-            "coding authority needs the human's exact project, base and actions in the first line; ask for ‘在 {repo}{base} {verb}’ followed by the task, or use the desktop coding form");
         Ok(())
     }
 }

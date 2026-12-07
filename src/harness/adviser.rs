@@ -5,12 +5,9 @@ use crate::{
     runtime::execution::{ExecutionHandle, ModelCallKind},
 };
 use anyhow::Result;
-use mmdb::StateMutation;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::time::Duration;
-
-const NS: &str = "runtime.harness_advice_v1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,73 +54,51 @@ impl HarnessRouter {
             "conversation"
         };
         let summary = json!({"task_category":category,"eligible":eligible});
-        let digest = blake3::hash(&serde_json::to_vec(&summary)?)
-            .to_hex()
-            .to_string();
-        let key = format!("{run}/{digest}");
-        let before = json!({"state":"requested","input_digest":digest,"usage":null});
-        let pending = StateMutation::Put {
-            key: key.as_bytes().to_vec(),
-            value: before,
-            expected_revision: Some(0),
+        let request = ChatRequest {
+            task_type: TaskType::General,
+            messages: vec![ChatMessage::User(summary.to_string())],
+            system_prompt: Some("Choose one eligible harness. Return only a JSON object with candidate_id and a short reason.".into()),
+            max_tokens: Some(128),
+            temperature: Some(0.),
+            tools: vec![],
+            reasoning_effort: None,
         };
-        let fact = match self.state.apply(NS, vec![pending]) {
-            Ok(()) => {
-                let request=ChatRequest{task_type:TaskType::General,messages:vec![ChatMessage::User(summary.to_string())],
-                    system_prompt:Some("Choose one eligible harness. Return only a JSON object with candidate_id and a short reason.".into()),max_tokens:Some(128),temperature:Some(0.),tools:vec![],reasoning_effort:None};
-                let response = tokio::time::timeout(Duration::from_secs(8), async {
-                    if let Some(lease) = lease {
-                        c.model
-                            .work_chat(
-                                lease,
-                                ModelCallKind::Planner,
-                                format!("harness-advice-{run}"),
-                                request,
-                            )
-                            .await
-                    } else {
-                        c.model.suggest_harness(request).await
-                    }
-                })
-                .await;
-                let (suggestion, usage) = match response {
-                    Ok(Ok(reply)) if reply.tool_calls.is_empty() => (
-                        reply
-                            .content
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str::<Suggestion>(s).ok()),
-                        reply.usage,
-                    ),
-                    _ => (None, None),
-                };
-                let selection = suggestion
-                    .filter(|s| {
-                        s.reason.len() <= 512
-                            && !s.reason.trim().is_empty()
-                            && decision
-                                .candidates
-                                .iter()
-                                .any(|c| c.available && c.profile_id == s.candidate_id)
-                    })
-                    .map(|s| json!({"candidate_id":s.candidate_id,"reason":s.reason}));
-                let fact = json!({"state":"finished","input_digest":digest,"selection":selection,"usage":usage});
-                self.state.apply(
-                    NS,
-                    vec![StateMutation::Put {
-                        key: key.as_bytes().to_vec(),
-                        value: fact.clone(),
-                        expected_revision: Some(1),
-                    }],
-                )?;
-                fact
+        let response = tokio::time::timeout(Duration::from_secs(8), async {
+            if let Some(lease) = lease {
+                c.model
+                    .work_chat(
+                        lease,
+                        ModelCallKind::Planner,
+                        format!("harness-advice-{run}"),
+                        request,
+                    )
+                    .await
+            } else {
+                c.model.suggest_harness(request).await
             }
-            Err(mmdb::core::Error::StateRevisionConflict { .. }) => self
-                .state
-                .get(NS, &key)?
-                .map(|row| row.value)
-                .unwrap_or(Value::Null),
-            Err(e) => return Err(e.into()),
+        })
+        .await;
+        let (suggestion, usage) = match response {
+            Ok(Ok(reply)) if reply.tool_calls.is_empty() => (
+                reply
+                    .content
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Suggestion>(s).ok()),
+                reply.usage,
+            ),
+            _ => (None, None),
         };
+        let selection = suggestion
+            .filter(|s| {
+                s.reason.len() <= 512
+                    && !s.reason.trim().is_empty()
+                    && decision
+                        .candidates
+                        .iter()
+                        .any(|c| c.available && c.profile_id == s.candidate_id)
+            })
+            .map(|s| json!({"candidate_id":s.candidate_id,"reason":s.reason}));
+        let fact = json!({"state":"finished","selection":selection,"usage":usage});
         if let Some(candidate) = fact["selection"]["candidate_id"].as_str().and_then(|id| {
             decision
                 .candidates

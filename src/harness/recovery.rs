@@ -20,12 +20,8 @@ impl AttemptCoordinator {
             if record.work.is_some() != work.is_some() {
                 continue;
             }
-            match self.observe(&record, work, runs).await {
-                Ok(true) => self.watch_original(record.key),
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution")
-                }
+            if let Err(error) = self.observe(&record, work, runs).await {
+                tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution")
             }
         }
         self.ledger()
@@ -47,16 +43,12 @@ impl AttemptCoordinator {
                 record.work.is_none() || runtime.is_some(),
                 "Work scope unavailable"
             );
-            if self
-                .observe(
-                    &record,
-                    runtime.as_ref(),
-                    &RunEngine::new(self.store.clone()),
-                )
-                .await?
-            {
-                self.watch_original(record.key.clone());
-            }
+            self.observe(
+                &record,
+                runtime.as_ref(),
+                &RunEngine::new(self.store.clone()),
+            )
+            .await?;
         }
         let current = self
             .ledger()
@@ -69,74 +61,28 @@ impl AttemptCoordinator {
         Ok(current.phase)
     }
 
-    fn watch_original(&self, key: AttemptKey) {
-        let Some(host) = self.owner.upgrade() else {
-            return;
-        };
-        if !self
-            .observers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.attempt_id.clone())
-        {
-            return;
-        }
-        self.tasks.spawn(async move {
-            let runs=RunEngine::new(host.store.clone());
-            loop {
-                tokio::select!{
-                    _=host.shutdown.cancelled()=>break,
-                    _=tokio::time::sleep(std::time::Duration::from_secs(2))=>{}
-                }
-                let result=async{
-                    let current=host.ledger().current(&key.run_id)?.context("recovered attempt missing")?;
-                    if current.key!=key || current.phase.is_terminal(){return Ok(false)}
-                    let runtime=host.work_runtime.get().and_then(std::sync::Weak::upgrade);
-                    let active=host.observe(&current,runtime.as_ref(),&runs).await?;
-                    if !active && host.ledger().current(&key.run_id)?.is_some_and(|a|a.key==key && a.phase.is_terminal() && a.handoff.is_none()){
-                        host.project_reconciliation(&key).await?;
-                    }
-                    Ok::<_,anyhow::Error>(active)
-                }.await;
-                match result {Ok(true)=>{},Ok(false)=>break,Err(error)=>{
-                    tracing::warn!(attempt_id=%key.attempt_id,%error,"original driver observation suspended");
-                    if let Ok(Some(a))=host.ledger().current(&key.run_id){if a.key==key && !a.phase.is_terminal(){
-                        let _=host.ledger().finish(&key,AttemptPhase::NeedsReconciliation,json!({"error":"original observation interrupted"}));
-                    }}
-                    break
-                }}
-            }
-            host.observers.lock().unwrap_or_else(|e|e.into_inner()).remove(&key.attempt_id);
-        });
-    }
-
     async fn observe(
         &self,
         record: &AttemptRecord,
         work: Option<&Arc<crate::work::WorkRuntime>>,
         runs: &RunEngine,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Some(driver) = record.decision["selected"]
             .as_str()
             .and_then(|id| self.registry.driver(id))
         else {
-            return Ok(false);
+            return Ok(());
         };
         let Some(native) = record.native.clone() else {
-            return Ok(false);
+            return Ok(());
         };
-        let binding = serde_json::from_value(native.clone())?;
+        let binding = serde_json::from_value(native)?;
         let workspace: PathBuf = serde_json::from_value(record.scope["workspace"].clone())?;
         let observed = driver
-            .observe(
-                &self.registry.state_root,
-                &workspace,
-                &binding,
-                record.stop_requested,
-            )
+            .observe(&self.registry.state_root, &workspace, &binding)
             .await;
         let (phase, report) = match observed {
-            ExternalObservation::Unknown => {
+            None => {
                 if record.phase != AttemptPhase::NeedsReconciliation {
                     self.ledger().finish(
                         &record.key,
@@ -144,21 +90,9 @@ impl AttemptCoordinator {
                         json!({"error":"original execution can no longer be observed"}),
                     )?;
                 }
-                return Ok(false);
+                return Ok(());
             }
-            ExternalObservation::Active => {
-                if record.phase == AttemptPhase::NeedsReconciliation {
-                    self.ledger().acknowledged_reconnect(&record.key, &native)?;
-                }
-                self.ledger().record_event(
-                    &record.key,
-                    "recovery-observed-active",
-                    "observed_active",
-                    json!({}),
-                )?;
-                return Ok(true);
-            }
-            ExternalObservation::Finished(ExternalOutcome::Completed {
+            Some(ExternalOutcome::Completed {
                 text,
                 binding: recovered,
             }) => {
@@ -183,17 +117,10 @@ impl AttemptCoordinator {
                             && review.external_exclusion.is_none(),
                         "Work grant no longer covers original checkout"
                     );
+                    let checkout = checkout::Checkout::open(&workspace).await?;
                     Some(
                         review
-                            .prepare_report(
-                                &frame,
-                                &record.key.attempt_id,
-                                &text,
-                                driver,
-                                &binding.profile_rev,
-                                &self.registry.state_root,
-                                &workspace,
-                            )
+                            .prepare_report(&frame, &record.key.attempt_id, &text, &checkout)
                             .await?,
                     )
                 } else {
@@ -204,19 +131,17 @@ impl AttemptCoordinator {
                     json!({"projection":"external","artifact":artifact,"work_proposal":proposal,"observed":true}),
                 )
             }
-            ExternalObservation::Finished(
-                ExternalOutcome::Failed { reason } | ExternalOutcome::NotStarted { reason },
-            ) => (
-                AttemptPhase::Failed,
-                json!({"projection":"external","error":reason,"observed":true}),
-            ),
-            ExternalObservation::Finished(ExternalOutcome::Cancelled) => (
+            Some(ExternalOutcome::Failed { reason } | ExternalOutcome::NotStarted { reason }) => {
+                (
+                    AttemptPhase::Failed,
+                    json!({"projection":"external","error":reason,"observed":true}),
+                )
+            }
+            Some(ExternalOutcome::Cancelled) => (
                 AttemptPhase::Cancelled,
                 json!({"projection":"external","error":"driver confirmed cancellation","observed":true}),
             ),
-            ExternalObservation::Finished(ExternalOutcome::NeedsReconciliation { .. }) => {
-                return Ok(false)
-            }
+            Some(ExternalOutcome::NeedsReconciliation { .. }) => return Ok(()),
         };
         if phase == AttemptPhase::Settled {
             let context = self
@@ -244,7 +169,7 @@ impl AttemptCoordinator {
         } else {
             self.ledger().finish(&record.key, phase, report)?;
         }
-        Ok(false)
+        Ok(())
     }
 
     pub(super) async fn project_reconciliation(&self, key: &AttemptKey) -> Result<()> {

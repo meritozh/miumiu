@@ -1,6 +1,5 @@
 //! Front chat contributes two tools. Dispatch requires a leased human turn;
 //! neither tool is exposed to background executions or nested actions.
-mod time_budget;
 use super::intake::{IntakeProposal, WorkIntake};
 use super::*;
 use crate::{features::*, tools::types::*};
@@ -18,14 +17,11 @@ or exact HTTP origins, submit immediately without an extra confirmation. If any 
 or materially ambiguous, ask one specific question in this conversation and create no work. \
 A short answer may resolve your preceding explicit question; it does not grant unrelated powers. Use human_review unless the human explicitly agrees that delivery itself completes the work. \
 Do not infer any directory or web-origin permission from 'research this', even official documentation. \
-For new source scope, the current human input must spell out its URLs or absolute directories. \
-If it does not, call work_query(clarify_sources) with bounded choices and ask the human; wait for a NEW human message. \
-A later short answer may choose a prior source option; use its exact source_clarification ID from context. \
 Never invent source scope to repair a rejected create. Existing work retains its authorized resources. \
 First call work_query(context) for conversation associations and versions presented before \
 this message. Use an explicit work ID or the unique relevant association; ask when ambiguous. \
 work_query(list) does not change the current work. Query results alone never authorize changes. \
-For coding work, coding.repository and coding.base identify the trusted Git checkout and revision. coding.shell grants host shell. Accept only an explicit coding directive in the human input. If the coding authority is ambiguous, show the precise first-line form: 在 <absolute repository path> 修改文件 or 在 <absolute repository path> 修改并运行测试 followed by the task on a new line. Use HEAD unless a base is explicitly named. For active-time budgets copy the human quantity and unit into max_active_time. The server converts it to milliseconds. \
+For coding work, coding.repository and coding.base identify the trusted Git checkout and revision, and coding.shell grants host shell; ask or confirm if unclear. \
 For follow-ups use an incremental amendment against the exact spec revision; omitted fields \
 retain their value. Never regenerate a full replacement spec. Use resume=true only for an \
 explicit request to continue or revise completed work. Additional materials or answers do \
@@ -43,7 +39,7 @@ request was not persistently accepted.";
 
 pub(crate) fn tools(intake: Arc<WorkIntake>) -> Vec<Tool> {
     vec![
-        tool("work_query", "Read bounded work facts or context; clarify_sources presents concrete choices without creating work and requires a new human answer before intake. get presents exact current work/question/delivery versions in this conversation without changing its association. context returns only references from before this human message. Queries never schedule research.", query_schema(), ToolEffectContract::read_only(), Arc::new(Query {intake:intake.clone()})),
+        tool("work_query", "Read bounded work facts or context. get presents exact current work/question/delivery versions in this conversation without changing its association. context returns only references from before this human message. Queries never schedule research.", query_schema(), ToolEffectContract::read_only(), Arc::new(Query {intake:intake.clone()})),
         tool("work_intake", "Accept one frozen group of human-directed work actions. Server binds original input, identity and authority. Do not invent an actor, operation ID or approval flag. Changes need expected_revision; follow_up preserves all omitted spec fields. Acceptance cannot use a version first read in this same turn.", proposal_schema(), ToolEffectContract::idempotent_write(), Arc::new(Submit {intake})),
     ]
 }
@@ -78,7 +74,8 @@ impl ToolHandler for Submit {
             .user_turn
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("human turn required"))?;
-        let proposal = time_budget::decode_proposal(input.clone())?;
+        let proposal: IntakeProposal =
+            serde_json::from_value(without_null_fields(input.clone()))?;
         Ok(json!({"items":self.intake.submit(handle,proposal).await?}))
     }
 }
@@ -86,10 +83,6 @@ impl ToolHandler for Submit {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum QueryRequest {
     Context,
-    ClarifySources {
-        question: String,
-        options: Vec<super::source_scope::SourceOption>,
-    },
     List {
         #[serde(default)]
         phase: Option<WorkPhase>,
@@ -169,11 +162,6 @@ impl ToolHandler for Query {
         let runtime = &self.intake.runtime;
         let value = match request {
             QueryRequest::Context => serde_json::to_value(basis)?,
-            QueryRequest::ClarifySources { question, options } => serde_json::to_value(
-                self.intake
-                    .clarify_sources(handle, question, options)
-                    .await?,
-            )?,
             QueryRequest::List {
                 phase,
                 after,
@@ -398,14 +386,14 @@ fn amendment() -> Value {
     object(
         json!({"base_spec_revision":integer(),"goal":string(),"requirements":changes,"constraints":changes,
         "add_directories":strings(),"remove_directories":strings(),"add_web_origins":strings(),"remove_web_origins":strings(),
-        "completion":{"enum":["human_review","on_delivery"]},"max_model_calls":budget_change(json!({"type":"integer","minimum":0})),"max_tokens":budget_change(json!({"type":"integer","minimum":0})),"max_active_time":budget_change(time_budget::schema())}),
+        "completion":{"enum":["human_review","on_delivery"]},"max_model_calls":budget_change(json!({"type":"integer","minimum":0})),"max_tokens":budget_change(json!({"type":"integer","minimum":0})),"max_active_ms":budget_change(json!({"type":"integer","minimum":0}))}),
         &["base_spec_revision"],
     )
 }
 fn proposal_schema() -> Value {
     let spec = object(
         json!({"coding":object(json!({"repository":string(),"base":string(),"shell":{"type":"boolean"}}),&["repository","shell"]),"goal":string(),"requirements":strings(),"constraints":strings(),"directories":strings(),"web_origins":strings(),
-        "completion":{"enum":["human_review","on_delivery"]},"budget":object(json!({"max_model_calls":{"type":["integer","null"],"minimum":0},"max_tokens":{"type":["integer","null"],"minimum":0},"max_active_time":time_budget::schema()}),&[])}),
+        "completion":{"enum":["human_review","on_delivery"]},"budget":object(json!({"max_model_calls":{"type":["integer","null"],"minimum":0},"max_tokens":{"type":["integer","null"],"minimum":0},"max_active_ms":{"type":["integer","null"],"minimum":0}}),&[])}),
         &["goal", "requirements"],
     );
     let mut actions = vec![
@@ -426,17 +414,13 @@ fn proposal_schema() -> Value {
         actions.push(object(json!({"kind":{"const":kind}}), &["kind"]));
     }
     object(
-        json!({"items":{"type":"array","minItems":1,"maxItems":8,"items":object(json!({"basis":string(),"source_clarification":string(),"work_id":string(),"expected_revision":integer(),"action":{"anyOf":actions}}),&["basis","action"])}}),
+        json!({"items":{"type":"array","minItems":1,"maxItems":8,"items":object(json!({"basis":string(),"work_id":string(),"expected_revision":integer(),"action":{"anyOf":actions}}),&["basis","action"])}}),
         &["items"],
     )
 }
 fn query_schema() -> Value {
     let mut commands = vec![
         object(json!({"command":{"const":"context"}}), &["command"]),
-        object(
-            json!({"command":{"const":"clarify_sources"},"question":string(),"options":{"type":"array","minItems":1,"maxItems":8,"items":object(json!({"label":string(),"directories":strings(),"web_origins":strings()}),&["label"])}}),
-            &["command", "question", "options"],
-        ),
         object(
             json!({"command":{"const":"get"},"work_id":string()}),
             &["command", "work_id"],

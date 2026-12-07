@@ -184,16 +184,6 @@ pub(crate) fn assemble(
                 json!({"text":{"type":"string"},"sources":{"type":"array","items":pin_schema()}}),
                 vec!["text", "sources"],
             ),
-            (
-                "relate",
-                json!({"from":pin_schema(),"to":pin_schema(),"name":{"type":"string"},"text":{"type":"string"},"sources":{"type":"array","items":pin_schema()}}),
-                vec!["from", "to", "name", "text", "sources"],
-            ),
-            (
-                "relations",
-                json!({"pin":pin_schema(),"after":{"type":["string","null"]},"limit":{"type":"integer"}}),
-                vec!["pin", "after", "limit"],
-            ),
         ] {
             let mut properties = fields.as_object().unwrap().clone();
             properties.insert("command".into(), json!({"type":"string","enum":[command]}));
@@ -201,22 +191,15 @@ pub(crate) fn assemble(
             required.push("command");
             variants.push(json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}));
         }
-        let context = tool("context", "Read only this work's saved inputs, sources, notes and artifacts. recall lists a bounded page with a continuation cursor. Save sourced inferences with save_note; relate connects two saved note objects. Read returns exact paged payload bytes as UTF-8 text. Use original pins returned inside work results. The outer tool-envelope source identifies only the transcript.", KNOWLEDGE_MEMORY,
+        let context = tool("context", "Read only this work's saved inputs, sources, notes and artifacts. recall lists a bounded page with a continuation cursor. Save sourced inferences with save_note. Read returns exact paged payload bytes as UTF-8 text. Use original pins returned inside work results. The outer tool-envelope source identifies only the transcript.", KNOWLEDGE_MEMORY,
             json!({"type":"object","properties":{"request":{"anyOf":variants}},"required":["request"],"additionalProperties":false}),
             ToolEffectContract::idempotent_write().with_idempotency_key_support(), Arc::new(ContextTools(owner.clone())));
         tools.push(ExecutionTool::context(
             context,
-            [
-                "read",
-                "inspect",
-                "recall",
-                "save_note",
-                "relate",
-                "relations",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            ["read", "inspect", "recall", "save_note"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         )?);
     }
     anyhow::ensure!(
@@ -389,17 +372,17 @@ impl ToolHandler for ReadSource {
             std::path::Path::new(path).is_absolute(),
             "use an absolute path inside an authorized source directory"
         );
-        let resolved = self
+        let (sandbox, resolved) = self
             .sandboxes
             .iter()
-            .find_map(|s| s.jail(path).ok())
+            .find_map(|s| s.jail(path).ok().map(|resolved| (s.clone(), resolved)))
             .ok_or_else(|| anyhow::anyhow!("file is outside authorized source directories"))?;
         let owner = self.owner.clone();
         let runtime = owner.runtime.clone();
         runtime
             .blocking(move || {
                 use std::io::Read;
-                let file = open_source(&resolved)?;
+                let file = sandbox.open_regular(&resolved)?;
                 anyhow::ensure!(file.metadata()?.is_file(), "source is not a regular file");
                 let mut bytes = Vec::new();
                 file.take(512 * 1024 + 1).read_to_end(&mut bytes)?;
@@ -720,18 +703,6 @@ enum ContextCommand {
         text: String,
         sources: Vec<RecordPin>,
     },
-    Relate {
-        from: RecordPin,
-        to: RecordPin,
-        name: String,
-        text: String,
-        sources: Vec<RecordPin>,
-    },
-    Relations {
-        pin: RecordPin,
-        after: Option<String>,
-        limit: usize,
-    },
 }
 #[async_trait::async_trait]
 impl ToolHandler for ContextTools {
@@ -769,18 +740,6 @@ impl ToolHandler for ContextTools {
                     let record = owner.save_derived(identity, ContentKind::Note, text, sources)?;
                     dependencies.push(record.pin.clone()); serde_json::to_value(record)?
                 },
-                ContextCommand::Relate { from, to, name, text, mut sources } => {
-                    anyhow::ensure!(name.len() <= 128 && text.len() <= 60 * 1024, "relation exceeds bound");
-                    sources.push(from.clone()); sources.push(to.clone()); sources.sort(); sources.dedup();
-                    let record = owner.save_derived(identity, ContentKind::Relation { from, to, name }, text, sources)?;
-                    dependencies.push(record.pin.clone()); serde_json::to_value(record)?
-                },
-                ContextCommand::Relations { pin, after, limit } => {
-                    owner.owned(&pin)?;
-                    let mut page = owner.runtime.context.list(owner.work(), after.as_deref(), limit)?;
-                    page.items.retain(|r| matches!(&r.kind, ContentKind::Relation { from, to, .. } if from == &pin || to == &pin));
-                    dependencies.extend(page.items.iter().map(|r| r.pin.clone())); serde_json::to_value(page)?
-                },
             };
             Ok::<_, anyhow::Error>(DerivedToolOutput { value, sources: dependencies })
         }).await
@@ -792,47 +751,6 @@ pub(super) fn pin_schema() -> Value {
 }
 fn artifact_schema() -> Value {
     json!({"type":"object","properties":{"requirement":{"type":"string"},"artifact":pin_schema(),"evidence":{"type":"array","items":pin_schema()}},"required":["requirement","artifact","evidence"],"additionalProperties":false})
-}
-
-/// Open the canonical authorized path one component at a time. Keeping each
-/// directory descriptor prevents a symlink swap between jail and open from
-/// redirecting the read outside the granted source tree.
-fn open_source(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
-    };
-    if !path.is_absolute() {
-        return Err(std::io::Error::other("source path must be absolute"));
-    }
-    let components = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(v) => Some(v),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut handle = std::fs::File::open("/")?;
-    for (index, component) in components.iter().enumerate() {
-        let name = std::ffi::CString::new(component.as_bytes()).map_err(std::io::Error::other)?;
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | if index + 1 < components.len() {
-                libc::O_DIRECTORY
-            } else {
-                0
-            };
-        // SAFETY: both descriptors and the nul-terminated name stay alive for
-        // openat. Each successful descriptor has exactly one File owner.
-        let fd = unsafe { libc::openat(handle.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        handle = unsafe { std::fs::File::from_raw_fd(fd) };
-    }
-    Ok(handle)
 }
 
 #[cfg(test)]
@@ -848,9 +766,9 @@ mod source_boundary_tests {
         std::fs::write(outside.path().join("source.txt"), "outside").unwrap();
         let sandbox = Sandbox::new(root.path().to_path_buf(), SandboxLimits::default()).unwrap();
         let resolved = sandbox.jail("docs/source.txt").unwrap();
-        assert!(open_source(&resolved).is_ok());
+        assert!(sandbox.open_regular(&resolved).is_ok());
         std::fs::rename(&inside, root.path().join("previous")).unwrap();
         std::os::unix::fs::symlink(outside.path(), &inside).unwrap();
-        assert!(open_source(&resolved).is_err());
+        assert!(sandbox.open_regular(&resolved).is_err());
     }
 }

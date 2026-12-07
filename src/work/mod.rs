@@ -17,7 +17,6 @@ pub use environment::{CodingProject, EnvironmentRecord, EnvironmentStatus};
 mod dialogue;
 pub(crate) mod front_tools;
 pub(crate) mod intake;
-mod source_scope;
 pub use amendment::{AttentionVersion, BudgetAmendment, SpecAmendment, TextAmendment};
 pub(crate) mod driver;
 mod runtime;

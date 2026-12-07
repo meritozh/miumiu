@@ -170,9 +170,3 @@ pub enum ExternalOutcome {
         reason: String,
     },
 }
-
-pub enum ExternalObservation {
-    Active,
-    Finished(ExternalOutcome),
-    Unknown,
-}

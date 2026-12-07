@@ -40,8 +40,6 @@ impl IntakeRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FrontInput {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    references: Vec<mmdb::context::RecordPin>,
     source: mmdb::context::RecordPin,
     run_id: String,
     message_id: String,
@@ -257,20 +255,15 @@ impl WorkRuntime {
         features: FeatureSnapshot,
         handle: &crate::runtime::context::UserTurnHandle,
         request: IntakeRequest,
-        references: Vec<mmdb::context::RecordPin>,
     ) -> WorkResult<WorkReceipt> {
         if !handle.is_live() {
             return Err(WorkError::Unauthorized);
         }
         self.context.validate(handle.original())?;
-        for pin in &references {
-            self.context.validate(pin)?;
-        }
         self.submit(
             features,
             request,
             Some(FrontInput {
-                references,
                 source: handle.original().clone(),
                 run_id: handle.run().run_id.clone(),
                 message_id: handle.message_id().into(),
@@ -603,23 +596,9 @@ impl WorkRuntime {
                     .pin,
             );
         }
-        let scope_source = if let Some(origin) =
-            intent.origin.as_ref().filter(|o| !o.references.is_empty())
-        {
-            let mut sources = vec![original.clone()];
-            sources.extend(origin.references.iter().cloned());
-            let note = self.context.save(SaveContent { identity:format!("intake/{op}/source-scope"),work_id:work,binding:None,run_id:Some(origin.run_id.clone()),kind:ContentKind::Note,body:"Source-scope interpretation connects this human input to the exact previously presented choices. The referenced choices are context, not independent instructions.".into(),sources })?;
-            linked.push(note.pin.clone());
-            Some(note.pin)
-        } else {
-            None
-        };
         let result = match &intent.request {
             IntakeRequest::Create(v) => {
                 let mut spec = self.spec(op, &v.spec, &user, work, &mut linked)?;
-                if let Some(pin) = &scope_source {
-                    spec.constraints.push(pin.clone());
-                }
                 if !v.related_artifacts.is_empty() {
                     let mut sources = vec![user.source.clone()];
                     sources.extend(v.related_artifacts.iter().cloned());
@@ -648,13 +627,7 @@ impl WorkRuntime {
                     } => UserAction::FollowUp {
                         spec: amendment
                             .as_ref()
-                            .map(|a| {
-                                let mut spec = self.amend_spec(op, *id, a, &user, &mut linked)?;
-                                if let Some(pin) = &scope_source {
-                                    spec.constraints.push(pin.clone());
-                                }
-                                Ok::<_, WorkError>(Box::new(spec))
-                            })
+                            .map(|a| self.amend_spec(op, *id, a, &user, &mut linked).map(Box::new))
                             .transpose()?,
                         purpose: *purpose,
                         resume: *resume,

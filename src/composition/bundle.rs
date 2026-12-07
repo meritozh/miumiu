@@ -250,10 +250,8 @@ impl CompositionCleanup {
         if let Some(sessions) = self.sessions.take() {
             sessions.abort_all().await;
         }
-        if let Some((harness, registrations)) = self.harness.take() {
-            harness.stop_tasks();
+        if let Some((_harness, registrations)) = self.harness.take() {
             drop(registrations);
-            harness.join_tasks().await;
         }
         #[cfg(feature = "feature-mcp")]
         if let Some((manager, reconnect)) = self.mcp.take() {

@@ -459,8 +459,7 @@ fn terminal(
 pub(super) async fn observe(
     state: &NativeState,
     binding: &NativeBinding,
-    stop: bool,
-) -> Result<ExternalObservation> {
+) -> Result<Option<ExternalOutcome>> {
     let (mut peer, _) = Peer::open(state).await?;
     let observation = async {
         let r = peer
@@ -478,29 +477,9 @@ pub(super) async fn observe(
             .and_then(|t| t.iter().find(|v| v["id"] == binding.turn_id))
             .context("bound turn missing")?;
         if turn["status"] != "inProgress" {
-            return Ok(ExternalObservation::Finished(terminal(
-                turn, None, binding,
-            )?));
+            return Ok(Some(terminal(turn, None, binding)?));
         }
-        // A persisted in-progress turn can outlive the server that executed
-        // it. Require a matching in-memory runtime as well as an active turn.
-        if r["thread"]["status"]["type"] == "active" {
-            let loaded = peer.rpc("thread/loaded/list", json!({"limit":128})).await?;
-            if loaded["data"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == &binding.thread_id))
-            {
-                if stop {
-                    peer.rpc(
-                        "turn/interrupt",
-                        json!({"threadId":binding.thread_id,"turnId":binding.turn_id}),
-                    )
-                    .await?;
-                }
-                return Ok(ExternalObservation::Active);
-            }
-        }
-        Ok(ExternalObservation::Unknown)
+        Ok(None)
     }
     .await;
     peer.wire.close().await;

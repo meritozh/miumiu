@@ -30,15 +30,10 @@ use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 mod builtin;
 mod external;
-use tokio_util::sync::CancellationToken;
 
 const PREFERENCES: &str = "runtime.harness_preferences_v1";
 
 pub struct AttemptCoordinator {
-    pub(super) observers: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    pub(super) tasks: tokio_util::task::TaskTracker,
-    pub(super) shutdown: CancellationToken,
-    pub(super) owner: std::sync::Weak<Self>,
     pub(super) registry: HarnessRouter,
     ledger: AttemptLedger,
     pub(super) drafts: super::draft::LiveDrafts,
@@ -82,11 +77,7 @@ impl AttemptCoordinator {
         .into_iter()
         .filter(|(id, _)| !disabled.iter().any(|d| d == id))
         .collect::<BTreeMap<_, _>>();
-        Arc::new_cyclic(|owner| Self {
-            observers: Default::default(),
-            tasks: Default::default(),
-            shutdown: CancellationToken::new(),
-            owner: owner.clone(),
+        Arc::new(Self {
             registry: HarnessRouter {
                 state: store.shared_state(),
                 components: Default::default(),
@@ -545,14 +536,5 @@ impl AttemptCoordinator {
                 AttemptPhase::Dispatching | AttemptPhase::Running
             )
             || req.lease.as_ref().and_then(|l| l.stopped()).is_some())
-    }
-
-    pub(crate) fn stop_tasks(&self) {
-        self.shutdown.cancel();
-        self.tasks.close();
-    }
-
-    pub(crate) async fn join_tasks(&self) {
-        self.tasks.wait().await;
     }
 }

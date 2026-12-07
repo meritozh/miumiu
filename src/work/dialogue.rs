@@ -43,8 +43,6 @@ struct DialogueEntry {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct DialogueBasis {
-    #[serde(default)]
-    pub source_options: Vec<super::source_scope::PresentedSourceOption>,
     pub associated: Vec<miumiu_core::WorkId>,
     pub presented: Vec<PresentedWork>,
 }
@@ -68,10 +66,7 @@ impl super::intake::WorkIntake {
             .map(|e| serde_json::from_value(e.value))
             .transpose()?
             .unwrap_or_default();
-        let mut basis = DialogueBasis {
-            source_options: self.source_basis(handle)?,
-            ..Default::default()
-        };
+        let mut basis = DialogueBasis::default();
         let mut associated_original = None;
         for entry in entries {
             if entry.dialogue_revision != handle.dialogue_revision()

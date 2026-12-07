@@ -139,10 +139,7 @@ impl WorkReview {
         input: &ExecutionInput,
         attempt: &str,
         text: &str,
-        driver: crate::harness::drivers::ExternalDriver,
-        profile_rev: &str,
-        state_root: &std::path::Path,
-        workspace: &std::path::Path,
+        checkout: &crate::harness::drivers::checkout::Checkout,
     ) -> anyhow::Result<ReportDraft> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -183,13 +180,6 @@ impl WorkReview {
             "invalid processed input list"
         );
         let mut files = BTreeMap::new();
-        let checkout = crate::harness::drivers::ReviewEvidence::open(
-            workspace,
-            profile_rev,
-            driver,
-            state_root,
-        )
-        .await?;
         for artifact in &response.artifacts {
             anyhow::ensure!(
                 !artifact.body.trim().is_empty()
@@ -202,7 +192,7 @@ impl WorkReview {
                     continue;
                 }
                 anyhow::ensure!(files.len() < 32, "too many files cited");
-                let version = checkout.read(path).await?;
+                let version = checkout.evidence(path).await?;
                 files.insert(path.clone(), version);
             }
         }

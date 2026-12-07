@@ -164,7 +164,7 @@ impl AttemptLedger {
             phase.is_terminal() || phase == AttemptPhase::NeedsReconciliation,
             "invalid finish phase"
         );
-        let report_digest = digest(&report)?;
+        digest(&report)?;
         let result = self.transaction(&key.run_id, None, |tx| {
             let prior = self.attempt(key)?.context("unknown attempt identity")?;
             if tx.current(key).is_ok()
@@ -180,20 +180,6 @@ impl AttemptLedger {
                 return Ok(Some(prior));
             }
             if tx.current(key).is_err() || prior.phase.is_terminal() {
-                let id = format!(
-                    "late/{}/{}",
-                    key.attempt_id,
-                    digest(&(phase, &report_digest))?
-                );
-                if self.state.get(NS, &id)?.is_none() {
-                    let event = tx.event(
-                        Some(key),
-                        "late_finish",
-                        None,
-                        json!({"phase":phase,"report":report}),
-                    )?;
-                    tx.writes.push(put(id, &event.cursor, 0)?);
-                }
                 return Ok(None);
             }
             let phase = if !prior.pending_actions.is_empty() {

@@ -2120,7 +2120,6 @@ impl Runtime {
         anyhow::ensure!(!timeout.is_zero(), "shutdown timed out after {timeout:?}");
         tracing::info!("shutting down miumiu runtime");
         self.queue_stop.cancel();
-        self.harness().stop_tasks();
 
         let started = std::time::Instant::now();
         // Signal foreground turns before draining shared context jobs.
@@ -2142,7 +2141,6 @@ impl Runtime {
             let drain_timeout =
                 std::time::Duration::min(timeout.mul_f64(0.4), std::time::Duration::from_secs(10));
             drain_tasks(&self.turn_tasks, drain_timeout, "turn").await;
-            self.harness().join_tasks().await;
 
             // 3. Let runtime-owned graph drivers reach a durable
             // boundary before their tool transports are torn down.

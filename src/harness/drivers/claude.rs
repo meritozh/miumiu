@@ -265,7 +265,7 @@ fn outcome(msg: &Value, binding: &NativeBinding) -> Result<ExternalOutcome> {
 pub(super) async fn observe(
     state: &NativeState,
     binding: &NativeBinding,
-) -> Result<ExternalObservation> {
+) -> Result<Option<ExternalOutcome>> {
     let turn = Uuid::parse_str(&binding.turn_id)?;
     let path = state.root.join(format!("receipt-{turn}.json"));
     let file = tokio::fs::File::open(path).await?;
@@ -273,8 +273,5 @@ pub(super) async fn observe(
     let mut buf = Vec::new();
     file.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf).await?;
     ensure!(buf.len() <= 4 * 1024 * 1024, "oversized Claude receipt");
-    Ok(ExternalObservation::Finished(outcome(
-        &serde_json::from_slice(&buf)?,
-        binding,
-    )?))
+    Ok(Some(outcome(&serde_json::from_slice(&buf)?, binding)?))
 }

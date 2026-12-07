@@ -22,7 +22,7 @@ pub enum ExternalDriver {
 }
 
 pub use miumiu_contracts::harness::{
-    ExternalEvent, ExternalObservation, ExternalOutcome, ExternalStart, NativeBinding, Probe,
+    ExternalEvent, ExternalOutcome, ExternalStart, NativeBinding, Probe,
 };
 /// A backend can only receive a blob page after the host has committed the
 /// exact text and its offset. Enumeration uses the same frozen tree.
@@ -268,8 +268,7 @@ impl ExternalDriver {
         state_root: &Path,
         workspace: &Path,
         binding: &NativeBinding,
-        stop: bool,
-    ) -> ExternalObservation {
+    ) -> Option<ExternalOutcome> {
         let result = async {
             let (_, rev) = self.prepare(state_root, workspace).await?;
             ensure!(
@@ -278,12 +277,12 @@ impl ExternalDriver {
             );
             let state = NativeState::reopen(state_root, binding)?;
             match self {
-                Self::Codex => codex::observe(&state, binding, stop).await,
+                Self::Codex => codex::observe(&state, binding).await,
                 Self::ClaudeCode => claude::observe(&state, binding).await,
             }
         }
         .await;
-        result.unwrap_or(ExternalObservation::Unknown)
+        result.ok().flatten()
     }
 }
 
@@ -293,25 +292,4 @@ fn terminal_text(text: &str) -> Result<String> {
         "missing or oversized report"
     );
     Ok(text.to_owned())
-}
-
-/// Pin once for the entire evidence manifest, then resolve each regular blob.
-pub(crate) struct ReviewEvidence(Checkout);
-impl ReviewEvidence {
-    pub(crate) async fn open(
-        workspace: &Path,
-        profile_rev: &str,
-        driver: ExternalDriver,
-        state_root: &Path,
-    ) -> Result<Self> {
-        let (checkout, current) = driver.prepare(state_root, workspace).await?;
-        ensure!(
-            current == profile_rev,
-            "checkout or profile changed since dispatch"
-        );
-        Ok(Self(checkout))
-    }
-    pub(crate) async fn read(&self, path: &str) -> Result<(String, String, String)> {
-        self.0.evidence(path).await
-    }
 }

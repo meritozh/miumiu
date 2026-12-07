@@ -1,6 +1,5 @@
 //! One frozen proposal per human message. Each item owns its own atomic work
 //! command and receipt; there is deliberately no cross-work transaction.
-use super::environment::ResolveCodingProject;
 use super::*;
 use super::{
     context::{operation, put},
@@ -25,8 +24,6 @@ pub struct IntakeProposal {
 pub struct IntakeItem {
     /// Explanation tied to this input, not an authorization flag.
     pub basis: String,
-    #[serde(default)]
-    pub source_clarification: Option<String>,
     pub action: IntakeAction,
     #[serde(default)]
     pub work_id: Option<WorkId>,
@@ -94,8 +91,6 @@ struct FrozenProposal {
     original: mmdb::context::RecordPin,
     proposal: IntakeProposal,
     resolved: Vec<IntakeRequest>,
-    #[serde(default)]
-    source_references: Vec<Vec<mmdb::context::RecordPin>>,
     outcomes: Vec<IntakeOutcome>,
 }
 
@@ -147,7 +142,6 @@ impl WorkIntake {
         } else {
             let mut targeted = BTreeSet::new();
             let mut resolved = Vec::new();
-            let mut source_references = Vec::new();
             for (index, item) in proposal.items.iter().enumerate() {
                 anyhow::ensure!(
                     !item.basis.trim().is_empty() && item.basis.len() <= 8192,
@@ -190,9 +184,6 @@ impl WorkIntake {
                         spec.harness.is_default(),
                         "select a Work harness through the authorized Work form or CLI"
                     );
-                    if let Some(project) = &spec.coding {
-                        project.authorize_chat(handle.text())?;
-                    }
                     let mut spec = spec.clone();
                     // Natural source URLs name their origin, never all of the web.
                     for origin in &mut spec.web_origins {
@@ -263,12 +254,6 @@ impl WorkIntake {
                     anyhow::bail!("change shell authorization or personal plans through the authorized Work form or CLI");
                 }
                 let request = self.runtime.normalize(request, handle.features())?;
-                source_references.push(self.source_authority(
-                    handle,
-                    &basis,
-                    item.source_clarification.as_deref(),
-                    &request,
-                )?);
                 resolved.push(request);
             }
             let outcomes = resolved
@@ -286,7 +271,6 @@ impl WorkIntake {
                 original: handle.original().clone(),
                 proposal,
                 resolved,
-                source_references,
                 outcomes,
             };
             let index_key = session_index(handle.session_id());
@@ -316,12 +300,6 @@ impl WorkIntake {
                 IntakeOutcome::NotSubmitted { .. } | IntakeOutcome::Unknown { .. }
             ) {
                 handle.validate(handle.scope(), Some(handle.run())).await?;
-                anyhow::ensure!(frozen.version == 2, "this legacy proposal has no source-scope proof; only existing receipts may be recovered, new actions need a new human message");
-                let references = frozen
-                    .source_references
-                    .get(index)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("missing source-scope proof"))?;
                 let runtime = self.runtime.clone();
                 let request = frozen.resolved[index].clone();
                 let operation_id = request.operation();
@@ -333,7 +311,6 @@ impl WorkIntake {
                             handle_owned.features().clone(),
                             &handle_owned,
                             request,
-                            references,
                         ))
                     })
                     .await?;
