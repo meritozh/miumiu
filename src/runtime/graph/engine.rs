@@ -202,19 +202,11 @@ impl GraphEngine {
         *self.tool_snapshot.write().await = ToolSnapshot::new(contracts);
     }
 
-    pub async fn set_tool_snapshot(&self, _generation: u64, contracts: Vec<ToolContract>) {
-        *self.tool_snapshot.write().await = ToolSnapshot::new(contracts);
-    }
-
     async fn capture_tool_snapshot(&self) -> anyhow::Result<ToolSnapshot> {
         match self.executor.current_tool_contracts().await? {
             Some(contracts) => Ok(ToolSnapshot::new(contracts)),
             None => Ok(self.tool_snapshot.read().await.clone()),
         }
-    }
-
-    async fn available_tools(&self, snapshot: &ToolSnapshot) -> anyhow::Result<Vec<ToolContract>> {
-        Ok(snapshot.contracts.clone())
     }
 
     pub fn store(&self) -> &GraphStore {
@@ -449,7 +441,7 @@ impl GraphEngine {
                 goal: state.goal.clone(),
                 context: selected,
                 inputs: inputs.clone(),
-                available_tools: self.available_tools(&tools).await?,
+                available_tools: tools.contracts.clone(),
             })
             .await?;
         let mut request = GraphRunRequest::new(run.thread_id, graph, inputs);
@@ -497,7 +489,7 @@ impl GraphEngine {
                 current.status,
                 GraphRunStatus::Planned | GraphRunStatus::Running | GraphRunStatus::Replanning
             ) {
-                if is_terminal(current.status) {
+                if current.status.is_terminal() {
                     self.release_run_handles(run_id).await;
                 }
                 return Ok(current);
@@ -526,10 +518,15 @@ impl GraphEngine {
         let active_feature_digest = self.feature_snapshot.read().await.digest.clone();
         if current.feature_digest != active_feature_digest {
             return self
-                .suspend_for_feature_mismatch(
+                .suspend_for_mismatch(
                     &current.run_id,
-                    &current.feature_digest,
-                    &active_feature_digest,
+                    GraphSuspensionReason::FeatureUnavailable,
+                    json!({
+                        "code": "incompatible_feature_snapshot",
+                        "expected": current.feature_digest,
+                        "actual": active_feature_digest,
+                    }),
+                    "incompatible_feature_snapshot",
                 )
                 .await
                 .map(Some);
@@ -537,10 +534,20 @@ impl GraphEngine {
         let active_tool_digest = self.capture_tool_snapshot().await?.digest;
         if current.tool_snapshot_digest != active_tool_digest {
             return self
-                .suspend_for_tool_snapshot_mismatch(
+                .suspend_for_mismatch(
                     &current.run_id,
-                    &current.tool_snapshot_digest,
-                    &active_tool_digest,
+                    GraphSuspensionReason::IncompatibleTool,
+                    json!({
+                        "code": if current.tool_snapshot_digest.is_empty() {
+                            "unverifiable_legacy_tool_snapshot"
+                        } else {
+                            "incompatible_tool_snapshot"
+                        },
+                        "expectedDigest": current.tool_snapshot_digest,
+                        "actualDigest": active_tool_digest,
+                        "recoverable": !current.tool_snapshot_digest.is_empty(),
+                    }),
+                    "incompatible_tool_snapshot",
                 )
                 .await
                 .map(Some);
@@ -548,11 +555,12 @@ impl GraphEngine {
         Ok(None)
     }
 
-    async fn suspend_for_feature_mismatch(
+    async fn suspend_for_mismatch(
         &self,
         run_id: &str,
-        expected: &str,
-        actual: &str,
+        reason: GraphSuspensionReason,
+        payload: Value,
+        event_reason: &str,
     ) -> anyhow::Result<GraphRun> {
         let run_lock = self.run_lock(run_id).await;
         let _guard = run_lock.lock().await;
@@ -575,76 +583,17 @@ impl GraphEngine {
             .unwrap_or_else(|| "<run>".to_string());
         run.status = GraphRunStatus::Suspended;
         run.suspension = Some(GraphSuspension {
-            reason: GraphSuspensionReason::FeatureUnavailable,
+            reason,
             node_id,
             execution_id: None,
-            payload: json!({
-                "code": "incompatible_feature_snapshot",
-                "expected": expected,
-                "actual": actual,
-            }),
+            payload,
         });
         run.updated_at_ts = now_u64();
         let events = append_events(
             &mut run,
             vec![EventSpec::run(
                 RunEventKind::RunSuspended,
-                json!({"reason": "incompatible_feature_snapshot"}),
-            )],
-        )?;
-        Ok(self
-            .store
-            .commit_run_events(CasWrite::update(run, stored.revision), events)?
-            .value)
-    }
-
-    async fn suspend_for_tool_snapshot_mismatch(
-        &self,
-        run_id: &str,
-        expected: &str,
-        actual: &str,
-    ) -> anyhow::Result<GraphRun> {
-        let run_lock = self.run_lock(run_id).await;
-        let _guard = run_lock.lock().await;
-        let stored = self
-            .store
-            .get_run(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
-        if !matches!(
-            stored.value.status,
-            GraphRunStatus::Planned | GraphRunStatus::Running
-        ) || stored.value.running_node_id.is_some()
-        {
-            return Ok(stored.value);
-        }
-        let mut run = stored.value;
-        let node_id = run
-            .ready_node_ids
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "<run>".to_string());
-        run.status = GraphRunStatus::Suspended;
-        run.suspension = Some(GraphSuspension {
-            reason: GraphSuspensionReason::IncompatibleTool,
-            node_id,
-            execution_id: None,
-            payload: json!({
-                "code": if expected.is_empty() {
-                    "unverifiable_legacy_tool_snapshot"
-                } else {
-                    "incompatible_tool_snapshot"
-                },
-                "expectedDigest": expected,
-                "actualDigest": actual,
-                "recoverable": !expected.is_empty(),
-            }),
-        });
-        run.updated_at_ts = now_u64();
-        let events = append_events(
-            &mut run,
-            vec![EventSpec::run(
-                RunEventKind::RunSuspended,
-                json!({"reason": "incompatible_tool_snapshot"}),
+                json!({"reason": event_reason}),
             )],
         )?;
         Ok(self
@@ -828,7 +777,7 @@ impl GraphEngine {
             .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
         let failed_can_replan = stored.value.status == GraphRunStatus::Failed
             && self.failed_run_has_replan_budget(&stored.value)?;
-        if is_terminal(stored.value.status) && !failed_can_replan {
+        if stored.value.status.is_terminal() && !failed_can_replan {
             let result = stored.value;
             drop(guard);
             self.release_run_handles(run_id).await;
@@ -1234,7 +1183,10 @@ impl GraphEngine {
                 report.recovered_run_ids.push(stored.value.run_id.clone());
             }
             if stored.value.status == GraphRunStatus::Replanning {
-                self.fail_interrupted_replanning(stored)?;
+                self.fail_inconsistent_recovery(
+                    stored,
+                    "replanning was interrupted by process restart",
+                )?;
                 continue;
             }
             self.replace_cancellation_token(&stored.value.run_id).await;
@@ -2396,60 +2348,47 @@ impl GraphEngine {
         stored: Stored<GraphRun>,
         node: Stored<NodeExecution>,
     ) -> anyhow::Result<GraphRun> {
+        let receipt = match node.value.effect_key.as_deref() {
+            Some(key) => self.store.get_effect(&stored.value.run_id, key)?,
+            None => None,
+        };
+        if node.value.effect_class.is_write() {
+            let effect_key = node.value.effect_key.clone();
+            return self.commit_effect_unknown(
+                stored,
+                node,
+                receipt,
+                "cancelled",
+                "cancelled by user",
+                json!({"reason": "cancelled while effect was in flight"}),
+                json!({"effectKey": effect_key}),
+                false,
+            );
+        }
         let mut run = stored.value;
         let mut execution = node.value;
-        let effect_unknown = execution.effect_class.is_write();
-        execution.status = if effect_unknown {
-            NodeExecutionStatus::EffectUnknown
-        } else {
-            NodeExecutionStatus::Interrupted
-        };
+        execution.status = NodeExecutionStatus::Interrupted;
         execution.completed_at_ts = Some(now_u64());
         execution.error_code = Some("cancelled".to_string());
         execution.error = Some("cancelled by user".to_string());
         run.running_node_id = None;
         run.updated_at_ts = execution.completed_at_ts.unwrap_or_else(now_u64);
         run.error = execution.error.clone();
-        let effect = if let Some(effect_key) = execution.effect_key.as_deref() {
-            self.store.get_effect(&run.run_id, effect_key)?
-        } else {
-            None
-        };
-        let effect = effect.map(|stored| {
+        let effect = receipt.map(|stored| {
             let mut receipt = stored.value;
             receipt.status = EffectReceiptStatus::Unknown;
             CasWrite::update(receipt, stored.revision)
         });
-        let specs = if effect_unknown {
-            run.status = GraphRunStatus::EffectUnknown;
-            run.suspension = Some(GraphSuspension {
-                reason: GraphSuspensionReason::EffectUnknown,
-                node_id: execution.node_id.clone(),
-                execution_id: Some(execution.execution_id.clone()),
-                payload: json!({"reason": "cancelled while effect was in flight"}),
-            });
-            vec![
-                EventSpec::node(
-                    RunEventKind::EffectUnknown,
-                    &execution.execution_id,
-                    json!({"effectKey": execution.effect_key}),
-                ),
-                EventSpec::node(
-                    RunEventKind::RunSuspended,
-                    &execution.execution_id,
-                    json!({"reason": "effectUnknown"}),
-                ),
-            ]
-        } else {
-            run.status = GraphRunStatus::Cancelled;
-            run.completed_at_ts = Some(run.updated_at_ts);
+        run.status = GraphRunStatus::Cancelled;
+        run.completed_at_ts = Some(run.updated_at_ts);
+        let events = append_events(
+            &mut run,
             vec![EventSpec::node(
                 RunEventKind::RunCancelled,
                 &execution.execution_id,
                 json!({"reason": "user"}),
-            )]
-        };
-        let events = append_events(&mut run, specs)?;
+            )],
+        )?;
         Ok(self
             .store
             .commit_checkpoint(
@@ -2510,17 +2449,62 @@ impl GraphEngine {
         node: Stored<NodeExecution>,
         receipt: Stored<EffectReceipt>,
     ) -> anyhow::Result<GraphRun> {
+        let effect_key = node.value.effect_key.clone();
+        self.commit_effect_unknown(
+            stored,
+            node,
+            Some(receipt),
+            "cancelled_unresolved_effect",
+            "cancelled while a previously prepared write effect remained unresolved",
+            json!({"reason": "cancelledWithUnresolvedPreparedEffect"}),
+            json!({"effectKey": effect_key}),
+            true,
+        )
+    }
+
+    fn mark_recovery_effect_unknown(
+        &self,
+        stored: Stored<GraphRun>,
+        node: Stored<NodeExecution>,
+    ) -> anyhow::Result<GraphRun> {
+        let receipt = match node.value.effect_key.as_deref() {
+            Some(key) => self.store.get_effect(&stored.value.run_id, key)?,
+            None => None,
+        };
+        self.commit_effect_unknown(
+            stored,
+            node,
+            receipt,
+            "restart_effect_unknown",
+            "process restarted while non-idempotent effect was in flight",
+            json!({"reason": "processRestart"}),
+            json!({"reason": "processRestart"}),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_effect_unknown(
+        &self,
+        stored: Stored<GraphRun>,
+        node: Stored<NodeExecution>,
+        receipt: Option<Stored<EffectReceipt>>,
+        error_code: &str,
+        error_msg: &str,
+        suspension_payload: Value,
+        event_payload: Value,
+        clear_ready_node: bool,
+    ) -> anyhow::Result<GraphRun> {
         let mut run = stored.value;
         let mut execution = node.value;
-        run.ready_node_ids
-            .retain(|ready| ready != &execution.node_id);
-
+        if clear_ready_node {
+            run.ready_node_ids.retain(|ready| ready != &execution.node_id);
+        }
         let now = now_u64();
         execution.status = NodeExecutionStatus::EffectUnknown;
         execution.completed_at_ts = Some(now);
-        execution.error_code = Some("cancelled_unresolved_effect".to_string());
-        execution.error =
-            Some("cancelled while a previously prepared write effect remained unresolved".into());
+        execution.error_code = Some(error_code.to_string());
+        execution.error = Some(error_msg.to_string());
         run.status = GraphRunStatus::EffectUnknown;
         run.running_node_id = None;
         run.completed_at_ts = None;
@@ -2530,76 +2514,20 @@ impl GraphEngine {
             reason: GraphSuspensionReason::EffectUnknown,
             node_id: execution.node_id.clone(),
             execution_id: Some(execution.execution_id.clone()),
-            payload: json!({"reason": "cancelledWithUnresolvedPreparedEffect"}),
+            payload: suspension_payload,
         });
-        let mut effect = receipt.value;
-        effect.status = EffectReceiptStatus::Unknown;
+        let effect = receipt.map(|stored| {
+            let mut receipt = stored.value;
+            receipt.status = EffectReceiptStatus::Unknown;
+            CasWrite::update(receipt, stored.revision)
+        });
         let events = append_events(
             &mut run,
             vec![
                 EventSpec::node(
                     RunEventKind::EffectUnknown,
                     &execution.execution_id,
-                    json!({"effectKey": execution.effect_key}),
-                ),
-                EventSpec::node(
-                    RunEventKind::RunSuspended,
-                    &execution.execution_id,
-                    json!({"reason": "effectUnknown"}),
-                ),
-            ],
-        )?;
-        Ok(self
-            .store
-            .commit_checkpoint(
-                CasWrite::update(run, stored.revision),
-                CasWrite::update(execution, node.revision),
-                Some(CasWrite::update(effect, receipt.revision)),
-                events,
-            )?
-            .value)
-    }
-
-    fn mark_recovery_effect_unknown(
-        &self,
-        stored: Stored<GraphRun>,
-        node: Stored<NodeExecution>,
-    ) -> anyhow::Result<GraphRun> {
-        let mut run = stored.value;
-        let mut execution = node.value;
-        execution.status = NodeExecutionStatus::EffectUnknown;
-        execution.completed_at_ts = Some(now_u64());
-        execution.error_code = Some("restart_effect_unknown".to_string());
-        execution.error =
-            Some("process restarted while non-idempotent effect was in flight".into());
-        run.status = GraphRunStatus::EffectUnknown;
-        run.running_node_id = None;
-        run.updated_at_ts = execution.completed_at_ts.unwrap_or_else(now_u64);
-        run.error = execution.error.clone();
-        run.suspension = Some(GraphSuspension {
-            reason: GraphSuspensionReason::EffectUnknown,
-            node_id: execution.node_id.clone(),
-            execution_id: Some(execution.execution_id.clone()),
-            payload: json!({"reason": "processRestart"}),
-        });
-        let effect = if let Some(effect_key) = execution.effect_key.as_deref() {
-            self.store
-                .get_effect(&run.run_id, effect_key)?
-                .map(|stored| {
-                    let mut receipt = stored.value;
-                    receipt.status = EffectReceiptStatus::Unknown;
-                    CasWrite::update(receipt, stored.revision)
-                })
-        } else {
-            None
-        };
-        let events = append_events(
-            &mut run,
-            vec![
-                EventSpec::node(
-                    RunEventKind::EffectUnknown,
-                    &execution.execution_id,
-                    json!({"reason": "processRestart"}),
+                    event_payload,
                 ),
                 EventSpec::node(
                     RunEventKind::RunSuspended,
@@ -2617,10 +2545,6 @@ impl GraphEngine {
                 events,
             )?
             .value)
-    }
-
-    fn fail_interrupted_replanning(&self, stored: Stored<GraphRun>) -> anyhow::Result<GraphRun> {
-        self.fail_inconsistent_recovery(stored, "replanning was interrupted by process restart")
     }
 
     fn fail_inconsistent_recovery(
@@ -2796,6 +2720,20 @@ impl GraphEngine {
                 anyhow::bail!("root graph run cannot have a parent node execution");
             }
         }
+        self.walk_active_lineage(run_id, parent_run_id, Some(thread_id), None)
+    }
+
+    fn ensure_operator_lineage(&self, run: &GraphRun) -> anyhow::Result<()> {
+        self.walk_active_lineage(&run.run_id, run.parent_run_id.as_deref(), None, Some(run.run_id.as_str()))
+    }
+
+    fn walk_active_lineage(
+        &self,
+        run_id: &str,
+        parent_run_id: Option<&str>,
+        required_thread_id: Option<&str>,
+        operator_run_id: Option<&str>,
+    ) -> anyhow::Result<()> {
         let mut depth = 0_usize;
         let mut parent = parent_run_id.map(str::to_string);
         let mut branch_child_run_id = run_id.to_string();
@@ -2814,55 +2752,31 @@ impl GraphEngine {
             let causal_continuation = stored.value.status == GraphRunStatus::EffectUnknown
                 && self.effect_unknown_parent_links_child(&stored.value, &branch_child_run_id)?;
             if !ancestor_active && !causal_continuation {
+                if let Some(op_run_id) = operator_run_id {
+                    anyhow::bail!(
+                        "cannot operate on child graph '{}' while ancestor '{}' has status {:?}",
+                        op_run_id,
+                        stored.value.run_id,
+                        stored.value.status
+                    );
+                }
                 anyhow::bail!(
                     "parent graph run '{}' is not active (status {:?})",
                     stored.value.run_id,
                     stored.value.status
                 );
             }
-            if stored.value.thread_id != thread_id {
-                anyhow::bail!(
-                    "child graph thread '{}' does not match parent thread '{}'",
-                    thread_id,
-                    stored.value.thread_id
-                );
+            if let Some(thread_id) = required_thread_id {
+                if stored.value.thread_id != thread_id {
+                    anyhow::bail!(
+                        "child graph thread '{}' does not match parent thread '{}'",
+                        thread_id,
+                        stored.value.thread_id
+                    );
+                }
             }
             branch_child_run_id = parent_id;
             parent = stored.value.parent_run_id;
-            depth = depth.saturating_add(1);
-            if depth > 128 {
-                anyhow::bail!("graph run parent lineage exceeds safety bound");
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_operator_lineage(&self, run: &GraphRun) -> anyhow::Result<()> {
-        let mut parent = run.parent_run_id.clone();
-        let mut branch_child_run_id = run.run_id.clone();
-        let mut depth = 0_usize;
-        while let Some(parent_run_id) = parent {
-            let ancestor = self
-                .store
-                .get_run(&parent_run_id)?
-                .ok_or_else(|| anyhow::anyhow!("ancestor graph run '{parent_run_id}' is missing"))?
-                .value;
-            let ancestor_active = matches!(
-                ancestor.status,
-                GraphRunStatus::Planned | GraphRunStatus::Running
-            );
-            let causal_continuation = ancestor.status == GraphRunStatus::EffectUnknown
-                && self.effect_unknown_parent_links_child(&ancestor, &branch_child_run_id)?;
-            if !ancestor_active && !causal_continuation {
-                anyhow::bail!(
-                    "cannot operate on child graph '{}' while ancestor '{}' has status {:?}",
-                    run.run_id,
-                    ancestor.run_id,
-                    ancestor.status
-                );
-            }
-            branch_child_run_id = parent_run_id;
-            parent = ancestor.parent_run_id;
             depth = depth.saturating_add(1);
             if depth > 128 {
                 anyhow::bail!("graph run parent lineage exceeds safety bound");
@@ -2882,25 +2796,14 @@ impl GraphEngine {
         if suspension.reason != GraphSuspensionReason::EffectUnknown {
             return Ok(false);
         }
-        if let Some(execution_id) = suspension.execution_id.as_deref() {
-            let Some(child) = self.store.get_run(child_run_id)? else {
-                return Ok(false);
-            };
-            if child.value.parent_execution_id.is_some() {
-                return Ok(
-                    child.value.parent_run_id.as_deref() == Some(parent.run_id.as_str())
-                        && child.value.parent_execution_id.as_deref() == Some(execution_id),
-                );
-            }
-        }
-        let direct_children = self
+        let Some(execution_id) = suspension.execution_id.as_deref() else {
+            return Ok(false);
+        };
+        Ok(self
             .store
-            .list_runs(usize::MAX)?
-            .into_iter()
-            .filter(|run| run.value.parent_run_id.as_deref() == Some(parent.run_id.as_str()))
-            .map(|run| run.value.run_id)
-            .collect::<Vec<_>>();
-        Ok(direct_children.len() == 1 && direct_children[0] == child_run_id)
+            .list_child_run_ids_for_execution(&parent.run_id, execution_id, usize::MAX)?
+            .iter()
+            .any(|id| id == child_run_id))
     }
 
     async fn prepare_descendants_for_effect_resolution(
@@ -2909,36 +2812,11 @@ impl GraphEngine {
         execution_id: &str,
         resolution: &EffectResolution,
     ) -> anyhow::Result<()> {
-        let mut causal_roots = self
-            .store
-            .list_runs(usize::MAX)?
-            .into_iter()
-            .filter(|run| {
-                run.value.parent_run_id.as_deref() == Some(run_id)
-                    && run.value.parent_execution_id.as_deref() == Some(execution_id)
-            })
-            .map(|run| run.value.run_id)
-            .collect::<Vec<_>>();
-        causal_roots.sort();
-        causal_roots.dedup();
-        let causal_roots = if causal_roots.is_empty() {
-            let direct_children = self
-                .store
-                .list_runs(usize::MAX)?
-                .into_iter()
-                .filter(|run| run.value.parent_run_id.as_deref() == Some(run_id))
-                .map(|run| run.value.run_id)
-                .collect::<Vec<_>>();
-            if direct_children.len() > 1 {
-                anyhow::bail!(
-                    "legacy effect suspension has ambiguous child graph lineage; inspect and \
-                     resolve children explicitly"
-                );
-            }
-            direct_children
-        } else {
-            causal_roots
-        };
+        let causal_roots = self.store.list_child_run_ids_for_execution(
+            run_id,
+            execution_id,
+            usize::MAX,
+        )?;
         let mut descendants = Vec::new();
         for root_run_id in causal_roots {
             let root = self
@@ -2999,26 +2877,29 @@ impl GraphEngine {
     }
 
     fn descendant_runs(&self, ancestor_run_id: &str) -> anyhow::Result<Vec<GraphRun>> {
-        let runs = self.store.list_runs(usize::MAX)?;
-        let parents = runs
-            .iter()
-            .map(|run| (run.value.run_id.clone(), run.value.parent_run_id.clone()))
-            .collect::<HashMap<_, _>>();
+        let mut children: HashMap<String, Vec<GraphRun>> = HashMap::new();
+        for run in self.store.list_runs(usize::MAX)? {
+            if let Some(parent_id) = &run.value.parent_run_id {
+                children
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .push(run.value);
+            }
+        }
         let mut descendants = Vec::new();
-        for candidate in runs {
-            let mut parent = candidate.value.parent_run_id.clone();
-            let mut seen = HashSet::new();
-            let mut depth = 0_usize;
-            while let Some(parent_run_id) = parent {
-                if parent_run_id == ancestor_run_id {
-                    descendants.push(candidate.value);
-                    break;
+        let mut queue = std::collections::VecDeque::from([(ancestor_run_id.to_string(), 0_usize)]);
+        let mut seen = HashSet::from([ancestor_run_id.to_string()]);
+        while let Some((parent_id, depth)) = queue.pop_front() {
+            if depth >= 128 {
+                continue;
+            }
+            if let Some(direct) = children.remove(&parent_id) {
+                for child in direct {
+                    if seen.insert(child.run_id.clone()) {
+                        queue.push_back((child.run_id.clone(), depth + 1));
+                        descendants.push(child);
+                    }
                 }
-                if !seen.insert(parent_run_id.clone()) || depth >= 128 {
-                    break;
-                }
-                parent = parents.get(&parent_run_id).cloned().flatten();
-                depth = depth.saturating_add(1);
             }
         }
         Ok(descendants)
@@ -3167,7 +3048,7 @@ impl GraphEngine {
             let Some(child) = self.store.get_run(child_run_id)? else {
                 continue;
             };
-            if !is_terminal(child.value.status) {
+            if !child.value.status.is_terminal() {
                 Box::pin(self.cancel(child_run_id)).await?;
             }
         }
@@ -3347,10 +3228,6 @@ fn retry_backoff(policy: &super::model::RetryPolicy, attempt: u32) -> Duration {
         .max_backoff_ms
         .unwrap_or(super::validator::MAX_RETRY_BACKOFF_MS);
     Duration::from_millis(delay_ms.min(maximum))
-}
-
-pub(super) fn is_terminal(status: GraphRunStatus) -> bool {
-    status.is_terminal()
 }
 
 fn context_run(run: &GraphRun) -> crate::runtime::run::RunContext {
@@ -3617,6 +3494,49 @@ mod tests {
             to_node_id: to.to_string(),
             when: EdgeWhen::Always,
         }
+    }
+
+    fn child_request(
+        parent_run_id: &str,
+        parent_execution_id: &str,
+        graph: GraphDefinition,
+    ) -> GraphRunRequest {
+        GraphRunRequest {
+            parent_run_id: Some(parent_run_id.to_string()),
+            parent_execution_id: Some(parent_execution_id.to_string()),
+            ..GraphRunRequest::new("thread", graph, json!({}))
+        }
+    }
+
+    fn test_template(
+        template_id: &str,
+        name: &str,
+        intent: &str,
+        input_schema: Value,
+        output_schema: Value,
+        graph: GraphDefinition,
+    ) -> WorkflowTemplateVersion {
+        let mut template = WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
+            schema_version: GRAPH_SCHEMA_VERSION,
+            template_id: template_id.to_string(),
+            version: 1,
+            name: name.to_string(),
+            description: String::new(),
+            intent: intent.to_string(),
+            input_schema,
+            state_schema: json!({"type": "object"}),
+            output_schema,
+            graph,
+            tool_schema_hashes: BTreeMap::new(),
+            origin_run_ids: vec!["origin".to_string()],
+            content_hash: String::new(),
+            created_at_ts: 1,
+            published_at_ts: 2,
+        };
+        template.content_hash = template_content_hash(&template).unwrap();
+        template
     }
 
     #[tokio::test]
@@ -4325,16 +4245,11 @@ mod tests {
 
         let safe_graph = graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new());
         let child = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(parent.run_id.clone()),
-                parent_execution_id: Some(parent_attempt.execution.execution_id),
-                template: None,
-                graph: safe_graph.clone(),
-                inputs: json!({}),
-            })
+            .create_run(child_request(
+                &parent.run_id,
+                &parent_attempt.execution.execution_id,
+                safe_graph.clone(),
+            ))
             .await
             .unwrap();
         let child_lock = engine.run_lock(&child.run_id).await;
@@ -4342,16 +4257,11 @@ mod tests {
         let child_attempt = engine.start_next_attempt(&child.run_id).unwrap().unwrap();
         drop(child_guard);
         let grandchild = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(child.run_id.clone()),
-                parent_execution_id: Some(child_attempt.execution.execution_id),
-                template: None,
-                graph: safe_graph,
-                inputs: json!({}),
-            })
+            .create_run(child_request(
+                &child.run_id,
+                &child_attempt.execution.execution_id,
+                safe_graph,
+            ))
             .await
             .unwrap();
 
@@ -4399,16 +4309,11 @@ mod tests {
             .unwrap();
         assert_eq!(parent.status, GraphRunStatus::Completed);
         let error = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(parent.run_id),
-                parent_execution_id: Some("finished-parent-attempt".to_string()),
-                template: None,
-                graph: graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new()),
-                inputs: json!({}),
-            })
+            .create_run(child_request(
+                &parent.run_id,
+                "finished-parent-attempt",
+                graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new()),
+            ))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("parent node execution"));
@@ -4521,22 +4426,17 @@ mod tests {
 
         let first_attempt = start_attempt(&engine, &parent.run_id).await;
         let old_child = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(parent.run_id.clone()),
-                parent_execution_id: Some(first_attempt.execution.execution_id.clone()),
-                template: None,
-                graph: graph(
+            .create_run(child_request(
+                &parent.run_id,
+                &first_attempt.execution.execution_id,
+                graph(
                     vec![tool_node(
                         "old-child-write",
                         EffectClass::NonIdempotentWrite,
                     )],
                     Vec::new(),
                 ),
-                inputs: json!({}),
-            })
+            ))
             .await
             .unwrap();
         let old_child = engine.run_to_completion(&old_child.run_id).await.unwrap();
@@ -4553,19 +4453,14 @@ mod tests {
 
         let second_attempt = start_attempt(&engine, &parent.run_id).await;
         let current_child = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(parent.run_id.clone()),
-                parent_execution_id: Some(second_attempt.execution.execution_id.clone()),
-                template: None,
-                graph: graph(
+            .create_run(child_request(
+                &parent.run_id,
+                &second_attempt.execution.execution_id,
+                graph(
                     vec![tool_node("current-child-read", EffectClass::ReadOnly)],
                     Vec::new(),
                 ),
-                inputs: json!({}),
-            })
+            ))
             .await
             .unwrap();
         let current_child = engine
@@ -4610,19 +4505,14 @@ mod tests {
             .unwrap();
         let attempt = start_attempt(&engine, &parent.run_id).await;
         let child = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(parent.run_id.clone()),
-                parent_execution_id: Some(attempt.execution.execution_id.clone()),
-                template: None,
-                graph: graph(
+            .create_run(child_request(
+                &parent.run_id,
+                &attempt.execution.execution_id,
+                graph(
                     vec![tool_node("child-write", EffectClass::NonIdempotentWrite)],
                     Vec::new(),
                 ),
-                inputs: json!({}),
-            })
+            ))
             .await
             .unwrap();
         let child = engine.run_to_completion(&child.run_id).await.unwrap();
@@ -4664,19 +4554,14 @@ mod tests {
             .unwrap();
         let parent_attempt = start_attempt(&engine, &parent.run_id).await;
         let child = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(parent.run_id.clone()),
-                parent_execution_id: Some(parent_attempt.execution.execution_id.clone()),
-                template: None,
-                graph: graph(
+            .create_run(child_request(
+                &parent.run_id,
+                &parent_attempt.execution.execution_id,
+                graph(
                     vec![tool_node("child-read", EffectClass::ReadOnly)],
                     Vec::new(),
                 ),
-                inputs: json!({}),
-            })
+            ))
             .await
             .unwrap();
         let parent_stored = engine.store().get_run(&parent.run_id).unwrap().unwrap();
@@ -4690,19 +4575,14 @@ mod tests {
 
         let child_attempt = start_attempt(&engine, &child.run_id).await;
         let grandchild = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(child.run_id),
-                parent_execution_id: Some(child_attempt.execution.execution_id),
-                template: None,
-                graph: graph(
+            .create_run(child_request(
+                &child.run_id,
+                &child_attempt.execution.execution_id,
+                graph(
                     vec![tool_node("grandchild-read", EffectClass::ReadOnly)],
                     Vec::new(),
                 ),
-                inputs: json!({}),
-            })
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -4881,7 +4761,7 @@ mod tests {
         let executor = Arc::new(QueueExecutor::new([Ok(output(json!({"ok": true})))]));
         let (_tmp, engine) = setup(executor);
         let original = vec![tool_contract("read", "original")];
-        engine.set_tool_snapshot(7, original.clone()).await;
+        engine.set_tool_contracts(original.clone()).await;
         let run = engine
             .create_run(GraphRunRequest::new(
                 "thread",
@@ -4892,7 +4772,7 @@ mod tests {
             .unwrap();
 
         engine
-            .set_tool_snapshot(8, vec![tool_contract("read", "replacement")])
+            .set_tool_contracts(vec![tool_contract("read", "replacement")])
             .await;
         let suspended = engine.run_to_completion(&run.run_id).await.unwrap();
 
@@ -4907,7 +4787,7 @@ mod tests {
         let error = engine.resume(&run.run_id).await.unwrap_err();
         assert!(error.to_string().contains("tool snapshot mismatch remains"));
 
-        engine.set_tool_snapshot(1, original).await;
+        engine.set_tool_contracts(original).await;
         let resumed = engine.resume(&run.run_id).await.unwrap();
         assert_eq!(resumed.status, GraphRunStatus::Running);
         let completed = engine.run_to_completion(&run.run_id).await.unwrap();
@@ -4927,7 +4807,7 @@ mod tests {
         let engine = engine.with_planner(planner);
         let planning_contracts = vec![tool_contract("read", "planning")];
         let planning_digest = tool_snapshot_digest(&planning_contracts);
-        engine.set_tool_snapshot(41, planning_contracts).await;
+        engine.set_tool_contracts(planning_contracts).await;
 
         let task_engine = engine.clone();
         let task =
@@ -4937,7 +4817,7 @@ mod tests {
         started.notified().await;
         let replacement = vec![tool_contract("read", "replacement")];
         let replacement_digest = tool_snapshot_digest(&replacement);
-        engine.set_tool_snapshot(42, replacement).await;
+        engine.set_tool_contracts(replacement).await;
         release.notify_one();
 
         let run = task.await.unwrap().unwrap();
@@ -4962,7 +4842,7 @@ mod tests {
         let contracts = vec![tool_contract("read", "stable")];
         let run_id = {
             let engine = engine_at(&path, Arc::new(QueueExecutor::new([])));
-            engine.set_tool_snapshot(99, contracts.clone()).await;
+            engine.set_tool_contracts(contracts.clone()).await;
             engine
                 .create_run(GraphRunRequest::new(
                     "thread",
@@ -4978,7 +4858,7 @@ mod tests {
             &path,
             Arc::new(QueueExecutor::new([Ok(output(json!({"ok": true})))])),
         );
-        engine.set_tool_snapshot(1, contracts).await;
+        engine.set_tool_contracts(contracts).await;
         let recovery = engine.recover_incomplete().await.unwrap();
         assert_eq!(recovery.resumable_run_ids, vec![run_id.clone()]);
         let completed = engine.run_to_completion(&run_id).await.unwrap();
@@ -4986,7 +4866,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_snapshot_digest_is_canonical_and_order_independent() {
+    fn unit_invariants_retry_state_idempotency_and_digest() {
         let first = ToolContract {
             input_schema: json!({
                 "type": "object",
@@ -5002,10 +4882,38 @@ mod tests {
             ..tool_contract("first", "first")
         };
         let second = tool_contract("second", "second");
-
         assert_eq!(
             tool_snapshot_digest(&[first, second.clone()]),
             tool_snapshot_digest(&[second, equivalent_first])
+        );
+
+        let policy = RetryPolicy {
+            max_attempts: 8,
+            initial_backoff_ms: 100,
+            max_backoff_ms: Some(250),
+        };
+        assert_eq!(retry_backoff(&policy, 1), Duration::ZERO);
+        assert_eq!(retry_backoff(&policy, 2), Duration::from_millis(100));
+        assert_eq!(retry_backoff(&policy, 3), Duration::from_millis(200));
+        assert_eq!(retry_backoff(&policy, 4), Duration::from_millis(250));
+        assert_eq!(retry_backoff(&policy, u32::MAX), Duration::from_millis(250));
+
+        let state = Value::String("x".repeat(MAX_RUN_STATE_BYTES + 1));
+        assert!(ensure_run_state_bound(&state)
+            .unwrap_err()
+            .to_string()
+            .contains("durable graph state"));
+
+        let first_effect = stable_effect_key("run-one", 1, "writer");
+        let second_effect = stable_effect_key("run-two", 1, "writer");
+        let first_key = scoped_idempotency_key(&first_effect, "business-operation");
+        assert_eq!(
+            first_key,
+            scoped_idempotency_key(&first_effect, "business-operation")
+        );
+        assert_ne!(
+            first_key,
+            scoped_idempotency_key(&second_effect, "business-operation")
         );
     }
 
@@ -5021,21 +4929,13 @@ mod tests {
             ))
             .await
             .unwrap();
-        let parent_lock = engine.run_lock(&parent.run_id).await;
-        let parent_guard = parent_lock.lock().await;
-        let parent_attempt = engine.start_next_attempt(&parent.run_id).unwrap().unwrap();
-        drop(parent_guard);
+        let parent_attempt = start_attempt(&engine, &parent.run_id).await;
         let child = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: Some(parent.run_id.clone()),
-                parent_execution_id: Some(parent_attempt.execution.execution_id),
-                template: None,
-                graph: definition,
-                inputs: json!({}),
-            })
+            .create_run(child_request(
+                &parent.run_id,
+                &parent_attempt.execution.execution_id,
+                definition,
+            ))
             .await
             .unwrap();
 
@@ -5059,75 +4959,42 @@ mod tests {
         let (_tmp, engine) = setup(executor);
         let mut definition = graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new());
         definition.limits.max_replans = 0;
-        let mut template = WorkflowTemplateVersion {
-            origin_template: None,
-            validation_reports: Vec::new(),
-            schema_version: GRAPH_SCHEMA_VERSION,
-            template_id: "reusable".to_string(),
-            version: 1,
-            name: "Reusable".to_string(),
-            description: String::new(),
-            intent: "read a parameter".to_string(),
-            input_schema: json!({
+        let template = test_template(
+            "reusable",
+            "Reusable",
+            "read a parameter",
+            json!({
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"],
                 "additionalProperties": false
             }),
-            state_schema: json!({"type": "object"}),
-            output_schema: json!({
+            json!({
                 "type": "object",
                 "properties": {"value": {"type": "integer"}},
                 "required": ["value"]
             }),
-            graph: definition.clone(),
-            tool_schema_hashes: BTreeMap::new(),
-            origin_run_ids: vec!["origin".to_string()],
-            content_hash: String::new(),
-            created_at_ts: 1,
-            published_at_ts: 2,
-        };
-        template.content_hash = template_content_hash(&template).unwrap();
+            definition,
+        );
         engine
             .store()
             .create_template_version(template.clone())
             .unwrap();
 
         let invalid_input = engine
-            .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: None,
-                parent_execution_id: None,
-                template: Some(TemplateRef {
-                    template_id: "reusable".to_string(),
-                    version: 1,
-                }),
-                graph: definition.clone(),
-                inputs: json!({}),
-            })
+            .create_run(template_request(&template, json!({})))
             .await
             .unwrap_err();
         assert!(invalid_input
             .to_string()
             .contains("template input does not satisfy"));
 
-        let mut mismatched = definition.clone();
+        let mut mismatched = template.graph.clone();
         mismatched.graph_id = "tampered".to_string();
         let graph_error = engine
             .create_run(GraphRunRequest {
-                context: Default::default(),
-                run_id: None,
-                thread_id: "thread".to_string(),
-                parent_run_id: None,
-                parent_execution_id: None,
-                template: Some(TemplateRef {
-                    template_id: "reusable".to_string(),
-                    version: 1,
-                }),
                 graph: mismatched,
-                inputs: json!({"query": "first"}),
+                ..template_request(&template, json!({"query": "first"}))
             })
             .await
             .unwrap_err();
@@ -5148,44 +5015,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.status, GraphRunStatus::Completed);
-    }
-
-    #[test]
-    fn retry_backoff_is_exponential_and_bounded() {
-        let policy = RetryPolicy {
-            max_attempts: 8,
-            initial_backoff_ms: 100,
-            max_backoff_ms: Some(250),
-        };
-        assert_eq!(retry_backoff(&policy, 1), Duration::ZERO);
-        assert_eq!(retry_backoff(&policy, 2), Duration::from_millis(100));
-        assert_eq!(retry_backoff(&policy, 3), Duration::from_millis(200));
-        assert_eq!(retry_backoff(&policy, 4), Duration::from_millis(250));
-        assert_eq!(retry_backoff(&policy, u32::MAX), Duration::from_millis(250));
-    }
-
-    #[test]
-    fn durable_run_state_budget_is_enforced() {
-        let state = Value::String("x".repeat(MAX_RUN_STATE_BYTES + 1));
-        assert!(ensure_run_state_bound(&state)
-            .unwrap_err()
-            .to_string()
-            .contains("durable graph state"));
-    }
-
-    #[test]
-    fn external_idempotency_keys_are_stable_per_effect_but_distinct_across_runs() {
-        let first_effect = stable_effect_key("run-one", 1, "writer");
-        let second_effect = stable_effect_key("run-two", 1, "writer");
-        let first = scoped_idempotency_key(&first_effect, "business-operation");
-        assert_eq!(
-            first,
-            scoped_idempotency_key(&first_effect, "business-operation")
-        );
-        assert_ne!(
-            first,
-            scoped_idempotency_key(&second_effect, "business-operation")
-        );
     }
 
     #[tokio::test]
@@ -5225,17 +5054,11 @@ mod tests {
 
     fn template_request(template: &WorkflowTemplateVersion, inputs: Value) -> GraphRunRequest {
         GraphRunRequest {
-            context: Default::default(),
-            run_id: None,
-            thread_id: "thread".to_string(),
-            parent_run_id: None,
-            parent_execution_id: None,
             template: Some(TemplateRef {
                 template_id: template.template_id.clone(),
                 version: template.version,
             }),
-            graph: template.graph.clone(),
-            inputs,
+            ..GraphRunRequest::new("thread", template.graph.clone(), inputs)
         }
     }
     struct ContextPlannerFixture {
@@ -5808,26 +5631,14 @@ mod tests {
         );
         let (_tmp, base) = setup(Arc::new(QueueExecutor::new([])));
         let engine = base.with_planner(planner);
-        let mut template = WorkflowTemplateVersion {
-            origin_template: None,
-            validation_reports: Vec::new(),
-            schema_version: GRAPH_SCHEMA_VERSION,
-            template_id: "research-template".into(),
-            version: 1,
-            name: "Research".into(),
-            description: "Initial workflow".into(),
-            intent: "research".into(),
-            input_schema: json!({"type":"object"}),
-            state_schema: json!({}),
-            output_schema: json!({}),
-            graph: initial.clone(),
-            tool_schema_hashes: BTreeMap::new(),
-            origin_run_ids: vec!["seed-run".into()],
-            content_hash: String::new(),
-            created_at_ts: 1,
-            published_at_ts: 1,
-        };
-        template.content_hash = template_content_hash(&template).unwrap();
+        let template = test_template(
+            "research-template",
+            "Research",
+            "research",
+            json!({"type":"object"}),
+            json!({}),
+            initial.clone(),
+        );
         engine
             .store()
             .create_template_version(template.clone())

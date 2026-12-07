@@ -286,7 +286,7 @@ impl GraphEngine {
                 current_plan: current.clone(),
                 failed_execution: failed,
                 observations,
-                available_tools: self.available_tools(&tool_snapshot).await?,
+                available_tools: tool_snapshot.contracts.clone(),
                 source_inputs: snapshot.inputs.clone(),
                 replan_count: snapshot.replan_count,
             };
@@ -298,7 +298,7 @@ impl GraphEngine {
             if let Some(proposed) = &proposed {
                 validate_generated_graph(
                     &proposed.graph,
-                    &self.available_tools(&tool_snapshot).await?,
+                    &tool_snapshot.contracts,
                     Some(&current),
                 )?;
                 anyhow::ensure!(
@@ -345,12 +345,7 @@ impl GraphEngine {
         }
         let (proposed, references) = match result {
             Ok(result) => result,
-            Err(error) => {
-                drop(guard);
-                self.restore_failed_replan(run_id, &error.to_string())
-                    .await?;
-                return Err(error);
-            }
+            Err(error) => return self.abort_replan(guard, run_id, error).await,
         };
         let _guard = guard;
         let mut run = stored.value;
@@ -378,10 +373,7 @@ impl GraphEngine {
             .validate_references(&run_context, references.clone())
             .await
         {
-            drop(_guard);
-            self.restore_failed_replan(run_id, &error.to_string())
-                .await?;
-            return Err(error);
+            return self.abort_replan(_guard, run_id, error).await;
         }
         let revision = run
             .active_plan_revision
@@ -409,14 +401,9 @@ impl GraphEngine {
             graph: proposed.graph,
             created_at_ts: now_u64(),
         };
-        validate_graph(&plan.graph)?;
         // Scheduler changes are staged; a validation error cannot erase the old frontier.
-        let rebuilt = self.rebuild_after_replan(&mut run, &plan.graph, &executions);
-        if let Err(error) = rebuilt {
-            drop(_guard);
-            self.restore_failed_replan(run_id, &error.to_string())
-                .await?;
-            return Err(error);
+        if let Err(error) = self.rebuild_after_replan(&mut run, &plan.graph, &executions) {
+            return self.abort_replan(_guard, run_id, error).await;
         }
         run.active_plan_revision = revision;
         run.status = GraphRunStatus::Running;
@@ -444,6 +431,18 @@ impl GraphEngine {
                 .create_plan_and_activate(CasWrite::update(run, stored.revision), plan, events)?
                 .value,
         ))
+    }
+
+    async fn abort_replan(
+        &self,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+        run_id: &str,
+        error: anyhow::Error,
+    ) -> anyhow::Result<Option<GraphRun>> {
+        drop(guard);
+        self.restore_failed_replan(run_id, &error.to_string())
+            .await?;
+        Err(error)
     }
 
     pub(super) async fn validate_references(

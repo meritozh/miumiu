@@ -549,7 +549,7 @@ async fn start_services<B: Bundle>(
             .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
         graph_services
             .engine
-            .set_tool_snapshot(tools.generation(), tool_contracts(&tools, &default_features)?)
+            .set_tool_contracts(tool_contracts(&tools, &default_features)?)
             .await;
     }
 
@@ -917,7 +917,7 @@ async fn start_graph(
             )),
     );
     engine
-        .set_tool_snapshot(tools.generation(), tool_contracts(tools, features)?)
+        .set_tool_contracts(tool_contracts(tools, features)?)
         .await;
     let recovery = engine.recover_incomplete().await?;
     #[cfg(not(feature = "feature-workflow"))]
@@ -962,7 +962,7 @@ async fn start_skills(
     if let Some(graph) = graph {
         graph
             .engine
-            .set_tool_snapshot(tools.generation(), tool_contracts(tools, features)?)
+            .set_tool_contracts(tool_contracts(tools, features)?)
             .await;
     }
     Ok(packages)
@@ -1006,7 +1006,7 @@ async fn start_mcp(
     bridge.reconcile(tools).await?;
     graph
         .engine
-        .set_tool_snapshot(tools.generation(), tool_contracts(tools, features)?)
+        .set_tool_contracts(tool_contracts(tools, features)?)
         .await;
 
     let reconnect_manager = manager.clone();
@@ -1023,9 +1023,7 @@ async fn start_mcp(
             match reconnect_bridge.reconcile(&reconnect_tools).await {
                 Ok(changes) if changes.changed() => {
                     if let Ok(contracts) = tool_contracts(&reconnect_tools, &reconnect_features) {
-                        reconnect_graph
-                            .set_tool_snapshot(reconnect_tools.generation(), contracts)
-                            .await;
+                        reconnect_graph.set_tool_contracts(contracts).await;
                     }
                 }
                 Ok(_) => {}
