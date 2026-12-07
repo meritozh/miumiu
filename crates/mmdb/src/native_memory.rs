@@ -175,7 +175,6 @@ pub enum Scope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TemporalFacts {
     pub observed_at_ms: i64,
     pub source_at_ms: Option<i64>,
