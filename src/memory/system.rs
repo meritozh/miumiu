@@ -36,19 +36,19 @@ use crate::runtime::store::{
     RuntimeStore, TerminalConversationCommit,
 };
 
-pub(crate) use plugin_memory::recall::bounded_native_source_text;
-use plugin_memory::recall::{
+pub(crate) use crate::memory::recall::bounded_native_source_text;
+use crate::memory::recall::{
     bounded_native_recall_query, memory_citation_from_native, prepare_context,
 };
-pub use plugin_memory::recall::{
+pub use crate::memory::recall::{
     MemoryCitation, MemoryEvidenceCitation, PreparedMemoryContext, MAX_CONTEXT_BYTES,
     MAX_CONTEXT_ESTIMATED_TOKENS, MAX_CONTEXT_ITEMS,
 };
-use plugin_memory::sources::{
+use crate::memory::sources::{
     evidence_source_pin, evidence_source_session_prefix, persist_evidence_source_pin,
     NS_EVIDENCE_SOURCES, NS_EVIDENCE_SOURCES_BY_SESSION,
 };
-pub use plugin_memory::sources::{CanonicalRuntimeSourceKind, CanonicalRuntimeSourcePin};
+pub use crate::memory::sources::{CanonicalRuntimeSourceKind, CanonicalRuntimeSourcePin};
 pub const DEFAULT_RECALL_CANDIDATES: usize = 25;
 
 const NS_TURN_LEDGER: &str = "assistant_memory.turns.v1";
@@ -1922,7 +1922,7 @@ impl AssistantMemory {
                             expected_revision: Some(stored_preview.revision),
                         },
                     )];
-                    cleanup.extend(plugin_memory::sources::purge_cleanup(&self.runtime_state,&receipt)?);
+                    cleanup.extend(crate::memory::sources::purge_cleanup(&self.runtime_state,&receipt)?);
                     self.runtime_state.apply_namespaced(cleanup)?;
                     Ok(MemoryResponse::PurgeCommitted {
                         target: receipt.target.record,
@@ -2132,7 +2132,7 @@ impl AssistantMemory {
                 OperatorMemoryCommand::ResolveEvidenceSource { evidence_id } => {
                     let _evidence_guard =
                         self.lock_scope(evidence_gate_key(evidence_id)).await;
-                    let (pin,bytes)=plugin_memory::sources::resolve_evidence(&self.memory,&self.runtime_state,evidence_id,
+                    let (pin,bytes)=crate::memory::sources::resolve_evidence(&self.memory,&self.runtime_state,evidence_id,
                         |pin| read_runtime_source(&self.runtime_state,pin))?;
                     Ok(MemoryResponse::EvidenceSourceResolved { pin, bytes })
                 }

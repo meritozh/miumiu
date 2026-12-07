@@ -1,7 +1,6 @@
 //! Resource ownership for named chat sessions. An active or borrowed session
 //! cannot be displaced by another session's admission. The host supplies the
 //! actual turn model and restores original messages before publication.
-pub mod conversation;
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 

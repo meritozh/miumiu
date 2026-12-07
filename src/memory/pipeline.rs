@@ -30,10 +30,10 @@ use crate::memory::system::{
 use crate::runtime::conversation::{ConversationItemContent, ConversationStatus};
 use crate::runtime::store::RuntimeStore;
 
-pub(crate) use plugin_memory::tool_evidence::classify_tool_evidence;
+pub(crate) use crate::memory::tool_evidence::classify_tool_evidence;
 #[cfg(test)]
-use plugin_memory::tool_evidence::MAX_PIPELINE_MODEL_TEXT_BYTES;
-use plugin_memory::tool_evidence::{
+use crate::memory::tool_evidence::MAX_PIPELINE_MODEL_TEXT_BYTES;
+use crate::memory::tool_evidence::{
     bounded_model_text, canonical_tool_evidence_text, evidence_model_view,
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

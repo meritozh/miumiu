@@ -79,7 +79,7 @@ pub struct SessionAgent {
     last_active: std::sync::atomic::AtomicU64,
 }
 
-impl plugin_sessions::Resident for SessionAgent {
+impl crate::runtime::session_pool::Resident for SessionAgent {
     fn active(&self) -> bool {
         self.has_active_turn() || self.inbox_change.receiver_count() > 0
     }
@@ -102,7 +102,7 @@ pub struct SessionRuntime {
     metrics: Arc<dyn RuntimeMetrics>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     default_session: Arc<SessionAgent>,
-    sessions: plugin_sessions::SessionPool<SessionAgent>,
+    sessions: crate::runtime::session_pool::SessionPool<SessionAgent>,
 }
 
 pub(crate) struct SessionRuntimeDependencies {
@@ -168,7 +168,7 @@ impl SessionRuntime {
             metrics,
             memory_wakeup_tx,
             default_session,
-            sessions: plugin_sessions::SessionPool::new(max_sessions),
+            sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
         }
     }
 
@@ -2441,7 +2441,7 @@ impl Runtime {
                     }
                     let session = match self.try_create_session(&r.session_id).await {
                         Ok(s) => s,
-                        Err(e) if e.is::<plugin_sessions::SessionCapacity>() => {
+                        Err(e) if e.is::<crate::runtime::session_pool::SessionCapacity>() => {
                             deferred = true;
                             continue;
                         }

@@ -24,7 +24,7 @@ use super::planner::ToolContract;
 mod work;
 pub(crate) use work::WorkNodeExecutor;
 pub(crate) const MAX_NODE_OUTPUT_BYTES: usize = 256 * 1024;
-pub(crate) use plugin_graph::MAX_NODE_INPUT_BYTES;
+pub(crate) use super::MAX_NODE_INPUT_BYTES;
 
 /// Executes graph leaf nodes through MiuMiu's existing providers, tools, and
 /// legacy workflow adapters. Control-flow nodes remain the responsibility of

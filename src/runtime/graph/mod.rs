@@ -1,7 +1,11 @@
 mod binding;
 
+pub const MAX_NODE_INPUT_BYTES: usize = 256 * 1024;
+
 pub mod engine;
 pub mod executor;
+pub mod frontier;
+pub mod journal;
 pub mod model;
 pub mod planner;
 pub mod runtime_executor;

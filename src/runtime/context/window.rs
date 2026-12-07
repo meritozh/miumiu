@@ -9,8 +9,8 @@ use rig_core::completion::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) use plugin_context::window::recovery_view;
-pub use plugin_context::window::{bounded_tool_output, CheckpointSummary, WindowBudget};
+pub(super) use super::window_budget::recovery_view;
+pub use super::window_budget::{bounded_tool_output, CheckpointSummary, WindowBudget};
 pub struct CheckpointAnchor {
     sequence: u64,
     previous: Option<RecordPin>,

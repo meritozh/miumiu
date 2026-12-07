@@ -166,7 +166,7 @@ pub(super) async fn stream_response<M: CompletionModel>(
     model: &M,
     params: &AgentRunParams,
     request: rig_core::completion::CompletionRequest,
-    mut observation: Option<&mut plugin_working_context::DispatchObservation>,
+    mut observation: Option<&mut crate::runtime::context::working_store::DispatchObservation>,
     draft: bool,
 ) -> std::result::Result<
     (

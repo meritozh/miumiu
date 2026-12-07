@@ -77,7 +77,7 @@ impl ProductionRequest {
     }
 }
 fn cost(prefix: usize, body: usize, messages: usize) -> u64 {
-    plugin_context::window::estimate_window_tokens(prefix, body, messages) as u64
+    crate::runtime::context::window_budget::estimate_window_tokens(prefix, body, messages) as u64
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,8 +1,8 @@
 //! Frontier transitions for normal, expanded and revised execution graphs.
-use crate::{
+use super::{
     binding::{evaluate_predicate, record_node_output, BindingContext},
+    journal::Stored,
     model::*,
-    store::Stored,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;

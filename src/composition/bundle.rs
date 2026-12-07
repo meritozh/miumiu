@@ -208,7 +208,7 @@ pub struct CompositionCleanup {
     prompt_registrations: Vec<PromptRegistration>,
     working_context: Option<(
         Arc<ContextCoordinator>,
-        Arc<plugin_working_context::WorkingContext>,
+        Arc<crate::runtime::context::working_store::WorkingContext>,
     )>,
     #[cfg(feature = "feature-memory")]
     memory: Option<(Arc<AssistantMemory>, tokio::task::JoinHandle<()>)>,
@@ -359,7 +359,7 @@ async fn start_services<B: Bundle>(
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<CoreComposition> {
     let compiled = B::compiled_features();
-    let database = Arc::new(plugin_context::open_native(&paths.memory_store_dir)?);
+    let database = Arc::new(crate::runtime::context::open_native(&paths.memory_store_dir)?);
     let context = ContextCoordinator::new(database, store.clone())?;
     context.recover_pending().await?;
 

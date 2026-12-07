@@ -16,7 +16,11 @@ pub(crate) use user_turn::HumanTurnLease;
 pub(crate) use user_turn::UserTurnHandle;
 mod working;
 pub(crate) use working::{attach_working_context, detach_working_context};
+pub mod history;
+pub(super) mod read_page;
 mod window;
+pub mod window_budget;
+pub(crate) mod working_store;
 pub use turn::ContextTurn;
 pub use window::{bounded_tool_output, WindowBudget};
 
@@ -32,7 +36,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
-use plugin_context::history::{rejected_intent, HistoryIntent, NS_PENDING};
+use history::{rejected_intent, HistoryIntent, NS_PENDING};
 const NS_ANCHORS: &str = "context.turn_anchors";
 const OWNER: &str = "local-user";
 
@@ -58,7 +62,7 @@ pub(crate) struct ExecutionHistory {
 }
 
 pub struct ContextCoordinator {
-    working: std::sync::RwLock<Option<Arc<plugin_working_context::WorkingContext>>>,
+    working: std::sync::RwLock<Option<Arc<working_store::WorkingContext>>>,
     presentations: broadcast::Sender<ConversationEvent>,
     pub(crate) database: Arc<MemoryDatabase>,
     pub(crate) runtime: Arc<RuntimeStore>,
@@ -696,4 +700,13 @@ impl ContextCoordinator {
         }
         self.snapshot_parts(model).await
     }
+}
+
+pub(crate) fn open_native(path: impl AsRef<std::path::Path>) -> anyhow::Result<MemoryDatabase> {
+    let path = path.as_ref();
+    Ok(match std::fs::symlink_metadata(path) {
+        Ok(_) => MemoryDatabase::open_context(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MemoryDatabase::create_context(path)?,
+        Err(e) => return Err(e.into()),
+    })
 }

@@ -1,9 +1,8 @@
 use mmdb::context::{CheckpointInput, CheckpointScope, ContextAccess, HistoryInput, HistoryKind};
 use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope};
 use mmdb::{StateStore, StoreFormatDescriptor};
-use plugin_working_context::{
-    Boundary, DispatchStatus, EventRef, Milestone, ProductionRequest, WorkingContext,
-};
+use super::{Boundary, DispatchStatus, ProductionRequest, WorkingContext};
+use miumiu_contracts::working_context::{EventRef, Milestone};
 use serde_json::json;
 use std::{path::Path, sync::Arc};
 

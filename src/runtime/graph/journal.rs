@@ -6,7 +6,7 @@ use mmdb::StateMutation;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{
+use super::model::{
     EffectReceipt, GraphRun, NodeExecution, NodeExecutionStatus, PlanRevision, RunEvent,
     TemplateAlias, TemplateCandidate, TemplateCandidateStatus, WorkflowTemplateVersion,
 };
@@ -1378,7 +1378,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::model::{
+    use super::super::model::{
         CandidateTestRef, EffectClass, EffectReceiptStatus, GraphDefinition, GraphLimits,
         GraphNode, GraphRunStatus, NodeExecutionStatus, NodeKind, PlanRevisionReason, Predicate,
         RunEventKind, TemplateCandidateStatus, TemplateRef, ValueBinding, GRAPH_SCHEMA_VERSION,

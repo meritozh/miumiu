@@ -1,6 +1,6 @@
 //! Bounded, source-cited prompt material. The full canonical bytes remain
 //! reachable only through an operator-authorized evidence source read.
-use crate::sources::{evidence_source_pin, CanonicalRuntimeSourcePin};
+use super::sources::{evidence_source_pin, CanonicalRuntimeSourcePin};
 use mmdb::native_memory::{
     EvidenceId, RecallCitation, RecallEvidenceCitation, RecordRef, Scope, TemporalFacts,
 };

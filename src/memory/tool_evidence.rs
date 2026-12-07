@@ -242,8 +242,8 @@ fn project_tool_memory_exposure(tool: &ToolCallEntry) -> ToolMemoryExposureView 
         ),
     ] {
         for pointer in pointers {
-            if crate::inference::label_looks_sensitive(pointer)
-                || crate::inference::text_looks_sensitive(pointer)
+            if super::inference_types::label_looks_sensitive(pointer)
+                || super::inference_types::text_looks_sensitive(pointer)
             {
                 view.redacted_fields += 1;
                 continue;
@@ -302,11 +302,11 @@ fn json_value_looks_sensitive(value: &serde_json::Value) -> bool {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
             false
         }
-        serde_json::Value::String(value) => crate::inference::text_looks_sensitive(value),
+        serde_json::Value::String(value) => super::inference_types::text_looks_sensitive(value),
         serde_json::Value::Array(values) => values.iter().any(json_value_looks_sensitive),
         serde_json::Value::Object(values) => values.iter().any(|(key, value)| {
-            crate::inference::label_looks_sensitive(key)
-                || crate::inference::text_looks_sensitive(key)
+            super::inference_types::label_looks_sensitive(key)
+                || super::inference_types::text_looks_sensitive(key)
                 || json_value_looks_sensitive(value)
         }),
     }

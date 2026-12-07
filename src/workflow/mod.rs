@@ -29,9 +29,9 @@ const NS_WORKFLOW_STEPS: &str = "runtime.workflow_steps";
 const NS_DATASOURCE_CURSORS: &str = "runtime.datasource_cursors";
 const NS_WORKFLOW_RUN_INDEXES: &str = "runtime.workflow_run_indexes";
 const WORKFLOW_RUN_INDEX_SCHEMA_VERSION: u32 = 1;
-pub(crate) use plugin_workflow::MAX_MEMORY_RECALL_LIMIT;
+pub(crate) use miumiu_contracts::workflow::MAX_MEMORY_RECALL_LIMIT;
 
-pub use plugin_workflow::{
+pub use miumiu_contracts::workflow::{
     RetryPolicy, WorkflowDatasource, WorkflowDefinition, WorkflowSchedule, WorkflowStep,
 };
 

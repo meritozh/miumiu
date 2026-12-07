@@ -97,19 +97,8 @@ desktop = ["dep:miumiu-native", "dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler
 
 [dependencies]
 # Composition and domain contracts
-plugin-memory = { path = "crates/plugin-memory" }
-plugin-sessions = { path = "crates/plugin-sessions" }
-plugin-runs = { path = "crates/plugin-runs" }
-plugin-workflow = { path = "crates/plugin-workflow" }
 plugin-config = { path = "crates/plugin-config" }
-plugin-context = { path = "crates/plugin-context" }
-plugin-extensions = { path = "crates/plugin-extensions" }
-plugin-mcp = { path = "crates/plugin-mcp" }
-plugin-skills = { path = "crates/plugin-skills" }
 miumiu-contracts = { path = "crates/miumiu-contracts" }
-plugin-llm = { path = "crates/plugin-llm" }
-plugin-working-context = { path = "crates/plugin-working-context" }
-plugin-graph = { path = "crates/plugin-graph" }
 miumiu-core = { path = "crates/miumiu-core" }
 
 # Async runtime

@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::features::FeatureSnapshot;
-use plugin_graph::frontier::*;
+use super::frontier::*;
 
 use super::binding::{
     build_node_input, evaluate_predicate, record_expanded_node_output, record_node_output,

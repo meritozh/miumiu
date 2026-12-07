@@ -2,7 +2,7 @@
 //! projects only committed events and never dispatches a model or a work tool.
 use super::*;
 use miumiu_contracts::working_context::Boundary;
-use plugin_working_context::{DispatchObservation, ProductionRequest, WorkingContext};
+use super::working_store::{DispatchObservation, ProductionRequest, WorkingContext};
 
 pub(crate) fn attach_working_context(
     coordinator: &Arc<ContextCoordinator>,

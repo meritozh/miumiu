@@ -1,7 +1,7 @@
 use super::*;
-use plugin_context::read::ExecuteContextRead;
-pub(super) use plugin_context::read::{text_page, ContextTextPage};
-pub use plugin_context::read::{ContextReadRequest, ContextSourcePage};
+use super::read_page::ExecuteContextRead;
+pub(super) use super::read_page::{text_page, ContextTextPage};
+pub use super::read_page::{ContextReadRequest, ContextSourcePage};
 impl ContextCoordinator {
     /// A terminal page starts and ends on complete UTF-8 characters. Byte reads
     /// remain unchanged for binary clients and exact reconstruction.
@@ -30,7 +30,7 @@ impl ContextCoordinator {
     ) -> anyhow::Result<ContextSourcePage> {
         let session = session.to_owned();
         self.call(self.access(None, Actor::System), move |store| {
-            plugin_context::read::source_at(store, &session, sequence, offset, limit)
+            super::read_page::source_at(store, &session, sequence, offset, limit)
         })
         .await
     }

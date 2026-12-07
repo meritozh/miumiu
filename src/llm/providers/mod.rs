@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod agent_loop;
 mod builtin;
 pub mod convert;
@@ -31,9 +32,9 @@ pub trait LlmAdapter: Send + Sync {
     ) -> Result<AgentRunOutput>;
 }
 
-pub type LlmAdapterRegistry = plugin_llm::adapter::LlmAdapterRegistry<dyn LlmAdapter>;
-pub type LlmAdapterRegistration = plugin_llm::adapter::LlmAdapterRegistration<dyn LlmAdapter>;
-impl plugin_llm::adapter::AdapterIdentity for dyn LlmAdapter {
+pub type LlmAdapterRegistry = adapter::LlmAdapterRegistry<dyn LlmAdapter>;
+pub type LlmAdapterRegistration = adapter::LlmAdapterRegistration<dyn LlmAdapter>;
+impl adapter::AdapterIdentity for dyn LlmAdapter {
     fn provider_id(&self) -> ProviderId {
         self.provider()
     }
@@ -119,7 +120,7 @@ macro_rules! provider_table {
             $(
                 #[cfg(feature = $feature)]
                 ProviderSpec {
-                    id: <$adapter as plugin_llm::ProviderModel>::ID,
+                    id: <$adapter as miumiu_contracts::model::ProviderModel>::ID,
                     name: concat!("miumiu.provider.", $name),
                     adapter: || Arc::new($adapter),
                 },
@@ -128,7 +129,7 @@ macro_rules! provider_table {
         pub const COMPILED_PROVIDERS: &[ProviderId] = &[
             $(
                 #[cfg(feature = $feature)]
-                <$adapter as plugin_llm::ProviderModel>::ID,
+                <$adapter as miumiu_contracts::model::ProviderModel>::ID,
             )+
         ];
     }

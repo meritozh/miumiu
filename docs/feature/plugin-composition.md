@@ -206,12 +206,8 @@ packages define the shared types and provide their implementations.
 | [composition](../../src/composition/) | Direct compile-time daemon startup, typed service assembly, validation and ordered cleanup |
 | [miumiu-native](../../crates/miumiu-native/) | NSH native module (`"miumiu/native"`, declared in root [nsh.json](../../nsh.json)) owning the default `LocalDaemonHost` discovery/spawn bridge, daemon HTTP/SSE operations, attachments, artifacts and macOS desktop helpers for [desktop/](../../desktop/) TSX |
 | [plugin-config](../../crates/plugin-config/) | Validate configuration and resolve paths |
-| [plugin-llm](../../crates/plugin-llm/) | Resolve models and shared wire conversion helpers |
-| [plugin-context](../../crates/plugin-context/), [plugin-working-context](../../crates/plugin-working-context/) and [plugin-memory](../../crates/plugin-memory/) | Read and record MMDB originals, bound the model window, persist per-run references and control evidence disclosure |
-| [plugin-runs](../../crates/plugin-runs/), [plugin-graph](../../crates/plugin-graph/) and [plugin-workflow](../../crates/plugin-workflow/) | Own durable run records, graph revisions, validation, frontier changes and workflow compilation |
-| [plugin-sessions](../../crates/plugin-sessions/) | Restore and evict sessions and project conversations |
-| [plugin-skills](../../crates/plugin-skills/), [plugin-extensions](../../crates/plugin-extensions/) and [plugin-mcp](../../crates/plugin-mcp/) | Discover validated extensions, implement skill scripts and manage bounded MCP connections |
-| [llm](../../src/llm/), [tools](../../src/tools/), [agent](../../src/agent/) and [runtime](../../src/runtime/) | Provider wrappers, built-in loop, tracing, store bootstrap, rooted sandbox, file/shell/web tools, prompts, subagents, metrics and task tracking |
+| [llm](../../src/llm/), [tools](../../src/tools/), [agent](../../src/agent/) and [mcp](../../src/mcp/) | Model routing, wire conversion, provider wrappers, built-in loop, rooted sandbox, file/shell/web tools, prompts, subagents and bounded MCP connections |
+| [runtime](../../src/runtime/), [memory](../../src/memory/), [workflow](../../src/workflow/), [skills](../../src/skills/) and [plugins](../../src/plugins/) | Durable runs, sessions, conversations, context coordination, working context, memory evidence disclosure, execution graphs, workflow compilation, validated extensions, skill scripts, tracing, metrics and task tracking |
 | [Work](../../src/work/) and [runtime](../../src/runtime/) | Issue execution leases, validate inputs, commit work-owned child graphs with the work format fence and settle effects |
 | [daemon](../../src/daemon/) and [transport](../../src/transport/) | Expose authenticated commands and state to desktop, CLI and TUI clients |
 

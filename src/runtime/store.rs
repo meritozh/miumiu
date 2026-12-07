@@ -56,9 +56,9 @@ pub struct ChatSessionSummary {
     pub project_id: Option<String>,
 }
 
-pub use plugin_runs::ToolCallEntry;
+pub use crate::runtime::run::ToolCallEntry;
 
-pub(crate) use plugin_runs::ToolReceiptFact;
+pub(crate) use crate::runtime::run::ToolReceiptFact;
 
 /// Opaque authority to replace one durable running conversation with its
 /// terminal projection. Runtime storage details never cross this interface.

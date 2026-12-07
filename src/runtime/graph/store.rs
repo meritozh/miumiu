@@ -2,8 +2,8 @@
 //! graph schema and atomically persisted execution records.
 use super::model::{GraphRun, PlanRevision, RunEvent};
 use crate::runtime::store::RuntimeStore;
-use plugin_graph::store::GraphJournal;
-pub use plugin_graph::store::{CasWrite, Stored, GRAPH_STATE_NAMESPACE};
+use super::journal::GraphJournal;
+pub use super::journal::{CasWrite, Stored, GRAPH_STATE_NAMESPACE};
 use std::sync::Arc;
 
 #[derive(Clone)]

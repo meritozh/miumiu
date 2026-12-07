@@ -22,4 +22,4 @@ MMDB 按词项和有来源的显式关系查找相关对象。普通聊天的召
 - 终端使用 `/history`、`/source` 和 `/compact` 查看历史、展开来源和请求检查点。
 - 需要人工裁决模型提案时，使用独立的[证据记忆](evidence-memory.md)入口。常规上下文写入成功后即可用于下一轮。
 
-实现见[上下文协调器](../../src/runtime/context/)、[工作上下文服务](../../crates/plugin-working-context/)与[上下文契约](../../crates/miumiu-contracts/src/context.rs)。
+实现见[上下文协调器](../../src/runtime/context/)、[工作上下文服务](../../src/runtime/context/working_store/)与[上下文契约](../../crates/miumiu-contracts/src/context.rs)。

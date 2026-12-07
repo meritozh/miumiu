@@ -1,1 +1,1 @@
-pub use plugin_llm::codex::*;
+pub use plugin_config::codex::*;

@@ -9,18 +9,14 @@ use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
-pub use telemetry::{
-    DispatchObservation, DispatchRecord, DispatchStatus, ProductionRequest, ShadowCandidate,
-};
+pub use telemetry::{DispatchObservation, DispatchStatus, ProductionRequest};
 
 const NS: &str = "miumiu.working-context.v1";
 const SCHEMA: u32 = 1;
 const REVISIONS: u64 = 8;
 const MAX_RECENT: usize = 8;
 
-pub use miumiu_contracts::working_context::{
-    Boundary, EventRef, Milestone, RunSnapshot, WorkingView,
-};
+pub use miumiu_contracts::working_context::{Boundary, RunSnapshot, WorkingView};
 fn check(snapshot: &RunSnapshot, b: &Backing, access: &ContextAccess) -> Result<()> {
     ensure!(
         snapshot.schema == SCHEMA && snapshot.revision > 0,
@@ -318,3 +314,6 @@ fn load(b: &Backing, access: &ContextAccess, revision: Option<u64>) -> Result<Op
         .validate_current(&snapshot.pins(), Some(mmdb::now_ms()))?;
     Ok(Some(snapshot))
 }
+
+#[cfg(test)]
+mod persistent_tests;

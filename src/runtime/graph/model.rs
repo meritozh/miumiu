@@ -1,1 +1,1 @@
-pub use plugin_graph::model::*;
+pub use miumiu_contracts::graph::model::*;
