@@ -711,22 +711,6 @@ impl RuntimeStore {
         anyhow::bail!("internal session allocation is busy")
     }
 
-    pub(crate) fn backfill_internal_session(
-        &self,
-        session_id: &str,
-        purpose: InternalSessionPurpose,
-    ) -> anyhow::Result<()> {
-        if self
-            .state
-            .get("runtime.work_sessions", session_id)?
-            .is_some()
-            || self.state.get(NS_CHAT_SESSIONS, session_id)?.is_some()
-        {
-            return Ok(());
-        }
-        self.claim_internal_session(session_id, purpose)
-    }
-
     pub async fn ensure_chat_session(&self, session_id: &str, source: &str) -> anyhow::Result<()> {
         self.claim_chat_session(session_id)?;
         let now = now_u64();

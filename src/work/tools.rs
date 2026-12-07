@@ -532,20 +532,10 @@ impl ToolHandler for ArtifactTool {
                         version: input.version,
                         title: input.title,
                     },
-                    body.clone(),
+                    body,
                     input.sources,
                 )?;
-                let mut value = serde_json::to_value(&record)?;
-                if owner.input.environment_id.is_none() {
-                    match owner
-                        .runtime
-                        .local_artifact(owner.work(), &record, body.as_bytes())
-                    {
-                        Ok(path) => value["local_artifact"] = json!(path),
-                        Err(e) => value["local_copy_error"] = json!(e.to_string()),
-                    }
-                }
-                Ok::<_, anyhow::Error>(value)
+                Ok::<_, anyhow::Error>(serde_json::to_value(&record)?)
             })
             .await
     }

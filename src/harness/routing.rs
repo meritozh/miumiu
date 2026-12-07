@@ -3,6 +3,7 @@ use super::{
     drivers::ExternalDriver,
     profiles::{self, Components},
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -13,7 +14,7 @@ pub(super) struct HarnessRouter {
     pub state: Arc<mmdb::StateStore>,
     pub components: OnceLock<Components>,
     pub feature_digest: String,
-    pub drivers: super::driver::DriverRegistry,
+    pub external_drivers: BTreeMap<&'static str, ExternalDriver>,
     pub state_root: PathBuf,
     pub workspace: PathBuf,
     pub read_feature: bool,
@@ -31,7 +32,35 @@ pub(super) struct Requirements<'a> {
 
 impl HarnessRouter {
     pub fn driver(&self, id: &str) -> Option<ExternalDriver> {
-        self.drivers.get(id).external()
+        self.external_drivers.get(id).copied()
+    }
+
+    async fn probe_driver(
+        &self,
+        id: &str,
+        workspace: Option<&Path>,
+        work: bool,
+        candidate: &mut Candidate,
+    ) -> anyhow::Result<()> {
+        if let Some(driver) = self.driver(id) {
+            let workspace =
+                workspace.ok_or_else(|| anyhow::anyhow!("missing workspace grant"))?;
+            let probe = driver.probe(&self.state_root, workspace).await;
+            candidate.version = probe.version;
+            candidate.profile_rev = probe.profile_rev;
+            candidate.checkout_revision = probe.checkout_rev;
+            anyhow::ensure!(
+                probe.available,
+                "{}",
+                probe.reason.unwrap_or_else(|| "adapter unavailable".into())
+            );
+        } else if let Some(components) = self.components.get() {
+            candidate.model = Some(components.model(
+                candidate.profile.as_ref().and_then(|p| p.model.as_ref()),
+                work,
+            )?);
+        }
+        Ok(())
     }
 
     pub async fn evaluate(
@@ -91,7 +120,7 @@ impl HarnessRouter {
             None
         };
         for id in std::iter::once(BUILTIN)
-            .chain(self.drivers.external.keys().copied())
+            .chain(self.external_drivers.keys().copied())
             .chain(profiles.keys().map(String::as_str))
         {
             if fixed.is_some_and(|f| f != id) {
@@ -175,9 +204,7 @@ impl HarnessRouter {
                 candidate.reason = Some(code.into());
                 candidate.detail = Some(detail.into());
             } else if let Err(error) = self
-                .drivers
-                .get(id)
-                .probe(self, workspace.as_deref(), req.is_work, &mut candidate)
+                .probe_driver(id, workspace.as_deref(), req.is_work, &mut candidate)
                 .await
             {
                 candidate.available = false;

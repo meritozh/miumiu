@@ -23,7 +23,7 @@ pub(crate) fn validate_existing_storage(state: &StateStore) -> WorkResult<()> {
         .get(NAMESPACE, SCHEMA_KEY)
         .map_err(WorkError::Storage)?;
     if let Some(entry) = &header {
-        check_work_header(&entry.value)?;
+        check_schema_version(&entry.value, SCHEMA_VERSION, "work header")?;
         let stored: StoreHeader = decode(entry.value.clone())?;
         if stored.owner.is_empty() {
             return Err(WorkError::Corrupt("empty work owner".into()));
@@ -32,46 +32,6 @@ pub(crate) fn validate_existing_storage(state: &StateStore) -> WorkResult<()> {
         require_empty_namespace(state, NAMESPACE, "missing work schema header")?;
     }
     Ok(())
-}
-
-// WorkState rows keep their original schema. The header fences older writers
-// before the first coding intake or environment record becomes visible.
-const CODING_STORE_VERSION: u64 = 2;
-const GRAPH_STORE_VERSION: u64 = 3;
-const RESTART_STORE_VERSION: u64 = 4;
-const PERSONAL_AGENT_STORE_VERSION: u64 = 5;
-
-/// The graph creation batch owns this fence. A B1 daemon must fail startup
-/// before either the recoverer or the work driver can interpret the child.
-pub(crate) fn graph_format_fence(
-    state: &StateStore,
-) -> WorkResult<Option<mmdb::NamespacedStateMutation>> {
-    let row = state
-        .get(NAMESPACE, SCHEMA_KEY)
-        .map_err(WorkError::Storage)?
-        .ok_or_else(|| WorkError::Corrupt("missing work header".into()))?;
-    check_work_header(&row.value)?;
-    let mut header: StoreHeader = decode(row.value)?;
-    if header.version >= GRAPH_STORE_VERSION {
-        return Ok(None);
-    }
-    header.version = GRAPH_STORE_VERSION;
-    Ok(Some(mmdb::NamespacedStateMutation::new(
-        NAMESPACE,
-        put(SCHEMA_KEY.into(), &header, row.revision)?,
-    )))
-}
-fn check_work_header(value: &serde_json::Value) -> WorkResult<()> {
-    match value.get("version").and_then(|v| v.as_u64()) {
-        Some(
-            SCHEMA_VERSION
-            | CODING_STORE_VERSION
-            | GRAPH_STORE_VERSION
-            | RESTART_STORE_VERSION
-            | PERSONAL_AGENT_STORE_VERSION,
-        ) => Ok(()),
-        _ => check_schema_version(value, SCHEMA_VERSION, "work header"),
-    }
 }
 
 pub(super) fn check_schema_version(
@@ -155,141 +115,26 @@ impl WorkStore {
                 .ok_or_else(|| WorkError::Corrupt("missing schema header".into()))?
                 .value,
         )?;
-        if !matches!(
-            stored.version,
-            SCHEMA_VERSION
-                | CODING_STORE_VERSION
-                | GRAPH_STORE_VERSION
-                | RESTART_STORE_VERSION
-                | PERSONAL_AGENT_STORE_VERSION
-        ) {
+        if stored.version != SCHEMA_VERSION {
             return Err(WorkError::UnsupportedSchema(stored.version));
         }
         if stored.owner != owner {
             return Err(WorkError::Unauthorized);
         }
-        let store = Self {
+        Ok(Self {
             state,
             #[cfg(test)]
             fail_commit_ack: std::sync::atomic::AtomicBool::new(false),
-        };
-        store.upgrade_dispatch_indices()?;
-        Ok(store)
+        })
     }
 
-    pub(super) fn persist_intent(
-        &self,
-        ns: &str,
-        writes: Vec<StateMutation>,
-        coding: bool,
-    ) -> WorkResult<()> {
-        let mut writes: Vec<_> = writes
+    pub(super) fn persist_intent(&self, ns: &str, writes: Vec<StateMutation>) -> WorkResult<()> {
+        let writes: Vec<_> = writes
             .into_iter()
             .map(|m| mmdb::NamespacedStateMutation::new(ns, m))
             .collect();
-        if coding {
-            let header: Stored<StoreHeader> = self.require(SCHEMA_KEY)?;
-            if header.value.version == SCHEMA_VERSION {
-                let mut upgraded = header.value;
-                upgraded.version = CODING_STORE_VERSION;
-                writes.push(mmdb::NamespacedStateMutation::new(
-                    NAMESPACE,
-                    put(SCHEMA_KEY.into(), &upgraded, header.revision)?,
-                ));
-            }
-        }
         self.state
             .apply_namespaced(writes)
-            .map_err(WorkError::Storage)
-    }
-
-    fn upgrade_dispatch_indices(&self) -> WorkResult<()> {
-        if self
-            .state
-            .get(NAMESPACE, "meta/dispatch_indices_v2")
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let mut after = None;
-        loop {
-            let page = self
-                .state
-                .scan_page_after(NAMESPACE, "work/", after.as_deref(), 50, 200)
-                .map_err(WorkError::Storage)?;
-            let mut mutations = Vec::new();
-            for entry in page.entries {
-                let key = String::from_utf8(entry.key)
-                    .map_err(|_| WorkError::Corrupt("invalid work key".into()))?;
-                if key.ends_with("/current") {
-                    let work: WorkState = decode(entry.value)?;
-                    for key in index_keys(&work)
-                        .into_iter()
-                        .filter(|k| k.starts_with("active/") || k.starts_with("priority/"))
-                    {
-                        let value = serde_json::to_value(IndexEntry {
-                            work_id: work.work_id,
-                            revision: work.revision,
-                        })?;
-                        if let Some(existing) = self
-                            .state
-                            .get(NAMESPACE, &key)
-                            .map_err(WorkError::Storage)?
-                        {
-                            if existing.value != value || existing.revision != 1 {
-                                return Err(WorkError::Corrupt(
-                                    "dispatch index changed during migration".into(),
-                                ));
-                            }
-                        } else {
-                            mutations.push(StateMutation::Put {
-                                key: key.into_bytes(),
-                                value,
-                                expected_revision: Some(0),
-                            });
-                        }
-                    }
-                } else if key.contains("/input/") {
-                    let input: WorkInput = decode(entry.value)?;
-                    if input.status == InputStatus::Pending {
-                        let work_id = key
-                            .split('/')
-                            .nth(1)
-                            .ok_or_else(|| WorkError::Corrupt("invalid input key".into()))?;
-                        mutations.push(StateMutation::Put {
-                            key: format!(
-                                "pending_input/{work_id}/{:020}/{:020}",
-                                input.cycle_no, input.sequence
-                            )
-                            .into_bytes(),
-                            value: serde_json::to_value(input)?,
-                            expected_revision: None,
-                        });
-                    }
-                }
-            }
-            if !mutations.is_empty() {
-                self.state
-                    .apply(NAMESPACE, mutations)
-                    .map_err(WorkError::Storage)?;
-            }
-            after = page.next_after;
-            if after.is_none() {
-                break;
-            }
-        }
-        self.state
-            .apply(
-                NAMESPACE,
-                vec![StateMutation::Put {
-                    key: b"meta/dispatch_indices_v2".to_vec(),
-                    value: serde_json::Value::Bool(true),
-                    // Startup owns the store exclusively. A previous marker
-                    // may have been withdrawn while retaining its tombstone.
-                    expected_revision: None,
-                }],
-            )
             .map_err(WorkError::Storage)
     }
 
@@ -367,9 +212,6 @@ impl WorkStore {
             && previous.is_none_or(|p| !p.can_run() || p.answer_priority != indexed.answer_priority)
         {
             indexed.queue_cursor = next_cursor;
-            // Preexisting ready entries come first. A wall-clock adjustment
-            // cannot reorder the new entries, even across daemon restarts.
-            indexed.queue_sort_group = u64::MAX;
         }
         let work = &indexed;
         let receipt = WorkReceipt {
@@ -476,26 +318,6 @@ impl WorkStore {
             .into_iter()
             .map(|m| mmdb::NamespacedStateMutation::new(NAMESPACE, m))
             .collect();
-        let min_version = if work.personal_goal.is_some() || change.records.iter().any(|r|matches!(r, RecordChange::Spec(s) if !s.definition.harness.is_default())) { PERSONAL_AGENT_STORE_VERSION } else if work.conditional_restart || work.queue_cursor != 0 {
-            RESTART_STORE_VERSION
-        } else if change.records.iter().any(|record| {
-            matches!(record, RecordChange::Spec(spec) if super::CodingProject::from_resources(&spec.definition.mandate.resources).is_some())
-        }) {
-            CODING_STORE_VERSION
-        } else {
-            SCHEMA_VERSION
-        };
-        if min_version > SCHEMA_VERSION {
-            let stored: Stored<StoreHeader> = self.require(SCHEMA_KEY)?;
-            if stored.value.version < min_version {
-                let mut header = stored.value;
-                header.version = min_version;
-                mutations.push(mmdb::NamespacedStateMutation::new(
-                    NAMESPACE,
-                    put(SCHEMA_KEY.into(), &header, stored.revision)?,
-                ));
-            }
-        }
         mutations.extend(change.child_checkpoint.iter().cloned());
         let result = match reservation {
             Some(reservation) => reservation.apply_with(&self.state, mutations),
@@ -702,25 +524,11 @@ fn index_keys(work: &WorkState) -> Vec<String> {
         keys.push(format!("attention/{suffix}"));
     }
     if work.can_run() {
-        // Entering the class fixes its FIFO position. The revision suffix
-        // keeps the per-transition index CAS independent of prior keys.
-        let group = if work.queue_cursor == 0 {
-            work.updated_at_ms
-        } else {
-            work.queue_sort_group
-        };
-        let key = if work.queue_cursor == 0 {
-            format!("{group:020}/{:020}/{}", work.revision, work.work_id)
-        } else {
-            format!(
-                "{group:020}/{:020}/{:020}/{}",
-                work.queue_cursor, work.revision, work.work_id
-            )
-        };
+        let key = format!("{:020}/{:020}/{}", work.queue_cursor, work.revision, work.work_id);
         keys.push(format!("ready/{key}"));
         if work.answer_priority {
             keys.push(format!("priority/{key}"));
-        } else if work.queue_cursor != 0 {
+        } else {
             keys.push(format!("ordinary/{key}"));
         }
     }

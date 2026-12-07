@@ -60,9 +60,6 @@ impl WorkDriver {
 
     pub(super) fn recover_ready(&self, work: WorkState) -> WorkResult<()> {
         let id = work.work_id;
-        if !work.conditional_restart {
-            return self.require_recovery(id, RecoveryReason::AwaitingResume);
-        }
         let spec = self.runtime.engine.store.spec(id, work.spec_revision)?;
         let result = self.reconcile_ready(&work, &spec);
         match result {
@@ -257,8 +254,7 @@ impl WorkDriver {
     }
 
     pub(super) fn retire_unclaimed(&self, work: &WorkState) -> WorkResult<bool> {
-        if !work.conditional_restart
-            || work.stop_requested
+        if work.stop_requested
             || work.outcome.is_some()
             || work.pause.is_some()
             || !work.recovery.is_empty()
@@ -305,7 +301,6 @@ impl WorkDriver {
     // effects have known outcomes. Never infer an effect from changed bytes.
     pub(super) fn park_safe_child(&self, work: &WorkState) -> WorkResult<bool> {
         if !self.graph_recovered
-            || !work.conditional_restart
             || work.pause.is_some()
             || work.stop_requested
             || work.attention.is_some()

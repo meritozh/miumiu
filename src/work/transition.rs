@@ -19,10 +19,8 @@ pub(crate) fn create(request: &CreateWork, user: &UserAuthority, now: u64) -> Wo
             .as_ref()
             .map(|g| super::GoalState::pending(g, None)),
         schema_version: SCHEMA_VERSION,
-        conditional_restart: true,
         continuation: None,
         queue_cursor: 0,
-        queue_sort_group: 0,
         first_dispatch: None,
         work_id: id,
         revision: 1,
@@ -141,13 +139,7 @@ pub(crate) fn user(
         Some(user.source.clone()),
         now,
     )?;
-    if !matches!(
-        action,
-        UserAction::ReconcileChild { .. }
-            | UserAction::Reopen { .. }
-            | UserAction::ArchiveEnvironment
-            | UserAction::CleanEnvironment
-    ) {
+    if !matches!(action, UserAction::Reopen { .. }) {
         require_open(&change.state)?;
     }
     match action {
@@ -227,32 +219,6 @@ pub(crate) fn user(
             } else {
                 change.event = WorkEventKind::ScheduledOccurrenceSkipped;
             }
-        }
-        UserAction::ReconcileChild { child, .. } => {
-            if snapshot.state.active_run.is_some() {
-                return Err(WorkError::Blocked("wait for the root round to settle"));
-            }
-            change.event = WorkEventKind::RecoveryResolved;
-            if let Some(attention) = snapshot.attention.as_ref() {
-                if attention.value.child.as_ref() == Some(child) {
-                    supersede_attention(snapshot, &mut change)?;
-                }
-            }
-        }
-        UserAction::ArchiveEnvironment | UserAction::CleanEnvironment => {
-            if snapshot.state.outcome.is_none()
-                || snapshot.state.active_run.is_some()
-                || !snapshot.state.recovery.is_empty()
-                || super::CodingProject::from_resources(&snapshot.spec.definition.mandate.resources)
-                    .is_none()
-            {
-                return Err(WorkError::Blocked("environment still in use or unresolved"));
-            }
-            change.event = if matches!(action, UserAction::CleanEnvironment) {
-                WorkEventKind::EnvironmentCleaned
-            } else {
-                WorkEventKind::EnvironmentArchived
-            };
         }
         UserAction::FollowUp { .. } => unreachable!("handled above"),
         UserAction::AppendInput { source, purpose } => {
@@ -371,7 +337,6 @@ pub(crate) fn user(
             change.state.cycle_no = next(change.state.cycle_no)?;
             change.state.control_revision = next(change.state.control_revision)?;
             change.state.assignment = None;
-            change.state.conditional_restart = true;
             change.state.first_dispatch = None;
             change.state.continuation = None;
             change.state.outcome = None;
@@ -491,8 +456,7 @@ pub(crate) fn internal(
     if let InternalAction::RetireUnclaimed { binding, run_id } = action {
         let state = &snapshot.state;
         let round = checked_round(snapshot, binding, run_id)?;
-        if !state.conditional_restart
-            || state.active_run.as_deref() != Some(run_id)
+        if state.active_run.as_deref() != Some(run_id)
             || state.binding() != Some(*binding)
             || state.spec_revision != round.value.spec_revision
             || state.control_revision != round.value.control_revision
@@ -528,8 +492,7 @@ pub(crate) fn internal(
     {
         let state = &snapshot.state;
         let round = checked_round(snapshot, binding, run_id)?;
-        if !state.conditional_restart
-            || state.active_run.as_deref() != Some(run_id)
+        if state.active_run.as_deref() != Some(run_id)
             || state.binding() != Some(*binding)
             || state.spec_revision != round.value.spec_revision
             || state.control_revision != round.value.control_revision
@@ -599,7 +562,6 @@ pub(crate) fn internal(
                 .as_ref()
                 .ok_or(WorkError::StaleExecution)?;
             if !state.can_run()
-                || !state.conditional_restart
                 || cp.recovered.is_some()
                 || state.binding() != Some(*prior)
                 || cp.binding != *prior
@@ -632,7 +594,6 @@ pub(crate) fn internal(
             environment_id,
         } => {
             if !change.state.can_run()
-                || !change.state.conditional_restart
                 || change.state.binding() != Some(*prior)
                 || !matches!(change.state.first_dispatch, Some(FirstDispatch::Assigned))
             {
@@ -658,9 +619,7 @@ pub(crate) fn internal(
             if !change.state.can_run() {
                 return Err(WorkError::Blocked("work is not ready to assign"));
             }
-            if change.state.conditional_restart {
-                change.state.first_dispatch = Some(FirstDispatch::Assigned);
-            }
+            change.state.first_dispatch = Some(FirstDispatch::Assigned);
             valid_identity(session_id)?;
             if let Some(environment) = environment_id {
                 valid_identity(environment)?;
@@ -806,21 +765,6 @@ pub(crate) fn internal(
             }
             change.state.recovery.insert(*reason);
             request_stop(&mut change)?;
-        }
-        InternalAction::ResolveRecovery { reason, evidence } => {
-            change.event = WorkEventKind::RecoveryResolved;
-            if *reason == RecoveryReason::AwaitingResume {
-                return Err(WorkError::Unauthorized);
-            }
-            if change.state.active_run.is_some() {
-                return Err(WorkError::Blocked(
-                    "execution must settle before resolving recovery",
-                ));
-            }
-            change.required_sources.insert(evidence.clone());
-            change.required_sources.extend(snapshot.spec.sources());
-            change.state.recovery.remove(reason);
-            change.state.ready = true;
         }
         InternalAction::RetireUnclaimed { .. }
         | InternalAction::ParkRecoveredChild { .. }

@@ -27,7 +27,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use mmdb::native_memory::Actor;
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 mod builtin;
 mod external;
 use tokio_util::sync::CancellationToken;
@@ -75,7 +75,13 @@ impl AttemptCoordinator {
         orders: String,
         disabled: &[String],
     ) -> Arc<Self> {
-        let drivers = super::driver::DriverRegistry::local(disabled);
+        let external_drivers = [
+            ("codex", ExternalDriver::Codex),
+            ("claude-code", ExternalDriver::ClaudeCode),
+        ]
+        .into_iter()
+        .filter(|(id, _)| !disabled.iter().any(|d| d == id))
+        .collect::<BTreeMap<_, _>>();
         Arc::new_cyclic(|owner| Self {
             observers: Default::default(),
             tasks: Default::default(),
@@ -87,7 +93,7 @@ impl AttemptCoordinator {
                 feature_digest: features.digest.clone(),
                 state_root,
                 workspace,
-                drivers,
+                external_drivers,
                 read_feature: features.contains_feature_id(crate::features::WORKSPACE_READ),
                 hard_chat_budget: budget,
             },
@@ -399,21 +405,11 @@ impl AttemptCoordinator {
                     AttemptPhase::Cancelled,
                     json!({"error":"cancelled before dispatch","not_started":true}),
                 )
-            } else {
-                self.registry
-                    .drivers
-                    .get(id)
-                    .start(
-                        self,
-                        super::driver::Dispatch {
-                            request: &req,
-                            decision: &decision,
-                            key,
-                            package,
-                            resume,
-                        },
-                    )
+            } else if let Some(external) = driver {
+                self.external(&req, external, &decision, key, package, resume)
                     .await
+            } else {
+                self.native(&req, &decision, key).await
             };
             let record = match execution {
                 Ok(record) => record,

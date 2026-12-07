@@ -822,53 +822,6 @@ async fn failed_stop_receipt_still_reclaims_the_execution_task() {
     );
 }
 
-#[test]
-fn interrupted_dispatch_index_upgrade_is_idempotent_and_recovers_pending_inputs() {
-    let f = Fixture::new();
-    let id = f.create(CompletionPolicy::HumanReview);
-    let _input = super::execution_tests::reserve(&f, id);
-    let state = f.runtime.shared_state();
-    let namespace = crate::work::store::NAMESPACE;
-    let pending = state
-        .scan_prefix(namespace, format!("pending_input/{id}/"), 50)
-        .unwrap();
-    let mut deletes = pending
-        .into_iter()
-        .map(|e| mmdb::StateMutation::Delete {
-            key: e.key,
-            expected_revision: None,
-        })
-        .collect::<Vec<_>>();
-    deletes.push(mmdb::StateMutation::Delete {
-        key: b"meta/dispatch_indices_v2".to_vec(),
-        expected_revision: None,
-    });
-    state.apply(namespace, deletes).unwrap();
-    drop(state);
-    let f = f.reopen();
-    let pending = f
-        .runtime
-        .shared_state()
-        .scan_prefix(namespace, format!("pending_input/{id}/"), 50)
-        .unwrap();
-    assert_eq!(pending.len(), 1);
-    // Simulate another interruption before the upgrade marker is durable, with
-    // the backfilled active index already present.
-    f.runtime
-        .shared_state()
-        .apply(
-            namespace,
-            vec![mmdb::StateMutation::Delete {
-                key: b"meta/dispatch_indices_v2".to_vec(),
-                expected_revision: None,
-            }],
-        )
-        .unwrap();
-    let f = f.reopen();
-    f.command(id, UserAction::Pause).unwrap();
-    assert_eq!(f.view(id).phase, WorkPhase::Paused);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_drains_context_storage_after_the_turn_caller_is_aborted() {
     use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};

@@ -83,7 +83,6 @@ pub enum WorkAction {
     SaveArtifact,
     ModifyFiles,
     ExecuteShell,
-    Publish,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,12 +162,6 @@ pub enum UserAction {
         observed_at_ms: u64,
         running_since_ms: u64,
     },
-    ReconcileChild {
-        child: ChildDecision,
-        observation: ChildEffectObservation,
-    },
-    ArchiveEnvironment,
-    CleanEnvironment,
     FollowUp {
         spec: Option<Box<SpecDraft>>,
         purpose: InputPurpose,
@@ -500,12 +493,6 @@ pub enum WorkUserAction {
     ReviewPlan {
         approved: bool,
     },
-    ReconcileChild {
-        child: ChildDecision,
-        observation: ChildEffectObservation,
-    },
-    ArchiveEnvironment,
-    CleanEnvironment,
     FollowUp {
         amendment: Option<SpecAmendment>,
         purpose: InputPurpose,

@@ -56,8 +56,6 @@ impl SelectionArgs {
 
 #[derive(Subcommand)]
 pub enum HarnessCommands {
-    /// Read durable aggregate routing, control, latency and live lease counts.
-    Metrics,
     /// List validated, versioned local harness profiles.
     Profiles,
     /// Validate and save a JSON profile. Supply revision 0 to create one.
@@ -204,7 +202,6 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
     let client = DaemonClient::connect_or_start(paths).await?;
     let segment = DaemonClient::path_segment;
     let value: Value = match cmd {
-        HarnessCommands::Metrics => client.get_json("/v1/harness/metrics", &[]).await?,
         HarnessCommands::Profiles => client.get_json("/v1/harness/profiles", &[]).await?,
         HarnessCommands::SaveProfile { file } => {
             let profile: crate::harness::HarnessProfile =

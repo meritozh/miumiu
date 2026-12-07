@@ -31,17 +31,6 @@ pub(super) enum IntakeRequest {
     Command(WorkId, WorkCommandRequest),
 }
 impl IntakeRequest {
-    pub(super) fn coding(&self) -> bool {
-        match self {
-            Self::Create(r) => r.spec.coding.is_some(),
-            Self::Command(_, r) => match &r.action {
-                WorkUserAction::Revise { spec } | WorkUserAction::Reopen { spec: Some(spec) } => {
-                    spec.coding.is_some()
-                }
-                _ => false,
-            },
-        }
-    }
     pub(super) fn operation(&self) -> OperationId {
         match self {
             Self::Create(v) => v.operation_id,
@@ -409,11 +398,7 @@ impl WorkRuntime {
             };
             self.engine
                 .store
-                .persist_intent(
-                    NS,
-                    vec![put(format!("pending/{op}"), &intent, 0)?],
-                    intent.request.coding(),
-                )
+                .persist_intent(NS, vec![put(format!("pending/{op}"), &intent, 0)?])
                 .map_err(|_| WorkError::CommitUnknown { operation: op })?;
             (intent, 1)
         };
@@ -682,12 +667,6 @@ impl WorkRuntime {
                     WorkUserAction::Revise { spec } => UserAction::Revise {
                         spec: Box::new(self.spec(op, spec, &user, work, &mut linked)?),
                     },
-                    WorkUserAction::ReconcileChild { child, observation } => {
-                        UserAction::ReconcileChild {
-                            child: child.clone(),
-                            observation: observation.clone(),
-                        }
-                    }
                     WorkUserAction::ReviewPlan { approved } => UserAction::ReviewPlan {
                         approved: *approved,
                     },
@@ -695,8 +674,6 @@ impl WorkRuntime {
                     WorkUserAction::Resume => UserAction::Resume,
                     WorkUserAction::Cancel => UserAction::Cancel,
                     WorkUserAction::Retry => UserAction::Retry,
-                    WorkUserAction::ArchiveEnvironment => UserAction::ArchiveEnvironment,
-                    WorkUserAction::CleanEnvironment => UserAction::CleanEnvironment,
                     WorkUserAction::Answer {
                         attention,
                         expected_attention_revision,

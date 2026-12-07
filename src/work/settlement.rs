@@ -145,17 +145,15 @@ fn apply_report(
     }
     match &proposal.next {
         ReportNext::Continue { next_action } => {
-            if change.state.conditional_restart {
-                change.state.continuation = Some(Continuation {
-                    run_id: report.run_id.clone(),
-                    binding: report.binding,
-                    spec_revision: change.state.spec_revision,
-                    control_revision: change.state.control_revision,
-                    next_action: next_action.clone(),
-                    recovered: None,
-                    child: None,
-                });
-            }
+            change.state.continuation = Some(Continuation {
+                run_id: report.run_id.clone(),
+                binding: report.binding,
+                spec_revision: change.state.spec_revision,
+                control_revision: change.state.control_revision,
+                next_action: next_action.clone(),
+                recovered: None,
+                child: None,
+            });
             let mut sources = proposal.new_sources.clone();
             sources.sort();
             sources.dedup();
@@ -237,10 +235,6 @@ fn apply_report(
                     );
                 }
             }
-        }
-        ReportNext::NeedsRecovery { reason } => {
-            change.state.recovery.insert(*reason);
-            change.state.ready = true;
         }
     }
     Ok(())

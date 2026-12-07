@@ -127,14 +127,7 @@ impl AttemptCoordinator {
         };
         let binding = serde_json::from_value(native.clone())?;
         let workspace: PathBuf = serde_json::from_value(record.scope["workspace"].clone())?;
-        let observed = self
-            .registry
-            .drivers
-            .get(
-                record.decision["selected"]
-                    .as_str()
-                    .context("unknown driver")?,
-            )
+        let observed = driver
             .observe(
                 &self.registry.state_root,
                 &workspace,

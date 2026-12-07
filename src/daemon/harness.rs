@@ -18,7 +18,6 @@ use std::sync::Arc;
 pub(super) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
         .route("/v1/harness/candidates", post(candidates))
-        .route("/v1/harness/metrics", get(metrics))
         .route("/v1/harness/profiles", get(profiles).post(save_profile))
         .route(
             "/v1/sessions/{session}/harness",
@@ -260,12 +259,6 @@ async fn save_profile(
     }
 }
 
-async fn metrics(State(runtime): State<Arc<Runtime>>) -> Response {
-    match runtime.harness().ledger().metrics() {
-        Ok(snapshot) => Json(snapshot).into_response(),
-        Err(e) => internal(e),
-    }
-}
 async fn candidates(
     State(runtime): State<Arc<Runtime>>,
     Json(selection): Json<HarnessSelection>,
@@ -417,36 +410,14 @@ async fn artifact(State(runtime): State<Arc<Runtime>>, Json(pin): Json<ArtifactR
         return fail(StatusCode::NOT_FOUND, "artifact revision not found");
     }
     // A child result also depends on the continued visibility of its owning turn.
-    let mut owners = vec![(attempt.session_id.clone(), pin.key.run_id.clone())];
-    let mut parent = attempt.scope.pointer("/parent/key").cloned();
-    while let Some(parent_key) = parent {
-        if owners.len() >= 8 {
-            return fail(StatusCode::CONFLICT, "invalid attempt parent chain");
-        }
-        let key: AttemptKey = match serde_json::from_value(parent_key) {
-            Ok(k) => k,
-            Err(e) => return internal(e.into()),
-        };
-        let ancestor = match ledger.attempt(&key) {
-            Ok(Some(a)) => a,
-            Ok(None) => return fail(StatusCode::GONE, "parent attempt unavailable"),
-            Err(e) => return internal(e),
-        };
-        parent = ancestor.scope.pointer("/parent/key").cloned();
-        owners.push((ancestor.session_id, key.run_id));
-    }
-    let mut readers = Vec::new();
-    for (owner, run) in owners {
-        let reader = match runtime.context.session_reader(&owner).await {
-            Ok(r) => r,
-            Err(e) => return internal(e),
-        };
-        match reader.find(&run).await {
-            Ok(Some(turn)) if turn.disposition == ConversationDisposition::Visible => {}
-            Ok(_) => return fail(StatusCode::GONE, "artifact source no longer visible"),
-            Err(e) => return internal(e),
-        }
-        readers.push(reader);
+    let reader = match runtime.context.session_reader(&attempt.session_id).await {
+        Ok(r) => r,
+        Err(e) => return internal(e),
+    };
+    match reader.find(&pin.key.run_id).await {
+        Ok(Some(turn)) if turn.disposition == ConversationDisposition::Visible => {}
+        Ok(_) => return fail(StatusCode::GONE, "artifact source no longer visible"),
+        Err(e) => return internal(e),
     }
     let sources: Vec<mmdb::context::RecordPin> = match attempt
         .scope
@@ -485,17 +456,15 @@ async fn artifact(State(runtime): State<Arc<Runtime>>, Json(pin): Json<ArtifactR
         Ok(Err(e)) => return internal(e),
         Err(_) => return fail(StatusCode::GONE, "artifact sources are no longer current"),
     };
-    for reader in readers {
-        match reader.current().await {
-            Ok(true) => {}
-            Ok(false) => {
-                return fail(
-                    StatusCode::CONFLICT,
-                    "conversation visibility changed; refresh the run",
-                );
-            }
-            Err(e) => return internal(e),
+    match reader.current().await {
+        Ok(true) => {}
+        Ok(false) => {
+            return fail(
+                StatusCode::CONFLICT,
+                "conversation visibility changed; refresh the run",
+            );
         }
+        Err(e) => return internal(e),
     }
     Json(json!({"reference":pin,"text":text})).into_response()
 }

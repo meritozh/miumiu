@@ -150,13 +150,6 @@ pub(crate) enum InternalAction {
     RequireRecovery {
         reason: RecoveryReason,
     },
-    ResolveRecovery {
-        /// The runtime owns reconciliation of the whole reason. In particular,
-        /// UnknownEffects may be cleared only after every owning effect is
-        /// reconciled, never merely because one effect produced a receipt.
-        reason: RecoveryReason,
-        evidence: RecordPin,
-    },
 }
 
 pub use miumiu_contracts::work::ArtifactEvidence;
@@ -182,9 +175,6 @@ pub(crate) enum ReportNext {
         choices: Vec<RecordPin>,
     },
     Deliver,
-    NeedsRecovery {
-        reason: RecoveryReason,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

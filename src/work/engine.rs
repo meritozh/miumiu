@@ -96,12 +96,7 @@ impl WorkEngine {
         self.verify_user(user)?;
         let snapshot = self.snapshot(request.work_id, request.expected_revision)?;
         let mut change = transition::user(&snapshot, &request.action, user, now_ms())?;
-        let mut reconciliation = match &request.action {
-            UserAction::ReconcileChild { child, observation } => {
-                Some((child.clone(), observation.clone()))
-            }
-            _ => None,
-        };
+        let mut reconciliation = None;
         for record in &mut change.records {
             if let RecordChange::Attention(attention) = record {
                 if let (Some(child), AttentionStatus::Answered { source, .. }) =
@@ -152,16 +147,6 @@ impl WorkEngine {
                     .recovery
                     .remove(&RecoveryReason::UnknownEffects);
             }
-        }
-        if matches!(
-            request.action,
-            UserAction::ArchiveEnvironment | UserAction::CleanEnvironment
-        ) {
-            self.check_child_settlement(&snapshot.state)?;
-            self.maintain_environment(
-                request.work_id,
-                matches!(request.action, UserAction::CleanEnvironment),
-            )?;
         }
         if matches!(request.action, UserAction::Accept { .. })
             && super::CodingProject::from_resources(&snapshot.spec.definition.mandate.resources)
@@ -400,21 +385,6 @@ impl WorkEngine {
                 )?))
             }
         }
-    }
-
-    pub(crate) fn ready(&self, after: Option<&str>, limit: usize) -> WorkResult<Page<WorkView>> {
-        let page = self.store.ready(after, limit)?;
-        let mut items = Vec::new();
-        for state in page.items {
-            let view = self.view(state)?;
-            if view.sources_available && view.recovery.is_empty() {
-                items.push(view);
-            }
-        }
-        Ok(Page {
-            items,
-            next: page.next,
-        })
     }
 
     fn numbered_page<T: serde::de::DeserializeOwned>(

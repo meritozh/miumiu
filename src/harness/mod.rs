@@ -6,7 +6,6 @@ mod draft;
 mod evidence;
 pub(crate) mod git_tools;
 mod handoff;
-mod driver;
 pub(crate) mod drivers;
 pub mod inbox;
 pub mod ledger;

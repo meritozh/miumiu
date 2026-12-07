@@ -22,8 +22,6 @@ pub use amendment::{AttentionVersion, BudgetAmendment, SpecAmendment, TextAmendm
 pub(crate) mod driver;
 mod runtime;
 mod tools;
-#[cfg(feature = "feature-work")]
-pub(crate) use context::WorkContext;
 pub use context::{ContentKind, ContentRecord};
 pub use runtime::{
     ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkRuntime, WorkUserAction,
@@ -35,9 +33,7 @@ mod text;
 pub use text::WorkText;
 mod settlement;
 mod store;
-pub(crate) use store::{
-    graph_format_fence, harness_dispatch_guard, harness_result_guard, validate_existing_storage,
-};
+pub(crate) use store::{harness_dispatch_guard, harness_result_guard, validate_existing_storage};
 mod transition;
 mod usage;
 pub use usage::WorkUsage;

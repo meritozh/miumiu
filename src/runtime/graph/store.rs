@@ -32,14 +32,13 @@ impl GraphStore {
         event: RunEvent,
     ) -> anyhow::Result<Stored<GraphRun>> {
         anyhow::ensure!(run.work_owner.is_some(), "expected a work-owned graph");
-        let mut writes = self
+        let writes = self
             .journal
             .initial_batch(&run, &plan, &event)?
             .into_iter()
             .map(|m| mmdb::NamespacedStateMutation::new(GRAPH_STATE_NAMESPACE, m))
             .collect::<Vec<_>>();
         let state = self.store.state();
-        writes.extend(crate::work::graph_format_fence(state)?);
         state.apply_namespaced(writes)?;
         Ok(Stored {
             value: run,

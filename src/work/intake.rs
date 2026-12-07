@@ -307,7 +307,6 @@ impl WorkIntake {
                     put(key.clone(), &frozen, 0)?,
                     put(index_key, &messages, previous.map_or(0, |e| e.revision))?,
                 ],
-                frozen.resolved.iter().any(IntakeRequest::coding),
             )?;
             (frozen, 1)
         };

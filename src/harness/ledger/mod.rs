@@ -4,8 +4,6 @@
 mod control;
 mod effects;
 mod leases;
-mod metrics;
-pub use metrics::{FirstEventLatency, HarnessCounters, HarnessMetrics};
 mod model;
 pub use leases::LeaseConflict;
 mod recovery;
@@ -99,7 +97,6 @@ struct Transaction<'a> {
     ledger: &'a AttemptLedger,
     run: RunSnapshot,
     revision: u64,
-    metrics: Option<HarnessCounters>,
     writes: Vec<NamespacedStateMutation>,
 }
 
@@ -148,7 +145,6 @@ impl Transaction<'_> {
             &event,
             0,
         )?);
-        self.count_event(&event);
         self.run.last_cursor = cursor;
         Ok(event)
     }
@@ -213,7 +209,6 @@ impl AttemptLedger {
                 ledger: self,
                 run,
                 revision,
-                metrics: None,
                 writes: Vec::new(),
             };
             let value = op(&mut tx)?;
@@ -221,7 +216,6 @@ impl AttemptLedger {
                 self.state.confirm_durable()?;
                 return Ok(value);
             }
-            tx.flush_metrics()?;
             tx.writes.push(put(key.clone(), &tx.run, tx.revision)?);
             match self.state.apply_namespaced(tx.writes) {
                 Ok(()) => return Ok(value),
@@ -399,16 +393,12 @@ impl AttemptLedger {
                 "attempt no longer accepts acknowledgements"
             );
             if changed {
-                let first = (!a.acknowledged).then_some(a.created_at_ms);
                 a.acknowledged = true;
                 if a.native.is_none() {
                     a.native = native.clone();
                 }
                 if a.phase == AttemptPhase::Dispatching {
                     a.phase = AttemptPhase::Running;
-                }
-                if let Some(started) = first {
-                    tx.count_first_event(now(), started);
                 }
                 tx.save_attempt()?;
                 tx.event(Some(key), "driver_accepted", None, Value::Null)?;

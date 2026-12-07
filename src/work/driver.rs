@@ -78,7 +78,6 @@ impl WorkDriver {
         self.stopping.store(true, Ordering::Release);
         self.runtime.close_admission();
         let recovery = (|| -> WorkResult<()> {
-            self.freeze_ready()?;
             let mut after = None;
             loop {
                 let page = self.runtime.engine.store.unfinished(after.as_deref(), 50)?;
@@ -163,16 +162,6 @@ impl WorkDriver {
         }
         self.visit_ready(|w| self.recover_ready(w))?;
         Ok(())
-    }
-
-    fn freeze_ready(&self) -> WorkResult<()> {
-        self.visit_ready(|w| {
-            if w.conditional_restart {
-                Ok(())
-            } else {
-                self.require_recovery(w.work_id, RecoveryReason::AwaitingResume)
-            }
-        })
     }
 
     fn visit_ready(&self, mut check: impl FnMut(WorkState) -> WorkResult<()>) -> WorkResult<()> {
@@ -513,9 +502,7 @@ impl WorkDriver {
                 continue;
             }
             let outcome = match record.as_ref().map(|r| r.status) {
-                Some(RunStatus::Interrupted)
-                    if work.conditional_restart && !unknown && report_succeeded =>
-                {
+                Some(RunStatus::Interrupted) if !unknown && report_succeeded => {
                     RoundOutcome::Succeeded
                 }
                 // Cancellation commits the business outcome before the last effect settles.

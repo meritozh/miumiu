@@ -432,11 +432,6 @@ impl WorkContext {
     /// or interprets a saved report as a successful execution.
     pub fn recover(&self) -> WorkResult<()> {
         let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prepare_session_ownership(
-            &self.engine.runtime,
-            &self.engine.context,
-            &self.engine.access.owner,
-        )?;
         let mut after = None;
         loop {
             let page = self
@@ -474,71 +469,6 @@ impl WorkContext {
             }
         }
         Ok(())
-    }
-
-    /// Startup catalog preparation precedes ordinary-chat recovery, including
-    /// when work execution is disabled. Reads exact saved-content receipts;
-    /// never changes originals, claims established chats, or starts work.
-    pub(crate) fn prepare_session_ownership(
-        runtime: &crate::runtime::store::RuntimeStore,
-        database: &mmdb::native_memory::MemoryDatabase,
-        owner: &str,
-    ) -> WorkResult<()> {
-        #[derive(Default, Serialize, Deserialize)]
-        struct Progress {
-            after: Option<Vec<u8>>,
-            done: bool,
-        }
-        const KEY: &str = "meta/session_purposes_v1";
-        let state = runtime.shared_state();
-        loop {
-            let saved = state.get(NS, KEY).map_err(WorkError::Storage)?;
-            let mut progress: Progress = saved
-                .as_ref()
-                .map(|e| serde_json::from_value(e.value.clone()))
-                .transpose()?
-                .unwrap_or_default();
-            if progress.done {
-                return Ok(());
-            }
-            let page = state
-                .scan_page_after(NS, "receipt/", progress.after.as_deref(), 50, 200)
-                .map_err(WorkError::Storage)?;
-            let context = database
-                .context(ContextAccess::new(owner, Actor::System))
-                .map_err(WorkError::SourceUnavailable)?;
-            for row in page.entries {
-                // Adopted human input has a pin index, but no WorkContext write
-                // receipt. It must remain an ordinary human conversation.
-                let receipt: ContentReceipt = serde_json::from_value(row.value)?;
-                match context.inspect_header(&receipt.record.pin) {
-                    Ok(header) => {
-                        if let Some(history) = header.history {
-                            runtime
-                                .backfill_internal_session(
-                                    &history.session,
-                                    session_purpose(receipt.record.work_id),
-                                )
-                                .map_err(|error| WorkError::Corrupt(error.to_string()))?;
-                        }
-                    }
-                    Err(
-                        ContextError::NotFound(_)
-                        | ContextError::Unavailable(_)
-                        | ContextError::AccessDenied,
-                    ) => {}
-                    Err(error) => return Err(WorkError::SourceUnavailable(error)),
-                }
-            }
-            progress.done = page.next_after.is_none();
-            progress.after = page.next_after;
-            state
-                .apply(
-                    NS,
-                    vec![put(KEY.into(), &progress, saved.map_or(0, |v| v.revision))?],
-                )
-                .map_err(WorkError::Storage)?;
-        }
     }
 
     /// Index an existing canonical human record without copying or relabeling

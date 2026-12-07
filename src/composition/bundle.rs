@@ -400,8 +400,6 @@ async fn start_services<B: Bundle>(
     let tools = Arc::new(ToolRegistry::new());
     let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
 
-    #[cfg(feature = "feature-work")]
-    crate::work::WorkContext::prepare_session_ownership(&store, &context.database, "local-user")?;
     let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
     let runs = Arc::new(RunEngine::new(store.clone()));
     ledger.recover()?;
@@ -636,9 +634,8 @@ async fn start_services<B: Bundle>(
         agents.default_features().as_ref().clone(),
         config.harness_advisor,
     );
-    let proposal = tools.register_scoped(FeatureScopeId::GLOBAL, harness.proposal_tool())?;
     let evidence = tools.register_scoped(FeatureScopeId::GLOBAL, harness.evidence_tool())?;
-    cleanup.harness = Some((harness.clone(), vec![proposal, evidence]));
+    cleanup.harness = Some((harness.clone(), vec![evidence]));
 
     harness.restore(&context, &runs, None).await?;
     let sessions = Arc::new(SessionRuntime::new(
@@ -1380,11 +1377,6 @@ mod tests {
             .unwrap();
         assert_eq!(unchanged.value, header);
         assert_eq!(unchanged.revision, 1);
-        assert!(state
-            .state()
-            .get("runtime.work_v1", "meta/dispatch_indices_v2")
-            .unwrap()
-            .is_none());
     }
 
     #[tokio::test]

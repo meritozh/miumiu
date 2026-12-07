@@ -141,8 +141,6 @@ pub enum WorkEventKind {
     PlanReviewed,
     ScheduledInput,
     ScheduledOccurrenceSkipped,
-    EnvironmentArchived,
-    EnvironmentCleaned,
     Created,
     InputReceived,
     SpecRevised,
@@ -160,7 +158,6 @@ pub enum WorkEventKind {
     ReportProposed,
     RoundFinished,
     RecoveryRequired,
-    RecoveryResolved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,17 +243,10 @@ pub(crate) struct WorkState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_goal: Option<super::GoalState>,
     pub schema_version: u64,
-    /// Absent on pre-B3 cycles; they retain explicit-resume semantics.
-    #[serde(default)]
-    pub conditional_restart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
     #[serde(default)]
     pub queue_cursor: u64,
-    /// Leading index component. Keep earlier timestamp keys removable; newly
-    /// queued entries share one suffix group and sort only by commit cursor.
-    #[serde(default, rename = "queue_since_ms")]
-    pub queue_sort_group: u64,
     /// Retained until the first round settles, so an unclaimed reservation can be retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_dispatch: Option<FirstDispatch>,

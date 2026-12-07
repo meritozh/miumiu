@@ -153,6 +153,27 @@ impl Fixture {
         }
     }
 
+    fn ready(&self) -> Vec<WorkView> {
+        self.engine
+            .store
+            .ready(None, 50)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|state| {
+                let view = self.engine.query(WorkQuery::Get(state.work_id)).unwrap();
+                match view {
+                    WorkQueryResult::Work(view)
+                        if view.sources_available && view.recovery.is_empty() =>
+                    {
+                        Some(view)
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     fn command(&self, id: WorkId, action: UserAction) -> WorkResult<WorkReceipt> {
         let user = self.user("explicit local command");
         self.command_as(id, &user, action)
@@ -471,9 +492,9 @@ fn paused_work_receives_input_and_settles_inflight_results_without_completing() 
     assert!(paused.active_run.is_none());
     assert_eq!(paused.pending_inputs, 2);
     assert!(paused.current_delivery.is_none());
-    assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
+    assert!(f.ready().is_empty());
     f.command(id, UserAction::Resume).unwrap();
-    assert_eq!(f.engine.ready(None, 50).unwrap().items.len(), 1);
+    assert_eq!(f.ready().len(), 1);
 }
 
 #[test]
@@ -495,7 +516,7 @@ fn cancellation_keeps_late_execution_evidence_and_cannot_be_reopened_or_resumed(
         f.command(id, UserAction::Reopen { spec: None }),
         Err(WorkError::Blocked(_))
     ));
-    assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
+    assert!(f.ready().is_empty());
 }
 
 #[test]
@@ -513,7 +534,7 @@ fn report_submission_is_not_delivery_and_human_acceptance_binds_the_visible_vers
     f.finish(&round, RoundOutcome::Succeeded).unwrap();
     let review = f.view(id);
     assert_eq!(review.phase, WorkPhase::Reviewable);
-    assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
+    assert!(f.ready().is_empty());
     let user = f.user("accept this result");
     let request = WorkCommand {
         operation_id: OperationId::new(),
@@ -880,7 +901,7 @@ fn unknown_effects_cannot_be_cleared_by_resume_or_generic_retry() {
         .view(id)
         .recovery
         .contains(&RecoveryReason::UnknownEffects));
-    assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
+    assert!(f.ready().is_empty());
 }
 
 #[test]
@@ -889,9 +910,9 @@ fn bounded_pagination_and_repeated_ready_transitions_keep_indices_consistent() {
     let id = f.create(CompletionPolicy::HumanReview);
     for _ in 0..3 {
         f.command(id, UserAction::Pause).unwrap();
-        assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
+        assert!(f.ready().is_empty());
         f.command(id, UserAction::Resume).unwrap();
-        assert_eq!(f.engine.ready(None, 50).unwrap().items.len(), 1);
+        assert_eq!(f.ready().len(), 1);
     }
     let mut after = 0;
     let mut events = vec![];
@@ -1101,7 +1122,7 @@ fn repeated_sources_without_new_processed_input_do_not_drive_an_endless_continua
     f.propose(&second, report).unwrap();
     f.finish(&second, RoundOutcome::Succeeded).unwrap();
     assert!(f.view(id).recovery.contains(&RecoveryReason::NoProgress));
-    assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
+    assert!(f.ready().is_empty());
 }
 
 #[test]
@@ -1143,49 +1164,6 @@ fn late_old_generation_report_is_history_and_does_not_seal_current_execution() {
     assert_eq!(event.kind, WorkEventKind::ReportProposed);
     assert_eq!(event.assignment, Some(old.binding));
     assert_eq!(event.run_id.as_deref(), Some(old.id.as_str()));
-}
-
-#[test]
-fn resolving_one_recovery_cause_preserves_other_causes_and_human_pause() {
-    let f = Fixture::new();
-    let id = f.create(CompletionPolicy::HumanReview);
-    f.command(id, UserAction::Pause).unwrap();
-    for reason in [
-        RecoveryReason::UnknownEffects,
-        RecoveryReason::EnvironmentChanged,
-        RecoveryReason::AwaitingResume,
-    ] {
-        f.internal(id, InternalAction::RequireRecovery { reason })
-            .unwrap();
-    }
-    let evidence = f.user("verified the actual effect").source;
-    assert!(matches!(
-        f.internal(
-            id,
-            InternalAction::ResolveRecovery {
-                reason: RecoveryReason::AwaitingResume,
-                evidence: evidence.clone()
-            }
-        ),
-        Err(WorkError::Unauthorized)
-    ));
-    f.internal(
-        id,
-        InternalAction::ResolveRecovery {
-            reason: RecoveryReason::UnknownEffects,
-            evidence,
-        },
-    )
-    .unwrap();
-    let view = f.view(id);
-    assert_eq!(view.phase, WorkPhase::Paused);
-    assert!(view.recovery.contains(&RecoveryReason::EnvironmentChanged));
-    f.command(id, UserAction::Resume).unwrap();
-    assert_eq!(
-        f.view(id).recovery,
-        BTreeSet::from([RecoveryReason::EnvironmentChanged])
-    );
-    assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
 }
 
 #[test]
@@ -1279,9 +1257,9 @@ fn distinct_works_share_a_gap_free_committed_change_cursor() {
         vec![1, 2]
     );
     f.command(receipts[0].work_id, UserAction::Pause).unwrap();
-    let ready = f.engine.ready(None, 50).unwrap();
-    assert_eq!(ready.items.len(), 1);
-    assert_eq!(ready.items[0].work_id, receipts[1].work_id);
+    let ready = f.ready();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].work_id, receipts[1].work_id);
 }
 
 #[path = "execution_tests.rs"]
@@ -1352,7 +1330,7 @@ fn follow_up_continues_settled_interruptions_and_waits_for_superseded_rounds() {
     )
     .unwrap();
     assert!(f.view(id).active_run.is_some());
-    assert!(f.engine.ready(None, 50).unwrap().items.is_empty());
+    assert!(f.ready().is_empty());
     f.finish(&running, RoundOutcome::Interrupted).unwrap();
     assert_eq!(f.view(id).phase, WorkPhase::Queued);
     let running = f.start(id);

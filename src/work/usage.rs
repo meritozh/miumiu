@@ -62,15 +62,11 @@ pub(crate) enum CallState {
 pub(crate) struct CallRecord {
     pub call: ModelCall,
     pub state: CallState,
-    #[serde(default)]
-    pub resolution_source: Option<mmdb::context::RecordPin>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ActiveSegment {
     pub run_id: String,
     pub elapsed_ms: Option<u64>,
-    #[serde(default)]
-    pub resolution_source: Option<mmdb::context::RecordPin>,
 }
 
 impl WorkStore {
@@ -100,7 +96,6 @@ impl WorkStore {
                 &ActiveSegment {
                     run_id: run.into(),
                     elapsed_ms: None,
-                    resolution_source: None,
                 },
                 0,
             )?,
@@ -148,7 +143,6 @@ impl WorkStore {
                 &CallRecord {
                     call,
                     state: CallState::Reserved,
-                    resolution_source: None,
                 },
                 0,
             )?,
@@ -162,16 +156,6 @@ impl WorkStore {
         call_id: &str,
         run_id: &str,
         actual: Option<TokenUsage>,
-    ) -> WorkResult<()> {
-        self.settle_model_evidence(id, call_id, run_id, actual, None)
-    }
-    pub(super) fn settle_model_evidence(
-        &self,
-        id: WorkId,
-        call_id: &str,
-        run_id: &str,
-        actual: Option<TokenUsage>,
-        evidence: Option<mmdb::context::RecordPin>,
     ) -> WorkResult<()> {
         let key = call_key(id, call_id);
         let mut record: Stored<CallRecord> = self.require(&key)?;
@@ -187,7 +171,6 @@ impl WorkStore {
             _ => {}
         }
         let mut usage = self.stored_usage(id)?;
-        record.value.resolution_source = evidence;
         record.value.state = if let Some(actual) = actual {
             if actual.total_tokens < actual.input_tokens
                 || actual.total_tokens < actual.output_tokens
@@ -226,15 +209,6 @@ impl WorkStore {
         run_id: &str,
         elapsed_ms: u64,
     ) -> WorkResult<()> {
-        self.finish_active_evidence(id, run_id, elapsed_ms, None)
-    }
-    pub(super) fn finish_active_evidence(
-        &self,
-        id: WorkId,
-        run_id: &str,
-        elapsed_ms: u64,
-        evidence: Option<mmdb::context::RecordPin>,
-    ) -> WorkResult<()> {
         let key = segment_key(id, run_id);
         let mut segment: Stored<ActiveSegment> = self.require(&key)?;
         if let Some(previous) = segment.value.elapsed_ms {
@@ -251,7 +225,6 @@ impl WorkStore {
             .checked_sub(1)
             .ok_or_else(|| WorkError::Corrupt("negative active segment count".into()))?;
         segment.value.elapsed_ms = Some(elapsed_ms);
-        segment.value.resolution_source = evidence;
         // Closing the active grant must also conflict with an in-flight
         // harness action admission that just observed this segment as open.
         let guard = super::store::harness_guard_key(id);

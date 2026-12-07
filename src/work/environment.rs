@@ -1,8 +1,6 @@
 //! A durable intent owns one private checkout. Only a confirmed registration
 //! and directory identity may be used by an execution or maintenance action.
-use super::{
-    context::put, store::NAMESPACE, ContentKind, ContentRecord, WorkError, WorkResult, WorkRuntime,
-};
+use super::{context::put, store::NAMESPACE, WorkResult, WorkRuntime};
 use crate::tools::sandbox::Sandbox;
 use miumiu_core::WorkId;
 use serde::{Deserialize, Serialize};
@@ -87,9 +85,6 @@ impl ResolveCodingProject for CodingProject {
 pub enum EnvironmentStatus {
     Preparing,
     Ready,
-    Archived,
-    Cleaning,
-    Cleaned,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,7 +310,6 @@ impl WorkRuntime {
                 record,
                 revision,
             )?],
-            true,
         )
     }
     pub(super) fn prepare_environment(
@@ -350,10 +344,6 @@ impl WorkRuntime {
                 );
                 if s.value.status != EnvironmentStatus::Preparing {
                     let mut env = s.value;
-                    let archived = env.status == EnvironmentStatus::Archived;
-                    if archived {
-                        env.status = EnvironmentStatus::Ready;
-                    }
                     let version = env.version()?;
                     let legacy = env.confirmed_version.is_none();
                     anyhow::ensure!(
@@ -363,7 +353,7 @@ impl WorkRuntime {
                                 && git(&env.directory, &["status", "--porcelain", "--untracked-files=all"])?.is_empty()),
                         "checkout differs from its last confirmed effect; inspect and restore the recorded version before resuming"
                     );
-                    if archived || legacy {
+                    if legacy {
                         env.confirmed_version = Some(version.digest);
                         self.save_environment(&env, s.revision)?;
                     }
@@ -615,157 +605,5 @@ impl EnvironmentRecord {
             "change evidence exceeds limit"
         );
         Ok(version)
-    }
-}
-
-impl super::engine::WorkEngine {
-    pub(super) fn maintain_environment(&self, work: WorkId, clean: bool) -> WorkResult<()> {
-        let key = format!("environment/{work}");
-        let stored = self.store.require::<EnvironmentRecord>(&key)?;
-        let mut env = stored.value;
-        let mut rev = stored.revision;
-        let mut persist = |r: &EnvironmentRecord| -> WorkResult<()> {
-            self.store
-                .persist_intent(NAMESPACE, vec![put(key.clone(), r, rev)?], true)?;
-            rev += 1;
-            Ok(())
-        };
-        let step = (|| -> anyhow::Result<()> {
-            if !clean {
-                if env.status == EnvironmentStatus::Archived {
-                    return Ok(());
-                }
-                env.ensure_ready()?;
-                env.status = EnvironmentStatus::Archived;
-                persist(&env)?;
-                return Ok(());
-            }
-            if env.status == EnvironmentStatus::Cleaned {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                matches!(
-                    env.status,
-                    EnvironmentStatus::Archived | EnvironmentStatus::Cleaning
-                ),
-                "archive this environment before cleanup"
-            );
-            if env.directory.try_exists()? {
-                env.verify()?;
-                anyhow::ensure!(
-                    git(
-                        &env.directory,
-                        &[
-                            "status",
-                            "--porcelain=v1",
-                            "--untracked-files=all",
-                            "--ignored"
-                        ]
-                    )?
-                    .is_empty(),
-                    "checkout has tracked, untracked, or ignored changes"
-                );
-                // Removing a worktree drops its private HEAD reflog as well as HEAD.
-                let history = line(&env.directory, &["reflog", "show", "--format=%H", "HEAD"])?;
-                let head = line(&env.directory, &["rev-parse", "HEAD"])?;
-                let mut revisions = vec!["rev-list", "--max-count=1", &head];
-                revisions.extend(history.lines());
-                revisions.extend(["--not", "--glob=refs/*", &env.base, "--"]);
-                anyhow::ensure!(
-                    git(&env.repository, &revisions)?.is_empty(),
-                    "detached commits require a retained ref"
-                );
-                // Refuse a rewritten index which could conceal files from status.
-                let flags = git(&env.directory, &["ls-files", "-v", "-z"])?;
-                anyhow::ensure!(
-                    flags
-                        .split(|&b| b == 0)
-                        .all(|f| f.is_empty() || f.first() == Some(&b'H')),
-                    "index flags hide modifications"
-                );
-                if env.status == EnvironmentStatus::Archived {
-                    env.status = EnvironmentStatus::Cleaning;
-                    persist(&env)?;
-                }
-                git(
-                    &env.repository,
-                    &[
-                        "worktree",
-                        "remove",
-                        "--",
-                        env.directory
-                            .to_str()
-                            .ok_or_else(|| anyhow::anyhow!("non-UTF8 checkout"))?,
-                    ],
-                )?;
-            } else {
-                anyhow::ensure!(
-                    env.status == EnvironmentStatus::Cleaning,
-                    "archived checkout is missing"
-                );
-            }
-            let registration = git(&env.repository, &["worktree", "list", "--porcelain", "-z"])?;
-            anyhow::ensure!(
-                !registration
-                    .split(|&b| b == 0)
-                    .any(|p| p == format!("worktree {}", env.directory.display()).as_bytes())
-                    && !env.directory.try_exists()?,
-                "removal requires reconciliation"
-            );
-            env.status = EnvironmentStatus::Cleaned;
-            persist(&env)?;
-            Ok(())
-        })();
-        step.map_err(|e| WorkError::Rejected(e.to_string()))
-    }
-}
-
-impl WorkRuntime {
-    /// Optional local copy. MMDB still owns the original and its version.
-    pub(super) fn local_artifact(
-        &self,
-        work: WorkId,
-        record: &ContentRecord,
-        body: &[u8],
-    ) -> anyhow::Result<PathBuf> {
-        use std::io::Write;
-        anyhow::ensure!(
-            record.work_id == Some(work) && matches!(record.kind, ContentKind::Artifact { .. }),
-            "work artifact required"
-        );
-        let dir = self
-            .environment_root
-            .join("artifacts")
-            .join(work.to_string());
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        anyhow::ensure!(
-            dir.canonicalize()? == dir,
-            "artifact directory identity changed"
-        );
-        let path = dir.join(format!("{}.txt", record.sha256));
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        tmp.write_all(body)?;
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&path) {
-            Ok(_) => std::fs::File::open(&dir)?.sync_all()?,
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let existing = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&path)?;
-                anyhow::ensure!(existing.metadata()?.is_file(), "artifact path was replaced");
-                let mut contents = Vec::new();
-                existing
-                    .take(body.len() as u64 + 1)
-                    .read_to_end(&mut contents)?;
-                anyhow::ensure!(contents == body, "local artifact copy was changed");
-            }
-            Err(e) => return Err(e.into()),
-        }
-        Ok(path)
     }
 }
