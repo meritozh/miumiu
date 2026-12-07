@@ -528,7 +528,7 @@ async fn run_tool_call(
         use crate::runtime::graph::runtime_executor::{
             record_durable_tool_end, record_durable_tool_start,
         };
-        use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+        use crate::tools::types::{MemoryExposureContract, ToolEffectContract};
         let run = context.child_run(&feature_snapshot);
         let call_id = format!("{}:tool", run.run_id);
         let definition = snapshot.get(tool);
@@ -555,50 +555,31 @@ async fn run_tool_call(
         let invocation = ToolInvocationContext::new(feature_scope, &feature_snapshot)
             .with_run(run.clone())
             .with_invocation_id(call_id.clone());
-        let dispatched = snapshot.execute(tool, args, &invocation).await;
-        let (output, success, outcome, error) = match &dispatched {
-            Ok(result) => (
-                result.output.to_string(),
-                result.success,
-                result.outcome,
-                result.error.clone(),
-            ),
-            Err(error) => (
-                String::new(),
-                false,
-                ToolOutcome::EffectUnknown,
-                Some(error.to_string()),
-            ),
-        };
-        let sources = dispatched
-            .as_ref()
-            .map(|result| result.context_sources.clone())
-            .unwrap_or_default();
-        if let Ok(result) = &dispatched {
-            let mut merged = context
-                .sources
-                .lock()
-                .map_err(|_| anyhow::anyhow!("script source collector failed"))?;
-            crate::tools::types::merge_context_sources(
-                &mut merged,
-                result.context_sources.iter().cloned(),
-            )?;
-        }
+        let result = snapshot.execute(tool, args, &invocation).await;
+        let mut merged = context
+            .sources
+            .lock()
+            .map_err(|_| anyhow::anyhow!("script source collector failed"))?;
+        crate::tools::types::merge_context_sources(
+            &mut merged,
+            result.context_sources.iter().cloned(),
+        )?;
+        drop(merged);
         record_durable_tool_end(
             &context.context,
             &run,
             format!("{}:tool:{call_id}:result", run.run_id),
             &call_id,
             tool,
-            output,
-            success,
-            outcome,
-            error,
-            sources,
+            result.output.to_string(),
+            result.success,
+            result.outcome,
+            result.error.clone(),
+            result.context_sources.clone(),
         )
         .await
         .map_err(|(_, e)| e)?;
-        dispatched?
+        result
     } else {
         snapshot
             .execute(
@@ -606,7 +587,7 @@ async fn run_tool_call(
                 args,
                 &ToolInvocationContext::new(feature_scope, &feature_snapshot),
             )
-            .await?
+            .await
     };
 
     if result.success {

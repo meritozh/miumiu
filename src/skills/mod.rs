@@ -1,7 +1,5 @@
 use anyhow::{bail, Context};
-use miumiu_contracts::tool::{
-    NativeHandler as ToolHandler, NativeTool as Tool, ToolEffectContract,
-};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use miumiu_core::profiles::{FeatureId, EXTENSION_SKILLS};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -442,7 +440,7 @@ impl ToolHandler for SkillScriptHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &miumiu_contracts::tool::Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
         let args = input
             .get("args")
@@ -593,7 +591,10 @@ mod tests {
             boundary_root: Some(plugin.to_string_lossy().to_string()),
         };
         let error = handler
-            .execute(&serde_json::json!({}), &|| false)
+            .execute(
+                &serde_json::json!({}),
+                &ToolInvocationContext::global(&crate::features::FeatureSnapshot::default()),
+            )
             .await
             .unwrap_err()
             .to_string();
@@ -611,6 +612,6 @@ pub fn register_skill_tools(
 ) -> anyhow::Result<Vec<ToolRegistration>> {
     script_tools(packages)
         .into_iter()
-        .map(|t| registry.register_scoped(scope, crate::tools::native::bind(t)))
+        .map(|t| registry.register_scoped(scope, t))
         .collect()
 }

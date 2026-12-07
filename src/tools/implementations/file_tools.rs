@@ -1,26 +1,43 @@
+use crate::rooted_file::PinnedTarget;
+use crate::tools::sandbox::Sandbox;
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use miumiu_contracts::tool::{MemoryExposureContract, PreparedEffect};
 use miumiu_core::profiles::{FeatureId, WORKSPACE_READ, WORKSPACE_WRITE};
-
-use miumiu_contracts::tool::{
-    NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract,
-};
-use miumiu_contracts::workspace::Workspace;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+fn require_str<'a>(input: &'a serde_json::Value, field: &str) -> anyhow::Result<&'a str> {
+    input[field]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing {field}"))
+}
+
+fn write_or_replace(
+    sandbox: &Sandbox,
+    approved: Option<&Arc<PinnedTarget>>,
+    path: &str,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let max = sandbox.limits().max_write_bytes as usize;
+    anyhow::ensure!(bytes.len() <= max, "content size {} exceeds max_write_bytes {max}", bytes.len());
+    match approved {
+        Some(target) => target.replace(bytes),
+        None => sandbox.replace(&sandbox.jail(path)?, bytes),
+    }
+}
+
 struct ReadHandler {
-    sandbox: Arc<dyn Workspace>,
+    sandbox: Arc<Sandbox>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for ReadHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        let path = input["path"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing path"))?;
+        let path = require_str(input, "path")?;
         let resolved = self.sandbox.jail(path)?;
         let file = self.sandbox.open_regular(&resolved)?;
         let meta = file.metadata()?;
@@ -56,23 +73,17 @@ impl ToolHandler for ReadHandler {
 }
 
 struct WriteHandler {
-    sandbox: Arc<dyn Workspace>,
-    approved: Option<Arc<dyn miumiu_contracts::workspace::ApprovedTarget>>,
+    sandbox: Arc<Sandbox>,
+    approved: Option<Arc<PinnedTarget>>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for WriteHandler {
     fn prepare_approval(
         &self,
         input: &serde_json::Value,
-    ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
-        let target = self.sandbox.pin_target(
-            input["path"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing path"))?,
-        )?;
-        let content = input["content"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing content"))?;
+    ) -> anyhow::Result<Option<PreparedEffect<Arc<dyn ToolHandler>>>> {
+        let target = Arc::new(self.sandbox.pin_target(require_str(input, "path")?)?);
+        let content = require_str(input, "content")?;
         anyhow::ensure!(
             content.len() as u64 <= self.sandbox.limits().max_write_bytes,
             "write exceeds byte limit"
@@ -84,7 +95,7 @@ impl ToolHandler for WriteHandler {
             content.len()
         );
         let effective_input = serde_json::json!({"workspace":self.sandbox.root(),"path":target.path(),"target":target.witness(),"content":content});
-        Ok(Some(miumiu_contracts::tool::PreparedEffect {
+        Ok(Some(PreparedEffect {
             effective_input,
             description,
             handler: Arc::new(Self {
@@ -97,58 +108,31 @@ impl ToolHandler for WriteHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        let path = input["path"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing path"))?;
-        let content = input["content"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing content"))?;
-
-        let max = self.sandbox.limits().max_write_bytes as usize;
-        if content.len() > max {
-            anyhow::bail!(
-                "content size {} exceeds max_write_bytes {}",
-                content.len(),
-                max
-            );
-        }
-
-        if let Some(target) = &self.approved {
-            target.replace(content.as_bytes())?;
-        } else {
-            self.sandbox
-                .replace(&self.sandbox.jail(path)?, content.as_bytes())?;
-        }
+        let path = require_str(input, "path")?;
+        let content = require_str(input, "content")?;
+        write_or_replace(&self.sandbox, self.approved.as_ref(), path, content.as_bytes())?;
         Ok(serde_json::json!({ "ok": true }))
     }
 }
 
 struct EditHandler {
-    sandbox: Arc<dyn Workspace>,
-    approved: Option<Arc<dyn miumiu_contracts::workspace::ApprovedTarget>>,
+    sandbox: Arc<Sandbox>,
+    approved: Option<Arc<PinnedTarget>>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for EditHandler {
     fn prepare_approval(
         &self,
         input: &serde_json::Value,
-    ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
-        let target = self.sandbox.pin_target(
-            input["path"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing path"))?,
-        )?;
+    ) -> anyhow::Result<Option<PreparedEffect<Arc<dyn ToolHandler>>>> {
+        let target = Arc::new(self.sandbox.pin_target(require_str(input, "path")?)?);
         let prior = target
             .prior_bytes()
             .ok_or_else(|| anyhow::anyhow!("edit target missing"))?;
-        let old = input["oldText"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing oldText"))?;
-        let new = input["newText"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing newText"))?;
+        let old = require_str(input, "oldText")?;
+        let new = require_str(input, "newText")?;
         let description = format!(
             "Edit {} ({} bytes): replace each {}-byte match with {} bytes",
             target.path().display(),
@@ -157,7 +141,7 @@ impl ToolHandler for EditHandler {
             new.len()
         );
         let effective_input = serde_json::json!({"workspace":self.sandbox.root(),"path":target.path(),"target":target.witness(),"oldText":old,"newText":new});
-        Ok(Some(miumiu_contracts::tool::PreparedEffect {
+        Ok(Some(PreparedEffect {
             effective_input,
             description,
             handler: Arc::new(Self {
@@ -170,17 +154,11 @@ impl ToolHandler for EditHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        let path = input["path"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing path"))?;
-        let old_text = input["oldText"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing oldText"))?;
-        let new_text = input["newText"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing newText"))?;
+        let path = require_str(input, "path")?;
+        let old_text = require_str(input, "oldText")?;
+        let new_text = require_str(input, "newText")?;
         let file = match &self.approved {
             Some(target) => target.open_regular()?,
             None => self.sandbox.open_regular(&self.sandbox.jail(path)?)?,
@@ -190,80 +168,76 @@ impl ToolHandler for EditHandler {
         file.take(limit.saturating_add(1))
             .read_to_string(&mut content)?;
         anyhow::ensure!(content.len() as u64 <= limit, "edit exceeds max_read_bytes");
-        if !content.contains(old_text) {
-            anyhow::bail!("oldText not found in {}", path);
-        }
+        anyhow::ensure!(content.contains(old_text), "oldText not found in {path}");
         let new_content = content.replace(old_text, new_text);
-        let max = self.sandbox.limits().max_write_bytes as usize;
-        if new_content.len() > max {
-            anyhow::bail!(
-                "edited content size {} exceeds max_write_bytes {}",
-                new_content.len(),
-                max
-            );
-        }
-        if let Some(target) = &self.approved {
-            target.replace(new_content.as_bytes())?;
-        } else {
-            self.sandbox
-                .replace(&self.sandbox.jail(path)?, new_content.as_bytes())?;
-        }
+        write_or_replace(
+            &self.sandbox,
+            self.approved.as_ref(),
+            path,
+            new_content.as_bytes(),
+        )?;
         Ok(serde_json::json!({ "ok": true }))
     }
 }
 
 struct GlobHandler {
-    sandbox: Arc<dyn Workspace>,
+    sandbox: Arc<Sandbox>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for GlobHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        let pattern = input["pattern"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
-        let base = input["path"].as_str().unwrap_or(".");
-        let base_resolved = self.sandbox.jail(base)?;
+        let pattern = glob::Pattern::new(require_str(input, "pattern")?)?;
+        let base_resolved = self.sandbox.jail(input["path"].as_str().unwrap_or("."))?;
         anyhow::ensure!(
             std::fs::symlink_metadata(&base_resolved)?.is_dir(),
             "glob path must be a directory"
         );
-        let pattern = glob::Pattern::new(pattern)?;
-
         let mut results = Vec::new();
         let limits = self.sandbox.limits();
         let mut walked = WalkBudget::new(limits.max_walk_files, u64::MAX);
-        let complete = collect_glob(
+        let complete = walk_workspace(
             &base_resolved,
-            &base_resolved,
-            &pattern,
-            &mut results,
             0,
             limits.max_walk_depth,
+            true,
             &mut walked,
+            &mut |path, name, _| {
+                if pattern.matches_path_with(
+                    if pattern.as_str().contains('/') {
+                        path.strip_prefix(&base_resolved).unwrap_or(path)
+                    } else {
+                        Path::new(name)
+                    },
+                    glob::MatchOptions {
+                        require_literal_separator: true,
+                        ..Default::default()
+                    },
+                ) {
+                    results.push(path.to_string_lossy().to_string());
+                }
+                true
+            },
         );
         Ok(serde_json::json!({ "files": results, "truncated": !complete }))
     }
 }
 
 struct GrepHandler {
-    sandbox: Arc<dyn Workspace>,
+    sandbox: Arc<Sandbox>,
 }
 #[async_trait::async_trait]
 impl ToolHandler for GrepHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        let pattern = input["pattern"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing pattern"))?;
-        let base = input["path"].as_str().unwrap_or(".");
-        let base_resolved = self.sandbox.jail(base)?;
+        let pattern = require_str(input, "pattern")?;
+        let base_resolved = self.sandbox.jail(input["path"].as_str().unwrap_or("."))?;
 
         let mut results = Vec::new();
         let limits = self.sandbox.limits();
@@ -272,13 +246,16 @@ impl ToolHandler for GrepHandler {
         if metadata.is_file() {
             grep_file(&base_resolved, pattern, &mut results, &mut walked)?;
         } else if metadata.is_dir() {
-            grep_files(
+            walk_workspace(
                 &base_resolved,
-                pattern,
-                &mut results,
                 0,
                 limits.max_walk_depth,
+                false,
                 &mut walked,
+                &mut |path, _, budget| {
+                    let _ = grep_file(path, pattern, &mut results, budget);
+                    results.len() < 50 && !budget.exhausted()
+                },
             );
         } else {
             anyhow::bail!("search path is not a regular file or directory");
@@ -306,115 +283,51 @@ impl WalkBudget {
     }
 }
 
-fn collect_glob(
+fn walk_workspace(
     base: &Path,
-    root: &Path,
-    pattern: &glob::Pattern,
-    results: &mut Vec<String>,
     depth: usize,
     max_depth: usize,
+    charge_dirs: bool,
     budget: &mut WalkBudget,
+    on_file: &mut impl FnMut(&Path, &str, &mut WalkBudget) -> bool,
 ) -> bool {
     if depth > max_depth || budget.exhausted() {
         return false;
     }
-    let entries = match std::fs::read_dir(base) {
-        Ok(e) => e,
-        Err(_) => return false,
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return false;
     };
     let mut complete = true;
     for entry in entries {
         if budget.exhausted() {
             return false;
         }
-        budget.files_remaining -= 1;
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => {
-                complete = false;
-                continue;
-            }
+        if charge_dirs {
+            budget.files_remaining -= 1;
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
         };
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
         let path = entry.path();
-        let ft = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => {
-                complete = false;
-                continue;
-            }
+        let Ok(ft) = entry.file_type() else {
+            complete = false;
+            continue;
         };
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            complete &= collect_glob(&path, root, pattern, results, depth + 1, max_depth, budget);
-        } else if ft.is_file()
-            && pattern.matches_path_with(
-                if pattern.as_str().contains('/') {
-                    path.strip_prefix(root).unwrap_or(&path)
-                } else {
-                    Path::new(&name)
-                },
-                glob::MatchOptions {
-                    require_literal_separator: true,
-                    ..Default::default()
-                },
-            )
-        {
-            results.push(path.to_string_lossy().to_string());
+            complete &= walk_workspace(&path, depth + 1, max_depth, charge_dirs, budget, on_file);
+        } else if ft.is_file() && !on_file(&path, &name, budget) {
+            return false;
         }
     }
     complete
-}
-
-fn grep_files(
-    base: &Path,
-    pattern: &str,
-    results: &mut Vec<serde_json::Value>,
-    depth: usize,
-    max_depth: usize,
-    budget: &mut WalkBudget,
-) {
-    if depth > max_depth || budget.exhausted() {
-        return;
-    }
-    let entries = match std::fs::read_dir(base) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let ft = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
-            grep_files(&path, pattern, results, depth + 1, max_depth, budget);
-            if budget.exhausted() {
-                return;
-            }
-            continue;
-        }
-        if !ft.is_file() {
-            continue;
-        }
-
-        let _ = grep_file(&path, pattern, results, budget);
-        if results.len() >= 50 || budget.exhausted() {
-            return;
-        }
-    }
 }
 
 fn grep_file(
@@ -451,7 +364,7 @@ fn grep_file(
 
 /// Register file tools (read, write, edit, glob, grep) as complete `Tool` structs.
 
-fn native_file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
+pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
     vec![
         Tool {
             name: "read".into(),
@@ -472,7 +385,7 @@ fn native_file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+            memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(ReadHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -495,9 +408,10 @@ fn native_file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+            memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(WriteHandler {
-                approved:None, sandbox: sandbox.clone(),
+                approved: None,
+                sandbox: sandbox.clone(),
             }),
         },
         Tool {
@@ -519,9 +433,10 @@ fn native_file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+            memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(EditHandler {
-                approved:None, sandbox: sandbox.clone(),
+                approved: None,
+                sandbox: sandbox.clone(),
             }),
         },
         Tool {
@@ -547,7 +462,7 @@ fn native_file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+            memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(GlobHandler {
                 sandbox: sandbox.clone(),
             }),
@@ -583,7 +498,7 @@ fn native_file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+            memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(GrepHandler { sandbox }),
         },
     ]
@@ -592,14 +507,14 @@ fn native_file_tools(sandbox: Arc<dyn Workspace>) -> Vec<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::sandbox::{Sandbox, SandboxLimits};
+    use crate::tools::sandbox::SandboxLimits;
 
-    fn fresh_sandbox(tmp: &tempfile::TempDir) -> Arc<dyn Workspace> {
+    fn fresh_sandbox(tmp: &tempfile::TempDir) -> Arc<Sandbox> {
         Sandbox::new(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap()
     }
 
-    fn context() -> fn() -> bool {
-        || false
+    fn context() -> ToolInvocationContext {
+        ToolInvocationContext::global(&crate::features::standard_snapshot())
     }
 
     #[tokio::test]
@@ -857,12 +772,4 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert!(matches[0]["file"].as_str().unwrap().contains("inside.txt"));
     }
-}
-
-
-pub fn file_tools(sandbox: Arc<crate::tools::sandbox::Sandbox>) -> Vec<crate::tools::types::Tool> {
-    native_file_tools(sandbox)
-        .into_iter()
-        .map(crate::tools::native::bind)
-        .collect()
 }

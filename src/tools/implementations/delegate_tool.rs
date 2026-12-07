@@ -84,12 +84,7 @@ impl ToolHandler for DelegateToolHandler {
         let child = match graph_engine.create_run(request).await {
             Ok(child) => child,
             Err(error) => {
-                self.sub_agents.record_finish(
-                    &agent_id,
-                    SubAgentStatus::Failed,
-                    Some(error.to_string()),
-                );
-                handle.consume();
+                handle.finish(SubAgentStatus::Failed, Some(error.to_string()));
                 return Err(error);
             }
         };
@@ -104,7 +99,7 @@ impl ToolHandler for DelegateToolHandler {
                 graph_engine.cancel(&child_run_id).await
             }
         };
-        let response = match result {
+        match result {
             Ok(run) if run.status == GraphRunStatus::Completed => {
                 let output = run
                     .state
@@ -113,13 +108,12 @@ impl ToolHandler for DelegateToolHandler {
                     .unwrap_or("(no output)")
                     .to_string();
                 self.sub_agents.record_text(&agent_id, &output);
-                self.sub_agents
-                    .record_finish(&agent_id, SubAgentStatus::Done, None);
-                json!({
+                handle.finish(SubAgentStatus::Done, None);
+                Ok(json!({
                     "status": "ok",
                     "output": output,
                     "childRunId": run.run_id,
-                })
+                }))
             }
             Ok(run) => {
                 let error = run
@@ -130,24 +124,14 @@ impl ToolHandler for DelegateToolHandler {
                 } else {
                     SubAgentStatus::Failed
                 };
-                self.sub_agents
-                    .record_finish(&agent_id, status, Some(error.clone()));
-                handle.consume();
+                handle.finish(status, Some(error.clone()));
                 anyhow::bail!("delegated child run {} failed: {error}", run.run_id);
             }
             Err(error) => {
-                self.sub_agents.record_finish(
-                    &agent_id,
-                    SubAgentStatus::Failed,
-                    Some(error.to_string()),
-                );
-                handle.consume();
-                return Err(error);
+                handle.finish(SubAgentStatus::Failed, Some(error.to_string()));
+                Err(error)
             }
-        };
-
-        handle.consume();
-        Ok(response)
+        }
     }
 }
 

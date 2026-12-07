@@ -145,10 +145,7 @@ impl RuntimeGraphExecutor {
                 idempotency_key,
                 request.attempt,
             ));
-        let result = tools
-            .execute(tool_name, &request.input, &context)
-            .await
-            .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
+        let result = tools.execute(tool_name, &request.input, &context).await;
         if !result.success {
             let message = result.error.unwrap_or_else(|| "tool failed".to_string());
             return Err(match result.outcome {
@@ -560,7 +557,15 @@ pub(crate) async fn run_durable_subagent_turn(
     let durable_setup = match mode {
         DurableTurnMode::None => {
             let outcome = match fallback_run {
-                Some(run) => agent.prompt_with_context(prompt, run).await,
+                Some(run) => {
+                    agent
+                        .prompt_turn(crate::agent::core::TurnInput {
+                            canonical_parts: vec![ChatContentPart::text(prompt)],
+                            run_context: Some(run),
+                            ..Default::default()
+                        })
+                        .await
+                }
                 None => agent.prompt(prompt).await,
             };
             outcome.map_err(|error| DurableTurnError::PostDispatch {
@@ -609,7 +614,13 @@ pub(crate) async fn run_durable_subagent_turn(
 
     if let Some((context, turn, run, parts, prefixes)) = durable_setup {
         if let Err(error) = agent
-            .prompt_parts_durable(parts.clone(), parts, prefixes, run, turn.clone())
+            .prompt_turn(crate::agent::core::TurnInput {
+                canonical_parts: parts,
+                ephemeral_prefixes: prefixes,
+                run_context: Some(run),
+                context: Some(turn.clone()),
+                ..Default::default()
+            })
             .await
         {
             return Err(DurableTurnError::PostDispatch {
@@ -956,7 +967,7 @@ fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecution
 mod tests {
     use super::*;
     use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
-    use crate::llm::providers::{LlmAdapter, LlmAdapterRegistration, LlmAdapterRegistry};
+    use crate::llm::providers::LlmAdapter;
     use crate::llm::registry::{Registry, RoutedModel};
     use crate::llm::types::{AssistantMessage, LlmConfig, ModelInfo, ProviderId, StopReason};
     use crate::memory::system::AssistantMemory;
@@ -1017,7 +1028,6 @@ mod tests {
                 stop_reason: StopReason::Stop,
                 usage: Default::default(),
                 compaction_summary: None,
-                canonical_prompt_applied: false,
             })
         }
     }
@@ -1030,7 +1040,6 @@ mod tests {
         features: Arc<FeatureSnapshot>,
         router: Arc<LlmRouter>,
         adapter: Arc<CapturingAdapter>,
-        _registration: LlmAdapterRegistration,
         knowledge: RecordPin,
         _reg_tool: Option<crate::tools::registry::ToolRegistration>,
     }
@@ -1059,11 +1068,9 @@ mod tests {
                 "limit": {"context": 100000, "output": 4096},
                 "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
             })).unwrap();
-            let adapters = Arc::new(LlmAdapterRegistry::new());
             let adapter = Arc::new(CapturingAdapter { requests: Mutex::new(Vec::new()), response: Mutex::new(ANSWER.into()) });
-            let registration = adapters.register(adapter.clone()).unwrap();
-            let router = Arc::new(LlmRouter::with_adapters(Arc::new(Registry::build(vec![model], &config).unwrap()), adapters));
-            Self { _temp: temp, context, registry, memory, features: Arc::new(features), router, adapter, _registration: registration, knowledge, _reg_tool }
+            let router = Arc::new(LlmRouter::with_adapters(Arc::new(Registry::build(vec![model], &config).unwrap()), [adapter.clone() as Arc<dyn LlmAdapter>]));
+            Self { _temp: temp, context, registry, memory, features: Arc::new(features), router, adapter, knowledge, _reg_tool }
         }
 
         fn executor(&self) -> RuntimeGraphExecutor {

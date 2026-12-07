@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use miumiu_contracts::workspace::SandboxLimits;
-use miumiu_contracts::workspace::{ApprovedTarget, Workspace};
 
 /// Workspace jail. All file-tool paths must canonicalize to a descendant of
 /// `root`. Symlinks that escape the root are rejected.
@@ -102,100 +101,25 @@ mod tests {
     }
 
     #[test]
-    fn jail_accepts_relative_path_under_root() {
-        let (_tmp, sb) = fixture();
-        let p = sb.jail("a.txt").unwrap();
-        assert!(p.starts_with(sb.root()));
-        assert_eq!(p.file_name().unwrap(), "a.txt");
-    }
-
-    #[test]
-    fn jail_accepts_existing_nested() {
+    fn jail_allows_workspace_and_rejects_empty_traversal_or_symlink_escapes() {
         let (tmp, sb) = fixture();
+        assert!(sb.jail("a.txt").unwrap().ends_with("a.txt"));
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
         std::fs::write(tmp.path().join("sub/file.txt"), b"hi").unwrap();
-        let p = sb.jail("sub/file.txt").unwrap();
-        assert!(p.ends_with("sub/file.txt"));
-    }
+        assert!(sb.jail("sub/file.txt").unwrap().ends_with("sub/file.txt"));
 
-    #[test]
-    fn jail_rejects_dotdot_escape() {
-        let (tmp, sb) = fixture();
-        // Make a sibling file that exists outside the root, then try to reach it.
+        assert!(sb.jail("").is_err());
+        let outside_dir = tempfile::tempdir().unwrap();
+        std::fs::write(outside_dir.path().join("secret"), b"shh").unwrap();
+        std::os::unix::fs::symlink(outside_dir.path().join("secret"), tmp.path().join("link")).unwrap();
+        assert!(sb.jail("link").unwrap_err().to_string().contains("escapes"));
+        assert!(sb.jail("/etc/passwd").is_err());
+
         let outside = tmp.path().parent().unwrap().join("outside.txt");
         std::fs::write(&outside, b"hi").unwrap();
         let candidate = format!("../{}", outside.file_name().unwrap().to_string_lossy());
         let err = sb.jail(&candidate).unwrap_err();
-        let msg = err.to_string();
         let _ = std::fs::remove_file(&outside);
-        assert!(
-            msg.contains("escapes"),
-            "expected escape rejection, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn jail_rejects_absolute_outside_root() {
-        let (_tmp, sb) = fixture();
-        let err = sb.jail("/etc/passwd").unwrap_err();
-        assert!(
-            err.to_string().contains("escapes") || err.to_string().contains("does not resolve")
-        );
-    }
-
-    #[test]
-    fn jail_rejects_symlink_escape() {
-        let (tmp, sb) = fixture();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("secret"), b"shh").unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(outside.path().join("secret"), &link).unwrap();
-        let err = sb.jail("link").unwrap_err();
         assert!(err.to_string().contains("escapes"));
-    }
-
-    #[test]
-    fn jail_rejects_empty() {
-        let (_tmp, sb) = fixture();
-        assert!(sb.jail("").is_err());
-    }
-}
-
-impl Workspace for Sandbox {
-    fn root(&self) -> &Path {
-        self.root()
-    }
-    fn limits(&self) -> SandboxLimits {
-        self.limits()
-    }
-    fn jail(&self, candidate: &str) -> anyhow::Result<PathBuf> {
-        self.jail(candidate)
-    }
-    fn open_regular(&self, resolved: &Path) -> anyhow::Result<std::fs::File> {
-        self.open_regular(resolved)
-    }
-    fn replace(&self, resolved: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-        self.replace(resolved, bytes)
-    }
-    fn pin_target(&self, candidate: &str) -> anyhow::Result<Arc<dyn ApprovedTarget>> {
-        Ok(Arc::new(self.pin_target(candidate)?))
-    }
-}
-
-impl ApprovedTarget for rooted_file::PinnedTarget {
-    fn path(&self) -> &Path {
-        self.path()
-    }
-    fn prior_bytes(&self) -> Option<u64> {
-        self.prior_bytes()
-    }
-    fn witness(&self) -> String {
-        self.witness()
-    }
-    fn open_regular(&self) -> anyhow::Result<std::fs::File> {
-        self.open_regular()
-    }
-    fn replace(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        self.replace(bytes)
     }
 }

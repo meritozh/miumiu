@@ -52,7 +52,6 @@ impl AttemptCoordinator {
         let mut prefixes = Vec::new();
         if req.work.is_none() {
             let prompt = req.prompts.render(
-                req.agent.feature_scope(),
                 req.features,
                 &PromptRequest {
                     session_id: req.run.thread_id.clone(),
@@ -94,14 +93,14 @@ impl AttemptCoordinator {
             .attempt
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(native);
-        let task = req.agent.prompt_parts_durable_with_turn(
-            &local,
-            req.context.user_parts.clone(),
-            model_parts,
-            prefixes,
-            req.run.clone(),
-            req.context.clone(),
-        );
+        let task = req.agent.prompt_turn(crate::agent::core::TurnInput {
+            canonical_parts: req.context.user_parts.clone(),
+            model_parts: Some(model_parts),
+            ephemeral_prefixes: prefixes,
+            run_context: Some(req.run.clone()),
+            context: Some(req.context.clone()),
+            turn: Some(&local),
+        });
         tokio::pin!(task);
         let mut watch_error = None;
         let mut clock = tokio::time::interval(std::time::Duration::from_millis(100));

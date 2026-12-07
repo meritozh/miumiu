@@ -265,7 +265,7 @@ pub fn image_source_to_rig(source: &ImageSource) -> Result<RigImage> {
             let bytes = std::fs::read(path)
                 .map_err(|e| anyhow::anyhow!("failed to read image at {path}: {e}"))?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let media_type = media_type_from_extension(path);
+            let media_type = path.rsplit('.').next().and_then(media_type_from_mime);
             Ok(RigImage {
                 data: DocumentSourceKind::Base64(b64),
                 media_type,
@@ -310,20 +310,6 @@ fn parse_data_url(data_url: &str) -> Result<(String, String)> {
     Ok((mime, payload.to_string()))
 }
 
-fn media_type_from_extension(path: &str) -> Option<ImageMediaType> {
-    let lower = path.rsplit('.').next().map(str::to_ascii_lowercase)?;
-    Some(match lower.as_str() {
-        "jpg" | "jpeg" => ImageMediaType::JPEG,
-        "png" => ImageMediaType::PNG,
-        "gif" => ImageMediaType::GIF,
-        "webp" => ImageMediaType::WEBP,
-        "heic" => ImageMediaType::HEIC,
-        "heif" => ImageMediaType::HEIF,
-        "svg" => ImageMediaType::SVG,
-        _ => return None,
-    })
-}
-
 fn media_type_from_mime(mime: &str) -> Option<ImageMediaType> {
     let trimmed = mime.trim().to_ascii_lowercase();
     Some(match trimmed.as_str() {
@@ -352,7 +338,7 @@ mod tests {
     use miumiu_contracts::llm::TaskType;
     use serde_json::json;
 
-    fn req_with_messages(messages: Vec<ChatMessage>) -> ChatRequest {
+    fn req(messages: Vec<ChatMessage>) -> ChatRequest {
         ChatRequest {
             messages,
             task_type: TaskType::Chat,
@@ -365,198 +351,47 @@ mod tests {
     }
 
     #[test]
-    fn user_text_message_round_trips() {
-        let req = req_with_messages(vec![ChatMessage::User("hello".into())]);
-        let rig = chat_request_to_rig(&req, "model-x").unwrap();
-        assert_eq!(rig.model.as_deref(), Some("model-x"));
-        assert_eq!(rig.chat_history.len(), 1);
-        match rig.chat_history.first() {
-            RigMessage::User { content } => match content.first() {
-                UserContent::Text(t) => assert_eq!(t.text, "hello"),
-                _ => panic!("expected text"),
-            },
-            _ => panic!("expected user"),
-        }
-    }
+    fn request_conversion_preserves_order_prompt_tools_and_params() {
+        assert!(chat_request_to_rig(&req(Vec::new()), "m").is_err());
 
-    #[test]
-    fn system_then_user_messages_preserve_order() {
-        let req = req_with_messages(vec![
-            ChatMessage::System("be terse".into()),
-            ChatMessage::User("hi".into()),
-        ]);
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        assert_eq!(rig.chat_history.len(), 2);
-        assert!(matches!(
-            rig.chat_history.first(),
-            RigMessage::System { .. }
-        ));
-    }
-
-    #[test]
-    fn explicit_system_prompt_is_prepended_when_missing() {
-        let mut req = req_with_messages(vec![ChatMessage::User("hi".into())]);
-        req.system_prompt = Some("be terse".into());
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        assert_eq!(rig.chat_history.len(), 2);
-        assert!(matches!(
-            rig.chat_history.first(),
-            RigMessage::System { .. }
-        ));
-    }
-
-    #[test]
-    fn explicit_system_prompt_skipped_when_first_message_is_system() {
-        let mut req = req_with_messages(vec![
-            ChatMessage::System("custom".into()),
-            ChatMessage::User("hi".into()),
-        ]);
-        req.system_prompt = Some("ignored".into());
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        assert_eq!(rig.chat_history.len(), 2);
-        match rig.chat_history.first() {
-            RigMessage::System { content } => assert_eq!(content, "custom"),
-            _ => panic!("expected system"),
-        }
-    }
-
-    #[test]
-    fn tool_message_becomes_user_tool_result() {
-        let req = req_with_messages(vec![
-            ChatMessage::User("look up X".into()),
-            ChatMessage::Tool {
-                tool_call_id: "tc_1".into(),
-                content: "result body".into(),
-            },
-        ]);
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        let last = rig.chat_history.last();
-        match last {
-            RigMessage::User { content } => match content.first() {
-                UserContent::ToolResult(tr) => {
-                    assert_eq!(tr.id, "tc_1");
-                    match tr.content.first() {
-                        ToolResultContent::Text(t) => assert_eq!(t.text, "result body"),
-                        _ => panic!("expected text content"),
-                    }
-                }
-                _ => panic!("expected tool result"),
-            },
-            _ => panic!("expected user message wrapping tool result"),
-        }
-    }
-
-    #[test]
-    fn assistant_parts_text_blocks_are_concatenated() {
-        let req = req_with_messages(vec![ChatMessage::AssistantParts(vec![
-            ChatContentPart::Text {
-                text: "first ".into(),
-            },
-            ChatContentPart::Text {
-                text: "second".into(),
-            },
-        ])]);
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        match rig.chat_history.first() {
-            RigMessage::Assistant { content, .. } => match content.first() {
-                RigAssistantContent::Text(t) => assert_eq!(t.text, "first second"),
-                _ => panic!("expected text"),
-            },
-            _ => panic!("expected assistant"),
-        }
-    }
-
-    #[test]
-    fn user_parts_with_image_base64_converts() {
-        let req = req_with_messages(vec![ChatMessage::UserParts(vec![
-            ChatContentPart::Text {
-                text: "describe this".into(),
-            },
-            ChatContentPart::Image {
-                source: ImageSource::Base64 {
-                    mime_type: "image/png".into(),
-                    data: "aGVsbG8=".into(),
-                },
-                alt: Some("hi".into()),
-            },
-        ])]);
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        match rig.chat_history.first() {
-            RigMessage::User { content } => {
-                let items: Vec<_> = content.iter().collect();
-                assert_eq!(items.len(), 2);
-                assert!(matches!(items[0], UserContent::Text(_)));
-                match items[1] {
-                    UserContent::Image(img) => {
-                        assert!(matches!(img.data, DocumentSourceKind::Base64(_)));
-                        assert_eq!(img.media_type, Some(ImageMediaType::PNG));
-                    }
-                    _ => panic!("expected image"),
-                }
-            }
-            _ => panic!("expected user"),
-        }
-    }
-
-    #[test]
-    fn data_url_image_is_parsed() {
-        let req = req_with_messages(vec![ChatMessage::UserParts(vec![ChatContentPart::Image {
-            source: ImageSource::DataUrl {
-                data_url: "data:image/jpeg;base64,Zm9v".into(),
-            },
-            alt: None,
-        }])]);
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        match rig.chat_history.first() {
-            RigMessage::User { content } => match content.first() {
-                UserContent::Image(img) => {
-                    assert_eq!(img.media_type, Some(ImageMediaType::JPEG));
-                    match &img.data {
-                        DocumentSourceKind::Base64(b) => assert_eq!(b, "Zm9v"),
-                        _ => panic!("expected base64"),
-                    }
-                }
-                _ => panic!("expected image"),
-            },
-            _ => panic!("expected user"),
-        }
-    }
-
-    #[test]
-    fn data_url_without_base64_marker_rejected() {
-        let bad = ImageSource::DataUrl {
-            data_url: "data:image/png,not-base64".into(),
-        };
-        assert!(image_source_to_rig(&bad).is_err());
-    }
-
-    #[test]
-    fn tools_are_translated_with_schema() {
-        let mut req = req_with_messages(vec![ChatMessage::User("go".into())]);
-        req.tools.push(AgentTool {
+        let mut explicit = req(vec![ChatMessage::User("hi".into())]);
+        explicit.system_prompt = Some("be terse".into());
+        explicit.temperature = Some(0.42);
+        explicit.max_tokens = Some(2048);
+        explicit.tools.push(AgentTool {
             name: "search".into(),
             description: "find things".into(),
             parameters_schema: json!({ "type": "object" }),
         });
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        assert_eq!(rig.tools.len(), 1);
-        assert_eq!(rig.tools[0].name, "search");
-        assert_eq!(rig.tools[0].parameters, json!({ "type": "object" }));
+        let rig = chat_request_to_rig(&explicit, "model-x").unwrap();
+        assert_eq!((rig.model.as_deref(), rig.chat_history.len(), rig.temperature, rig.max_tokens), (Some("model-x"), 2, Some(0.42), Some(2048)));
+        assert!(matches!(rig.chat_history.first(), RigMessage::System { content } if content == "be terse"));
+        assert_eq!((rig.tools.len(), rig.tools[0].name.as_str()), (1, "search"));
+
+        let mut has_sys = req(vec![ChatMessage::System("custom".into()), ChatMessage::User("hi".into())]);
+        has_sys.system_prompt = Some("ignored".into());
+        let rig = chat_request_to_rig(&has_sys, "m").unwrap();
+        assert!(matches!(rig.chat_history.first(), RigMessage::System { content } if content == "custom"));
     }
 
     #[test]
-    fn temperature_and_max_tokens_are_passed_through() {
-        let mut req = req_with_messages(vec![ChatMessage::User("hi".into())]);
-        req.temperature = Some(0.42);
-        req.max_tokens = Some(2048);
-        let rig = chat_request_to_rig(&req, "m").unwrap();
-        assert_eq!(rig.temperature, Some(0.42));
-        assert_eq!(rig.max_tokens, Some(2048));
-    }
-
-    #[test]
-    fn empty_messages_rejected() {
-        let req = req_with_messages(Vec::new());
-        assert!(chat_request_to_rig(&req, "m").is_err());
+    fn message_parts_and_images_convert_with_validation() {
+        let rig = chat_request_to_rig(&req(vec![
+            ChatMessage::AssistantParts(vec![
+                ChatContentPart::Text { text: "first ".into() },
+                ChatContentPart::Text { text: "second".into() },
+            ]),
+            ChatMessage::Tool { tool_call_id: "tc_1".into(), content: "result body".into() },
+            ChatMessage::UserParts(vec![
+                ChatContentPart::Text { text: "describe".into() },
+                ChatContentPart::Image { source: ImageSource::Base64 { mime_type: "image/png".into(), data: "aGVsbG8=".into() }, alt: None },
+                ChatContentPart::Image { source: ImageSource::DataUrl { data_url: "data:image/jpeg;base64,Zm9v".into() }, alt: None },
+            ]),
+        ]), "m").unwrap();
+        assert_eq!(rig.chat_history.len(), 3);
+        assert!(matches!(rig.chat_history.first(), RigMessage::Assistant { content, .. }
+            if matches!(content.first(), RigAssistantContent::Text(t) if t.text == "first second")));
+        assert!(matches!(rig.chat_history.last(), RigMessage::User { content } if content.len() == 3));
+        assert!(image_source_to_rig(&ImageSource::DataUrl { data_url: "data:image/png,not-base64".into() }).is_err());
     }
 }

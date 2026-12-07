@@ -1,9 +1,6 @@
-use miumiu_core::profiles::{FeatureId, NETWORK_WEB};
-
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use futures::StreamExt;
-use miumiu_contracts::tool::{
-    NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract,
-};
+use miumiu_core::profiles::{FeatureId, NETWORK_WEB};
 use reqwest::{header, StatusCode, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -138,7 +135,7 @@ impl ToolHandler for WebSearchHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
         let query = input["query"]
             .as_str()
@@ -171,7 +168,7 @@ impl ToolHandler for WebFetchHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &Stopped<'_>,
+        _context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
         let raw_url = input["url"]
             .as_str()
@@ -195,13 +192,12 @@ impl ToolHandler for WebFetchHandler {
 }
 
 /// Register network-backed search and fetch tools.
-
-fn native_search_tools() -> Vec<Tool> {
+pub fn search_tools() -> Vec<Tool> {
     tools_with_client(Arc::new(SafeHttpClient::default()))
 }
 
 /// Every redirect is checked against this exact origin set before DNS or I/O.
-fn native_scoped_search_tools(origins: std::collections::BTreeSet<String>) -> Vec<Tool> {
+pub(crate) fn scoped_search_tools(origins: std::collections::BTreeSet<String>) -> Vec<Tool> {
     let search = origins.contains("https://html.duckduckgo.com");
     tools_with_client(Arc::new(SafeHttpClient {
         origins: Some(origins),
@@ -640,19 +636,4 @@ mod tests {
         assert_eq!(results[0]["title"], "Example Docs");
         assert_eq!(results[0]["url"], "https://example.com/docs");
     }
-}
-
-
-pub fn search_tools() -> Vec<crate::tools::types::Tool> {
-    native_search_tools()
-        .into_iter()
-        .map(crate::tools::native::bind)
-        .collect()
-}
-
-pub(crate) fn scoped_search_tools(origins: std::collections::BTreeSet<String>) -> Vec<crate::tools::types::Tool> {
-    native_scoped_search_tools(origins)
-        .into_iter()
-        .map(crate::tools::native::bind)
-        .collect()
 }

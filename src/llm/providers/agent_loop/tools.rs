@@ -144,19 +144,20 @@ async fn run_one(
         .await?;
         receipt
     } else {
-        let mut shim = MiumiuTool::new(snapshot.clone(), &tool.expect("matched available tool"))
-            .with_call_id(id.into())
-            .with_abort(params.aborted.clone())
-            .with_events(params.events.clone())
-            .with_result_gate(wait);
-        if let Some(run) = &params.run_context {
-            shim = shim.with_run_context(run.clone());
-        }
-        if let Some(context) = &params.context {
-            shim = shim.with_context(context.clone());
-        }
+        let tool = tool.expect("matched available tool");
         params.replay_guard.store(true, Ordering::SeqCst);
-        shim.call(args).await?
+        crate::tools::rig_bridge::dispatch_tool_call(crate::tools::rig_bridge::ToolCallDispatch {
+            snapshot,
+            tool: &tool,
+            call_id: id.into(),
+            args,
+            abort: Some(params.aborted.clone()),
+            run_context: params.run_context.clone(),
+            events: Some(&params.events),
+            context: params.context.as_ref(),
+            result_gate: wait,
+        })
+        .await?
     };
     if let Some(cap) = cap {
         output = crate::runtime::context::bounded_tool_output(&output, cap);

@@ -1,4 +1,3 @@
-pub mod adapter;
 pub mod agent_loop;
 mod builtin;
 pub mod convert;
@@ -30,14 +29,6 @@ pub trait LlmAdapter: Send + Sync {
         params: AgentRunParams,
         driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
     ) -> Result<AgentRunOutput>;
-}
-
-pub type LlmAdapterRegistry = adapter::LlmAdapterRegistry<dyn LlmAdapter>;
-pub type LlmAdapterRegistration = adapter::LlmAdapterRegistration<dyn LlmAdapter>;
-impl adapter::AdapterIdentity for dyn LlmAdapter {
-    fn provider_id(&self) -> ProviderId {
-        self.provider()
-    }
 }
 #[async_trait]
 impl<P> LlmAdapter for P
@@ -163,22 +154,4 @@ provider_table!(
 
 pub fn builtin_adapters() -> Vec<Arc<dyn LlmAdapter>> {
     PROVIDERS.iter().map(|spec| (spec.adapter)()).collect()
-}
-
-#[cfg(all(test, feature = "provider-openrouter"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stale_registration_cannot_remove_replacement() {
-        let registry = LlmAdapterRegistry::new();
-        let old = registry.register(Arc::new(OpenRouterAdapter)).unwrap();
-        let replacement = registry.replace(Arc::new(OpenRouterAdapter));
-
-        drop(old);
-        assert!(registry.contains(ProviderId::OpenRouter));
-
-        drop(replacement);
-        assert!(!registry.contains(ProviderId::OpenRouter));
-    }
 }

@@ -75,7 +75,7 @@ pub(super) async fn sessions<M>(
     context: Arc<ContextCoordinator>,
     tools: Arc<ToolRegistry>,
     model: M,
-) -> (crate::runtime::chat_runtime::SessionRuntime, crate::llm::providers::LlmAdapterRegistration)
+) -> crate::runtime::chat_runtime::SessionRuntime
 where
     M: rig_core::completion::CompletionModel + 'static,
     M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
@@ -83,21 +83,18 @@ where
     let cfg = serde_json::from_value(json!({"providers":{"openai":{"apiKey":"test-only"}},"routing":{"general":{"provider":"openai","model":"work-test"},"chat":{"provider":"openai","model":"work-test"}}})).unwrap();
     let catalog = serde_json::from_value(json!([{"id":"work-test","provider":"openai","name":"work-test","limit":{"context":32768,"output":2048},"capabilities":{"tools":true,"reasoning":false,"attachment":false,"modalities":{"input":["text"],"output":["text"]}}}])).unwrap();
     let registry = Arc::new(crate::llm::registry::Registry::build(catalog, &cfg).unwrap());
-    let adapters = Arc::new(crate::llm::providers::LlmAdapterRegistry::new());
-    let lease = adapters.register(Arc::new(TestAdapter(model))).unwrap();
-    let router = Arc::new(crate::llm::router::LlmRouter::with_adapters(registry, adapters));
+    let router = Arc::new(crate::llm::router::LlmRouter::with_adapters(registry, [Arc::new(TestAdapter(model)) as Arc<dyn crate::llm::providers::LlmAdapter>]));
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default()));
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), Default::default(), Default::default(), &crate::features::standard_snapshot(), false, String::new(), &[]);
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);
     harness.restore(&context, &runs, Some(work)).await.unwrap();
-    let runtime = crate::runtime::chat_runtime::SessionRuntime::new(
+    crate::runtime::chat_runtime::SessionRuntime::new(
         builder,
         crate::runtime::chat_runtime::SessionRuntimeDependencies { harness, store: f.runtime.clone(), context, run_engine: runs, prompts, metrics: Arc::new(crate::runtime::metrics::Metrics::new()), memory_wakeup_tx: None },
         4,
-    );
-    (runtime, lease)
+    )
 }
 
 #[test]
@@ -192,7 +189,7 @@ impl ToolHandler for PauseThenNested {
     async fn execute(&self, input: &serde_json::Value, invocation: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
         let state = self.work.store.work(self.id)?;
         self.work.command_work(&self.user, self.id, state.revision, OperationId::new(), &WorkUserAction::Pause, None)?;
-        let nested = invocation.tool_snapshot().unwrap().execute("read", input, invocation).await?;
+        let nested = invocation.tool_snapshot().unwrap().execute("read", input, invocation).await;
         Ok(json!({"nested_dispatched": nested.success}))
     }
 }
@@ -209,18 +206,18 @@ async fn snapshot_gates_nested_dispatch_and_context_grants() {
     let handle = start.scope.handle();
     let snapshot = registry.execution_snapshot(&handle);
     let invocation = ToolInvocationContext::new(handle.scope(), handle.features()).with_run(input.run.clone()).with_execution(Some(handle.clone()));
-    assert!(snapshot.execute("read", &json!({}), &invocation).await.unwrap().success);
+    assert!(snapshot.execute("read", &json!({}), &invocation).await.success);
     let forged = ToolInvocationContext::new(handle.scope(), handle.features()).with_run(serde_json::from_value(serde_json::to_value(&input.run).unwrap()).unwrap());
-    assert!(!snapshot.execute("read", &json!({}), &forged).await.unwrap().success);
+    assert!(!snapshot.execute("read", &json!({}), &forged).await.success);
     let permit = handle.model_call(1, ModelCallKind::Task, 5, 50).await.unwrap();
     f.command(id, WorkUserAction::Pause).unwrap();
     permit.settle(Some(TokenUsage { input_tokens: 5, output_tokens: 10, total_tokens: 15, ..Default::default() })).await.unwrap();
     assert!(handle.model_call(2, ModelCallKind::Checkpoint, 5, 50).await.is_err());
-    assert!(!snapshot.execute("read", &json!({}), &invocation).await.unwrap().success);
+    assert!(!snapshot.execute("read", &json!({}), &invocation).await.success);
     assert_eq!((calls.load(Ordering::SeqCst), f.view(id).usage.total_tokens), (1, 15));
     handle.finish_active(3).await.unwrap();
     start.scope.revoke();
-    assert!(!snapshot.execute("read", &json!({}), &invocation).await.unwrap().success);
+    assert!(!snapshot.execute("read", &json!({}), &invocation).await.success);
     drop(delivered);
 
     let nid = create(&f, WorkBudget::default());
@@ -239,12 +236,21 @@ async fn snapshot_gates_nested_dispatch_and_context_grants() {
     let nsnap = reg2.execution_snapshot(&nh);
     let ninv = ToolInvocationContext::new(nh.scope(), nh.features()).with_run(n_in.run.clone()).with_execution(Some(nh.clone()));
     assert_eq!(nsnap.get("context").unwrap().input_schema["properties"]["request"]["anyOf"].as_array().unwrap().len(), 1);
-    assert_eq!(nsnap.execute("context", &json!({"request":{"command":"save_note","text":"nope"}}), &ninv).await.unwrap().outcome, ToolOutcome::RejectedBeforeDispatch);
-    let nested = nsnap.execute("nested", &json!({}), &ninv).await.unwrap();
+    assert_eq!(nsnap.execute("context", &json!({"request":{"command":"save_note","text":"nope"}}), &ninv).await.outcome, ToolOutcome::RejectedBeforeDispatch);
+    let nested = nsnap.execute("nested", &json!({}), &ninv).await;
     assert!(nested.success && nested.output["nested_dispatched"] == false && reads.load(Ordering::SeqCst) == 0);
-    use rig_core::tool::ToolDyn;
-    let bridge = crate::tools::rig_bridge::MiumiuTool::new(nsnap.clone(), &nsnap.get("read").unwrap()).with_run_context(n_in.run);
-    assert!(bridge.call("{}".into()).await.unwrap().contains("error") && reads.load(Ordering::SeqCst) == 0);
+    let dispatched = crate::tools::rig_bridge::dispatch_tool_call(crate::tools::rig_bridge::ToolCallDispatch {
+        snapshot: &nsnap,
+        tool: &nsnap.get("read").unwrap(),
+        call_id: "c1".into(),
+        args: "{}".into(),
+        abort: None,
+        run_context: Some(n_in.run),
+        events: None,
+        context: None,
+        result_gate: None,
+    }).await.unwrap();
+    assert!(dispatched.contains("error") && reads.load(Ordering::SeqCst) == 0);
     nh.finish_active(1).await.unwrap();
 }
 
@@ -332,7 +338,7 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
     context.begin_execution(&input, &start.scope.handle(), crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
     assert!(context.request_compaction(&input.run.thread_id).await.unwrap());
     let work = f.work_runtime();
-    let (sessions, _lease) = sessions(&f, &work, context.clone(), tools, model.clone()).await;
+    let sessions = sessions(&f, &work, context.clone(), tools, model.clone()).await;
     assert!(sessions.try_create_session(&input.run.thread_id).await.is_err());
     sessions.run_work(start).await.unwrap();
     assert_eq!((model.request_count(), f.view(id).usage.model_calls, f.view(id).usage.total_tokens, f.view(id).usage.open_segments), (2, 2, 180, 0));
@@ -349,7 +355,18 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
     assert!(serde_json::to_string(&context.restore_window(&input.run.thread_id).await.unwrap()).unwrap().contains("research result for review"));
 
     let normal = sessions.try_create_session("normal").await.unwrap();
-    assert!(normal.feature_snapshot().contains_feature_id(crate::features::WORKSPACE_READ) && normal.agent.prompt_with_context("forged work run", input.run).await.is_err());
+    assert!(
+        normal.feature_snapshot().contains_feature_id(crate::features::WORKSPACE_READ)
+            && normal
+                .agent
+                .prompt_turn(crate::agent::core::TurnInput {
+                    canonical_parts: vec![crate::llm::types::ChatContentPart::text("forged work run")],
+                    run_context: Some(input.run),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+    );
     normal.run_test_turn("ordinary chat input").await.unwrap();
     assert_eq!((model.request_count(), f.view(id).usage.model_calls), (3, 2));
     let chat = context.conversation("normal").await.unwrap();
@@ -394,16 +411,16 @@ async fn child_lease_creation_replay_and_graph_plan_revision() {
     let tools = reg.execution_snapshot(&child);
     assert_eq!(tools.list_tools().len(), 1);
     let call = ToolInvocationContext::new(child.scope(), child.features()).with_run(child.run().clone()).with_execution(Some(child.clone()));
-    assert!(tools.execute("project_read", &json!({}), &call).await.unwrap().success);
+    assert!(tools.execute("project_read", &json!({}), &call).await.success);
     for denied in ["action_bound_write", "project_write", "shell"] {
-        assert_eq!(tools.execute(denied, &json!({}), &call).await.unwrap().outcome, ToolOutcome::RejectedBeforeDispatch);
+        assert_eq!(tools.execute(denied, &json!({}), &call).await.outcome, ToolOutcome::RejectedBeforeDispatch);
     }
     child.model_call(1, ModelCallKind::Delegate, 10, 20).await.unwrap().settle(None).await.unwrap();
     assert!(root.child("new-child", &BTreeSet::new()).unwrap().model_call(1, ModelCallKind::Planner, 10, 20).await.is_err());
     assert!(root.model_call(2, ModelCallKind::Task, 10, 20).await.is_err());
     assert_eq!((f.view(id).usage.model_calls, f.view(id).usage.unsettled_calls), (1, 1));
     f.command(id, WorkUserAction::Pause).unwrap();
-    assert!(!tools.execute("project_read", &json!({}), &call).await.unwrap().success && calls.load(Ordering::SeqCst) == 1);
+    assert!(!tools.execute("project_read", &json!({}), &call).await.success && calls.load(Ordering::SeqCst) == 1);
 
     let f2 = Fixture::new();
     let mut user = f2.user("owned graph");

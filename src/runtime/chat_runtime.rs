@@ -17,8 +17,6 @@ use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{AssistantMemory, RuntimeMemoryHandle};
-#[cfg(test)]
-use crate::plugins::AgentPlugin;
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{
     AttachmentRef, ConversationEvent, ConversationItemContent, ConversationStatus,
@@ -31,7 +29,7 @@ use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
 use crate::workflow::WorkflowRunner;
-use miumiu_contracts::prompt::Prompts;
+use crate::agent::prompt::PromptRuntime;
 
 #[cfg(any(test, feature = "feature-memory"))]
 const MEMORY_WORKER_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
@@ -55,7 +53,7 @@ pub struct SessionAgent {
     store: Arc<RuntimeStore>,
     context: Arc<ContextCoordinator>,
     run_engine: Arc<RunEngine>,
-    prompts: Arc<dyn Prompts>,
+    prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
     conversation_tx: broadcast::Sender<ConversationEvent>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
@@ -74,7 +72,7 @@ pub struct SessionRuntime {
     store: Arc<RuntimeStore>,
     context: Arc<ContextCoordinator>,
     run_engine: Arc<RunEngine>,
-    prompts: Arc<dyn Prompts>,
+    prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     default_session: Arc<SessionAgent>,
@@ -86,7 +84,7 @@ pub(crate) struct SessionRuntimeDependencies {
     pub store: Arc<RuntimeStore>,
     pub context: Arc<ContextCoordinator>,
     pub run_engine: Arc<RunEngine>,
-    pub prompts: Arc<dyn Prompts>,
+    pub prompts: Arc<PromptRuntime>,
     pub metrics: Arc<Metrics>,
     pub memory_wakeup_tx: Option<mpsc::Sender<()>>,
 }
@@ -144,7 +142,7 @@ impl SessionRuntime {
         self.store.ensure_chat_session("default", "chat").await
     }
 
-    pub(crate) fn prompts(&self) -> &Arc<dyn Prompts> {
+    pub(crate) fn prompts(&self) -> &Arc<PromptRuntime> {
         &self.prompts
     }
 
@@ -271,7 +269,7 @@ fn build_session_agent(
     store: &Arc<RuntimeStore>,
     context: &Arc<ContextCoordinator>,
     run_engine: &Arc<RunEngine>,
-    prompts: &Arc<dyn Prompts>,
+    prompts: &Arc<PromptRuntime>,
     metrics: &Arc<Metrics>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
     feature_snapshot: Arc<FeatureSnapshot>,
@@ -1081,8 +1079,6 @@ pub struct Runtime {
     pub(crate) graph_engine: Option<Arc<GraphEngine>>,
     pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
-    #[cfg(test)]
-    pub(crate) plugins: Arc<Vec<AgentPlugin>>,
     pub(crate) workflow_runner: Option<Arc<WorkflowRunner>>,
     pub(crate) subagent_registry: Arc<SubAgentRegistry>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
@@ -1133,7 +1129,7 @@ impl Runtime {
         &self.store
     }
 
-    pub fn prompts(&self) -> &Arc<dyn Prompts> {
+    pub fn prompts(&self) -> &Arc<PromptRuntime> {
         self.session_runtime.prompts()
     }
 
@@ -1229,8 +1225,6 @@ impl Runtime {
             tools,
             metrics,
             subagents,
-            #[cfg(test)]
-            extensions,
             sessions,
             memory: memory_services,
             graph,
@@ -1244,8 +1238,6 @@ impl Runtime {
         let runtime_memory = memory_services.as_ref().map(|s| s.runtime.clone());
         let memory_wakeup_tx = memory_services.as_ref().map(|s| s.wakeup_tx.clone());
         let workspace_root = sandbox.root().to_path_buf();
-        #[cfg(test)]
-        let plugins = Arc::new(extensions.packages.clone());
         let mcp_manager = mcp.as_ref().map(|m| m.manager.clone());
         let plugin_mcp_servers = mcp
             .as_ref()
@@ -1267,8 +1259,6 @@ impl Runtime {
             graph_engine,
             mcp_manager,
             skills,
-            #[cfg(test)]
-            plugins,
             workflow_runner,
             subagent_registry: subagents,
             llm_registry,
@@ -1738,7 +1728,6 @@ mod tests {
                         stop_reason: StopReason::Stop,
                         usage: Default::default(),
                         compaction_summary: None,
-                        canonical_prompt_applied: false,
                     })
                 }
                 MockMode::BudgetStop(reason) => {
@@ -1749,7 +1738,6 @@ mod tests {
                         stop_reason: reason.clone(),
                         usage: Default::default(),
                         compaction_summary: None,
-                        canonical_prompt_applied: true,
                     })
                 }
                 MockMode::FailCapture(slot) => {
@@ -1973,7 +1961,6 @@ mod tests {
         write_test_config(&paths, Some("./plugins/demo-plugin"));
 
         let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
-        assert_eq!((runtime.plugins.len(), runtime.plugins[0].name.as_str()), (1, "demo-plugin"));
         assert_eq!(runtime.skills.iter().any(|s| s.invocation_name == "demo-plugin:demo-skill"), runtime.feature_snapshot().contains_feature_id(crate::features::EXTENSION_SKILLS));
         let tools: std::collections::HashSet<_> = runtime.default_session().agent.tool_definitions().into_iter().map(|t| t.name).collect();
         for (name, feat) in [("read", crate::features::WORKSPACE_READ), ("write", crate::features::WORKSPACE_WRITE), ("shell", crate::features::PROCESS_SHELL), ("web_search", crate::features::NETWORK_WEB), ("delegate", crate::features::ORCHESTRATION_DELEGATE)] {

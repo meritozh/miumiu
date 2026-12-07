@@ -153,7 +153,6 @@ fn params(turn: Arc<ContextTurn>, registry: &TestRegistry, events: broadcast::Se
             ..Default::default()
         })),
         max_context_messages: 48,
-        max_context_tokens: None,
         aborted: Arc::new(AtomicBool::new(false)),
         events,
         model_output_limit: 2048,
@@ -164,7 +163,6 @@ fn params(turn: Arc<ContextTurn>, registry: &TestRegistry, events: broadcast::Se
         replay_guard: Arc::new(AtomicBool::new(false)),
         model_context_limit: budget,
         model_input_limit: None,
-        explicit_context_budget: None,
         additional_params: None,
     }
 }
@@ -434,8 +432,7 @@ async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() 
 
 #[tokio::test]
 async fn inspected_context_revision_and_reference_properties_through_model_tool() {
-    use crate::tools::rig_bridge::MiumiuTool;
-    use rig_core::tool::ToolDyn;
+    use crate::tools::rig_bridge::{dispatch_tool_call, ToolCallDispatch};
     let (tmp, coordinator) = coordinator();
     let active = turn(&coordinator, "inspect-then-revise").await;
     let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();
@@ -457,19 +454,37 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
     let tool = coordinator.tool();
     reg.register_shared(tool.clone());
     let snap = reg.snapshot(FeatureScopeId::GLOBAL, &standard_snapshot());
-    MiumiuTool::new(snap.clone(), &tool).with_context(active.clone()).with_run_context(active.run.clone()).with_call_id("inspect-old".into())
-        .call(json!({"request":{"command":"inspect","pin":old}}).to_string()).await.unwrap();
+    dispatch_tool_call(ToolCallDispatch {
+        snapshot: &snap,
+        tool: &tool,
+        call_id: "inspect-old".into(),
+        args: json!({"request":{"command":"inspect","pin":old}}).to_string(),
+        abort: None,
+        run_context: Some(active.run.clone()),
+        events: None,
+        context: Some(&active),
+        result_gate: None,
+    }).await.unwrap();
     input.properties.insert("text".into(), json!("new decision"));
     let mut model_input = serde_json::to_value(&input).unwrap();
     model_input["properties"] = Value::Array(input.properties.iter().map(|(n, v)| json!({"name":n,"value":v})).collect());
-    MiumiuTool::new(snap, &tool).with_context(active.clone()).with_run_context(active.run.clone()).with_call_id("revise-old".into())
-        .call(json!({"request":{"command":"revise","expected":old,"input":model_input}}).to_string()).await.unwrap();
+    dispatch_tool_call(ToolCallDispatch {
+        snapshot: &snap,
+        tool: &tool,
+        call_id: "revise-old".into(),
+        args: json!({"request":{"command":"revise","expected":old,"input":model_input}}).to_string(),
+        abort: None,
+        run_context: Some(active.run.clone()),
+        events: None,
+        context: Some(&active),
+        result_gate: None,
+    }).await.unwrap();
     assert_eq!(store.head(&old.record).unwrap().pin.revision, 2);
     let (call, result) = store.tool_history(&active.run.thread_id, "revise-old").unwrap();
     assert!(call.unwrap().sources.contains(&old));
     let result = result.unwrap();
     drop(store);
-    drop((reg, tool, active, coordinator));
+    drop((snap, reg, tool, active, coordinator));
     let recovered = ContextCoordinator::new(
         Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap()),
         Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap()),

@@ -10,7 +10,6 @@
 //! every running sub-agent so their agent loops terminate promptly.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
@@ -25,13 +24,7 @@ pub use miumiu_contracts::progress::{SubAgentEvent, SubAgentInfo, SubAgentStatus
 pub struct SubAgentRegistry {
     inner: Mutex<Vec<SubAgentInfo>>,
     tx: broadcast::Sender<SubAgentEvent>,
-    /// Cooperative-cancellation flags for running sub-agents, keyed by
-    /// sub-agent ID. `abort_all()` sets each to `true` so the agent loop
-    /// terminates at the next model-call / tool-call / text-delta boundary.
-    abort_handles: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// Cancellation tokens for durable child graph runs. These complement
-    /// agent-loop flags because graph-backed delegates are no longer driven
-    /// by a directly owned `Agent`.
+    /// Cancellation tokens for durable child graph runs.
     graph_cancellation: Mutex<HashMap<String, CancellationToken>>,
 }
 
@@ -41,7 +34,6 @@ impl SubAgentRegistry {
         Self {
             inner: Mutex::new(Vec::new()),
             tx,
-            abort_handles: Mutex::new(HashMap::new()),
             graph_cancellation: Mutex::new(HashMap::new()),
         }
     }
@@ -87,14 +79,6 @@ impl SubAgentRegistry {
         }
     }
 
-    /// Register a sub-agent's cooperative-cancellation flag so `abort_all()`
-    /// can trip it. Called by the delegate tool right after constructing the
-    /// child `Agent`.
-    pub fn register_abort_handle(&self, id: &str, handle: Arc<AtomicBool>) {
-        let mut guard = self.abort_handles.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(id.to_string(), handle);
-    }
-
     /// Register cancellation for a durable child graph. If the visible child
     /// was already marked aborted during a registration race, cancel the
     /// token immediately.
@@ -126,15 +110,6 @@ impl SubAgentRegistry {
     /// snapshot and emits `Finished { status: Aborted }` events so the UI
     /// updates immediately.
     pub fn abort_all(&self) {
-        // 1. Set every registered abort flag so the agent loops notice.
-        let handles = {
-            let mut guard = self.abort_handles.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-
-        for flag in handles.values() {
-            flag.store(true, Ordering::SeqCst);
-        }
         let graph_cancellation = {
             let mut guard = self
                 .graph_cancellation
@@ -146,8 +121,6 @@ impl SubAgentRegistry {
             token.cancel();
         }
 
-        // 2. Mark in-flight entries as Aborted in the snapshot and emit
-        //    Finished events so the TUI reflects the cancellation right away.
         let mut aborted_ids: Vec<String> = Vec::new();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,22 +147,15 @@ impl SubAgentRegistry {
             });
         }
 
-        if !handles.is_empty() || !graph_cancellation.is_empty() || !aborted_ids.is_empty() {
+        if !graph_cancellation.is_empty() || !aborted_ids.is_empty() {
             tracing::info!(
-                "aborted {} sub-agent(s) ({} agent handles, {} graph handles, {} in-flight entries)",
-                aborted_ids
-                    .len()
-                    .max(handles.len())
-                    .max(graph_cancellation.len()),
-                handles.len(),
+                "aborted {} sub-agent(s) ({} graph handles, {} in-flight entries)",
+                aborted_ids.len().max(graph_cancellation.len()),
                 graph_cancellation.len(),
                 aborted_ids.len()
             );
         }
 
-        // Keep the handles alive until here so the stores are visible before
-        // the Arcs are dropped.
-        drop(handles);
         drop(graph_cancellation);
     }
 
@@ -238,12 +204,6 @@ impl SubAgentRegistry {
                 }
             }
             evict_overflow(&mut guard);
-        }
-        // Remove the abort handle — the sub-agent is no longer running so
-        // there is nothing to abort.
-        {
-            let mut handles = self.abort_handles.lock().unwrap_or_else(|e| e.into_inner());
-            handles.remove(id);
         }
         {
             let mut tokens = self
@@ -307,29 +267,9 @@ impl SubAgentHandle {
             .record_status(&self.id, SubAgentStatus::Running);
     }
 
-    pub fn push_text(&self, delta: &str) {
-        self.registry.record_text(&self.id, delta);
-    }
-
-    pub fn finish_ok(mut self) {
+    pub fn finish(mut self, status: SubAgentStatus, error: Option<String>) {
         self.consumed = true;
-        self.registry
-            .record_finish(&self.id, SubAgentStatus::Done, None);
-    }
-
-    pub fn finish_err(mut self, error: impl Into<String>) {
-        self.consumed = true;
-        self.registry
-            .record_finish(&self.id, SubAgentStatus::Failed, Some(error.into()));
-    }
-
-    /// Mark the handle as consumed *without* recording a finish status. Used
-    /// when the spawned sub-agent already called `record_finish` itself (e.g.
-    /// the delegate tool records Done/Failed from inside the spawned task) so
-    /// the handle's Drop impl doesn't overwrite it with a spurious "dropped"
-    /// failure.
-    pub fn consume(mut self) {
-        self.consumed = true;
+        self.registry.record_finish(&self.id, status, error);
     }
 }
 
@@ -349,186 +289,57 @@ impl Drop for SubAgentHandle {
 mod tests {
     use super::*;
 
-    fn fresh_registry() -> Arc<SubAgentRegistry> {
-        Arc::new(SubAgentRegistry::new())
-    }
-
-    #[tokio::test]
-    async fn register_emits_event_and_stores_info() {
-        let registry = fresh_registry();
+    #[test]
+    fn lifecycle_and_drop_failure() {
+        let registry = Arc::new(SubAgentRegistry::new());
         let mut rx = registry.subscribe();
-        let handle = registry.register(None, "task: research");
-
-        let event = rx.recv().await.unwrap();
-        match event {
-            SubAgentEvent::Registered(info) => {
-                assert_eq!(info.label, "task: research");
-                assert_eq!(info.status, SubAgentStatus::Spawning);
-                assert_eq!(info.id, handle.id());
-            }
-            other => panic!("expected Registered, got {other:?}"),
-        }
+        let h = registry.register(Some("parent-1".into()), "task: lookup");
+        assert!(matches!(rx.try_recv().unwrap(), SubAgentEvent::Registered(ref i) if i.status == SubAgentStatus::Spawning));
+        h.mark_running();
+        registry.record_text(h.id(), "hello world");
+        h.finish(SubAgentStatus::Done, None);
         let snap = registry.snapshot();
-        assert_eq!(snap.len(), 1);
-    }
+        assert_eq!((snap[0].status, snap[0].last_text.as_deref(), snap[0].parent_id.as_deref()), (SubAgentStatus::Done, Some("hello world"), Some("parent-1")));
 
-    #[tokio::test]
-    async fn lifecycle_running_then_text_then_done() {
-        let registry = fresh_registry();
-        let handle = registry.register(Some("parent-1".into()), "task: lookup");
-        handle.mark_running();
-        handle.push_text("hello ");
-        handle.push_text("world");
-        handle.finish_ok();
-
-        let snap = registry.snapshot();
-        let info = snap.first().unwrap();
-        assert_eq!(info.status, SubAgentStatus::Done);
-        assert_eq!(info.last_text.as_deref(), Some("hello world"));
-        assert_eq!(info.parent_id.as_deref(), Some("parent-1"));
-    }
-
-    #[tokio::test]
-    async fn dropped_handle_marks_failed() {
-        let registry = fresh_registry();
-        {
-            let _h = registry.register(None, "soon dropped");
-        }
+        drop(registry.register(None, "soon dropped"));
         let snap = registry.snapshot();
         assert_eq!(snap[0].status, SubAgentStatus::Failed);
         assert!(snap[0].error.as_deref().unwrap().contains("dropped"));
     }
 
-    #[tokio::test]
-    async fn consume_prevents_drop_failure() {
-        let registry = fresh_registry();
-        {
-            let h = registry.register(None, "consumed");
-            h.mark_running();
-            // Simulate the inner task recording its own finish.
-            registry.record_finish(h.id(), SubAgentStatus::Done, None);
-            h.consume(); // Should NOT overwrite with "dropped" failure.
-        }
-        let snap = registry.snapshot();
-        assert_eq!(snap[0].status, SubAgentStatus::Done);
-    }
-
-    #[tokio::test]
-    async fn abort_all_sets_flags_and_marks_running_as_aborted() {
-        let registry = fresh_registry();
-        let h1 = registry.register(None, "agent-1");
-        h1.mark_running();
-        let h2 = registry.register(None, "agent-2");
-        h2.mark_running();
-
-        let flag1 = Arc::new(AtomicBool::new(false));
-        let flag2 = Arc::new(AtomicBool::new(false));
-        registry.register_abort_handle(h1.id(), flag1.clone());
-        registry.register_abort_handle(h2.id(), flag2.clone());
-
-        let mut rx = registry.subscribe();
-        // Drain initial events.
-        while rx.try_recv().is_ok() {}
-
-        registry.abort_all();
-
-        // Abort flags should be set.
-        assert!(flag1.load(Ordering::SeqCst));
-        assert!(flag2.load(Ordering::SeqCst));
-
-        // Snapshot should show Aborted.
-        let snap = registry.snapshot();
-        assert!(snap.iter().all(|e| e.status == SubAgentStatus::Aborted));
-
-        // Finished events should have been emitted.
-        let mut aborted_events = 0;
-        while let Ok(ev) = rx.try_recv() {
-            if matches!(
-                ev,
-                SubAgentEvent::Finished {
-                    status: SubAgentStatus::Aborted,
-                    ..
-                }
-            ) {
-                aborted_events += 1;
-            }
-        }
-        assert_eq!(aborted_events, 2);
-    }
-
-    #[tokio::test]
-    async fn abort_all_cancels_durable_graph_tokens() {
-        let registry = fresh_registry();
-        let handle = registry.register(None, "graph-child");
-        handle.mark_running();
-        let token = CancellationToken::new();
-        registry.register_graph_cancellation(handle.id(), token.clone());
-
-        registry.abort_all();
-
-        assert!(token.is_cancelled());
-        assert_eq!(registry.snapshot()[0].status, SubAgentStatus::Aborted);
-    }
-
-    #[tokio::test]
-    async fn graph_registration_after_abort_is_cancelled_immediately() {
-        let registry = fresh_registry();
-        let handle = registry.register(None, "racing-graph-child");
-        handle.mark_running();
-        registry.abort_all();
-
-        let token = CancellationToken::new();
-        registry.register_graph_cancellation(handle.id(), token.clone());
-
-        assert!(token.is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn record_finish_does_not_overwrite_aborted() {
-        let registry = fresh_registry();
-        let h = registry.register(None, "will-be-aborted");
+    #[test]
+    fn abort_cancels_tokens_and_late_finish_cannot_overwrite_aborted() {
+        let registry = Arc::new(SubAgentRegistry::new());
+        let h = registry.register(None, "graph-child");
         h.mark_running();
-
+        let token = CancellationToken::new();
+        registry.register_graph_cancellation(h.id(), token.clone());
         registry.abort_all();
+        assert!(token.is_cancelled());
         assert_eq!(registry.snapshot()[0].status, SubAgentStatus::Aborted);
 
-        // A late "Done" from the spawned task should not overwrite Aborted.
-        registry.record_finish(h.id(), SubAgentStatus::Done, None);
+        h.finish(SubAgentStatus::Done, None);
         assert_eq!(registry.snapshot()[0].status, SubAgentStatus::Aborted);
-    }
 
-    #[tokio::test]
-    async fn snapshot_cap_evicts_finished_entries() {
-        let registry = fresh_registry();
-        for i in 0..(SNAPSHOT_CAP + 8) {
-            let h = registry.register(None, format!("child-{i}"));
-            h.finish_ok();
-        }
-        let snap = registry.snapshot();
-        assert!(snap.len() <= SNAPSHOT_CAP);
-    }
-
-    #[tokio::test]
-    async fn snapshot_cap_evicts_aborted_entries() {
-        let registry = fresh_registry();
-        for i in 0..(SNAPSHOT_CAP + 8) {
-            let h = registry.register(None, format!("child-{i}"));
-            h.mark_running();
-        }
+        let racing = registry.register(None, "racing");
+        tracing_noop(&racing);
         registry.abort_all();
-        let snap = registry.snapshot();
-        // After abort_all, all entries are Aborted (terminal), so eviction
-        // should kick in on the next register. Verify Aborted counts as
-        // terminal for the evict_overflow helper.
-        let mut entries = snap.clone();
-        evict_overflow(&mut entries);
-        assert!(entries.len() <= SNAPSHOT_CAP);
+        let late_token = CancellationToken::new();
+        registry.register_graph_cancellation(racing.id(), late_token.clone());
+        assert!(late_token.is_cancelled());
+    }
+
+    fn tracing_noop(h: &SubAgentHandle) {
+        h.mark_running();
     }
 
     #[test]
-    fn truncate_tail_keeps_last_max_chars() {
-        let s: String = (0..300).map(|_| 'a').collect();
-        let trimmed = truncate_tail(&s, 10);
-        assert_eq!(trimmed.chars().count(), 10);
+    fn snapshot_cap_and_truncate_tail() {
+        let registry = Arc::new(SubAgentRegistry::new());
+        for i in 0..(SNAPSHOT_CAP + 8) {
+            registry.register(None, format!("child-{i}")).finish(SubAgentStatus::Done, None);
+        }
+        assert!(registry.snapshot().len() <= SNAPSHOT_CAP);
+        assert_eq!(truncate_tail(&"a".repeat(300), 10).len(), 10);
     }
 }

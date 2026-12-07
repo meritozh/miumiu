@@ -1276,19 +1276,9 @@ async fn execute_tool_request(
     {
         return internal_error("recordDirectToolOriginal", &error);
     }
-    let result = match snapshot
+    let result = snapshot
         .execute(&request.tool, &request.input, &context)
-        .await
-    {
-        Ok(result) => result,
-        Err(error) => crate::tools::types::ToolResult {
-            context_sources: Vec::new(),
-            success: false,
-            output: Value::Null,
-            outcome: crate::tools::types::ToolOutcome::dispatched_failure(tool.effect),
-            error: Some(sanitize_error(&error)),
-        },
-    };
+        .await;
     if let Err(error) = complete_direct_tool(runtime, session, &request, &result).await {
         return internal_error("recordToolEnd", &error);
     }
@@ -6333,7 +6323,6 @@ mod tests {
         // Prompt contribution includes project workspace & instructions for that session.
         let session = runtime.get_session(&scoped_session_id).await.unwrap();
         let rendered = runtime.prompts().render(
-            session.feature_scope(),
             session.feature_snapshot(),
             &miumiu_contracts::prompt::PromptRequest {
                 session_id: scoped_session_id.clone(),

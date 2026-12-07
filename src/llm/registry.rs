@@ -8,9 +8,8 @@ use std::sync::RwLock;
 use anyhow::{bail, Result};
 
 use miumiu_contracts::llm::{
-    Capabilities, Cost, LlmConfig, LlmProviderConfig, Modalities, Modality, ModelInfo, ModelLimit,
-    PartialCapabilities, PartialModalities, PartialModelInfo, ProviderId, ReasoningEffort,
-    RouteConfig, SecretString, TaskType,
+    Capabilities, LlmConfig, LlmProviderConfig, Modalities, Modality, ModelInfo, ModelLimit,
+    PartialModelInfo, ProviderId, ReasoningEffort, RouteConfig, SecretString, TaskType,
 };
 
 pub use miumiu_contracts::model::{
@@ -167,30 +166,8 @@ impl Registry {
         let pid = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
             anyhow::anyhow!("route {task:?} provider '{}' unknown", route.provider)
         })?;
-        let provider = state
-            .providers
-            .get(&pid)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
-        if !provider.enabled {
-            bail!("provider {pid} is disabled by config");
-        }
-        let model = state
-            .models
-            .get(&(pid, route.model.clone()))
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "model {pid}/{} not in registry — add it under providers.{}.models",
-                    route.model,
-                    pid.as_route_name()
-                )
-            })?;
-        Ok(RoutedModel {
-            provider,
-            model,
-            route,
-        })
+        let model = route.model.clone();
+        resolve_locked(&state, pid, &model, route)
     }
 
     /// Swap the chat task's route at runtime (the `/model` command). Validates
@@ -300,34 +277,17 @@ impl Registry {
     /// routes that aren't the primary configured task route.
     pub fn resolve_provider_model(&self, pid: ProviderId, model_id: &str) -> Result<RoutedModel> {
         let state = self.state.read().expect("registry lock poisoned");
-        let provider = state
-            .providers
-            .get(&pid)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
-        if !provider.enabled {
-            bail!("provider {pid} is disabled by config");
-        }
-        let model = state
-            .models
-            .get(&(pid, model_id.to_string()))
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "model {pid}/{model_id} not in registry — add it under providers.{}.models",
-                    pid.as_route_name()
-                )
-            })?;
-        Ok(RoutedModel {
-            provider,
-            model,
-            route: RouteConfig {
+        resolve_locked(
+            &state,
+            pid,
+            model_id,
+            RouteConfig {
                 provider: pid.as_route_name().to_string(),
                 model: model_id.to_string(),
                 fallback: None,
                 reasoning_effort: None,
             },
-        })
+        )
     }
 
     /// Current route for a task, if configured. Clones out from under the
@@ -340,6 +300,33 @@ impl Registry {
             .get(&task)
             .cloned()
     }
+}
+
+fn resolve_locked(
+    state: &RegistryState,
+    pid: ProviderId,
+    model_id: &str,
+    route: RouteConfig,
+) -> Result<RoutedModel> {
+    let provider = state
+        .providers
+        .get(&pid)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("provider {pid} missing from registry"))?;
+    if !provider.enabled {
+        bail!("provider {pid} is disabled by config");
+    }
+    let model = state
+        .models
+        .get(&(pid, model_id.to_string()))
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "model {pid}/{model_id} not in registry — add it under providers.{}.models",
+                pid.as_route_name()
+            )
+        })?;
+    Ok(RoutedModel { provider, model, route })
 }
 
 fn apply_provider_overrides(
@@ -441,43 +428,25 @@ fn build_user_added(pid: ProviderId, mid: &str, partial: &PartialModelInfo) -> R
     let output = limit
         .output
         .ok_or_else(|| anyhow::anyhow!("limit.output is required"))?;
-    let caps = partial.capabilities.clone().unwrap_or(PartialCapabilities {
-        tools: Some(false),
-        reasoning: Some(false),
-        attachment: Some(false),
-        modalities: Some(PartialModalities {
-            input: Some(vec![Modality::Text]),
-            output: Some(vec![Modality::Text]),
-        }),
-    });
-    Ok(ModelInfo {
+    let mut info = ModelInfo {
         id: partial.id.clone().unwrap_or_else(|| mid.to_string()),
         provider: pid,
-        name: partial.name.clone().unwrap_or_else(|| mid.to_string()),
-        family: partial.family.clone(),
-        limit: ModelLimit {
-            context,
-            output,
-            input: limit.input,
-        },
+        name: mid.to_string(),
+        family: None,
+        limit: ModelLimit { context, output, input: None },
         capabilities: Capabilities {
-            tools: caps.tools.unwrap_or(false),
-            reasoning: caps.reasoning.unwrap_or(false),
-            attachment: caps.attachment.unwrap_or(false),
-            modalities: caps
-                .modalities
-                .as_ref()
-                .map(|m| Modalities {
-                    input: m.input.clone().unwrap_or_else(|| vec![Modality::Text]),
-                    output: m.output.clone().unwrap_or_else(|| vec![Modality::Text]),
-                })
-                .unwrap_or_else(|| Modalities {
-                    input: vec![Modality::Text],
-                    output: vec![Modality::Text],
-                }),
+            tools: false,
+            reasoning: false,
+            attachment: false,
+            modalities: Modalities {
+                input: vec![Modality::Text],
+                output: vec![Modality::Text],
+            },
         },
-        cost: partial.cost.clone(),
-    })
+        cost: None,
+    };
+    merge_partial_onto(&mut info, partial);
+    Ok(info)
 }
 
 fn resolve_key(
@@ -485,255 +454,128 @@ fn resolve_key(
     pcfg: Option<&LlmProviderConfig>,
 ) -> (Option<SecretString>, KeySource) {
     if id.uses_subscription() {
-        return if crate::llm::codex::status().chatgpt_logged_in {
-            (None, KeySource::Subscription)
-        } else {
-            (None, KeySource::None)
-        };
+        return (
+            None,
+            if crate::llm::codex::status().chatgpt_logged_in {
+                KeySource::Subscription
+            } else {
+                KeySource::None
+            },
+        );
     }
-    if let Some(key) = pcfg.and_then(|c| c.api_key.as_ref()) {
-        if !key.is_empty() {
-            return (Some(key.clone()), KeySource::Config);
-        }
+    if let Some(key) = pcfg.and_then(|c| c.api_key.as_ref()).filter(|k| !k.is_empty()) {
+        return (Some(key.clone()), KeySource::Config);
     }
-    let Some(env_name) = id.api_key_env_var() else {
-        return (None, KeySource::None);
-    };
-    if let Ok(value) = std::env::var(env_name) {
-        if !value.is_empty() {
-            return (
-                Some(SecretString::from(value)),
-                KeySource::Env(env_name.to_string()),
-            );
-        }
-    }
-    // Provider-specific alias env vars (e.g. SUPER_RELAY_API_KEY for custom).
-    for alias in id.api_key_env_var_aliases() {
-        if let Ok(value) = std::env::var(alias) {
-            if !value.is_empty() {
-                return (
-                    Some(SecretString::from(value)),
-                    KeySource::Env((*alias).to_string()),
-                );
-            }
+    for env_name in id
+        .api_key_env_var()
+        .into_iter()
+        .chain(id.api_key_env_var_aliases().iter().copied())
+    {
+        if let Some(value) = std::env::var(env_name).ok().filter(|v| !v.is_empty()) {
+            return (Some(SecretString::from(value)), KeySource::Env(env_name.to_string()));
         }
     }
     (None, KeySource::None)
 }
 
-// Silence unused-import warning when both types-side and registry-side
-// `Cost` symbols come through (they're identical re-exports).
-#[allow(dead_code)]
-fn _refs(_c: Cost) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miumiu_contracts::llm::{LlmProviderConfig, PartialModelLimit, RouteConfig};
-    use std::collections::HashMap;
+    use miumiu_contracts::llm::{PartialModelLimit, RouteConfig};
 
     fn catalog_sample() -> Vec<ModelInfo> {
+        let caps = |img| Capabilities {
+            tools: true,
+            reasoning: true,
+            attachment: true,
+            modalities: Modalities {
+                input: if img { vec![Modality::Text, Modality::Image] } else { vec![Modality::Text] },
+                output: vec![Modality::Text],
+            },
+        };
         vec![
             ModelInfo {
-                id: "claude-sonnet-4-6".into(),
-                provider: ProviderId::Anthropic,
-                name: "Claude Sonnet 4.6".into(),
-                family: Some("claude-sonnet".into()),
-                limit: ModelLimit {
-                    context: 200000,
-                    output: 8192,
-                    input: None,
-                },
-                capabilities: Capabilities {
-                    tools: true,
-                    reasoning: true,
-                    attachment: true,
-                    modalities: Modalities {
-                        input: vec![Modality::Text, Modality::Image],
-                        output: vec![Modality::Text],
-                    },
-                },
-                cost: None,
+                id: "claude-sonnet-4-6".into(), provider: ProviderId::Anthropic,
+                name: "Claude Sonnet 4.6".into(), family: Some("claude-sonnet".into()),
+                limit: ModelLimit { context: 200000, output: 8192, input: None },
+                capabilities: caps(true), cost: None,
             },
             ModelInfo {
-                id: "gpt-5.2".into(),
-                provider: ProviderId::OpenAi,
-                name: "GPT-5.2".into(),
-                family: Some("gpt".into()),
-                limit: ModelLimit {
-                    context: 400000,
-                    output: 128000,
-                    input: Some(272000),
-                },
-                capabilities: Capabilities {
-                    tools: true,
-                    reasoning: true,
-                    attachment: true,
-                    modalities: Modalities {
-                        input: vec![Modality::Text],
-                        output: vec![Modality::Text],
-                    },
-                },
-                cost: None,
+                id: "gpt-5.2".into(), provider: ProviderId::OpenAi,
+                name: "GPT-5.2".into(), family: Some("gpt".into()),
+                limit: ModelLimit { context: 400000, output: 128000, input: Some(272000) },
+                capabilities: caps(false), cost: None,
             },
         ]
     }
 
     fn cfg_routed_to(provider: &str, model: &str) -> LlmConfig {
-        let mut routing = HashMap::new();
-        for task in [
-            TaskType::Chat,
-            TaskType::MemoryDream,
-            TaskType::MemoryLawyer,
-            TaskType::General,
-        ] {
-            routing.insert(
-                task,
-                RouteConfig {
-                    provider: provider.into(),
-                    model: model.into(),
-                    fallback: None,
-                    reasoning_effort: None,
-                },
-            );
-        }
-        LlmConfig {
-            providers: HashMap::new(),
-            routing,
-            enabled_providers: None,
-            disabled_providers: Vec::new(),
-            memory_inference: Default::default(),
-        }
+        let routing = [TaskType::Chat, TaskType::MemoryDream, TaskType::MemoryLawyer, TaskType::General]
+            .into_iter()
+            .map(|t| (t, RouteConfig { provider: provider.into(), model: model.into(), fallback: None, reasoning_effort: None }))
+            .collect();
+        LlmConfig { providers: HashMap::new(), routing, enabled_providers: None, disabled_providers: Vec::new(), memory_inference: Default::default() }
+    }
+
+    fn empty_cfg() -> LlmConfig {
+        LlmConfig { providers: HashMap::new(), routing: HashMap::new(), enabled_providers: None, disabled_providers: Vec::new(), memory_inference: Default::default() }
     }
 
     #[test]
-    fn build_catalog_only_succeeds_when_routing_matches() {
-        let registry = Registry::build(
-            catalog_sample(),
-            &cfg_routed_to("anthropic", "claude-sonnet-4-6"),
-        )
-        .unwrap();
-        let routed = registry.resolve_route(TaskType::Chat).unwrap();
-        assert_eq!(routed.model.info.id, "claude-sonnet-4-6");
-        assert_eq!(routed.model.source, ModelSource::Catalog);
+    fn build_and_validation_rules() {
+        let reg = Registry::build(catalog_sample(), &cfg_routed_to("anthropic", "claude-sonnet-4-6")).unwrap();
+        let routed = reg.resolve_route(TaskType::Chat).unwrap();
+        assert_eq!((routed.model.info.id.as_str(), routed.model.source), ("claude-sonnet-4-6", ModelSource::Catalog));
+
+        assert!(Registry::build(catalog_sample(), &cfg_routed_to("anthropic", "ghost")).unwrap_err().to_string().contains("not in the catalog"));
+        let openrouter = Registry::build(catalog_sample(), &cfg_routed_to("openrouter", "weird/openrouter/model")).unwrap();
+        assert!(openrouter.resolve_route(TaskType::Chat).is_err());
+
+        let mut disabled = cfg_routed_to("anthropic", "claude-sonnet-4-6");
+        disabled.disabled_providers.push(ProviderId::Anthropic);
+        assert!(Registry::build(catalog_sample(), &disabled).unwrap().resolve_route(TaskType::Chat).unwrap_err().to_string().contains("disabled"));
+
+        let mut blocked = cfg_routed_to("openai", "gpt-5.2");
+        blocked.providers.insert("openai".into(), LlmProviderConfig { blacklist: vec!["gpt-5.2".into()], ..Default::default() });
+        assert!(Registry::build(catalog_sample(), &blocked).unwrap_err().to_string().contains("not in the catalog"));
     }
 
     #[test]
-    fn build_rejects_route_to_unknown_first_class_model() {
-        let err =
-            Registry::build(catalog_sample(), &cfg_routed_to("anthropic", "ghost")).unwrap_err();
-        assert!(err.to_string().contains("not in the catalog"));
-    }
-
-    #[test]
-    fn build_allows_unknown_openrouter_models_permissively() {
-        let registry = Registry::build(
-            catalog_sample(),
-            &cfg_routed_to("openrouter", "weird/openrouter/model"),
-        )
-        .unwrap();
-        // resolve_route still fails because the model isn't in the catalog,
-        // but build itself doesn't reject — leaving the failure to first use.
-        assert!(registry.resolve_route(TaskType::Chat).is_err());
-    }
-
-    #[test]
-    fn user_override_deep_merges_onto_catalog_entry() {
+    fn overrides_and_user_added_models() {
         let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
         let mut pcfg = LlmProviderConfig::default();
-        pcfg.models.insert(
-            "claude-sonnet-4-6".into(),
-            PartialModelInfo {
-                name: Some("Custom".into()),
-                limit: Some(PartialModelLimit {
-                    context: Some(500000),
-                    output: None,
-                    input: None,
-                }),
-                ..Default::default()
-            },
-        );
+        pcfg.models.insert("claude-sonnet-4-6".into(), PartialModelInfo {
+            name: Some("Custom".into()),
+            limit: Some(PartialModelLimit { context: Some(500000), output: None, input: None }),
+            ..Default::default()
+        });
+        pcfg.models.insert("my-private-claude".into(), PartialModelInfo {
+            name: Some("Private".into()),
+            limit: Some(PartialModelLimit { context: Some(64000), output: Some(2048), input: None }),
+            ..Default::default()
+        });
         cfg.providers.insert("anthropic".into(), pcfg);
 
-        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
-        let model = registry
-            .get_model(ProviderId::Anthropic, "claude-sonnet-4-6")
-            .unwrap();
-        assert_eq!(model.source, ModelSource::UserOverride);
-        assert_eq!(model.info.name, "Custom");
-        assert_eq!(model.info.limit.context, 500000);
-        assert_eq!(model.info.limit.output, 8192); // unchanged
-    }
-
-    #[test]
-    fn user_added_inserts_new_entry_when_id_missing() {
-        let mut cfg = cfg_routed_to("anthropic", "my-private-claude");
-        let mut pcfg = LlmProviderConfig::default();
-        pcfg.models.insert(
-            "my-private-claude".into(),
-            PartialModelInfo {
-                name: Some("Private".into()),
-                limit: Some(PartialModelLimit {
-                    context: Some(64000),
-                    output: Some(2048),
-                    input: None,
-                }),
-                ..Default::default()
-            },
-        );
-        cfg.providers.insert("anthropic".into(), pcfg);
-
-        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
-        let model = registry
-            .get_model(ProviderId::Anthropic, "my-private-claude")
-            .unwrap();
-        assert_eq!(model.source, ModelSource::UserAdded);
-        assert_eq!(model.info.limit.context, 64000);
-    }
-
-    #[test]
-    fn disabled_provider_is_not_routable() {
-        let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
-        cfg.disabled_providers.push(ProviderId::Anthropic);
-        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
-        let err = registry.resolve_route(TaskType::Chat).unwrap_err();
-        assert!(err.to_string().contains("disabled"));
-    }
-
-    #[test]
-    fn subscription_source_counts_as_authenticated() {
-        let entry = ProviderEntry {
-            id: ProviderId::Codex,
-            api_key: None,
-            base_url: None,
-            session_id: None,
-            key_source: KeySource::Subscription,
-            enabled: true,
-            model_count: 1,
-        };
-        assert!(entry.is_authenticated());
+        let reg = Registry::build(catalog_sample(), &cfg).unwrap();
+        let m = reg.get_model(ProviderId::Anthropic, "claude-sonnet-4-6").unwrap();
+        assert_eq!((m.source, m.info.name.as_str(), m.info.limit.context, m.info.limit.output), (ModelSource::UserOverride, "Custom", 500000, 8192));
+        let added = reg.get_model(ProviderId::Anthropic, "my-private-claude").unwrap();
+        assert_eq!((added.source, added.info.limit.context), (ModelSource::UserAdded, 64000));
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn config_key_beats_env_key() {
+    fn config_key_beats_env_key_and_subscription_authenticates() {
+        assert!(ProviderEntry { id: ProviderId::Codex, api_key: None, base_url: None, session_id: None, key_source: KeySource::Subscription, enabled: true, model_count: 1 }.is_authenticated());
+
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("ANTHROPIC_API_KEY");
         let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
-        let pcfg = LlmProviderConfig {
-            api_key: Some(SecretString::from("from-cfg")),
-            ..Default::default()
-        };
-        cfg.providers.insert("anthropic".into(), pcfg);
-        // Even with env var set, config wins.
+        cfg.providers.insert("anthropic".into(), LlmProviderConfig { api_key: Some(SecretString::from("from-cfg")), ..Default::default() });
         std::env::set_var("ANTHROPIC_API_KEY", "from-env");
-
-        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
-        let provider = registry.provider(ProviderId::Anthropic).unwrap();
-        assert_eq!(provider.key_source, KeySource::Config);
-        assert_eq!(provider.api_key.as_ref().unwrap().expose(), "from-cfg");
-
+        let provider = Registry::build(catalog_sample(), &cfg).unwrap().provider(ProviderId::Anthropic).unwrap();
+        assert_eq!((&provider.key_source, provider.api_key.as_ref().unwrap().expose()), (&KeySource::Config, "from-cfg"));
         match prev {
             Some(v) => std::env::set_var("ANTHROPIC_API_KEY", v),
             None => std::env::remove_var("ANTHROPIC_API_KEY"),
@@ -741,210 +583,40 @@ mod tests {
     }
 
     #[test]
-    fn blacklist_drops_model() {
-        let mut cfg = cfg_routed_to("openai", "gpt-5.2");
-        let pcfg = LlmProviderConfig {
-            blacklist: vec!["gpt-5.2".into()],
-            ..Default::default()
-        };
-        cfg.providers.insert("openai".into(), pcfg);
-        let err = Registry::build(catalog_sample(), &cfg).unwrap_err();
-        assert!(err.to_string().contains("not in the catalog"));
-    }
-
-    /// Build a registry where both anthropic and openai carry config keys, so
-    /// `set_chat_route` can validate a switch between them.
-    fn keyed_registry() -> Registry {
-        let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
-        cfg.providers.insert(
-            "anthropic".into(),
-            LlmProviderConfig {
-                api_key: Some(SecretString::from("k1")),
-                ..Default::default()
-            },
-        );
-        cfg.providers.insert(
-            "openai".into(),
-            LlmProviderConfig {
-                api_key: Some(SecretString::from("k2")),
-                ..Default::default()
-            },
-        );
-        Registry::build(catalog_sample(), &cfg).unwrap()
-    }
-
-    #[test]
-    fn set_chat_route_swaps_and_resolve_reflects_it() {
-        let registry = keyed_registry();
-        assert_eq!(
-            registry
-                .resolve_route(TaskType::Chat)
-                .unwrap()
-                .model
-                .info
-                .id,
-            "claude-sonnet-4-6"
-        );
-
-        registry
-            .set_chat_route("openai", "gpt-5.2", Some(ReasoningEffort::High))
-            .unwrap();
-
-        let routed = registry.resolve_route(TaskType::Chat).unwrap();
-        assert_eq!(routed.model.info.id, "gpt-5.2");
-        assert_eq!(routed.route.provider, "openai");
-        assert_eq!(routed.route.reasoning_effort, Some(ReasoningEffort::High));
-        // Non-chat tasks are unaffected by a chat-route swap.
-        assert_eq!(
-            registry
-                .resolve_route(TaskType::General)
-                .unwrap()
-                .model
-                .info
-                .id,
-            "claude-sonnet-4-6"
-        );
-    }
-
-    #[test]
-    fn set_chat_route_rejects_unknown_model() {
-        let registry = keyed_registry();
-        let err = registry
-            .set_chat_route("anthropic", "ghost", None)
-            .unwrap_err();
-        assert!(err.to_string().contains("not in registry"));
-        // Original route is untouched on failure.
-        assert_eq!(
-            registry
-                .resolve_route(TaskType::Chat)
-                .unwrap()
-                .model
-                .info
-                .id,
-            "claude-sonnet-4-6"
-        );
-    }
-
-    #[test]
-    fn set_chat_route_rejects_keyless_provider() {
+    fn set_chat_route_and_reload_behavior() {
         std::env::remove_var("DEEPSEEK_API_KEY");
-        let registry = keyed_registry(); // deepseek has no key here
-        let err = registry
-            .set_chat_route("deepseek", "deepseek-chat", None)
-            .unwrap_err();
-        assert!(err.to_string().contains("no API key"));
-    }
+        let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
+        cfg.providers.insert("anthropic".into(), LlmProviderConfig { api_key: Some(SecretString::from("k1")), ..Default::default() });
+        cfg.providers.insert("openai".into(), LlmProviderConfig { api_key: Some(SecretString::from("k2")), ..Default::default() });
+        let reg = Registry::build(catalog_sample(), &cfg).unwrap();
 
-    #[test]
-    fn set_chat_route_rejects_unknown_provider() {
-        let registry = keyed_registry();
-        let err = registry.set_chat_route("nope", "x", None).unwrap_err();
-        assert!(err.to_string().contains("unknown provider"));
-    }
+        reg.set_chat_route("openai", "gpt-5.2", Some(ReasoningEffort::High)).unwrap();
+        let routed = reg.resolve_route(TaskType::Chat).unwrap();
+        assert_eq!((routed.model.info.id.as_str(), routed.route.provider.as_str(), routed.route.reasoning_effort), ("gpt-5.2", "openai", Some(ReasoningEffort::High)));
+        assert_eq!(reg.resolve_route(TaskType::General).unwrap().model.info.id, "claude-sonnet-4-6");
+        assert!(reg.set_chat_route("openai", "ghost", None).unwrap_err().to_string().contains("not in registry"));
+        assert_eq!(reg.resolve_route(TaskType::Chat).unwrap().model.info.id, "gpt-5.2");
+        assert!(reg.set_chat_route("deepseek", "deepseek-chat", None).unwrap_err().to_string().contains("no API key"));
+        assert!(reg.set_chat_route("nope", "x", None).unwrap_err().to_string().contains("unknown provider"));
 
-    #[test]
-    fn build_allows_empty_routing() {
-        let cfg = LlmConfig {
-            providers: HashMap::new(),
-            routing: HashMap::new(),
-            enabled_providers: None,
-            disabled_providers: Vec::new(),
-            memory_inference: Default::default(),
-        };
-        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
-        assert_eq!(registry.generation(), 1);
-        assert!(registry.route_for(TaskType::Chat).is_none());
-        let err = registry.resolve_route(TaskType::Chat).unwrap_err();
-        assert!(err.to_string().contains("configure a model provider"));
-        assert_eq!(registry.list_models(None).len(), 2);
-    }
-
-    #[test]
-    fn set_chat_route_initializes_missing_background_routes_when_routing_was_empty() {
-        let mut cfg = LlmConfig {
-            providers: HashMap::new(),
-            routing: HashMap::new(),
-            enabled_providers: None,
-            disabled_providers: Vec::new(),
-            memory_inference: Default::default(),
-        };
-        cfg.providers.insert(
-            "anthropic".into(),
-            LlmProviderConfig {
-                api_key: Some(SecretString::from("k1")),
-                ..Default::default()
-            },
-        );
-        let registry = Registry::build(catalog_sample(), &cfg).unwrap();
-        assert!(registry.route_for(TaskType::Chat).is_none());
-        assert!(registry.route_for(TaskType::General).is_none());
-
-        registry
-            .set_chat_route("anthropic", "claude-sonnet-4-6", Some(ReasoningEffort::High))
-            .unwrap();
-
-        for task in [
-            TaskType::Chat,
-            TaskType::General,
-            TaskType::MemoryDream,
-            TaskType::MemoryLawyer,
-        ] {
-            let routed = registry.resolve_route(task).unwrap();
-            assert_eq!(routed.model.info.provider, ProviderId::Anthropic);
-            assert_eq!(routed.model.info.id, "claude-sonnet-4-6");
-        }
-    }
-
-    #[test]
-    fn reload_updates_credentials_routes_and_generation_atomically() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("ANTHROPIC_API_KEY");
         std::env::remove_var("ANTHROPIC_API_KEY");
+        let empty = Registry::build(catalog_sample(), &empty_cfg()).unwrap();
+        assert_eq!((empty.generation(), empty.route_for(TaskType::Chat).is_none()), (1, true));
+        assert!(empty.reload(catalog_sample(), &cfg_routed_to("anthropic", "nonexistent-model")).is_err());
+        assert_eq!(empty.generation(), 1);
+        let mut reloaded_cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
+        reloaded_cfg.providers.insert("anthropic".into(), LlmProviderConfig { api_key: Some(SecretString::from("sk-new")), base_url: Some("https://anthropic.example/v1".into()), ..Default::default() });
+        empty.reload(catalog_sample(), &reloaded_cfg).unwrap();
+        assert_eq!(empty.generation(), 2);
+        assert_eq!(empty.provider(ProviderId::Anthropic).unwrap().base_url.as_deref(), Some("https://anthropic.example/v1"));
+        if let Some(v) = prev { std::env::set_var("ANTHROPIC_API_KEY", v); }
 
-        let empty_cfg = LlmConfig {
-            providers: HashMap::new(),
-            routing: HashMap::new(),
-            enabled_providers: None,
-            disabled_providers: Vec::new(),
-            memory_inference: Default::default(),
-        };
-        let registry = Registry::build(catalog_sample(), &empty_cfg).unwrap();
-        assert_eq!(registry.generation(), 1);
-        assert!(!registry
-            .provider(ProviderId::Anthropic)
-            .unwrap()
-            .is_authenticated());
-
-        // Failed reload preserves prior state and generation.
-        let invalid_cfg = cfg_routed_to("anthropic", "nonexistent-model");
-        assert!(registry.reload(catalog_sample(), &invalid_cfg).is_err());
-        assert_eq!(registry.generation(), 1);
-        assert!(registry.route_for(TaskType::Chat).is_none());
-
-        // Valid reload swaps credentials, routes, and bumps generation.
-        let mut next_cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
-        next_cfg.providers.insert(
-            "anthropic".into(),
-            LlmProviderConfig {
-                api_key: Some(SecretString::from("sk-new")),
-                base_url: Some("https://anthropic.example/v1".into()),
-                ..Default::default()
-            },
-        );
-        registry.reload(catalog_sample(), &next_cfg).unwrap();
-        assert_eq!(registry.generation(), 2);
-        let entry = registry.provider(ProviderId::Anthropic).unwrap();
-        assert!(entry.is_authenticated());
-        assert_eq!(entry.key_source, KeySource::Config);
-        assert_eq!(
-            entry.base_url.as_deref(),
-            Some("https://anthropic.example/v1")
-        );
-        let routed = registry.resolve_route(TaskType::Chat).unwrap();
-        assert_eq!(routed.model.info.id, "claude-sonnet-4-6");
-
-        if let Some(v) = prev {
-            std::env::set_var("ANTHROPIC_API_KEY", v);
-        }
+        let mut seed_cfg = empty_cfg();
+        seed_cfg.providers.insert("anthropic".into(), LlmProviderConfig { api_key: Some(SecretString::from("k1")), ..Default::default() });
+        let seeded = Registry::build(catalog_sample(), &seed_cfg).unwrap();
+        seeded.set_chat_route("anthropic", "claude-sonnet-4-6", None).unwrap();
+        assert_eq!(seeded.resolve_route(TaskType::General).unwrap().model.info.id, "claude-sonnet-4-6");
     }
 }

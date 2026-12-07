@@ -8,81 +8,69 @@ use rig_core::providers::openai;
 #[cfg(any(feature = "provider-zai", feature = "provider-zai-anthropic"))]
 use rig_core::providers::zai;
 
-#[cfg(feature = "provider-anthropic")]
-pub struct AnthropicAdapter;
-#[cfg(feature = "provider-anthropic")]
-impl ProviderModel for AnthropicAdapter {
-    type Model = <rig_core::providers::anthropic::Client as CompletionClient>::CompletionModel;
-    const ID: ProviderId = ProviderId::Anthropic;
-    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
-        let mut builder = rig_core::providers::anthropic::Client::builder().api_key(api_key);
-        if let Some(base) = routed.provider.base_url.as_deref() {
-            builder = builder.base_url(base);
+macro_rules! provider_adapter {
+    ($feature:literal, $adapter:ident, $client:ty, $id:expr, $label:literal, $default_base:expr) => {
+        #[cfg(feature = $feature)]
+        pub struct $adapter;
+        #[cfg(feature = $feature)]
+        impl ProviderModel for $adapter {
+            type Model = <$client as CompletionClient>::CompletionModel;
+            const ID: ProviderId = $id;
+            fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
+                let builder = <$client>::builder().api_key(api_key);
+                let builder = match routed.provider.base_url.as_deref().or($default_base) {
+                    Some(base) => builder.base_url(base),
+                    None => builder,
+                };
+                Ok(builder
+                    .build()
+                    .map_err(|e| anyhow::anyhow!(concat!("failed to build ", $label, " client: {}"), e))?
+                    .completion_model(&routed.route.model))
+            }
         }
-        Ok(builder
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to build Anthropic client: {e}"))?
-            .completion_model(&routed.route.model))
-    }
+    };
 }
 
-#[cfg(feature = "provider-openai")]
-pub struct OpenAiAdapter;
-#[cfg(feature = "provider-openai")]
-impl ProviderModel for OpenAiAdapter {
-    type Model = <openai::CompletionsClient as CompletionClient>::CompletionModel;
-    const ID: ProviderId = ProviderId::OpenAi;
-    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
-        let mut builder = openai::CompletionsClient::builder().api_key(api_key);
-        if let Some(base) = routed.provider.base_url.as_deref() {
-            builder = builder.base_url(base);
-        }
-        Ok(builder
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to build OpenAI client: {e}"))?
-            .completion_model(&routed.route.model))
-    }
-}
-
-#[cfg(feature = "provider-openrouter")]
-pub struct OpenRouterAdapter;
-#[cfg(feature = "provider-openrouter")]
-impl ProviderModel for OpenRouterAdapter {
-    type Model = <openai::CompletionsClient as CompletionClient>::CompletionModel;
-    const ID: ProviderId = ProviderId::OpenRouter;
-    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
-        const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
-        let base = routed
-            .provider
-            .base_url
-            .as_deref()
-            .unwrap_or(OPENROUTER_DEFAULT_BASE_URL);
-        Ok(openai::CompletionsClient::builder()
-            .api_key(api_key)
-            .base_url(base)
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to build OpenRouter client: {e}"))?
-            .completion_model(&routed.route.model))
-    }
-}
-
-#[cfg(feature = "provider-deepseek")]
-pub struct DeepSeekAdapter;
-#[cfg(feature = "provider-deepseek")]
-impl ProviderModel for DeepSeekAdapter {
-    type Model = <rig_core::providers::deepseek::Client as CompletionClient>::CompletionModel;
-    const ID: ProviderId = ProviderId::DeepSeek;
-    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
-        let mut builder = rig_core::providers::deepseek::Client::builder().api_key(api_key);
-        if let Some(base) = routed.provider.base_url.as_deref() {
-            builder = builder.base_url(base);
-        }
-        Ok(builder
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to build DeepSeek client: {e}"))?
-            .completion_model(&routed.route.model))
-    }
-}
+provider_adapter!(
+    "provider-anthropic",
+    AnthropicAdapter,
+    rig_core::providers::anthropic::Client,
+    ProviderId::Anthropic,
+    "Anthropic",
+    None::<&str>
+);
+provider_adapter!(
+    "provider-openai",
+    OpenAiAdapter,
+    openai::CompletionsClient,
+    ProviderId::OpenAi,
+    "OpenAI",
+    None::<&str>
+);
+provider_adapter!(
+    "provider-openrouter",
+    OpenRouterAdapter,
+    openai::CompletionsClient,
+    ProviderId::OpenRouter,
+    "OpenRouter",
+    Some("https://openrouter.ai/api/v1")
+);
+provider_adapter!(
+    "provider-deepseek",
+    DeepSeekAdapter,
+    rig_core::providers::deepseek::Client,
+    ProviderId::DeepSeek,
+    "DeepSeek",
+    None::<&str>
+);
+provider_adapter!(
+    "provider-zai-anthropic",
+    ZAiAnthropicAdapter,
+    zai::AnthropicClient,
+    ProviderId::ZAiAnthropic,
+    "z.ai Anthropic-compat",
+    None::<&str>
+);
 
 #[cfg(feature = "provider-zai")]
 pub struct ZAiAdapter;
@@ -104,24 +92,6 @@ impl ProviderModel for ZAiAdapter {
         Ok(builder
             .build()
             .map_err(|e| anyhow::anyhow!("failed to build z.ai client: {e}"))?
-            .completion_model(&routed.route.model))
-    }
-}
-
-#[cfg(feature = "provider-zai-anthropic")]
-pub struct ZAiAnthropicAdapter;
-#[cfg(feature = "provider-zai-anthropic")]
-impl ProviderModel for ZAiAnthropicAdapter {
-    type Model = <zai::AnthropicClient as CompletionClient>::CompletionModel;
-    const ID: ProviderId = ProviderId::ZAiAnthropic;
-    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
-        let mut builder = zai::AnthropicClient::builder().api_key(api_key);
-        if let Some(base) = routed.provider.base_url.as_deref() {
-            builder = builder.base_url(base);
-        }
-        Ok(builder
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to build z.ai Anthropic-compat client: {e}"))?
             .completion_model(&routed.route.model))
     }
 }

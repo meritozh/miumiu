@@ -6,17 +6,13 @@ use std::time::Duration;
 use crate::agent::factory::AgentFactory;
 #[cfg(feature = "feature-web")]
 use crate::agent::prompt::WEB_PROMPT_GUIDANCE;
-use crate::agent::prompt::{format_standing_orders, system_prompt, PromptRegistration, PromptRuntime, PromptTarget};
+use crate::agent::prompt::{format_standing_orders, system_prompt, PromptRuntime, PromptTarget};
 #[cfg(feature = "feature-web")]
 use crate::features::NETWORK_WEB;
 #[cfg(feature = "feature-delegate")]
 use crate::features::ORCHESTRATION_DELEGATE;
 #[cfg(feature = "feature-work")]
 use crate::features::ORCHESTRATION_WORK;
-#[cfg(feature = "feature-workspace-read")]
-use crate::features::WORKSPACE_READ;
-#[cfg(feature = "feature-workspace-write")]
-use crate::features::WORKSPACE_WRITE;
 #[cfg(any(
     test,
     feature = "feature-web",
@@ -26,7 +22,6 @@ use crate::features::WORKSPACE_WRITE;
 ))]
 use crate::features::FeatureId;
 use crate::features::FeatureScopeId;
-use crate::llm::providers::{LlmAdapterRegistration, LlmAdapterRegistry};
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
 use crate::llm::types::{ProviderId, RouteConfig};
@@ -36,8 +31,6 @@ use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::inference::LlmMemoryInference;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{AssistantMemory, RuntimeMemoryHandle};
-#[cfg(test)]
-use crate::plugins::AgentPlugin;
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
 use crate::runtime::config::AppConfig;
 use crate::runtime::context::ContextCoordinator;
@@ -181,11 +174,6 @@ pub(crate) struct GraphRuntimeServices {
     pub recovery: GraphRecoveryReport,
 }
 
-#[cfg(test)]
-pub(crate) struct ExtensionCatalog {
-    pub packages: Vec<AgentPlugin>,
-}
-
 pub(crate) struct McpRuntimeServices {
     pub manager: Arc<McpClientManager>,
     pub plugin_servers: Arc<BTreeMap<String, McpServerConfig>>,
@@ -200,9 +188,7 @@ pub(crate) struct WorkRuntimeServices {
 
 /// Owned handles and tasks that must tear down in reverse startup order.
 pub struct CompositionCleanup {
-    adapter_registrations: Vec<LlmAdapterRegistration>,
     tool_registrations: Vec<ToolRegistration>,
-    prompt_registrations: Vec<PromptRegistration>,
     #[cfg(feature = "feature-memory")]
     memory: Option<(Arc<AssistantMemory>, tokio::task::JoinHandle<()>)>,
     #[cfg(feature = "feature-mcp")]
@@ -218,9 +204,7 @@ pub struct CompositionCleanup {
 impl CompositionCleanup {
     fn new() -> Self {
         Self {
-            adapter_registrations: Vec::new(),
             tool_registrations: Vec::new(),
-            prompt_registrations: Vec::new(),
             #[cfg(feature = "feature-memory")]
             memory: None,
             #[cfg(feature = "feature-mcp")]
@@ -265,8 +249,6 @@ impl CompositionCleanup {
             }
         }
         self.tool_registrations.clear();
-        self.prompt_registrations.clear();
-        self.adapter_registrations.clear();
         anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
         Ok(())
     }
@@ -282,8 +264,6 @@ pub struct CoreComposition {
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
     pub(crate) subagents: Arc<crate::agent::subagent::SubAgentRegistry>,
-    #[cfg(test)]
-    pub(crate) extensions: Arc<ExtensionCatalog>,
     pub(crate) sessions: Arc<SessionRuntime>,
     pub(crate) memory: Option<Arc<MemoryRuntimeServices>>,
     pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
@@ -340,17 +320,11 @@ async fn start_services<B: Bundle>(
 
     let catalog = crate::llm::catalog::load_catalog(paths)?;
     let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
-    let llm_adapters = Arc::new(LlmAdapterRegistry::new());
-    for spec in crate::llm::providers::PROVIDERS {
-        if B::compiled_providers().contains(&spec.id) {
-            cleanup
-                .adapter_registrations
-                .push(llm_adapters.register((spec.adapter)())?);
-        }
-    }
-    for route in config.llm.routing.values() {
-        validate_route_compiled::<B>(route)?;
-    }
+    let llm_adapters = crate::llm::providers::PROVIDERS
+        .iter()
+        .filter(|spec| B::compiled_providers().contains(&spec.id))
+        .map(|spec| (spec.adapter)())
+        .collect::<Vec<_>>();
     let llm_router = Arc::new(LlmRouter::with_agent_loop(
         llm_registry.clone(),
         llm_adapters,
@@ -390,7 +364,7 @@ async fn start_services<B: Bundle>(
 
     let subagents = Arc::new(crate::agent::subagent::SubAgentRegistry::new());
     let prompts = Arc::new(PromptRuntime::new());
-    register_core_prompts(&prompts, &config, &sandbox, &store, cleanup)?;
+    register_core_prompts(&prompts, &config, &sandbox, &store)?;
 
     let default_features = Arc::new(config.agents.default_snapshot()?);
     let agents = Arc::new(AgentFactory::new(
@@ -418,10 +392,6 @@ async fn start_services<B: Bundle>(
             diagnostic.error
         );
     }
-    #[cfg(test)]
-    let extensions = Arc::new(ExtensionCatalog {
-        packages: extension_report.plugins,
-    });
     #[cfg(feature = "feature-skills")]
     let extension_skills = extension_report.skills;
     #[cfg(feature = "feature-mcp")]
@@ -629,8 +599,6 @@ async fn start_services<B: Bundle>(
         tools,
         metrics,
         subagents,
-        #[cfg(test)]
-        extensions,
         sessions,
         memory,
         graph,
@@ -647,60 +615,43 @@ fn register_core_prompts(
     config: &AppConfig,
     sandbox: &crate::tools::sandbox::Sandbox,
     store: &Arc<RuntimeStore>,
-    cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<()> {
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
-        "core/persona",
-        0,
-        PromptTarget::System,
-        None,
-        |_| system_prompt(""),
-    )?);
+    prompts.add("core/persona", 0, PromptTarget::System, None, |_| {
+        system_prompt("")
+    })?;
     #[cfg(feature = "feature-web")]
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
+    prompts.add(
         "feature/web-guidance",
         20,
         PromptTarget::System,
         Some(FeatureId::new(NETWORK_WEB).expect("static feature id is valid")),
         |_| WEB_PROMPT_GUIDANCE.to_string(),
-    )?);
+    )?;
     #[cfg(feature = "feature-memory")]
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
+    prompts.add(
         "feature/context-guidance",
         25,
         PromptTarget::System,
         Some(FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id")),
         |_| crate::agent::prompt::CONTEXT_PROMPT_GUIDANCE.to_string(),
-    )?);
+    )?;
     let standing_orders = format_standing_orders(&config.standing_orders);
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
+    prompts.add(
         "core/standing-orders",
         10,
         PromptTarget::System,
         None,
         move |_| standing_orders.clone(),
-    )?);
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
-        "context/time",
-        0,
-        PromptTarget::Ephemeral,
-        None,
-        |_| {
-            format!(
-                "Context:\n- Current time: {}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z")
-            )
-        },
-    )?);
+    )?;
+    prompts.add("context/time", 0, PromptTarget::Ephemeral, None, |_| {
+        format!(
+            "Context:\n- Current time: {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z")
+        )
+    })?;
     let default_workspace = sandbox.root().to_string_lossy().to_string();
     let workspace_store = store.clone();
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
+    prompts.add(
         "context/workspace",
         10,
         PromptTarget::Ephemeral,
@@ -714,10 +665,9 @@ fn register_core_prompts(
                 .unwrap_or_else(|| default_workspace.clone());
             format!("Context:\n- Workspace: {effective}")
         },
-    )?);
+    )?;
     let project_store = store.clone();
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
+    prompts.add(
         "context/project",
         15,
         PromptTarget::Ephemeral,
@@ -738,7 +688,7 @@ fn register_core_prompts(
                 _ => String::new(),
             }
         },
-    )?);
+    )?;
     Ok(())
 }
 
@@ -748,24 +698,12 @@ fn register_native_feature_tools(
     tools: &ToolRegistry,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<()> {
-    #[cfg(feature = "feature-workspace-read")]
-    if compiled.contains(&WORKSPACE_READ) {
-        for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
-            if tool.feature.as_str() == WORKSPACE_READ {
-                cleanup
-                    .tool_registrations
-                    .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
-            }
-        }
-    }
-    #[cfg(feature = "feature-workspace-write")]
-    if compiled.contains(&WORKSPACE_WRITE) {
-        for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
-            if tool.feature.as_str() == WORKSPACE_WRITE {
-                cleanup
-                    .tool_registrations
-                    .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
-            }
+    #[cfg(any(feature = "feature-workspace-read", feature = "feature-workspace-write"))]
+    for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
+        if compiled.contains(&tool.feature.as_str()) {
+            cleanup
+                .tool_registrations
+                .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
         }
     }
     #[cfg(feature = "feature-shell")]
@@ -1023,14 +961,13 @@ async fn start_work(
             .tool_registrations
             .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
     }
-    cleanup.prompt_registrations.push(prompts.register(
-        FeatureScopeId::GLOBAL,
+    prompts.add(
         "feature/work-intake",
         30,
         PromptTarget::Ephemeral,
         Some(FeatureId::new(ORCHESTRATION_WORK).expect("static feature")),
         |_| crate::work::front_tools::GUIDANCE.into(),
-    )?);
+    )?;
     harness.restore(context, runs.as_ref(), Some(&runtime)).await?;
     let driver = crate::work::driver::WorkDriver::start_with_limits(
         config.work.max_active_work,
@@ -1144,41 +1081,37 @@ mod tests {
                 },
             )
             .unwrap();
-        let prompt_reg = prompts
-            .register(
-                local,
-                "echo-guidance",
-                1,
-                PromptTarget::System,
-                Some(feature),
-                |_| "Echo text".into(),
-            )
+        prompts
+            .add("echo-guidance", 1, PromptTarget::System, Some(feature), |_| {
+                "Echo text".into()
+            })
             .unwrap();
         let features = crate::features::standard_snapshot();
         let request = PromptRequest {
             session_id: "scope-test".into(),
         };
         let frozen_tools = tools.snapshot(local, &features);
-        let frozen_prompt = prompts.render(local, &features, &request);
+        let frozen_prompt = prompts.render(&features, &request);
         assert!(frozen_tools.get("echo").is_some());
         assert_eq!(frozen_prompt.system, "Echo text");
         assert!(tools.snapshot(sibling, &features).get("echo").is_none());
-        assert!(prompts.render(sibling, &features, &request).system.is_empty());
+        assert!(prompts
+            .render(&crate::features::FeatureSnapshot::default(), &request)
+            .system
+            .is_empty());
 
         drop(tool_reg);
-        drop(prompt_reg);
         assert!(tools.snapshot(local, &features).get("echo").is_none());
-        assert!(prompts.render(local, &features, &request).system.is_empty());
 
         let wrong_scope = ToolInvocationContext::new(sibling, &features);
         let input = json!({"text": "original snapshot"});
-        let denied = frozen_tools.execute("echo", &input, &wrong_scope).await.unwrap();
+        let denied = frozen_tools.execute("echo", &input, &wrong_scope).await;
         assert_eq!(
             denied.outcome,
             miumiu_core::tool::ToolOutcome::RejectedBeforeDispatch
         );
         let original = ToolInvocationContext::new(local, &features);
-        let allowed = frozen_tools.execute("echo", &input, &original).await.unwrap();
+        let allowed = frozen_tools.execute("echo", &input, &original).await;
         assert_eq!(allowed.output, input);
     }
 

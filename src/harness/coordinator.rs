@@ -10,7 +10,7 @@ use super::{
 use crate::{
     agent::{
         core::{Agent, AgentTurn},
-        prompt::Prompts,
+        prompt::PromptRuntime,
         types::AgentEvent,
     },
     features::FeatureSnapshot,
@@ -50,7 +50,7 @@ pub(crate) struct TurnRequest<'a> {
     pub run: RunContext,
     pub turn: &'a AgentTurn,
     pub agent: &'a Agent,
-    pub prompts: &'a dyn Prompts,
+    pub prompts: &'a PromptRuntime,
     pub features: &'a FeatureSnapshot,
     pub context: Arc<ContextTurn>,
     pub canonical: &'a [ChatContentPart],

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::features::{FeatureId, FeatureInstanceId, FeatureScopeId, EXTENSION_MCP};
+use crate::features::{FeatureId, FeatureScopeId, EXTENSION_MCP};
 #[cfg(test)]
 use crate::mcp::client::McpClientManager;
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
@@ -105,7 +105,6 @@ impl McpToolBridge {
             .collect::<BTreeMap<_, _>>();
         let registrations = registry.replace_scoped_set(
             self.scope,
-            FeatureInstanceId::new(EXTENSION_MCP).expect("static feature instance id is valid"),
             &state.registrations,
             desired_tools,
         )?;

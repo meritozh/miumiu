@@ -52,8 +52,8 @@ feature-work  # included by standard/research
 compiled feature IDs, and compiled provider IDs. `CoreComposition::start` loads
 and validates configuration and every configured profile/route first, checks
 storage compatibility before opening context recovery, initializes shared
-runtimes in topological order, and rolls back via `CompositionCleanup` if any
-step fails.
+runtimes in topological order, and rolls back via `CompositionCleanup` (stopping
+started runtimes and releasing scoped tool guards) if any step fails.
 
 ## Feature Scope
 
@@ -105,18 +105,19 @@ The shared crate depends on MiuMiu core types and MMDB record types.
 | Contract modules | What crosses the boundary | Implementation and ownership |
 |---|---|---|
 | `llm`, `model`, `agent_loop`, `agent_event` | Model requests, usage, provider model creation, turn phases and streamed events | Provider plugins supply models. The router binds a route, and the selected Loop drives the turn through host-authorized calls. |
-| `scope`, `tool`, `prompt`, `workspace` | Tool definitions and handlers, prompt contributions and snapshots, bounded workspace access and approved targets | The registry owns tool scopes and execution checks. The prompt plugin owns contribution order and disposal. The sandbox checks each target. |
+| `scope`, `tool`, `prompt`, `workspace` | Tool definitions and handlers, prompt request/renderer/snapshot types, sandbox resource limits | The registry owns tool scopes and execution checks. `PromptRuntime` owns contribution order and feature filtering. `Sandbox` checks each workspace target directly. |
 | `execution`, `harness`, `work` | Model reservations and settlement, harness capabilities and native receipts, versioned Work commands, grants and operation results | The host issues the lease, chooses the harness, commits effects and settles usage. A serialized Work request carries intent and its expected revision. |
 | `session`, `run`, `context`, `working_context`, `memory` | Conversation events, durable run inputs and tool receipts, source pages, per-run pins and memory inference | Session and Run implementations project durable facts. The context and memory owners check access and current source revisions when resolving them. |
 | `graph`, `workflow`, `extensions`, `mcp` | Planner and node executor requests, effect uncertainty, workflow definitions and triggers, skill discovery and MCP tool calls | The graph engine persists recovery decisions. The workflow compiler, extension loader and MCP connection manager own their respective execution resources. |
 | `log`, `metrics`, `progress`, `paths` | Run log queries, dispatch diagnostics, runtime counters, task and child-agent observations, installation paths | Store, trace, metrics, task, subagent and config plugins publish these views. HTTP and desktop consumers read the same facts. |
 
-Native tool and prompt contributions share the registry scope assigned at
-creation (`FeatureScopeId::GLOBAL` for daemon startup, or a freshly allocated
-`FeatureScopeId` per agent or worker). Registrations return RAII guards;
-dropping a guard removes its contribution from subsequent snapshots. An already
-frozen turn keeps its tool and prompt selection. The host rechecks execution
-authority before dispatch.
+Native tools share the registry scope assigned at creation
+(`FeatureScopeId::GLOBAL` for daemon startup, or a freshly allocated
+`FeatureScopeId` per agent or worker) and return `ToolRegistration` RAII guards;
+dropping a guard removes its tool from subsequent snapshots. Global prompt
+contributions live in `PromptRuntime` and are filtered by `FeatureSnapshot` when
+rendering a turn. An already frozen turn keeps its tool and prompt selection.
+The host rechecks execution authority before dispatch.
 
 The remaining direct dependencies between plugin packages share implementations.
 Extension discovery uses the skill loader. The LLM package and Codex provider
@@ -146,10 +147,12 @@ Feature plugins contribute tools or behavior:
 - delegation;
 - workflows.
 
-Each native tool, prompt, and LLM adapter registration returns an owned guard
-held in `CompositionCleanup`. Graceful shutdown stops background drivers, aborts
-turns and workers, drains durable projections, drops guards, and closes
-`WorkingContext` in reverse startup order.
+Each native tool registration returns an owned `ToolRegistration` guard held in
+`CompositionCleanup`, while global prompt contributions and compiled LLM
+provider adapters are wired directly into `PromptRuntime` and `LlmRouter`.
+Graceful shutdown stops background drivers, aborts turns and workers, drains
+durable projections, drops tool guards, and closes `WorkingContext` in reverse
+startup order.
 
 ## Tool Runtime
 
@@ -174,9 +177,9 @@ limits. Web fetch retains redirect and private-network checks.
 
 ## Prompt And Agent Runtime
 
-[`PromptRuntime`](../../src/agent/prompt.rs) is a scoped, generation-safe
-contribution registry. Contributions have stable IDs, priorities, targets, and
-optional feature requirements.
+[`PromptRuntime`](../../src/agent/prompt.rs) owns prompt contributions registered
+by ID, priority, target, and optional feature requirement, and filters them
+against each turn's `FeatureSnapshot`.
 
 The core persona does not claim optional tools. Web guidance is included only
 when `network/web` is present.

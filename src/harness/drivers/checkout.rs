@@ -148,13 +148,13 @@ struct PinnedRead {
 }
 
 #[async_trait::async_trait]
-impl miumiu_contracts::tool::NativeHandler for PinnedRead {
+impl crate::tools::types::ToolHandler for PinnedRead {
     async fn execute(
         &self,
         input: &Value,
-        stopped: &miumiu_contracts::tool::Stopped<'_>,
+        context: &crate::tools::types::ToolInvocationContext,
     ) -> Result<Value> {
-        ensure!(!stopped(), "read cancelled");
+        ensure!(!context.stopped(), "read cancelled");
         self.checkout.tool(self.name, input).await
     }
 }
@@ -165,7 +165,7 @@ pub(crate) async fn snapshot(
     scope: crate::features::FeatureScopeId,
     features: &crate::features::FeatureSnapshot,
 ) -> Result<crate::tools::registry::ToolSetSnapshot> {
-    use miumiu_contracts::tool::{MemoryExposureContract, NativeTool, ToolEffectContract};
+    use crate::tools::types::{MemoryExposureContract, Tool, ToolEffectContract};
     let checkout = std::sync::Arc::new(Checkout::open(path).await?);
     ensure!(
         checkout.commit == revision,
@@ -187,7 +187,7 @@ pub(crate) async fn snapshot(
             json!(["path"]),
         ),
     ] {
-        let tool = NativeTool {
+        let tool = Tool {
             name: name.into(),
             description: description.into(),
             input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
@@ -200,7 +200,7 @@ pub(crate) async fn snapshot(
                 checkout: checkout.clone(),
             }),
         };
-        registrations.push(registry.register_scoped(scope, crate::tools::native::bind(tool))?);
+        registrations.push(registry.register_scoped(scope, tool)?);
     }
     let snapshot = registry.snapshot(scope, features);
     ensure!(

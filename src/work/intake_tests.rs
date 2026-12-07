@@ -112,7 +112,7 @@ struct Relay;
 #[async_trait::async_trait]
 impl ToolHandler for Relay {
     async fn execute(&self, input: &serde_json::Value, ctx: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::to_value(ctx.tool_snapshot().unwrap().execute("work_intake", input, ctx).await?)?)
+        Ok(serde_json::to_value(ctx.tool_snapshot().unwrap().execute("work_intake", input, ctx).await)?)
     }
 }
 
@@ -135,15 +135,15 @@ async fn frontend_dispatch_guards_and_ambiguous_or_withdrawn_denials() {
     let mut ctx = ToolInvocationContext::global(&features).with_run(handle.run().clone());
     ctx.user_turn = Some(handle.clone());
     let input = serde_json::to_value(IntakeProposal { items: vec![creation(&f, "alpha")] }).unwrap();
-    let nested = snap.execute("relay", &input, &ctx).await.unwrap();
+    let nested = snap.execute("relay", &input, &ctx).await;
     assert!(nested.success && nested.output["outcome"] == "rejectedBeforeDispatch" && total(&f) == 0);
     let bare = ToolInvocationContext::global(&features).with_run(handle.run().clone());
-    assert!(!snap.execute("work_intake", &input, &bare).await.unwrap().success);
+    assert!(!snap.execute("work_intake", &input, &bare).await.success);
     h.aborted.store(true, Ordering::SeqCst);
-    assert!(!snap.execute("work_intake", &input, &ctx).await.unwrap().success);
+    assert!(!snap.execute("work_intake", &input, &ctx).await.success);
     h.aborted.store(false, Ordering::SeqCst);
     drop(h);
-    assert!(!snap.execute("work_intake", &input, &ctx).await.unwrap().success && total(&f) == 0);
+    assert!(!snap.execute("work_intake", &input, &ctx).await.success && total(&f) == 0);
 
     let f2 = Fixture::new();
     let (_rt2, ctx2, intake2) = setup(&f2);

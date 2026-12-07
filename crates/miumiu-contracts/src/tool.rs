@@ -2,7 +2,6 @@
 //! leases, provenance, idempotency receipts and the final dispatch decision.
 pub use miumiu_core::tool::{MemoryExposureContract, ToolEffectContract};
 use miumiu_core::FeatureId;
-use std::sync::Arc;
 
 /// A single tool: schema, owning feature, effect metadata, and handler.
 ///
@@ -36,44 +35,10 @@ impl<H> std::fmt::Debug for Tool<H> {
     }
 }
 
-impl<H> Tool<H> {
-    pub fn map_handler<T>(self, map: impl FnOnce(H) -> T) -> Tool<T> {
-        Tool {
-            name: self.name,
-            description: self.description,
-            input_schema: self.input_schema,
-            output_schema: self.output_schema,
-            feature: self.feature,
-            effect: self.effect,
-            memory_exposure: self.memory_exposure,
-            handler: map(self.handler),
-        }
-    }
-}
-pub type NativeTool = Tool<Arc<dyn NativeHandler>>;
-pub type Stopped<'a> = dyn Fn() -> bool + Sync + Send + 'a;
 /// An immutable invocation prepared by its real handler for human approval.
 /// Effective identity is hashed by the host. Only the preview is displayed.
 pub struct PreparedEffect<H> {
     pub effective_input: serde_json::Value,
     pub description: String,
     pub handler: H,
-}
-
-#[async_trait::async_trait]
-pub trait NativeHandler: Send + Sync {
-    fn prepare_approval(
-        &self,
-        _input: &serde_json::Value,
-    ) -> anyhow::Result<Option<PreparedEffect<Arc<dyn NativeHandler>>>> {
-        Ok(None)
-    }
-    fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        Ok(input.clone())
-    }
-    async fn execute(
-        &self,
-        input: &serde_json::Value,
-        stopped: &Stopped<'_>,
-    ) -> anyhow::Result<serde_json::Value>;
 }
