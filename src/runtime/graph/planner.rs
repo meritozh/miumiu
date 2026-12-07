@@ -764,10 +764,7 @@ pub(crate) fn validate_generated_graph(
                     graph.graph_id, node.node_id
                 )));
             }
-            NodeKind::Guard { .. }
-            | NodeKind::Approval { .. }
-            | NodeKind::Expand { .. }
-            | NodeKind::Join { .. } => {}
+            NodeKind::Guard { .. } | NodeKind::Approval { .. } => {}
         }
     }
     Ok(())
@@ -935,18 +932,6 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
                 require_fields(object, &["prompt"], &format!("nodes[{index}]"))?;
                 &["prompt"]
             }
-            Some("expand") => {
-                require_fields(
-                    object,
-                    &["items", "itemName", "maxItems"],
-                    &format!("nodes[{index}]"),
-                )?;
-                &["items", "itemName", "maxItems"]
-            }
-            Some("join") => {
-                require_fields(object, &["mode"], &format!("nodes[{index}]"))?;
-                &["mode"]
-            }
             Some("opaqueLegacy") => {
                 require_fields(object, &["adapter", "config"], &format!("nodes[{index}]"))?;
                 &["adapter", "config"]
@@ -971,7 +956,6 @@ fn require_explicit_graph_shape(value: &Value) -> Result<(), GraphPlannerError> 
             "idempotencyKey",
             "retryPolicy",
             "timeoutMs",
-            "postcondition",
         ];
         allowed_fields.extend_from_slice(kind_fields);
         reject_unknown_fields(object, &allowed_fields, &format!("nodes[{index}]"))?;
@@ -1146,7 +1130,6 @@ mod tests {
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: None,
-                postcondition: None,
             }],
             edges: Vec::<GraphEdge>::new(),
             limits: GraphLimits::default(),
@@ -1245,7 +1228,6 @@ mod tests {
             plan_revision: 1,
             node_id: "read".to_string(),
             attempt: 1,
-            expansion: None,
             status: NodeExecutionStatus::Failed,
             effect_class: EffectClass::ReadOnly,
             effect_key: None,

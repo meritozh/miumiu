@@ -263,7 +263,6 @@ pub fn validate_graph(definition: &GraphDefinition) -> Result<(), GraphValidatio
             index,
             &nodes,
             &adjacency,
-            incoming_count.get(&node.node_id).copied().unwrap_or(0),
             edges_by_source.get(&node.node_id).map(Vec::as_slice),
             &mut errors,
         );
@@ -512,7 +511,6 @@ fn validate_node(
     index: usize,
     nodes: &HashMap<String, &GraphNode>,
     adjacency: &HashMap<String, Vec<String>>,
-    incoming_count: usize,
     outgoing_edges: Option<&[usize]>,
     errors: &mut Vec<GraphValidationError>,
 ) {
@@ -592,7 +590,6 @@ fn validate_node(
             errors,
         );
     }
-    validate_expansion_consumer(definition, node, &base, nodes, errors);
     if let Some(pointer) = node.output_pointer.as_deref() {
         validate_pointer(errors, format!("{base}.outputPointer"), pointer);
         if pointer.is_empty()
@@ -627,16 +624,6 @@ fn validate_node(
                 "idempotency keys cannot read mutable graph state",
             );
         }
-    }
-    if let Some(predicate) = node.postcondition.as_ref() {
-        validate_predicate(
-            predicate,
-            format!("{base}.postcondition"),
-            nodes,
-            Some(&node.node_id),
-            adjacency,
-            errors,
-        );
     }
 
     match &node.kind {
@@ -718,49 +705,6 @@ fn validate_node(
             require_nonempty(errors, format!("{base}.prompt"), prompt, "approval prompt");
             require_control_node_safety(node, &base, "Approval", errors);
         }
-        NodeKind::Expand {
-            items,
-            item_name,
-            max_items,
-        } => {
-            require_control_node_safety(node, &base, "Expand", errors);
-            require_nonempty(
-                errors,
-                format!("{base}.itemName"),
-                item_name,
-                "expansion item name",
-            );
-            validate_binding(
-                items,
-                format!("{base}.items"),
-                nodes,
-                Some(&node.node_id),
-                adjacency,
-                errors,
-            );
-            if *max_items == 0 || *max_items > definition.limits.max_fanout {
-                push(
-                    errors,
-                    GraphValidationCode::LimitExceeded,
-                    format!("{base}.maxItems"),
-                    format!(
-                        "maxItems must be between 1 and maxFanout {}",
-                        definition.limits.max_fanout
-                    ),
-                );
-            }
-        }
-        NodeKind::Join { .. } => {
-            require_control_node_safety(node, &base, "Join", errors);
-            if incoming_count < 2 {
-                push(
-                    errors,
-                    GraphValidationCode::InvalidTopology,
-                    format!("{base}.kind"),
-                    "Join nodes require at least two incoming edges",
-                );
-            }
-        }
         NodeKind::OpaqueLegacy { adapter, .. } => {
             require_nonempty(errors, format!("{base}.adapter"), adapter, "legacy adapter");
             require_opaque_effect_safety(
@@ -807,84 +751,6 @@ const fn effect_risk(effect: EffectClass) -> u8 {
         EffectClass::ReadOnly => 1,
         EffectClass::IdempotentWrite => 2,
         EffectClass::NonIdempotentWrite => 3,
-    }
-}
-
-fn validate_expansion_consumer(
-    definition: &GraphDefinition,
-    node: &GraphNode,
-    base: &str,
-    nodes: &HashMap<String, &GraphNode>,
-    errors: &mut Vec<GraphValidationError>,
-) {
-    let item_names = node
-        .input_bindings
-        .iter()
-        .filter_map(|binding| match &binding.value {
-            ValueBinding::ExpansionItem { item_name, .. } => Some(item_name.as_str()),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    if item_names.is_empty() {
-        return;
-    }
-
-    if !matches!(
-        node.kind,
-        NodeKind::Tool { .. } | NodeKind::RestrictedAgent { .. } | NodeKind::OpaqueLegacy { .. }
-    ) {
-        push(
-            errors,
-            GraphValidationCode::InvalidNodeKind,
-            format!("{base}.kind"),
-            "expansion items may only be consumed by executable leaf nodes",
-        );
-    }
-    if item_names.len() > 1 {
-        push(
-            errors,
-            GraphValidationCode::InvalidBinding,
-            format!("{base}.inputBindings"),
-            "one node cannot consume multiple expansion item names",
-        );
-        return;
-    }
-
-    let incoming = definition
-        .edges
-        .iter()
-        .filter(|edge| edge.to_node_id == node.node_id)
-        .collect::<Vec<_>>();
-    if incoming.len() != 1 {
-        push(
-            errors,
-            GraphValidationCode::InvalidBinding,
-            format!("{base}.inputBindings"),
-            "an expansion consumer must have exactly one incoming edge",
-        );
-        return;
-    }
-
-    let requested_name = *item_names.iter().next().expect("non-empty item names");
-    let Some(source) = nodes.get(&incoming[0].from_node_id) else {
-        return;
-    };
-    match &source.kind {
-        NodeKind::Expand { item_name, .. } if item_name == requested_name => {}
-        NodeKind::Expand { item_name, .. } => push(
-            errors,
-            GraphValidationCode::InvalidBinding,
-            format!("{base}.inputBindings"),
-            format!(
-                "expansion consumer requests item '{requested_name}', but its source expands '{item_name}'"
-            ),
-        ),
-        _ => push(
-            errors,
-            GraphValidationCode::InvalidBinding,
-            format!("{base}.inputBindings"),
-            "an ExpansionItem binding must be fed directly by an Expand node",
-        ),
     }
 }
 
@@ -1199,20 +1065,8 @@ fn validate_node_output_availability(
                 errors,
             );
         }
-        if let Some(predicate) = node.postcondition.as_ref() {
+        if let NodeKind::Guard { predicate } = &node.kind {
             validate_available_output_predicate(
-                predicate,
-                format!("{base}.postcondition"),
-                &node.node_id,
-                true,
-                definition,
-                nodes,
-                adjacency,
-                errors,
-            );
-        }
-        match &node.kind {
-            NodeKind::Guard { predicate } => validate_available_output_predicate(
                 predicate,
                 format!("{base}.predicate"),
                 &node.node_id,
@@ -1221,18 +1075,7 @@ fn validate_node_output_availability(
                 nodes,
                 adjacency,
                 errors,
-            ),
-            NodeKind::Expand { items, .. } => validate_available_output_binding(
-                items,
-                format!("{base}.items"),
-                &node.node_id,
-                false,
-                definition,
-                nodes,
-                adjacency,
-                errors,
-            ),
-            _ => {}
+            );
         }
     }
     for (edge_index, edge) in definition.edges.iter().enumerate() {
@@ -1487,15 +1330,6 @@ fn validate_binding_reference(
             }
             validate_pointer(errors, format!("{path}.pointer"), pointer);
         }
-        ValueBinding::ExpansionItem { item_name, pointer } => {
-            require_nonempty(
-                errors,
-                format!("{path}.itemName"),
-                item_name,
-                "expansion item name",
-            );
-            validate_pointer(errors, format!("{path}.pointer"), pointer);
-        }
     }
 }
 
@@ -1687,7 +1521,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use super::super::model::{GraphEdge, GraphLimits, JoinMode, NodeInputBinding, RetryPolicy};
+    use super::super::model::{GraphEdge, GraphLimits, NodeInputBinding, RetryPolicy};
 
     fn tool_node(id: &str) -> GraphNode {
         GraphNode {
@@ -1702,7 +1536,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         }
     }
 
@@ -1756,32 +1589,15 @@ mod tests {
     }
 
     #[test]
-    fn enforces_fanout_and_join_inputs() {
+    fn enforces_fanout_limit() {
         let mut graph = linear_graph();
         graph.limits.max_fanout = 1;
-        graph.nodes.push(GraphNode {
-            node_id: "join".to_string(),
-            kind: NodeKind::Join {
-                mode: JoinMode::All,
-            },
-            effect_class: EffectClass::Pure,
-            input_bindings: Vec::new(),
-            output_pointer: None,
-            idempotency_key: None,
-            retry_policy: RetryPolicy::default(),
-            timeout_ms: None,
-            postcondition: None,
-        });
-        graph.edges.clear();
-        graph.edges.push(edge("start-finish", "start", "finish"));
-        graph.edges.push(edge("start-join", "start", "join"));
-        graph.edges.push(edge("join-finish", "join", "finish"));
+        graph.nodes.push(tool_node("extra"));
+        graph.edges.push(edge("start-extra", "start", "extra"));
+        graph.edges.push(edge("extra-finish", "extra", "finish"));
 
         let errors = validate_graph(&graph).unwrap_err();
         assert!(errors.contains_code(GraphValidationCode::LimitExceeded));
-        assert!(errors.errors.iter().any(|error| error
-            .message
-            .contains("Join nodes require at least two incoming")));
     }
 
     #[test]
@@ -1961,37 +1777,6 @@ mod tests {
                 pointer: "/nodes/finish".to_string(),
             },
         }];
-        let errors = validate_graph(&graph).unwrap_err();
-        assert!(errors.contains_code(GraphValidationCode::InvalidBinding));
-    }
-
-    #[test]
-    fn expansion_items_require_one_matching_direct_expand_source() {
-        let mut graph = linear_graph();
-        graph.nodes[1].input_bindings.push(NodeInputBinding {
-            target_pointer: String::new(),
-            value: ValueBinding::ExpansionItem {
-                item_name: "item".to_string(),
-                pointer: String::new(),
-            },
-        });
-        let errors = validate_graph(&graph).unwrap_err();
-        assert!(errors.contains_code(GraphValidationCode::InvalidBinding));
-
-        graph.nodes[0].kind = NodeKind::Expand {
-            items: ValueBinding::Input {
-                pointer: "/items".to_string(),
-            },
-            item_name: "item".to_string(),
-            max_items: 16,
-        };
-        graph.nodes[0].effect_class = EffectClass::Pure;
-        graph.nodes[0].output_pointer = None;
-        validate_graph(&graph).unwrap();
-
-        if let NodeKind::Expand { item_name, .. } = &mut graph.nodes[0].kind {
-            *item_name = "other".to_string();
-        }
         let errors = validate_graph(&graph).unwrap_err();
         assert!(errors.contains_code(GraphValidationCode::InvalidBinding));
     }

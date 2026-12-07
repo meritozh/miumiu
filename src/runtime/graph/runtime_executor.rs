@@ -558,13 +558,12 @@ impl RuntimeGraphExecutor {
             NodeKind::OpaqueLegacy { adapter, config } => {
                 self.execute_legacy(&request, adapter, config).await
             }
-            NodeKind::Guard { .. }
-            | NodeKind::Approval { .. }
-            | NodeKind::Expand { .. }
-            | NodeKind::Join { .. } => Err(NodeExecutionFailure::permanent(
-                "control_node_dispatched",
-                "graph control node was incorrectly dispatched to the leaf executor",
-            )),
+            NodeKind::Guard { .. } | NodeKind::Approval { .. } => {
+                Err(NodeExecutionFailure::permanent(
+                    "control_node_dispatched",
+                    "graph control node was incorrectly dispatched to the leaf executor",
+                ))
+            }
         }
     }
 }

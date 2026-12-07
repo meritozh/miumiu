@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -13,17 +13,17 @@ use crate::features::FeatureSnapshot;
 use super::frontier::*;
 
 use super::binding::{
-    build_node_input, evaluate_predicate, record_expanded_node_output, record_node_output,
-    resolve_value, stable_effect_key, stable_hash, BindingContext,
+    build_node_input, evaluate_predicate, record_node_output, resolve_value, stable_effect_key,
+    stable_hash, BindingContext,
 };
 use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
 };
 use super::model::{
-    CandidateTestRef, EffectClass, EffectReceipt, EffectReceiptStatus, ExpansionExecution,
-    GraphDefinition, GraphRun, GraphRunStatus, GraphSuspension, GraphSuspensionReason, JoinMode,
-    NodeExecution, NodeExecutionStatus, NodeKind, PlanRevision, PlanRevisionReason, RunEvent,
-    RunEventKind, TemplateRef, GRAPH_SCHEMA_VERSION,
+    CandidateTestRef, EffectClass, EffectReceipt, EffectReceiptStatus, GraphDefinition, GraphRun,
+    GraphRunStatus, GraphSuspension, GraphSuspensionReason, NodeExecution, NodeExecutionStatus,
+    NodeKind, PlanRevision, PlanRevisionReason, RunEvent, RunEventKind, TemplateRef,
+    GRAPH_SCHEMA_VERSION,
 };
 use super::planner::{
     GraphPlanner, InitialPlanRequest, PlannerObservation, ReplanRequest, ToolContract,
@@ -993,11 +993,6 @@ impl GraphEngine {
             run.error = None;
             run.updated_at_ts = now_u64();
             let mut execution = node.value;
-            if let Some(mut expansion) = execution.expansion.clone() {
-                expansion.attempt = expansion.attempt.saturating_add(1);
-                push_front_expansion_work(&mut run.state, &execution.node_id, expansion)?;
-                run.state_revision = run.state_revision.saturating_add(1);
-            }
             push_ready(&mut run.ready_node_ids, execution.node_id.clone());
             execution.status = NodeExecutionStatus::Interrupted;
             execution.completed_at_ts = Some(run.updated_at_ts);
@@ -1199,15 +1194,6 @@ impl GraphEngine {
                     run.status = GraphRunStatus::Running;
                     run.error = None;
                     run.completed_at_ts = None;
-                    if let Some(mut expansion) = node_execution.expansion.clone() {
-                        expansion.attempt = expansion.attempt.saturating_add(1);
-                        push_front_expansion_work(
-                            &mut run.state,
-                            &node_execution.node_id,
-                            expansion,
-                        )?;
-                        run.state_revision = run.state_revision.saturating_add(1);
-                    }
                     push_ready(&mut run.ready_node_ids, node_execution.node_id.clone());
                     specs.push(EventSpec::node(
                         RunEventKind::NodeReady,
@@ -1481,30 +1467,22 @@ impl GraphEngine {
         let node_id = stored.value.ready_node_ids[0].clone();
         let node = graph_node(&plan.value.graph, &node_id)?.clone();
         let executions = self.store.list_node_executions(run_id)?;
-        let expansion = peek_expansion_work(&stored.value.state, &node_id)?;
-        let attempt = expansion.as_ref().map_or_else(
-            || {
-                executions
-                    .iter()
-                    .filter(|execution| {
-                        execution.value.plan_revision == stored.value.active_plan_revision
-                            && execution.value.node_id == node_id
-                            && execution.value.expansion.is_none()
-                    })
-                    .map(|execution| execution.value.attempt)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1)
-            },
-            |expansion| expansion.attempt,
-        );
+        let attempt = executions
+            .iter()
+            .filter(|execution| {
+                execution.value.plan_revision == stored.value.active_plan_revision
+                    && execution.value.node_id == node_id
+            })
+            .map(|execution| execution.value.attempt)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let interrupted_attempts = executions
             .iter()
             .filter(|execution| {
                 execution.value.plan_revision == stored.value.active_plan_revision
                     && execution.value.node_id == node_id
                     && execution.value.status == NodeExecutionStatus::Interrupted
-                    && same_expansion(execution.value.expansion.as_ref(), expansion.as_ref())
             })
             .count() as u32;
         let durable_attempt_limit = node
@@ -1516,13 +1494,9 @@ impl GraphEngine {
             anyhow::bail!("node '{node_id}' exceeded its durable attempt limit");
         }
 
-        let expansion_item = expansion
-            .as_ref()
-            .map(|work| (work.item_name.as_str(), &work.item));
         let context = BindingContext {
             inputs: &stored.value.inputs,
             state: &stored.value.state,
-            expansion_item,
         };
         let mut preflight_failure = None;
         let input = match build_node_input(&node, &context) {
@@ -1542,22 +1516,17 @@ impl GraphEngine {
         };
         let input_hash = stable_hash(&input)?;
         if preflight_failure.is_none() {
-            if let Err(error) =
-                self.reject_duplicate_effect(&stored.value, &node, &input, expansion.as_ref())
-            {
+            if let Err(error) = self.reject_duplicate_effect(&stored.value, &node, &input) {
                 preflight_failure = Some(NodeExecutionFailure::permanent(
                     "completed_effect_replay",
                     error.to_string(),
                 ));
             }
         }
-        let effect_identity = expansion.as_ref().map_or_else(
-            || node_id.clone(),
-            |work| format!("{node_id}#{}", work.index),
-        );
-        let write_effect_key = node.effect_class.is_write().then(|| {
-            stable_effect_key(run_id, stored.value.active_plan_revision, &effect_identity)
-        });
+        let write_effect_key = node
+            .effect_class
+            .is_write()
+            .then(|| stable_effect_key(run_id, stored.value.active_plan_revision, &node_id));
         let resolved_idempotency_key = if let Some(binding) = node.idempotency_key.as_ref() {
             match resolve_value(binding, &context) {
                 Ok(value) => match value_to_idempotency_key(value) {
@@ -1593,13 +1562,7 @@ impl GraphEngine {
             write_effect_key.clone()
         };
         let now = now_u64();
-        let execution_id = execution_id(
-            run_id,
-            stored.value.active_plan_revision,
-            &node_id,
-            expansion.as_ref().map(|work| work.index),
-            attempt,
-        );
+        let execution_id = execution_id(run_id, stored.value.active_plan_revision, &node_id, attempt);
         let execution = NodeExecution {
             schema_version: GRAPH_SCHEMA_VERSION,
             execution_id: execution_id.clone(),
@@ -1607,7 +1570,6 @@ impl GraphEngine {
             plan_revision: stored.value.active_plan_revision,
             node_id: node_id.clone(),
             attempt,
-            expansion: expansion.clone(),
             status: NodeExecutionStatus::Running,
             effect_class: node.effect_class,
             effect_key: write_effect_key.clone(),
@@ -1708,10 +1670,6 @@ impl GraphEngine {
                 .is_some_and(|effect| effect.value.status == EffectReceiptStatus::Prepared);
         let mut run = stored.value;
         run.ready_node_ids.remove(0);
-        if expansion.is_some() {
-            pop_expansion_work(&mut run.state, &node_id)?;
-            run.state_revision = run.state_revision.saturating_add(1);
-        }
         run.running_node_id = Some(node_id);
         run.status = GraphRunStatus::Running;
         run.suspension = None;
@@ -1731,7 +1689,6 @@ impl GraphEngine {
             json!({
                 "nodeId": execution.node_id,
                 "attempt": attempt,
-                "expansion": execution.expansion,
             }),
         ));
         let events = append_events(&mut run, event_specs)?;
@@ -1805,7 +1762,6 @@ impl GraphEngine {
                 let context = BindingContext {
                     inputs: &attempt.run.inputs,
                     state: &attempt.run.state,
-                    expansion_item: None,
                 };
                 match evaluate_predicate(predicate, &context) {
                     Ok(matched) => DispatchResult::Completed(NodeExecutionOutput {
@@ -1820,57 +1776,6 @@ impl GraphEngine {
                 }
             }
             NodeKind::Approval { prompt } => DispatchResult::ApprovalRequired(prompt.clone()),
-            NodeKind::Expand {
-                items,
-                item_name,
-                max_items,
-            } => {
-                let context = BindingContext {
-                    inputs: &attempt.run.inputs,
-                    state: &attempt.run.state,
-                    expansion_item: None,
-                };
-                match resolve_value(items, &context) {
-                    Ok(Value::Array(items)) if items.len() <= *max_items => {
-                        DispatchResult::Completed(NodeExecutionOutput {
-                            context_sources: Vec::new(),
-                            output: json!({
-                                "itemName": item_name,
-                                "items": items,
-                            }),
-                            external_receipt_id: None,
-                        })
-                    }
-                    Ok(Value::Array(items)) => {
-                        DispatchResult::Failed(NodeExecutionFailure::permanent(
-                            "expand_limit",
-                            format!(
-                                "expand node produced {} items; maximum is {max_items}",
-                                items.len()
-                            ),
-                        ))
-                    }
-                    Ok(_) => DispatchResult::Failed(NodeExecutionFailure::permanent(
-                        "expand_type",
-                        "expand binding must resolve to an array",
-                    )),
-                    Err(error) => DispatchResult::Failed(NodeExecutionFailure::permanent(
-                        "expand_binding",
-                        error.to_string(),
-                    )),
-                }
-            }
-            NodeKind::Join { mode } => DispatchResult::Completed(NodeExecutionOutput {
-                context_sources: Vec::new(),
-                output: json!({
-                    "joined": true,
-                    "mode": match mode {
-                        JoinMode::All => "all",
-                        JoinMode::Any => "any",
-                    },
-                }),
-                external_receipt_id: None,
-            }),
             NodeKind::Tool { .. }
             | NodeKind::RestrictedAgent { .. }
             | NodeKind::OpaqueLegacy { .. } => {
@@ -2023,18 +1928,7 @@ impl GraphEngine {
         let original_run = stored.value;
         let mut run = original_run.clone();
         let previous_state = run.state.clone();
-        let record_result = if let Some(expansion) = execution_stored.value.expansion.as_ref() {
-            record_expanded_node_output(
-                &mut run.state,
-                &attempt.node,
-                expansion.index,
-                expansion.total,
-                &output.output,
-            )
-        } else {
-            record_node_output(&mut run.state, &attempt.node, &output.output)
-        };
-        if let Err(error) = record_result {
+        if let Err(error) = record_node_output(&mut run.state, &attempt.node, &output.output) {
             return self.finish_failure(
                 Stored {
                     value: original_run.clone(),
@@ -2048,134 +1942,41 @@ impl GraphEngine {
                 ),
             );
         }
-        if let Some(postcondition) = attempt.node.postcondition.as_ref() {
-            let expansion_item = execution_stored
-                .value
-                .expansion
-                .as_ref()
-                .map(|work| (work.item_name.as_str(), &work.item));
-            let context = BindingContext {
-                inputs: &run.inputs,
-                state: &run.state,
-                expansion_item,
-            };
-            let matched = match evaluate_predicate(postcondition, &context) {
-                Ok(matched) => matched,
-                Err(error) => {
-                    return self.finish_failure(
-                        Stored {
-                            value: original_run.clone(),
-                            revision: stored_revision,
-                        },
-                        attempt,
-                        post_dispatch_failure(
-                            attempt.node.effect_class,
-                            "postcondition_evaluation_failed",
-                            error,
-                        ),
-                    )
-                }
-            };
-            if !matched {
-                let failure = if attempt.node.effect_class.is_write() {
-                    NodeExecutionFailure::effect_unknown(
-                        "postcondition_failed_after_effect",
-                        format!(
-                            "postcondition failed for node '{}' after its write was dispatched",
-                            attempt.node.node_id
-                        ),
-                    )
-                } else {
-                    NodeExecutionFailure::permanent(
-                        "postcondition_failed",
-                        format!("postcondition failed for node '{}'", attempt.node.node_id),
-                    )
-                };
+        let executions = self.store.list_node_executions(&run.run_id)?;
+        let mut completed = completed_node_ids(&executions, &run.state, run.active_plan_revision);
+        let decisions = match record_edge_decisions(
+            &plan.value.graph,
+            &attempt.node.node_id,
+            &run.inputs,
+            &mut run.state,
+            EdgeOutcome::Success { approval },
+        ) {
+            Ok(decisions) => decisions,
+            Err(error) => {
                 return self.finish_failure(
                     Stored {
                         value: original_run.clone(),
                         revision: stored_revision,
                     },
                     attempt,
-                    failure,
-                );
+                    post_dispatch_failure(
+                        attempt.node.effect_class,
+                        "edge_evaluation_failed",
+                        error,
+                    ),
+                )
             }
-        }
-        let expansion_remaining = execution_stored.value.expansion.is_some()
-            && has_expansion_work(&run.state, &attempt.node.node_id);
-        let mut decisions = Map::new();
-        let mut skipped = Vec::new();
-        let executions = self.store.list_node_executions(&run.run_id)?;
-        let mut completed = completed_node_ids(&executions, &run.state, run.active_plan_revision);
-        if expansion_remaining {
-            push_ready(&mut run.ready_node_ids, attempt.node.node_id.clone());
-        } else {
-            decisions = match record_edge_decisions(
-                &plan.value.graph,
-                &attempt.node.node_id,
-                &run.inputs,
-                &mut run.state,
-                EdgeOutcome::Success { approval },
-            ) {
-                Ok(decisions) => decisions,
-                Err(error) => {
-                    return self.finish_failure(
-                        Stored {
-                            value: original_run.clone(),
-                            revision: stored_revision,
-                        },
-                        attempt,
-                        post_dispatch_failure(
-                            attempt.node.effect_class,
-                            "edge_evaluation_failed",
-                            error,
-                        ),
-                    )
-                }
-            };
-            if matches!(attempt.node.kind, NodeKind::Expand { .. }) {
-                let vacuous = match enqueue_expansion_targets(
-                    &plan.value.graph,
-                    &attempt.node,
-                    &output.output,
-                    &run.inputs,
-                    &mut decisions,
-                    &mut run.state,
-                ) {
-                    Ok(vacuous) => vacuous,
-                    Err(error) => {
-                        return self.finish_failure(
-                            Stored {
-                                value: original_run.clone(),
-                                revision: stored_revision,
-                            },
-                            attempt,
-                            post_dispatch_failure(
-                                attempt.node.effect_class,
-                                "expansion_enqueue_failed",
-                                error,
-                            ),
-                        )
-                    }
-                };
-                completed.extend(vacuous.iter().cloned());
-                skipped.extend(vacuous);
-            }
-            completed.insert(attempt.node.node_id.clone());
-            skipped.extend(propagate_skips(
-                &plan.value.graph,
-                &mut run.state,
-                &completed,
-            )?);
-            let ready = compute_ready(
-                &plan.value.graph,
-                &run.state,
-                &completed,
-                &run.ready_node_ids,
-            );
-            for node_id in ready {
-                push_ready(&mut run.ready_node_ids, node_id);
-            }
+        };
+        completed.insert(attempt.node.node_id.clone());
+        let skipped = propagate_skips(&plan.value.graph, &mut run.state, &completed)?;
+        let ready = compute_ready(
+            &plan.value.graph,
+            &run.state,
+            &completed,
+            &run.ready_node_ids,
+        );
+        for node_id in ready {
+            push_ready(&mut run.ready_node_ids, node_id);
         }
         if let Err(error) = ensure_run_state_bound(&run.state) {
             return self.finish_failure(
@@ -2477,17 +2278,12 @@ impl GraphEngine {
         if retry {
             run.status = GraphRunStatus::Running;
             run.error = None;
-            if let Some(mut expansion) = execution.expansion.clone() {
-                expansion.attempt = expansion.attempt.saturating_add(1);
-                push_front_expansion_work(&mut run.state, &execution.node_id, expansion)?;
-            }
             push_ready(&mut run.ready_node_ids, execution.node_id.clone());
             specs.push(EventSpec::run(
                 RunEventKind::NodeReady,
                 json!({"nodeId": execution.node_id, "retry": true}),
             ));
         } else {
-            clear_expansion_work(&mut run.state, &execution.node_id);
             let decisions = record_edge_decisions(
                 &plan.value.graph,
                 &execution.node_id,
@@ -2740,15 +2536,8 @@ impl GraphEngine {
     ) -> anyhow::Result<GraphRun> {
         let mut run = stored.value;
         let mut execution = node.value;
-        let previous_state = run.state.clone();
         run.ready_node_ids
             .retain(|ready| ready != &execution.node_id);
-        if execution.expansion.is_some() && has_expansion_work(&run.state, &execution.node_id) {
-            pop_expansion_work(&mut run.state, &execution.node_id)?;
-        }
-        if run.state != previous_state {
-            run.state_revision = run.state_revision.saturating_add(1);
-        }
 
         let now = now_u64();
         execution.status = NodeExecutionStatus::EffectUnknown;
@@ -2897,11 +2686,6 @@ impl GraphEngine {
         run.running_node_id = None;
         run.updated_at_ts = execution.completed_at_ts.unwrap_or_else(now_u64);
         run.error = None;
-        if let Some(mut expansion) = execution.expansion.clone() {
-            expansion.attempt = expansion.attempt.saturating_add(1);
-            push_front_expansion_work(&mut run.state, &execution.node_id, expansion)?;
-            run.state_revision = run.state_revision.saturating_add(1);
-        }
         push_ready(&mut run.ready_node_ids, execution.node_id.clone());
         let events = append_events(
             &mut run,
@@ -2979,7 +2763,7 @@ impl GraphEngine {
         let candidate = candidates.next();
         if candidates.next().is_some() {
             anyhow::bail!(
-                "legacy suspension for node '{}' is ambiguous across expansion attempts",
+                "legacy suspension for node '{}' is ambiguous across attempts",
                 suspension.node_id
             );
         }
@@ -3469,11 +3253,9 @@ impl GraphEngine {
                 output_schema: None,
                 ..
             } => Ok(()),
-            NodeKind::OpaqueLegacy { .. }
-            | NodeKind::Guard { .. }
-            | NodeKind::Approval { .. }
-            | NodeKind::Expand { .. }
-            | NodeKind::Join { .. } => Ok(()),
+            NodeKind::OpaqueLegacy { .. } | NodeKind::Guard { .. } | NodeKind::Approval { .. } => {
+                Ok(())
+            }
         }
     }
 
@@ -3606,17 +3388,8 @@ fn append_events(run: &mut GraphRun, specs: Vec<EventSpec>) -> anyhow::Result<Ve
     Ok(events)
 }
 
-fn execution_id(
-    run_id: &str,
-    revision: u32,
-    node_id: &str,
-    expansion_index: Option<usize>,
-    attempt: u32,
-) -> String {
-    match expansion_index {
-        Some(index) => format!("{run_id}:{revision}:{node_id}:item-{index}:{attempt}"),
-        None => format!("{run_id}:{revision}:{node_id}:{attempt}"),
-    }
+fn execution_id(run_id: &str, revision: u32, node_id: &str, attempt: u32) -> String {
+    format!("{run_id}:{revision}:{node_id}:{attempt}")
 }
 
 fn value_to_idempotency_key(value: Value) -> anyhow::Result<String> {
@@ -3980,7 +3753,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         }
     }
 
@@ -4010,7 +3782,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         }
     }
 
@@ -4311,40 +4082,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_dispatch_write_validation_failure_is_effect_unknown() {
-        let executor = Arc::new(QueueExecutor::new([Ok(output(json!({"ok": true})))]));
-        let (_tmp, engine) = setup(executor);
-        let mut node = tool_node("write", EffectClass::NonIdempotentWrite);
-        node.postcondition = Some(Predicate::Truthy {
-            value: ValueBinding::Literal {
-                value: Value::Bool(false),
-            },
-        });
-
-        let run = engine
-            .run(GraphRunRequest::new(
-                "thread",
-                graph(vec![node], Vec::new()),
-                json!({}),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(run.status, GraphRunStatus::EffectUnknown);
-        let executions = engine.store().list_node_executions(&run.run_id).unwrap();
-        assert_eq!(executions.len(), 1);
-        assert_eq!(
-            executions[0].value.status,
-            NodeExecutionStatus::EffectUnknown
-        );
-        assert!(executions[0].value.output.is_none());
-        assert!(run.state.pointer("/nodes/write").is_none());
-        assert_eq!(run.state_revision, 0);
-        let effects = engine.store().list_effects(&run.run_id).unwrap();
-        assert_eq!(effects[0].value.status, EffectReceiptStatus::Unknown);
-    }
-
-    #[tokio::test]
     async fn engine_centrally_rejects_oversized_executor_output() {
         let oversized = "x".repeat(MAX_NODE_OUTPUT_BYTES);
         let executor = Arc::new(QueueExecutor::new([Ok(output(json!(oversized)))]));
@@ -4370,42 +4107,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn engine_centrally_rejects_oversized_expand_output() {
-        let (_tmp, engine) = setup(Arc::new(QueueExecutor::new([])));
-        let expand = GraphNode {
-            node_id: "expand".to_string(),
-            kind: NodeKind::Expand {
-                items: ValueBinding::Input {
-                    pointer: "/items".to_string(),
-                },
-                item_name: "item".to_string(),
-                max_items: 1,
-            },
-            effect_class: EffectClass::Pure,
-            input_bindings: Vec::new(),
-            output_pointer: None,
-            idempotency_key: None,
-            retry_policy: RetryPolicy::default(),
-            timeout_ms: None,
-            postcondition: None,
-        };
-        let run = engine
-            .run(GraphRunRequest::new(
-                "thread",
-                graph(vec![expand], Vec::new()),
-                json!({"items": ["x".repeat(MAX_NODE_OUTPUT_BYTES)]}),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(run.status, GraphRunStatus::Failed);
-        assert!(run
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("maximum")));
-    }
-
-    #[tokio::test]
     async fn engine_centrally_rejects_oversized_approval_output() {
         let (_tmp, engine) = setup(Arc::new(QueueExecutor::new([])));
         let approval = GraphNode {
@@ -4419,7 +4120,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         };
         let suspended = engine
             .run(GraphRunRequest::new(
@@ -4472,7 +4172,7 @@ mod tests {
         assert_eq!(run.state.pointer("/nodes/first"), Some(&json!("scalar")));
         assert!(run.state.pointer("/nodes/second").is_none());
         assert_eq!(run.state.pointer("/custom/child"), Some(&json!("scalar")));
-        assert_eq!(run.state_revision, 2);
+        assert_eq!(run.state_revision, 1);
         let executions = engine.store().list_node_executions(&run.run_id).unwrap();
         assert_eq!(executions.len(), 2);
         assert_eq!(executions[1].value.status, NodeExecutionStatus::Failed);
@@ -4628,7 +4328,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         };
         let run = engine
             .run(GraphRunRequest::new(
@@ -4652,10 +4351,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inactive_branch_is_propagated_to_join() {
-        let executor = Arc::new(QueueExecutor::new([Ok(output(json!({
-            "path": "yes"
-        })))]));
+    async fn inactive_branch_is_propagated_downstream() {
+        let executor = Arc::new(QueueExecutor::new([
+            Ok(output(json!({ "path": "yes" }))),
+            Ok(output(json!({ "done": true }))),
+        ]));
         let (_tmp, engine) = setup(executor);
         let guard = GraphNode {
             node_id: "guard".to_string(),
@@ -4672,29 +4372,16 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         };
         let yes = tool_node("yes", EffectClass::Pure);
         let no = tool_node("no", EffectClass::Pure);
-        let join = GraphNode {
-            node_id: "join".to_string(),
-            kind: NodeKind::Join {
-                mode: JoinMode::All,
-            },
-            effect_class: EffectClass::Pure,
-            input_bindings: Vec::new(),
-            output_pointer: None,
-            idempotency_key: None,
-            retry_policy: RetryPolicy::default(),
-            timeout_ms: None,
-            postcondition: None,
-        };
+        let after = tool_node("after", EffectClass::Pure);
         let branch_value = ValueBinding::NodeOutput {
             node_id: "guard".to_string(),
             pointer: "/matched".to_string(),
         };
         let definition = graph(
-            vec![guard, yes, no, join],
+            vec![guard, yes, no, after],
             vec![
                 GraphEdge {
                     edge_id: "guard-yes".to_string(),
@@ -4718,8 +4405,8 @@ mod tests {
                         },
                     },
                 },
-                edge("yes-join", "yes", "join"),
-                edge("no-join", "no", "join"),
+                edge("yes-after", "yes", "after"),
+                edge("no-after", "no", "after"),
             ],
         );
 
@@ -4739,7 +4426,7 @@ mod tests {
             run.state.pointer("/_graph/skippedNodes/0"),
             Some(&json!("no"))
         );
-        assert!(run.state.pointer("/nodes/join").is_some());
+        assert!(run.state.pointer("/nodes/after").is_some());
     }
 
     #[tokio::test]
@@ -4903,191 +4590,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("parent node execution"));
-    }
-
-    #[tokio::test]
-    async fn expand_maps_each_item_serially_and_aggregates_outputs() {
-        let executor = Arc::new(QueueExecutor::new([
-            Ok(output(json!({"value": 10}))),
-            Ok(output(json!({"value": 20}))),
-            Ok(output(json!({"value": 30}))),
-        ]));
-        let (_tmp, engine) = setup(executor);
-        let definition = expansion_graph();
-
-        let run = engine
-            .run(GraphRunRequest::new(
-                "thread",
-                definition,
-                json!({"items": [1, 2, 3]}),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(run.status, GraphRunStatus::Completed);
-        assert_eq!(
-            run.state.pointer("/nodes/worker"),
-            Some(&json!([
-                {"value": 10},
-                {"value": 20},
-                {"value": 30}
-            ]))
-        );
-        let mapped = engine
-            .store()
-            .list_node_executions(&run.run_id)
-            .unwrap()
-            .into_iter()
-            .filter(|execution| execution.value.node_id == "worker")
-            .collect::<Vec<_>>();
-        assert_eq!(mapped.len(), 3);
-        assert_eq!(
-            mapped
-                .iter()
-                .map(|execution| execution.value.expansion.as_ref().unwrap().index)
-                .collect::<Vec<_>>(),
-            vec![0, 1, 2]
-        );
-        assert!(mapped.iter().all(|execution| execution.value.attempt == 1));
-    }
-
-    #[tokio::test]
-    async fn empty_expansion_is_a_vacuous_success_and_continues_downstream() {
-        let executor = Arc::new(QueueExecutor::new([Ok(output(json!({"done": true})))]));
-        let (_tmp, engine) = setup(executor);
-        let mut definition = expansion_graph();
-        definition
-            .nodes
-            .push(tool_node("finish", EffectClass::Pure));
-        definition
-            .edges
-            .push(edge("worker-finish", "worker", "finish"));
-        definition.terminal_node_ids = vec!["finish".to_string()];
-
-        let run = engine
-            .run(GraphRunRequest::new(
-                "thread",
-                definition,
-                json!({"items": []}),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(run.status, GraphRunStatus::Completed);
-        assert_eq!(run.state.pointer("/nodes/worker"), Some(&json!([])));
-        assert_eq!(run.state.pointer("/nodes/finish/done"), Some(&json!(true)));
-        assert!(!engine
-            .store()
-            .list_node_executions(&run.run_id)
-            .unwrap()
-            .iter()
-            .any(|execution| execution.value.node_id == "worker"));
-    }
-
-    #[tokio::test]
-    async fn expand_retries_only_the_failed_item() {
-        let executor = Arc::new(QueueExecutor::new([
-            Ok(output(json!({"value": 10}))),
-            Err(NodeExecutionFailure::transient("temporary", "retry item")),
-            Ok(output(json!({"value": 20}))),
-            Ok(output(json!({"value": 30}))),
-        ]));
-        let (_tmp, engine) = setup(executor);
-        let mut definition = expansion_graph();
-        definition
-            .nodes
-            .iter_mut()
-            .find(|node| node.node_id == "worker")
-            .unwrap()
-            .retry_policy
-            .max_attempts = 2;
-
-        let run = engine
-            .run(GraphRunRequest::new(
-                "thread",
-                definition,
-                json!({"items": [1, 2, 3]}),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(run.status, GraphRunStatus::Completed);
-        let mapped = engine
-            .store()
-            .list_node_executions(&run.run_id)
-            .unwrap()
-            .into_iter()
-            .filter(|execution| execution.value.node_id == "worker")
-            .map(|execution| {
-                (
-                    execution.value.expansion.unwrap().index,
-                    execution.value.attempt,
-                    execution.value.status,
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            mapped,
-            vec![
-                (0, 1, NodeExecutionStatus::Succeeded),
-                (1, 1, NodeExecutionStatus::Failed),
-                (1, 2, NodeExecutionStatus::Succeeded),
-                (2, 1, NodeExecutionStatus::Succeeded),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn restart_requeues_the_exact_expansion_item_from_disk() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("store");
-        let run_id = {
-            let engine = engine_at(&path, Arc::new(QueueExecutor::new([])));
-            let run = engine
-                .create_run(GraphRunRequest::new(
-                    "thread",
-                    expansion_graph(),
-                    json!({"items": ["a", "b"]}),
-                ))
-                .await
-                .unwrap();
-            engine.step(&run.run_id).await.unwrap();
-            let lock = engine.run_lock(&run.run_id).await;
-            let guard = lock.lock().await;
-            let started = engine.start_next_attempt(&run.run_id).unwrap().unwrap();
-            assert_eq!(started.execution.expansion.as_ref().unwrap().index, 0);
-            drop(guard);
-            run.run_id
-        };
-
-        let engine = engine_at(
-            &path,
-            Arc::new(QueueExecutor::new([
-                Ok(output(json!({"value": "a"}))),
-                Ok(output(json!({"value": "b"}))),
-            ])),
-        );
-        let recovery = engine.recover_incomplete().await.unwrap();
-        assert_eq!(recovery.resumed, 1);
-        let run = engine.run_to_completion(&run_id).await.unwrap();
-        assert_eq!(run.status, GraphRunStatus::Completed);
-        assert_eq!(
-            run.state.pointer("/nodes/worker"),
-            Some(&json!([{"value": "a"}, {"value": "b"}]))
-        );
-        let attempts = engine.store().list_node_executions(&run_id).unwrap();
-        assert!(attempts.iter().any(|execution| {
-            execution.value.node_id == "worker"
-                && execution.value.attempt == 1
-                && execution.value.status == NodeExecutionStatus::Interrupted
-                && execution.value.expansion.as_ref().unwrap().index == 0
-        }));
-        assert!(attempts.iter().any(|execution| {
-            execution.value.node_id == "worker"
-                && execution.value.attempt == 2
-                && execution.value.status == NodeExecutionStatus::Succeeded
-                && execution.value.expansion.as_ref().unwrap().index == 0
-        }));
     }
 
     #[tokio::test]
@@ -5908,38 +5410,6 @@ mod tests {
         );
     }
 
-    fn expansion_graph() -> GraphDefinition {
-        let expand = GraphNode {
-            node_id: "expand".to_string(),
-            kind: NodeKind::Expand {
-                items: ValueBinding::Input {
-                    pointer: "/items".to_string(),
-                },
-                item_name: "item".to_string(),
-                max_items: 16,
-            },
-            effect_class: EffectClass::Pure,
-            input_bindings: Vec::new(),
-            output_pointer: None,
-            idempotency_key: None,
-            retry_policy: RetryPolicy::default(),
-            timeout_ms: None,
-            postcondition: None,
-        };
-        let mut worker = tool_node("worker", EffectClass::ReadOnly);
-        worker.input_bindings = vec![NodeInputBinding {
-            target_pointer: String::new(),
-            value: ValueBinding::ExpansionItem {
-                item_name: "item".to_string(),
-                pointer: String::new(),
-            },
-        }];
-        graph(
-            vec![expand, worker],
-            vec![edge("expand-worker", "expand", "worker")],
-        )
-    }
-
     fn template_request(template: &WorkflowTemplateVersion, inputs: Value) -> GraphRunRequest {
         GraphRunRequest {
             context: Default::default(),
@@ -6035,21 +5505,6 @@ mod tests {
                 output_schema: json!({}),
                 schema_hash: None,
                 effect_class: EffectClass::NonIdempotentWrite,
-                supports_idempotency: false,
-            }])
-            .await;
-    }
-
-    async fn fake_read_contract(engine: &GraphEngine) {
-        engine
-            .set_tool_contracts(vec![ToolContract {
-                name: "fake".into(),
-                feature: crate::features::FeatureId::new("test/fake").unwrap(),
-                description: "test read".into(),
-                input_schema: json!({}),
-                output_schema: json!({}),
-                schema_hash: None,
-                effect_class: EffectClass::ReadOnly,
                 supports_idempotency: false,
             }])
             .await;
@@ -6237,197 +5692,6 @@ mod tests {
         let effects = engine.store().list_effects(&run_id).unwrap();
         assert_eq!(effects.len(), 1);
         assert_eq!(effects[0].value.status, EffectReceiptStatus::Committed);
-    }
-
-    #[tokio::test]
-    async fn replan_regression_equal_write_expand_items_each_commit_once() {
-        let mut initial = expansion_graph();
-        initial
-            .nodes
-            .iter_mut()
-            .find(|node| node.node_id == "worker")
-            .unwrap()
-            .effect_class = EffectClass::NonIdempotentWrite;
-        let planner = fixture_planner(initial.clone(), initial.clone(), "worker", None);
-        let executor = Arc::new(RecordingExecutor(StdMutex::new(Vec::new())));
-        let (_tmp, base) = setup(executor.clone());
-        let engine = base.with_planner(planner);
-        fake_write_contract(&engine).await;
-        let item = json!({"destination": "same", "amount": 5});
-        let run = engine
-            .create_run(GraphRunRequest::new(
-                "thread",
-                initial,
-                json!({"items": [item.clone(), item.clone()]}),
-            ))
-            .await
-            .unwrap();
-        engine.step(&run.run_id).await.unwrap();
-        let replanned = engine.step(&run.run_id).await.unwrap();
-        assert_eq!(replanned.status, GraphRunStatus::Running);
-        assert_eq!(replanned.active_plan_revision, 2);
-        assert_eq!(replanned.replan_count, 1);
-        assert_eq!(*executor.0.lock().unwrap(), vec!["worker"]);
-        let remaining = peek_expansion_work(&replanned.state, "worker")
-            .unwrap()
-            .unwrap();
-        assert_eq!(remaining.index, 1);
-        assert_eq!(remaining.item, item);
-        let completed = engine.run_to_completion(&run.run_id).await.unwrap();
-        assert_eq!(completed.status, GraphRunStatus::Completed);
-        assert_eq!(completed.active_plan_revision, 2);
-        assert_eq!(
-            completed.state["nodes"]["worker"],
-            json!([{"observed": true}, {"observed": true}])
-        );
-        assert_eq!(*executor.0.lock().unwrap(), vec!["worker", "worker"]);
-        let executions = engine.store().list_node_executions(&run.run_id).unwrap();
-        assert_eq!(
-            executions
-                .iter()
-                .filter(|entry| entry.value.node_id == "expand")
-                .count(),
-            1
-        );
-        let mut writes = executions
-            .iter()
-            .filter(|entry| entry.value.node_id == "worker")
-            .collect::<Vec<_>>();
-        writes.sort_by_key(|entry| entry.value.expansion.as_ref().unwrap().index);
-        assert_eq!(writes.len(), 2);
-        for (index, entry) in writes.iter().enumerate() {
-            let execution = &entry.value;
-            assert_eq!(execution.status, NodeExecutionStatus::Succeeded);
-            assert_eq!(execution.plan_revision, index as u32 + 1);
-            assert_eq!(execution.attempt, 1);
-            assert_eq!(execution.input, item);
-            assert_eq!(
-                execution.expansion,
-                Some(ExpansionExecution {
-                    source_node_id: "expand".into(),
-                    item_name: "item".into(),
-                    index,
-                    total: 2,
-                    item: item.clone(),
-                    attempt: 1,
-                })
-            );
-            let effect = engine
-                .store()
-                .get_effect(&run.run_id, execution.effect_key.as_deref().unwrap())
-                .unwrap()
-                .unwrap()
-                .value;
-            assert_eq!(effect.status, EffectReceiptStatus::Committed);
-            assert_eq!(effect.plan_revision, execution.plan_revision);
-        }
-        assert_eq!(writes[0].value.input_hash, writes[1].value.input_hash);
-        assert_ne!(writes[0].value.effect_key, writes[1].value.effect_key);
-        assert_eq!(engine.store().list_effects(&run.run_id).unwrap().len(), 2);
-        let plan = engine
-            .store()
-            .get_plan(&run.run_id, 2)
-            .unwrap()
-            .unwrap()
-            .value;
-        assert!(matches!(plan.reason, PlanRevisionReason::ContextChange {
-            cause: ReplanCause::NewEvidence { execution_id, .. }, ..
-        } if execution_id == writes[0].value.execution_id));
-        let again = engine.run_to_completion(&run.run_id).await.unwrap();
-        assert_eq!(again.status, GraphRunStatus::Completed);
-        assert_eq!(*executor.0.lock().unwrap(), vec!["worker", "worker"]);
-        assert_eq!(
-            engine.store().list_node_executions(&run.run_id).unwrap(),
-            executions
-        );
-    }
-
-    #[tokio::test]
-    async fn replan_regression_partial_expand_preserves_success_and_runs_missing_items() {
-        let initial = expansion_graph();
-        let executor = Arc::new(QueueExecutor::new([
-            Ok(output(json!("A"))),
-            Err(NodeExecutionFailure::permanent(
-                "missing",
-                "retry remaining items",
-            )),
-            Ok(output(json!("B"))),
-            Ok(output(json!("C"))),
-        ]));
-        let (_tmp, base) = setup(executor);
-        let engine = base.with_planner(fixture_planner(
-            initial.clone(),
-            initial.clone(),
-            "never",
-            None,
-        ));
-        fake_read_contract(&engine).await;
-        let run = engine
-            .run(GraphRunRequest::new(
-                "thread",
-                initial,
-                json!({"items":["a","b","c"]}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(run.status, GraphRunStatus::Completed);
-        assert_eq!(run.state["nodes"]["worker"], json!(["A", "B", "C"]));
-        let executions = engine.store().list_node_executions(&run.run_id).unwrap();
-        assert_eq!(
-            executions
-                .iter()
-                .filter(|entry| entry.value.node_id == "worker")
-                .count(),
-            4
-        );
-        assert_eq!(
-            executions
-                .iter()
-                .filter(|entry| entry.value.node_id == "worker"
-                    && entry
-                        .value
-                        .expansion
-                        .as_ref()
-                        .is_some_and(|item| item.index == 0))
-                .count(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn replan_regression_constraints_replace_a_partial_batch_frontier() {
-        let initial = expansion_graph();
-        let executor = Arc::new(QueueExecutor::new([
-            Ok(output(json!("A"))),
-            Ok(output(json!("B"))),
-            Ok(output(json!("C"))),
-        ]));
-        let (_tmp, base) = setup(executor);
-        let engine = base.with_planner(fixture_planner(
-            initial.clone(),
-            initial.clone(),
-            "never",
-            None,
-        ));
-        fake_read_contract(&engine).await;
-        let run = engine
-            .create_run(GraphRunRequest::new(
-                "thread",
-                initial,
-                json!({"items":["a","b","c"]}),
-            ))
-            .await
-            .unwrap();
-        engine.step(&run.run_id).await.unwrap();
-        engine.step(&run.run_id).await.unwrap();
-        engine
-            .update_constraints(&run.run_id, 0, vec!["use the available evidence".into()])
-            .await
-            .unwrap();
-        let run = engine.run_to_completion(&run.run_id).await.unwrap();
-        assert_eq!(run.status, GraphRunStatus::Completed);
-        assert_eq!(run.active_plan_revision, 2);
-        assert_eq!(run.state["nodes"]["worker"], json!(["A", "B", "C"]));
     }
 
     #[tokio::test]

@@ -32,7 +32,6 @@ pub(super) fn examples() -> Value {
         idempotency_key: None,
         retry_policy: RetryPolicy::default(),
         timeout_ms: None,
-        postcondition: None,
     };
     let mut second = first.clone();
     second.node_id = "example-summary".into();
@@ -62,7 +61,6 @@ pub(super) fn examples() -> Value {
         pointer: "/immutableRequestId".into(),
     });
     first.timeout_ms = Some(60_000);
-    first.postcondition = Some(predicate.clone());
     json!({
         "description":"Shape examples only. Choose your own task nodes, values and IDs. Limits must obey plannerCeiling. Tool names, hashes and effects must come from availableToolContracts. Keep all required graph, node and edge fields, even empty arrays. Optional node fields are illustrated separately; include only when needed.",
         "graph":graph,
@@ -71,16 +69,13 @@ pub(super) fn examples() -> Value {
             reasoning,
             NodeKind::Guard { predicate:predicate.clone() },
             NodeKind::Approval { prompt:"Ask the user for the required approval".into() },
-            NodeKind::Expand { items:ValueBinding::Input { pointer:"/items".into() },item_name:"item".into(),max_items:16 },
-            NodeKind::Join { mode:JoinMode::All },NodeKind::Join { mode:JoinMode::Any },
         ],
         "optionalNodeFields":{
-            "outputPointer":first.output_pointer,"idempotencyKey":first.idempotency_key,"timeoutMs":first.timeout_ms,"postcondition":first.postcondition,
+            "outputPointer":first.output_pointer,"idempotencyKey":first.idempotency_key,"timeoutMs":first.timeout_ms,
         },
         "valueBindings":[
             literal.clone(),ValueBinding::Input { pointer:"/field".into() },ValueBinding::State { pointer:"/field".into() },
             ValueBinding::NodeOutput { node_id:"producer-node".into(),pointer:"/field".into() },
-            ValueBinding::ExpansionItem { item_name:"item".into(),pointer:"/field".into() },
         ],
         "edgeWhenVariants":[EdgeWhen::Always,EdgeWhen::Predicate { predicate:predicate.clone() },EdgeWhen::OnFailure { error_codes:vec!["error_code".into()] },EdgeWhen::OnApproval { approved:true }],
         "predicates":[

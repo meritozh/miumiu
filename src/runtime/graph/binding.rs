@@ -9,7 +9,6 @@ const MAX_JSON_ARRAY_INDEX: usize = 4_095;
 pub struct BindingContext<'a> {
     pub inputs: &'a Value,
     pub state: &'a Value,
-    pub expansion_item: Option<(&'a str, &'a Value)>,
 }
 
 pub fn build_node_input(node: &GraphNode, context: &BindingContext<'_>) -> anyhow::Result<Value> {
@@ -85,36 +84,6 @@ pub fn record_node_output(
     Ok(())
 }
 
-pub fn record_expanded_node_output(
-    state: &mut Value,
-    node: &GraphNode,
-    index: usize,
-    total: usize,
-    output: &Value,
-) -> anyhow::Result<()> {
-    if index >= total {
-        anyhow::bail!("expansion output index {index} exceeds total {total}");
-    }
-    let mut outputs = state
-        .pointer(&format!("/nodes/{}", escape_pointer_segment(&node.node_id)))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_else(|| vec![Value::Null; total]);
-    if outputs.len() != total {
-        outputs.resize(total, Value::Null);
-    }
-    outputs[index] = output.clone();
-    let value = Value::Array(outputs);
-    let canonical_pointer = format!("/nodes/{}", escape_pointer_segment(&node.node_id));
-    set_pointer(state, &canonical_pointer, value.clone())?;
-    if let Some(pointer) = node.output_pointer.as_deref() {
-        if pointer != canonical_pointer {
-            set_pointer(state, pointer, value)?;
-        }
-    }
-    Ok(())
-}
-
 pub use miumiu_contracts::graph::stable_hash;
 
 pub fn stable_effect_key(run_id: &str, plan_revision: u32, node_id: &str) -> String {
@@ -160,19 +129,6 @@ fn resolve_value_ref<'a>(
                 anyhow::anyhow!("node output '{node_id}' is not available in graph state")
             })?;
             resolve_pointer(output, pointer, &format!("node output '{node_id}'"))
-        }
-        ValueBinding::ExpansionItem { item_name, pointer } => {
-            let Some((active_name, item)) = context.expansion_item else {
-                anyhow::bail!(
-                    "expansion binding '{item_name}' was evaluated outside an expansion item"
-                );
-            };
-            if item_name != active_name {
-                anyhow::bail!(
-                    "expansion binding requested '{item_name}', active item is '{active_name}'"
-                );
-            }
-            resolve_pointer(item, pointer, &format!("expansion item '{item_name}'"))
         }
     }
 }
@@ -347,7 +303,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         }
     }
 
@@ -357,7 +312,6 @@ mod tests {
         let context = BindingContext {
             inputs: &json!({"name": "miumiu"}),
             state: &state,
-            expansion_item: None,
         };
         let input = build_node_input(
             &node(vec![
@@ -397,7 +351,6 @@ mod tests {
         let context = BindingContext {
             inputs: &json!({}),
             state: &json!({}),
-            expansion_item: None,
         };
         let error = build_node_input(
             &node(vec![
@@ -425,7 +378,6 @@ mod tests {
         let context = BindingContext {
             inputs: &json!({}),
             state: &state,
-            expansion_item: None,
         };
         let bindings = (0..64)
             .map(|index| NodeInputBinding {
@@ -449,7 +401,6 @@ mod tests {
         let context = BindingContext {
             inputs: &json!({}),
             state: &state,
-            expansion_item: None,
         };
         let bindings = (0..3)
             .map(|index| NodeInputBinding {
@@ -472,7 +423,6 @@ mod tests {
         let context = BindingContext {
             inputs: &json!({}),
             state: &json!({}),
-            expansion_item: None,
         };
         let input = build_node_input(
             &node(vec![
@@ -499,7 +449,6 @@ mod tests {
         let context = BindingContext {
             inputs: &json!({"count": 3}),
             state: &json!({}),
-            expansion_item: None,
         };
         assert!(evaluate_predicate(
             &Predicate::GreaterThan {

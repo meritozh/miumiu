@@ -124,7 +124,6 @@ fn rhai_compatibility_graph(name: &str, script: &str) -> GraphDefinition {
             idempotency_key: None,
             retry_policy: GraphRetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         }],
         edges: Vec::new(),
         limits,

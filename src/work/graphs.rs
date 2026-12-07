@@ -628,7 +628,6 @@ fn linear_graph(steps: Vec<(NodeKind, EffectClass, Vec<NodeInputBinding>)>) -> G
             idempotency_key: None,
             retry_policy: Default::default(),
             timeout_ms: None,
-            postcondition: None,
         });
     }
     GraphDefinition {

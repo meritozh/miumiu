@@ -27,10 +27,6 @@ fn default_max_attempts() -> u32 {
     1
 }
 
-fn default_expand_items() -> usize {
-    16
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GraphLimits {
@@ -83,8 +79,6 @@ pub struct GraphNode {
     pub retry_policy: RetryPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postcondition: Option<Predicate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,26 +106,10 @@ pub enum NodeKind {
     Approval {
         prompt: String,
     },
-    Expand {
-        items: ValueBinding,
-        item_name: String,
-        #[serde(default = "default_expand_items")]
-        max_items: usize,
-    },
-    Join {
-        mode: JoinMode,
-    },
     OpaqueLegacy {
         adapter: String,
         config: Value,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum JoinMode {
-    All,
-    Any,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +151,6 @@ pub enum ValueBinding {
     Input { pointer: String },
     State { pointer: String },
     NodeOutput { node_id: String, pointer: String },
-    ExpansionItem { item_name: String, pointer: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -470,17 +447,6 @@ pub enum NodeExecutionStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExpansionExecution {
-    pub source_node_id: String,
-    pub item_name: String,
-    pub index: usize,
-    pub total: usize,
-    pub item: Value,
-    pub attempt: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct NodeExecution {
     #[serde(default = "graph_schema_version")]
     pub schema_version: u32,
@@ -489,8 +455,6 @@ pub struct NodeExecution {
     pub plan_revision: u32,
     pub node_id: String,
     pub attempt: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expansion: Option<ExpansionExecution>,
     pub status: NodeExecutionStatus,
     pub effect_class: EffectClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -716,7 +680,6 @@ mod tests {
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: Some(1_000),
-            postcondition: None,
         };
 
         let value = serde_json::to_value(node).unwrap();
@@ -749,7 +712,6 @@ mod tests {
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: None,
-                postcondition: None,
             }],
             edges: Vec::new(),
             limits: GraphLimits::default(),

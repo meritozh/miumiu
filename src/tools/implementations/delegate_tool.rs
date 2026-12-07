@@ -184,7 +184,6 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         }],
         edges: Vec::new(),
         limits,

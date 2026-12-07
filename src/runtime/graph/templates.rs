@@ -1507,7 +1507,6 @@ mod tests {
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: None,
-                postcondition: None,
             }],
             edges: Vec::new(),
             limits: GraphLimits::default(),

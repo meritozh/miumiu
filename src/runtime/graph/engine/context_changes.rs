@@ -550,7 +550,6 @@ impl GraphEngine {
             .filter(|execution| execution.status == NodeExecutionStatus::Succeeded)
             .collect::<Vec<_>>();
         let mut retained = HashSet::new();
-        let mut partial = HashSet::new();
         for execution in &succeeded {
             if let Some(node) = graph
                 .nodes
@@ -573,33 +572,14 @@ impl GraphEngine {
                     "completed node '{}' cannot change definition",
                     node.node_id
                 );
-                if let Some(batch) = &execution.expansion {
-                    let covered = succeeded
-                        .iter()
-                        .filter(|entry| entry.node_id == execution.node_id)
-                        .filter_map(|entry| entry.expansion.as_ref())
-                        .filter(|item| {
-                            item.source_node_id == batch.source_node_id
-                                && item.item_name == batch.item_name
-                                && item.total == batch.total
-                        })
-                        .map(|item| item.index)
-                        .collect::<HashSet<_>>();
-                    if covered.len() != batch.total {
-                        partial.insert(node.node_id.clone());
-                    }
-                }
                 retained.insert(node.node_id.clone());
             }
         }
-        retained.retain(|node| !partial.contains(node));
         clear_graph_scheduler_state(&mut run.state);
         let mut retained_order = retained.iter().cloned().collect::<Vec<_>>();
         retained_order.sort();
         ensure_object(&mut run.state)
             .insert("_graph".into(), json!({"retainedNodes": retained_order}));
-        // Decisions come only from wholly completed nodes. Partial workers have
-        // their outputs and execution ledger, but no successful outgoing edge.
         for node in graph
             .nodes
             .iter()
@@ -613,60 +593,13 @@ impl GraphEngine {
                 .and_then(|entry| entry.output.as_ref())
                 .and_then(|output| output.get("approved"))
                 .and_then(Value::as_bool);
-            let mut decisions = record_edge_decisions(
+            record_edge_decisions(
                 graph,
                 &node.node_id,
                 &run.inputs,
                 &mut run.state,
                 EdgeOutcome::Success { approval },
             )?;
-            if matches!(node.kind, NodeKind::Expand { .. }) {
-                let mut remaining = graph.clone();
-                remaining
-                    .edges
-                    .retain(|edge| !retained.contains(&edge.to_node_id));
-                let output = run
-                    .state
-                    .get("nodes")
-                    .and_then(|nodes| nodes.get(&node.node_id))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let vacuous = enqueue_expansion_targets(
-                    &remaining,
-                    node,
-                    &output,
-                    &run.inputs,
-                    &mut decisions,
-                    &mut run.state,
-                )?;
-                for node_id in vacuous {
-                    retained.insert(node_id);
-                }
-            }
-        }
-        // Reconstruct from the original batch, then remove exactly the already
-        // successful iterations. Failed/missing indices retain their identity.
-        for (node_id, queue) in expansion_queues_mut(&mut run.state).iter_mut() {
-            let queue = queue
-                .as_array_mut()
-                .ok_or_else(|| anyhow::anyhow!("invalid expansion queue"))?;
-            let mut pending = Vec::new();
-            for item in queue.drain(..) {
-                let work: ExpansionExecution = serde_json::from_value(item.clone())?;
-                if !succeeded.iter().any(|entry| {
-                    entry.node_id == *node_id
-                        && same_expansion(entry.expansion.as_ref(), Some(&work))
-                }) {
-                    pending.push(item);
-                }
-            }
-            *queue = pending;
-        }
-        for node_id in &partial {
-            anyhow::ensure!(
-                has_expansion_work(&run.state, node_id),
-                "partial expansion '{node_id}' lost its remaining source items"
-            );
         }
         propagate_skips(graph, &mut run.state, &retained)?;
         run.ready_node_ids = compute_ready(graph, &run.state, &retained, &[]);
@@ -681,7 +614,6 @@ impl GraphEngine {
         run: &GraphRun,
         node: &GraphNode,
         input: &Value,
-        expansion: Option<&ExpansionExecution>,
     ) -> anyhow::Result<()> {
         if !node.effect_class.is_write() || run.active_plan_revision == 1 {
             return Ok(());
@@ -715,19 +647,8 @@ impl GraphEngine {
                 }
                 _ => node.kind == old.kind,
             };
-            let distinct_retained_iteration = match (expansion, previous.expansion.as_ref()) {
-                (Some(current), Some(previous)) => {
-                    old == node
-                        && current.source_node_id == previous.source_node_id
-                        && current.item_name == previous.item_name
-                        && current.total == previous.total
-                        && current.index != previous.index
-                }
-                _ => false,
-            };
-            let same_effect = !distinct_retained_iteration
-                && same_action
-                && self.executor.effect_identity(old, &previous.input)? == identity;
+            let same_effect =
+                same_action && self.executor.effect_identity(old, &previous.input)? == identity;
             anyhow::ensure!(
                 !same_effect,
                 "action duplicates settled execution '{}' from revision {}",
