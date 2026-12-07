@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use futures::StreamExt;
 use miumiu_contracts::agent_loop::{AgentLoop, LoopTurn, TurnPhase};
-use rig_core::agent::{HookAction, PromptHook, ToolCallHookAction};
 use rig_core::completion::ToolDefinition;
 use rig_core::completion::{CompletionModel, GetTokenUsage, Message as RigMessage};
 use rig_core::message::{ToolResult, ToolResultContent, UserContent};
@@ -369,8 +368,6 @@ where
 #[derive(Clone)]
 pub struct AbortHook {
     aborted: Arc<AtomicBool>,
-    events: broadcast::Sender<AgentEvent>,
-    control: Arc<AgentRunControl>,
     /// Tracks recent (tool_name, args) pairs for repetitive-call detection.
     /// We keep a rolling window of the last N calls.
     recent_calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
@@ -382,15 +379,9 @@ const MAX_IDENTICAL_CALLS: usize = 3;
 const RECENT_CALLS_WINDOW: usize = 16;
 
 impl AbortHook {
-    fn new(
-        aborted: Arc<AtomicBool>,
-        events: broadcast::Sender<AgentEvent>,
-        control: Arc<AgentRunControl>,
-    ) -> Self {
+    fn new(aborted: Arc<AtomicBool>) -> Self {
         Self {
             aborted,
-            events,
-            control,
             recent_calls: Arc::new(std::sync::Mutex::new(Vec::with_capacity(
                 RECENT_CALLS_WINDOW,
             ))),
@@ -419,68 +410,6 @@ impl AbortHook {
             calls.remove(0);
         }
         false
-    }
-}
-
-impl<M: CompletionModel> PromptHook<M> for AbortHook {
-    fn on_completion_call(
-        &self,
-        _prompt: &RigMessage,
-        _history: &[RigMessage],
-    ) -> impl std::future::Future<Output = HookAction> + Send {
-        let aborted = self.aborted();
-        let events = self.events.clone();
-        let control = self.control.clone();
-        async move {
-            let turn = match control.before_completion(aborted) {
-                Ok(turn) => turn,
-                Err(reason) => return HookAction::terminate(reason.message()),
-            };
-            let _ = events.send(AgentEvent::TurnStart { turn });
-            HookAction::cont()
-        }
-    }
-
-    fn on_tool_call(
-        &self,
-        tool_name: &str,
-        _tool_call_id: Option<String>,
-        _internal_call_id: &str,
-        args: &str,
-    ) -> impl std::future::Future<Output = ToolCallHookAction> + Send {
-        let aborted = self.aborted();
-        let repetitive = self.is_repetitive_call(tool_name, args);
-        let control = self.control.clone();
-        let tool_name = tool_name.to_string();
-        async move {
-            if let Some(reason) = control.external_stop(aborted) {
-                return ToolCallHookAction::terminate(reason.message());
-            }
-            if repetitive {
-                let reason = control.stop(ControlledStop::Stalled);
-                tracing::warn!(
-                    tool = %tool_name,
-                    "detected repetitive tool call ({MAX_IDENTICAL_CALLS}x identical), terminating agent loop"
-                );
-                return ToolCallHookAction::terminate(reason.message());
-            }
-            ToolCallHookAction::cont()
-        }
-    }
-
-    fn on_text_delta(
-        &self,
-        _text_delta: &str,
-        _aggregated_text: &str,
-    ) -> impl std::future::Future<Output = HookAction> + Send {
-        let aborted = self.aborted();
-        let control = self.control.clone();
-        async move {
-            match control.external_stop(aborted) {
-                Some(reason) => HookAction::terminate(reason.message()),
-                None => HookAction::cont(),
-            }
-        }
     }
 }
 
@@ -662,11 +591,7 @@ where
             recent_calls: Vec::new(),
         }
     });
-    let hook = AbortHook::new(
-        params.aborted.clone(),
-        params.events.clone(),
-        params.control.clone(),
-    );
+    let hook = AbortHook::new(params.aborted.clone());
     *hook.recent_calls.lock().unwrap_or_else(|e| e.into_inner()) =
         std::mem::take(&mut cursor.recent_calls);
     let mut turn = BoundTurn {

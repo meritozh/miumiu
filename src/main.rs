@@ -9,14 +9,10 @@ use miumiu::agent::types::AgentEvent;
 use miumiu::daemon::{client as daemon_client, service};
 use miumiu::memory::paths::RuntimePaths;
 use miumiu::memory::reset::{commit_memory_reset, preview_memory_reset};
-#[cfg(test)]
-use miumiu::memory::system::{AssistantMemory, AssistantMemoryBootstrap};
 use miumiu::memory::system::{
     MemoryResponse, OperatorMemoryCommand, ProposalQueue, PurgeSelector, UserClaimDomain,
 };
 use miumiu::runtime::config::load_daemon_config;
-#[cfg(test)]
-use miumiu::runtime::graph::model::GraphRunStatus;
 use miumiu::runtime::graph::InputParameterization;
 use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
@@ -32,9 +28,7 @@ use mmdb::native_memory::{
     MAX_ARTIFACT_PASSAGE_BATCH_BYTES,
 };
 #[cfg(test)]
-use mmdb::native_memory::{MemoryDatabase, MemoryError};
-#[cfg(test)]
-use mmdb::StateStore;
+use mmdb::native_memory::MemoryDatabase;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -954,75 +948,6 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
     Ok(bytes)
 }
 
-#[cfg(test)]
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("export path must name a file"))?;
-    let temp_path = parent.join(format!(
-        ".{}.miumiu-{}.tmp",
-        file_name.to_string_lossy(),
-        ulid::Ulid::new()
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp_path)
-        .with_context(|| {
-            format!(
-                "cannot create sibling export staging file for `{}`",
-                path.display(),
-            )
-        })?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .with_context(|| {
-            format!(
-                "cannot secure sibling export staging file for `{}`",
-                path.display(),
-            )
-        })?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error)
-            .with_context(|| format!("cannot durably stage export for `{}`", path.display()));
-    }
-    drop(file);
-    if let Err(error) = std::fs::hard_link(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error).with_context(|| {
-            format!(
-                "refusing to overwrite artifact export path `{}`",
-                path.display()
-            )
-        });
-    }
-    std::fs::remove_file(&temp_path).with_context(|| {
-        format!(
-            "export was installed at `{}` but its staging link could not be removed",
-            path.display()
-        )
-    })?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .with_context(|| {
-            format!(
-                "export was installed at `{}` but its parent directory could not be synced",
-                path.display()
-            )
-        })?;
-    Ok(())
-}
-
 fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {
     ensure_memory_cli_database_available(paths)?;
     let workspace_roots = vec![std::env::current_dir()?];
@@ -1080,34 +1005,6 @@ fn open_memory_operator_target(paths: &RuntimePaths) -> Result<MemoryOperatorTar
         auth_token,
         memory_operator_capability,
     })
-}
-
-#[cfg(test)]
-fn open_memory_cli(paths: &RuntimePaths) -> Result<AssistantMemoryBootstrap> {
-    ensure_memory_cli_database_available(paths)?;
-    let runtime_state = std::sync::Arc::new(StateStore::open_path(
-        &paths.runtime_store_dir,
-        0,
-        &miumiu::runtime::store::runtime_store_format(),
-    )?);
-    let memory = open_or_create_memory_database(Path::new(&paths.memory_store_dir))?;
-    Ok(AssistantMemory::bootstrap(
-        std::sync::Arc::new(memory),
-        runtime_state,
-    ))
-}
-
-#[cfg(test)]
-fn open_or_create_memory_database(path: &Path) -> Result<MemoryDatabase> {
-    match MemoryDatabase::open(path) {
-        Ok(memory) => Ok(memory),
-        Err(_open_error) if !path.exists() => match MemoryDatabase::create(path) {
-            Ok(memory) => Ok(memory),
-            Err(MemoryError::StoreAlreadyExists(_)) => Ok(MemoryDatabase::open(path)?),
-            Err(create_error) => Err(create_error.into()),
-        },
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn parse_operation_id(value: &str) -> Result<OperationId> {
@@ -1719,18 +1616,6 @@ async fn run_plugins(subcommand: PluginsCommands) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-fn redact_plugin_data(value: &str, plugin_data_root: &str) -> String {
-    let mut redacted = value.replace(plugin_data_root, "<PLUGIN_DATA>");
-    if let Ok(canonical) = std::fs::canonicalize(plugin_data_root) {
-        let canonical = canonical.to_string_lossy();
-        if canonical != plugin_data_root {
-            redacted = redacted.replace(canonical.as_ref(), "<PLUGIN_DATA>");
-        }
-    }
-    redacted
-}
-
 fn terminal_safe(value: &str) -> String {
     use std::fmt::Write as _;
 
@@ -1805,20 +1690,6 @@ fn resolve_paths() -> RuntimePaths {
 
 fn is_exit_command(input: &str) -> bool {
     matches!(input, "/quit" | "/exit")
-}
-
-#[cfg(test)]
-fn graph_status_label(status: GraphRunStatus) -> &'static str {
-    match status {
-        GraphRunStatus::Planned => "planned",
-        GraphRunStatus::Running => "running",
-        GraphRunStatus::Suspended => "suspended",
-        GraphRunStatus::Replanning => "replanning",
-        GraphRunStatus::Completed => "completed",
-        GraphRunStatus::Failed => "failed",
-        GraphRunStatus::Cancelled => "cancelled",
-        GraphRunStatus::EffectUnknown => "effectUnknown",
-    }
 }
 
 async fn print_daemon_agent_output(
@@ -1920,27 +1791,6 @@ mod tests {
     }
 
     #[test]
-    fn graph_status_labels_do_not_collapse_operator_states_into_completed() {
-        assert_eq!(graph_status_label(GraphRunStatus::Completed), "completed");
-        assert_eq!(graph_status_label(GraphRunStatus::Suspended), "suspended");
-        assert_eq!(
-            graph_status_label(GraphRunStatus::EffectUnknown),
-            "effectUnknown"
-        );
-    }
-
-    #[test]
-    fn plugin_diagnostics_do_not_expose_plugin_data_paths() {
-        let root = "/Users/example/.miumiu/data/plugins";
-        let diagnostic = format!("failed to create {root}/instance/cache");
-
-        let redacted = redact_plugin_data(&diagnostic, root);
-
-        assert_eq!(redacted, "failed to create <PLUGIN_DATA>/instance/cache");
-        assert!(!redacted.contains(root));
-    }
-
-    #[test]
     fn plugin_cli_text_neutralizes_terminal_controls_and_record_breaks() {
         let unsafe_text = "v1\nserver\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07";
 
@@ -1977,24 +1827,6 @@ mod tests {
 
         assert_eq!(first, retry);
         assert_eq!(first as u64, operation_id.0.timestamp_ms());
-    }
-
-    #[test]
-    fn exact_export_is_atomically_installed_and_never_overwritten() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("snapshot.bin");
-
-        write_new_file(&output, b"complete snapshot").unwrap();
-        assert_eq!(std::fs::read(&output).unwrap(), b"complete snapshot");
-        assert_eq!(
-            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(write_new_file(&output, b"replacement").is_err());
-        assert_eq!(std::fs::read(&output).unwrap(), b"complete snapshot");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -2177,63 +2009,6 @@ mod tests {
                 & 0o777,
             0o600
         );
-    }
-
-    #[tokio::test]
-    async fn memory_cli_uses_fixed_split_roots_and_reopens_native_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
-        paths.bootstrap_directories().unwrap();
-        let bootstrap = open_memory_cli(&paths).unwrap();
-        let response = bootstrap
-            .execute_operator(OperatorMemoryCommand::RememberUserClaim {
-                operation_id: OperationId::new(),
-                domain: UserClaimDomain::Preference,
-                evidence_text: "I prefer tea".to_string(),
-                proposition: "The owner prefers tea".to_string(),
-                observed_at_ms: 1_700_000_000_000,
-            })
-            .await
-            .unwrap();
-        let MemoryResponse::Remembered { claim_id, .. } = response else {
-            panic!("expected remembered response");
-        };
-        drop(bootstrap);
-
-        let reopened = MemoryDatabase::open(&paths.memory_store_dir).unwrap();
-        assert!(reopened.inspect_claim(claim_id).unwrap().is_some());
-        assert!(std::path::Path::new(&paths.runtime_store_dir).exists());
-        assert!(std::path::Path::new(&paths.memory_store_dir).exists());
-    }
-
-    #[test]
-    fn memory_cli_open_or_create_reopens_an_existing_native_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("memory");
-
-        drop(open_or_create_memory_database(&path).unwrap());
-        drop(open_or_create_memory_database(&path).unwrap());
-    }
-
-    #[test]
-    fn memory_cli_ignores_retired_database_path_override() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
-        paths.bootstrap_directories().unwrap();
-        let retired_path = dir.path().join("retired-configured-mmdb");
-        std::fs::write(
-            &paths.config,
-            serde_json::to_vec(&json!({
-                "database": { "path": retired_path }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        drop(open_memory_cli(&paths).unwrap());
-
-        assert!(!retired_path.exists());
-        assert!(std::path::Path::new(&paths.memory_store_dir).exists());
     }
 
     #[test]

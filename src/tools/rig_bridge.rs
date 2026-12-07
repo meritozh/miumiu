@@ -563,57 +563,6 @@ fn format_tool_error(tool_name: &str, message: &str, retries: u32) -> String {
     serde_json::to_string(&obj).unwrap_or_else(|_| format!("Error: {message}"))
 }
 
-/// Build the full set of rig tools from one feature scope.
-pub fn build_tool_set(
-    registry: Arc<ToolRegistry>,
-    feature_scope: FeatureScopeId,
-    features: &FeatureSnapshot,
-    run_context: Option<RunContext>,
-    events: Option<broadcast::Sender<AgentEvent>>,
-) -> Vec<Box<dyn ToolDyn>> {
-    let snapshot = registry.snapshot(feature_scope, features);
-    build_tool_set_from_snapshot(snapshot, run_context, None, events)
-}
-
-/// Build rig tools for a durable graph-node attempt.
-///
-pub fn build_tool_set_with_graph_context(
-    registry: Arc<ToolRegistry>,
-    feature_scope: FeatureScopeId,
-    features: &FeatureSnapshot,
-    run_context: Option<RunContext>,
-    graph_context: Option<GraphToolInvocationContext>,
-    events: Option<broadcast::Sender<AgentEvent>>,
-) -> Vec<Box<dyn ToolDyn>> {
-    let snapshot = registry.snapshot(feature_scope, features);
-    build_tool_set_from_snapshot(snapshot, run_context, graph_context, events)
-}
-
-pub fn build_tool_set_from_snapshot(
-    snapshot: ToolSetSnapshot,
-    run_context: Option<RunContext>,
-    graph_context: Option<GraphToolInvocationContext>,
-    events: Option<broadcast::Sender<AgentEvent>>,
-) -> Vec<Box<dyn ToolDyn>> {
-    snapshot
-        .list_tools()
-        .into_iter()
-        .map(|tool| {
-            let mut rig_tool = MiumiuTool::new(snapshot.clone(), &tool);
-            if let Some(ref context) = run_context {
-                rig_tool = rig_tool.with_run_context(context.clone());
-            }
-            if let Some(ref context) = graph_context {
-                rig_tool = rig_tool.with_graph_context(context.clone());
-            }
-            if let Some(ref tx) = events {
-                rig_tool = rig_tool.with_events(tx.clone());
-            }
-            Box::new(rig_tool) as Box<dyn ToolDyn>
-        })
-        .collect()
-}
-
 /// Build tool definitions for display/inspection (without event wiring).
 pub fn list_tool_definitions(
     registry: Arc<ToolRegistry>,
@@ -676,28 +625,43 @@ mod tests {
         registry
     }
 
-    #[tokio::test]
-    async fn build_tool_set_creates_one_tool_per_interface() {
-        let registry = build_registry();
-        let tools = build_tool_set(
-            registry,
-            FeatureScopeId::GLOBAL,
-            &crate::features::standard_snapshot(),
-            None,
-            None,
-        );
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name(), "echo");
+    fn test_tools(
+        registry: Arc<ToolRegistry>,
+        scope: FeatureScopeId,
+        features: &FeatureSnapshot,
+        run_context: Option<RunContext>,
+        graph_context: Option<GraphToolInvocationContext>,
+        events: Option<broadcast::Sender<AgentEvent>>,
+    ) -> Vec<MiumiuTool> {
+        let snapshot = registry.snapshot(scope, features);
+        snapshot
+            .list_tools()
+            .into_iter()
+            .map(|tool| {
+                let mut rig_tool = MiumiuTool::new(snapshot.clone(), &tool);
+                if let Some(ref context) = run_context {
+                    rig_tool = rig_tool.with_run_context(context.clone());
+                }
+                if let Some(ref context) = graph_context {
+                    rig_tool = rig_tool.with_graph_context(context.clone());
+                }
+                if let Some(ref tx) = events {
+                    rig_tool = rig_tool.with_events(tx.clone());
+                }
+                rig_tool
+            })
+            .collect()
     }
 
     #[tokio::test]
     async fn call_round_trips_and_emits_events() {
         let registry = build_registry();
         let (tx, mut rx) = broadcast::channel(16);
-        let tools = build_tool_set(
+        let tools = test_tools(
             registry,
             FeatureScopeId::GLOBAL,
             &crate::features::standard_snapshot(),
+            None,
             None,
             Some(tx),
         );
@@ -769,11 +733,12 @@ mod tests {
             .unwrap();
         std::mem::forget(registration);
         let context = RunContext::chat("thread-1", &FeatureSnapshot::default()).with_step(2);
-        let tools = build_tool_set(
+        let tools = test_tools(
             registry,
             FeatureScopeId::GLOBAL,
             &crate::features::standard_snapshot(),
             Some(context.clone()),
+            None,
             None,
         );
 
@@ -829,7 +794,7 @@ mod tests {
         std::mem::forget(registration);
         let graph_context = GraphToolInvocationContext::new("node-execution-1", "effect-key-1", 3);
         let (tx, mut rx) = broadcast::channel(16);
-        let tools = build_tool_set_with_graph_context(
+        let tools = test_tools(
             registry,
             FeatureScopeId::GLOBAL,
             &crate::features::standard_snapshot(),
@@ -895,10 +860,11 @@ mod tests {
             )
             .unwrap();
         std::mem::forget(registration);
-        let tools = build_tool_set(
+        let tools = test_tools(
             registry,
             FeatureScopeId::GLOBAL,
             &crate::features::standard_snapshot(),
+            None,
             None,
             None,
         );
@@ -944,10 +910,11 @@ mod tests {
             )
             .unwrap();
         std::mem::forget(registration);
-        let tools = build_tool_set(
+        let tools = test_tools(
             registry,
             FeatureScopeId::GLOBAL,
             &crate::features::standard_snapshot(),
+            None,
             None,
             None,
         );
@@ -978,12 +945,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let tools = build_tool_set(
+        let tools = list_tool_definitions(
             registry,
             FeatureScopeId::new(8),
             &crate::features::standard_snapshot(),
-            None,
-            None,
         );
 
         assert!(tools.is_empty());
@@ -1030,10 +995,11 @@ mod tests {
             );
         }
         let (tx, mut rx) = broadcast::channel(8);
-        let mut tools = build_tool_set(
+        let mut tools = test_tools(
             registry,
             FeatureScopeId::GLOBAL,
             &crate::features::standard_snapshot(),
+            None,
             None,
             Some(tx),
         );

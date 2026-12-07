@@ -629,10 +629,6 @@ pub enum CatalogCommands {
     Diff,
 }
 
-pub fn parse_args() -> Cli {
-    Cli::parse()
-}
-
 pub fn parse_args_help() -> Option<Cli> {
     use clap::CommandFactory;
     let result = Cli::try_parse();
@@ -653,13 +649,6 @@ pub fn parse_args_help() -> Option<Cli> {
             None
         }
     }
-}
-
-pub fn format_help() -> String {
-    use clap::CommandFactory;
-    let mut buf = Vec::new();
-    Cli::command().write_long_help(&mut buf).unwrap_or(());
-    String::from_utf8(buf).unwrap_or_default()
 }
 
 #[cfg(test)]

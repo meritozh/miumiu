@@ -11,9 +11,7 @@ use crate::runtime::conversation::{
     NoticeLevel,
 };
 #[cfg(test)]
-use crate::runtime::conversation::{ConversationItemRecord, ConversationStatus, ToolCategory};
-#[cfg(test)]
-use crate::runtime::graph::model::GraphRunStatus;
+use crate::runtime::conversation::{ConversationItemRecord, ConversationStatus};
 use crate::runtime::graph::templates::TemplateSelector;
 use crate::runtime::graph::EffectResolution;
 use crate::runtime::memory_record::{
@@ -1946,34 +1944,6 @@ fn truncate_str(s: &str, width: usize) -> String {
     }
 }
 
-#[cfg(test)]
-fn normalize_file_candidates(files: Vec<String>, workspace_root: &Path) -> Vec<String> {
-    let mut paths = files
-        .into_iter()
-        .filter_map(|file| normalize_file_candidate(&file, workspace_root))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
-#[cfg(test)]
-fn normalize_file_candidate(file: &str, workspace_root: &Path) -> Option<String> {
-    let path = Path::new(file);
-    let path = if path.is_absolute() {
-        path.strip_prefix(workspace_root).unwrap_or(path)
-    } else {
-        path
-    };
-    let display = path.to_string_lossy().replace('\\', "/");
-    let display = display.trim_start_matches("./").to_string();
-    if display.is_empty() {
-        None
-    } else {
-        Some(display)
-    }
-}
-
 fn detect_file_reference_query(
     input: &str,
     cursor: usize,
@@ -2090,182 +2060,6 @@ fn parse_log_args(tail: &str) -> (&str, usize) {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-#[cfg(test)]
-fn strip_dynamic_context(text: &str) -> &str {
-    if text.starts_with("Context:\n") {
-        text.split_once("\n\n")
-            .map(|(_, content)| content.trim())
-            .unwrap_or(text.trim())
-    } else {
-        text.trim()
-    }
-}
-
-#[cfg(test)]
-fn legacy_turns_from_messages(
-    session_id: &str,
-    messages: &[ChatMessage],
-) -> Vec<ConversationTurnRecord> {
-    let mut turns = Vec::new();
-    let mut current: Option<ConversationTurnRecord> = None;
-    let mut pending_tools = std::collections::VecDeque::new();
-
-    for message in messages {
-        match message {
-            ChatMessage::System(_) => continue,
-            ChatMessage::User(_) | ChatMessage::UserParts(_) => {
-                if let Some(mut turn) = current.take() {
-                    complete_legacy_turn(&mut turn);
-                    turns.push(turn);
-                }
-                let index = turns.len();
-                let run_id = format!("legacy-{index:020}");
-                let mut turn = ConversationTurnRecord::new(
-                    session_id,
-                    &run_id,
-                    RunKind::Chat,
-                    strip_dynamic_context(&message.text_for_storage()),
-                );
-                turn.started_at_ts = index as u64;
-                if let Some(user) = turn.items.first_mut() {
-                    user.started_at_ts = index as u64;
-                    user.completed_at_ts = Some(index as u64);
-                }
-                current = Some(turn);
-                pending_tools.clear();
-            }
-            ChatMessage::Assistant(_) | ChatMessage::AssistantParts(_) => {
-                let (body, tools) = persisted_assistant_parts(&message.text_for_storage());
-                pending_tools.extend(tools);
-                if body.trim().is_empty() {
-                    continue;
-                }
-                if let Some(turn) = current.as_mut() {
-                    let sequence = turn.items.len() as u64;
-                    turn.items.push(legacy_item(
-                        &turn.run_id,
-                        sequence,
-                        ConversationStatus::Completed,
-                        ConversationItemContent::AssistantMessage { text: body },
-                    ));
-                }
-            }
-            ChatMessage::Tool {
-                tool_call_id,
-                content,
-            } => {
-                push_legacy_tool(&mut current, &mut pending_tools, tool_call_id, content);
-            }
-            ChatMessage::ToolParts { tool_call_id, .. } => {
-                push_legacy_tool(
-                    &mut current,
-                    &mut pending_tools,
-                    tool_call_id,
-                    &message.text_for_storage(),
-                );
-            }
-        }
-    }
-    if let Some(mut turn) = current {
-        complete_legacy_turn(&mut turn);
-        turns.push(turn);
-    }
-    turns
-}
-
-#[cfg(test)]
-fn persisted_assistant_parts(text: &str) -> (String, Vec<String>) {
-    let mut visible = Vec::new();
-    let mut tools = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(call) = trimmed
-            .strip_prefix("[tool call: ")
-            .and_then(|call| call.strip_suffix(']'))
-        {
-            if let Some((name, _)) = call.split_once('(') {
-                if !name.trim().is_empty() {
-                    tools.push(name.trim().to_string());
-                }
-            }
-        } else {
-            visible.push(line);
-        }
-    }
-    (visible.join("\n").trim().to_string(), tools)
-}
-
-#[cfg(test)]
-fn push_legacy_tool(
-    current: &mut Option<ConversationTurnRecord>,
-    pending_tools: &mut std::collections::VecDeque<String>,
-    tool_call_id: &str,
-    content: &str,
-) {
-    let Some(turn) = current.as_mut() else {
-        return;
-    };
-    let tool_name = pending_tools
-        .pop_front()
-        .unwrap_or_else(|| "result".to_string());
-    let parsed = serde_json::from_str::<serde_json::Value>(content).ok();
-    let failed = parsed
-        .as_ref()
-        .and_then(|value| value["error"].as_bool())
-        .unwrap_or(false);
-    let error = parsed.as_ref().and_then(|value| value["message"].as_str());
-    let status = if failed {
-        ConversationStatus::Failed
-    } else {
-        ConversationStatus::Completed
-    };
-    let sequence = turn.items.len() as u64;
-    turn.items.push(legacy_item(
-        &turn.run_id,
-        sequence,
-        status,
-        ConversationItemContent::ToolCall {
-            tool_call_id: tool_call_id.to_string(),
-            category: legacy_tool_category(&tool_name),
-            summary: super::app::tool_result_summary(&tool_name, content, !failed, error),
-            tool_name,
-        },
-    ));
-}
-
-#[cfg(test)]
-fn complete_legacy_turn(turn: &mut ConversationTurnRecord) {
-    turn.status = if turn
-        .items
-        .iter()
-        .any(|item| item.status == ConversationStatus::Failed)
-    {
-        ConversationStatus::Failed
-    } else {
-        ConversationStatus::Completed
-    };
-    turn.completed_at_ts = Some(turn.started_at_ts);
-}
-
-#[cfg(test)]
-fn legacy_item(
-    run_id: &str,
-    sequence: u64,
-    status: ConversationStatus,
-    content: ConversationItemContent,
-) -> ConversationItemRecord {
-    ConversationItemRecord {
-        source: None,
-        item_id: format!("{run_id}:{sequence}"),
-        sequence,
-        revision: 1,
-        status,
-        started_at_ts: sequence,
-        completed_at_ts: Some(sequence),
-        content,
-    }
 }
 
 fn split_command_head(input: &str) -> (&str, &str) {
@@ -2593,27 +2387,6 @@ fn parse_bounded_json_object(label: &str, input: &str) -> Result<Value> {
     Ok(value)
 }
 
-#[cfg(test)]
-fn conversation_status_for_graph(status: GraphRunStatus) -> ConversationStatus {
-    match status {
-        GraphRunStatus::Failed => ConversationStatus::Failed,
-        GraphRunStatus::Cancelled => ConversationStatus::Cancelled,
-        _ => ConversationStatus::Completed,
-    }
-}
-
-#[cfg(test)]
-fn legacy_tool_category(tool_name: &str) -> ToolCategory {
-    match tool_name {
-        "read" | "glob" | "grep" | "list" => ToolCategory::Explore,
-        "write" | "edit" | "apply_patch" => ToolCategory::Change,
-        "web_search" | "web_fetch" => ToolCategory::Web,
-        "shell" | "exec" | "command" => ToolCategory::Command,
-        "delegate" | "subagent" => ToolCategory::Delegate,
-        _ => ToolCategory::Other,
-    }
-}
-
 fn format_ts(ts: u64) -> String {
     let secs = ts as i64 / 1000;
     match chrono::DateTime::from_timestamp(secs, 0) {
@@ -2735,14 +2508,6 @@ mod tests {
     };
     use crate::runtime::run::RunContext;
     use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
-
-    #[test]
-    fn cancelled_graph_projects_as_cancelled_conversation() {
-        assert_eq!(
-            conversation_status_for_graph(GraphRunStatus::Cancelled),
-            ConversationStatus::Cancelled
-        );
-    }
 
     #[test]
     fn memory_search_result_displays_the_full_operator_id() {
@@ -2869,14 +2634,18 @@ mod tests {
     fn export_conversation_writes_markdown_roles() {
         let mut turn = ConversationTurnRecord::new("session-1", "run-1", RunKind::Chat, "hello");
         turn.status = ConversationStatus::Completed;
-        turn.items.push(legacy_item(
-            "run-1",
-            1,
-            ConversationStatus::Completed,
-            ConversationItemContent::AssistantMessage {
+        turn.items.push(ConversationItemRecord {
+            source: None,
+            item_id: "run-1:1".to_string(),
+            sequence: 1,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 1,
+            completed_at_ts: Some(1),
+            content: ConversationItemContent::AssistantMessage {
                 text: "hi back".to_string(),
             },
-        ));
+        });
         let markdown = export_conversation_markdown("session-1", &[turn]);
 
         assert!(markdown.contains("Session: `session-1`"));
@@ -2884,58 +2653,6 @@ mod tests {
         assert!(markdown.contains("hello"));
         assert!(markdown.contains("## Assistant"));
         assert!(markdown.contains("hi back"));
-    }
-
-    #[test]
-    fn persisted_messages_restore_as_typed_legacy_turn() {
-        let turns = legacy_turns_from_messages(
-            "session-1",
-            &[
-                ChatMessage::System("hidden prompt".to_string()),
-                ChatMessage::User(
-                    "Context:\n- Workspace: /tmp\n\nShow the current path".to_string(),
-                ),
-                ChatMessage::Assistant(
-                    r#"
-[tool call: shell({"command":"pwd"})]"#
-                        .to_string(),
-                ),
-                ChatMessage::Tool {
-                    tool_call_id: "call-1".to_string(),
-                    content: r#"{"exit_code":0,"stdout":"/tmp\n","stderr":""}"#.to_string(),
-                },
-                ChatMessage::Assistant("/tmp".to_string()),
-            ],
-        );
-
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turn_user_text(&turns[0]), Some("Show the current path"));
-        assert!(matches!(
-            &turns[0].items[1].content,
-            ConversationItemContent::ToolCall {
-                tool_name,
-                tool_call_id,
-                summary,
-                ..
-            } if tool_name == "shell"
-                && tool_call_id == "call-1"
-                && summary == "completed: exit 0 | /tmp"
-        ));
-        assert_eq!(turn_assistant_text(&turns[0]), Some("/tmp"));
-    }
-
-    #[test]
-    fn legacy_projection_uses_stable_turn_and_item_ids() {
-        let messages = [
-            ChatMessage::User("first".to_string()),
-            ChatMessage::Assistant("answer".to_string()),
-            ChatMessage::User("second".to_string()),
-        ];
-        let first = legacy_turns_from_messages("session", &messages);
-        let second = legacy_turns_from_messages("session", &messages);
-        assert_eq!(first, second);
-        assert_eq!(first[0].run_id, "legacy-00000000000000000000");
-        assert_eq!(first[1].run_id, "legacy-00000000000000000001");
     }
 
     #[test]
@@ -2973,17 +2690,6 @@ mod tests {
             matches.first().map(String::as_str),
             Some("src/transport/tui/app.rs")
         );
-    }
-
-    #[test]
-    fn normalizes_file_candidates_to_workspace_relative_paths() {
-        let files = vec![
-            "/workspace/src/main.rs".to_string(),
-            "/workspace/Cargo.toml".to_string(),
-            "/workspace/src/main.rs".to_string(),
-        ];
-        let normalized = normalize_file_candidates(files, Path::new("/workspace"));
-        assert_eq!(normalized, vec!["Cargo.toml", "src/main.rs"]);
     }
 
     #[tokio::test]

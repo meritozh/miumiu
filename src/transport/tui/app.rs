@@ -1665,106 +1665,6 @@ fn truncate_tail(s: &str, max: usize) -> String {
     s.chars().skip(skip).collect()
 }
 
-#[cfg(test)]
-pub(crate) fn tool_result_summary(
-    tool_name: &str,
-    result: &str,
-    success: bool,
-    error: Option<&str>,
-) -> String {
-    if !success {
-        let detail = error
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("tool failed");
-        return format!("failed: {}", super::support::truncate(detail, 160));
-    }
-
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(result) {
-        let detail = match tool_name {
-            "shell" => shell_tool_summary(&value),
-            "web_fetch" => web_fetch_summary(&value),
-            "web_search" => web_search_summary(&value),
-            "read" => value["file_size_bytes"]
-                .as_u64()
-                .map(|bytes| format!("{bytes} bytes")),
-            "glob" => value["files"]
-                .as_array()
-                .map(|files| format!("{} files", files.len())),
-            "grep" => value["matches"]
-                .as_array()
-                .map(|matches| format!("{} matches", matches.len())),
-            _ => None,
-        };
-        if let Some(detail) = detail {
-            return format!("completed: {}", super::support::truncate(&detail, 160));
-        }
-        if value == serde_json::json!({"ok": true}) {
-            return "completed".to_string();
-        }
-    }
-
-    let compact = result.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.is_empty() {
-        "completed".to_string()
-    } else {
-        format!("completed: {}", super::support::truncate(&compact, 160))
-    }
-}
-
-#[cfg(test)]
-fn shell_tool_summary(value: &serde_json::Value) -> Option<String> {
-    let exit = value["exit_code"]
-        .as_i64()
-        .map(|code| code.to_string())
-        .unwrap_or_else(|| "signal".to_string());
-    let output = value["stdout"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| {
-            value["stderr"]
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-        });
-    Some(match output {
-        Some(output) => format!("exit {exit} | {}", one_line(output)),
-        None => format!("exit {exit}"),
-    })
-}
-
-#[cfg(test)]
-fn web_fetch_summary(value: &serde_json::Value) -> Option<String> {
-    let status = value["status"].as_u64()?;
-    let url = value["url"].as_str()?;
-    let content_type = value["content_type"]
-        .as_str()
-        .and_then(|value| value.split(';').next())
-        .unwrap_or("text");
-    Some(format!("{status} {url} | {content_type}"))
-}
-
-#[cfg(test)]
-fn web_search_summary(value: &serde_json::Value) -> Option<String> {
-    let results = value["results"].as_array()?;
-    let titles = results
-        .iter()
-        .filter_map(|result| result["title"].as_str())
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let query = value["query"].as_str().unwrap_or_default();
-    let mut summary = format!("{} results for \"{query}\"", results.len());
-    if !titles.is_empty() {
-        summary.push_str(" | ");
-        summary.push_str(&titles);
-    }
-    Some(summary)
-}
-
-#[cfg(test)]
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn popup_content_contains(rect: ratatui::layout::Rect, position: (u16, u16)) -> bool {
     let (x, y) = position;
     rect.width > 2
@@ -1785,8 +1685,7 @@ mod tests {
     };
 
     use super::{
-        apply_conversation_event, popup_content_contains, replace_turn, tool_result_summary,
-        ChatTuiApp, DetailOverlay,
+        apply_conversation_event, popup_content_contains, replace_turn, ChatTuiApp, DetailOverlay,
     };
     use crate::memory::paths::RuntimePaths;
     use crate::runtime::chat_runtime::Runtime;
@@ -1795,50 +1694,6 @@ mod tests {
         ConversationTurnRecord,
     };
     use crate::runtime::run::RunKind;
-
-    #[test]
-    fn tool_result_summary_is_compact_and_status_first() {
-        assert_eq!(tool_result_summary("unknown", "", true, None), "completed");
-        assert_eq!(
-            tool_result_summary("unknown", "line one\nline two", true, None),
-            "completed: line one line two"
-        );
-        assert_eq!(
-            tool_result_summary("shell", "", false, Some("permission denied")),
-            "failed: permission denied"
-        );
-    }
-
-    #[test]
-    fn tool_result_summary_extracts_structured_web_and_shell_details() {
-        assert_eq!(
-            tool_result_summary(
-                "shell",
-                r#"{"exit_code":0,"stdout":"tool-ok\n","stderr":""}"#,
-                true,
-                None,
-            ),
-            "completed: exit 0 | tool-ok"
-        );
-        assert_eq!(
-            tool_result_summary(
-                "web_fetch",
-                r#"{"status":200,"url":"https://example.com/","content_type":"text/html; charset=UTF-8","content":"large"}"#,
-                true,
-                None,
-            ),
-            "completed: 200 https://example.com/ | text/html"
-        );
-        assert_eq!(
-            tool_result_summary(
-                "web_search",
-                r#"{"query":"Rust","results":[{"title":"Rust Language"},{"title":"Rust Book"}]}"#,
-                true,
-                None,
-            ),
-            "completed: 2 results for \"Rust\" | Rust Language | Rust Book"
-        );
-    }
 
     #[test]
     fn broadcast_resync_replaces_partial_turn_with_durable_snapshot() {
