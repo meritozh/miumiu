@@ -1,27 +1,22 @@
 use crate::agent::types::AgentEvent;
-use crate::daemon::memory_wire::{
-    digest_hex, MemoryOperatorRequestV1, MemoryOperatorResponseV1, MEMORY_API_VERSION_HEADER,
-    MEMORY_COLLECTION_ID_HEADER, MEMORY_CONTENT_DIGEST_HEADER, MEMORY_EXPECTED_REVISION_HEADER,
-    MEMORY_OBSERVED_AT_HEADER, MEMORY_OPERATION_ID_HEADER, MEMORY_OPERATOR_API_VERSION,
-    MEMORY_OPERATOR_CAPABILITY_HEADER, MEMORY_REQUEST_ID_HEADER, MEMORY_SOURCE_RUN_HEADER,
-    MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
-};
 use crate::daemon::protocol::{
-    ChatNewRequest, DaemonBootstrap, DaemonEvent, ModelRouteRequest, RecentLogs,
-    SessionHistoryRequest, SessionHistoryResponse, SessionSnapshot, SettingsSnapshot,
-    ToolExecuteRequest, ToolExecuteResponse, UpdateSettingsRequest, UpdateSettingsResponse,
-    DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
-    MAX_SESSION_PAGE_BYTES,
+    path_segment, read_capability, DaemonBootstrap, DaemonEvent, SessionSnapshot, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MEMORY_CONTENT_DIGEST_HEADER,
+    MEMORY_OPERATOR_CAPABILITY_HEADER, MEMORY_SOURCE_RUN_HEADER, MEMORY_SOURCE_SESSION_HEADER,
+    MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
-use crate::runtime::conversation::AttachmentRef;
-use crate::runtime::store::ChatSessionSummary;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
+use crate::runtime::conversation::AttachmentRef;
 #[cfg(test)]
 use crate::tools::types::ToolEffectContract;
 use crate::tools::types::ToolOutcome;
 use anyhow::Context;
 use futures::StreamExt;
+use miumiu_contracts::daemon::{
+    sse_fields, verify_daemon_identity_proof, SseDecoder, DAEMON_HEALTH_NONCE_HEADER,
+    DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES,
+};
 use mmdb::native_memory::{
     ArtifactCollectionId, ArtifactSnapshotId, EvidenceId, OperationId, RecordRef,
     MAX_ARTIFACT_SNAPSHOT_BYTES, MAX_EVIDENCE_TEXT_BYTES,
@@ -36,9 +31,7 @@ use tokio_util::io::ReaderStream;
 const MAX_OPERATOR_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_DAEMON_ERROR_BYTES: usize = 64 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// A desktop submission retains this identity until its outcome is known.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSubmission {
@@ -55,6 +48,7 @@ pub struct ChatSubmission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
 }
+
 impl ChatSubmission {
     pub fn new(canonical_message: String, model_message: String) -> Self {
         Self {
@@ -67,6 +61,7 @@ impl ChatSubmission {
         }
     }
 }
+
 pub enum ChatResponse {
     Stream {
         request_id: String,
@@ -74,6 +69,7 @@ pub enum ChatResponse {
     },
     Existing(crate::daemon::protocol::ChatReplayReceipt),
 }
+
 pub struct OwnedEvents<T> {
     receiver: Option<tokio::sync::mpsc::Receiver<Result<T, String>>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -97,12 +93,6 @@ impl<T> OwnedEvents<T> {
             }
         }
     }
-
-    fn into_receiver(mut self) -> tokio::sync::mpsc::Receiver<Result<T, String>> {
-        // Legacy terminal callers retain their receiver-owned cancellation.
-        self.task.take();
-        self.receiver.take().expect("live event receiver")
-    }
 }
 
 impl<T> Drop for OwnedEvents<T> {
@@ -115,6 +105,16 @@ impl<T> Drop for OwnedEvents<T> {
 
 pub type OwnedAgentEvents = OwnedEvents<AgentEvent>;
 pub type OwnedRuntimeEvents = OwnedEvents<DaemonEvent>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryDownloadReceipt {
+    pub byte_len: u64,
+    pub content_digest: String,
+    pub media_type: String,
+    pub source_session_id: Option<String>,
+    pub source_run_id: Option<String>,
+    pub source_state_revision: Option<u64>,
+}
 
 enum SseAction<T> {
     Skip,
@@ -213,49 +213,54 @@ async fn verify_daemon_health_identity(
     port: u16,
     paths: &RuntimePaths,
 ) -> anyhow::Result<String> {
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let response = http
-        .get(format!("http://127.0.0.1:{port}/health"))
-        .header(
-            miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER,
-            &nonce,
+    let url = format!("http://127.0.0.1:{port}/health");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            http.get(&url)
+                .header(DAEMON_HEALTH_NONCE_HEADER, &nonce)
+                .send(),
         )
-        .send()
         .await
-        .with_context(|| format!("failed to verify daemon identity on 127.0.0.1:{port}"))?;
-    anyhow::ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "refusing to connect to listener on 127.0.0.1:{port}: /health returned HTTP {}",
-        response.status().as_u16()
-    );
-    let proof = response
-        .headers()
-        .get(miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let _health_body = collect_response_bytes(
-        response,
-        miumiu_contracts::daemon::DAEMON_MAX_HEALTH_BODY_BYTES,
-    )
-    .await
-    .context("failed to read daemon /health payload")?;
-    let capability =
-        crate::daemon::memory_wire::read_capability(&paths.memory_operator_capability()).ok();
-    let proof_valid = capability.as_deref().is_some_and(|cap| {
-        miumiu_contracts::daemon::verify_daemon_identity_proof(
-            cap,
-            DAEMON_API_VERSION,
-            &paths.root,
-            &nonce,
-            &proof,
-        )
-    });
-    anyhow::ensure!(
-        proof_valid,
-        "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
-    );
-    Ok(capability.expect("proof_valid implies capability"))
+        {
+            Ok(Ok(response)) => {
+                anyhow::ensure!(
+                    response.status() == reqwest::StatusCode::OK,
+                    "refusing to connect to listener on 127.0.0.1:{port}: /health returned HTTP {}",
+                    response.status().as_u16()
+                );
+                let proof = response
+                    .headers()
+                    .get(DAEMON_IDENTITY_PROOF_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let _health_body =
+                    collect_response_bytes(response, DAEMON_MAX_HEALTH_BODY_BYTES)
+                        .await
+                        .context("failed to read daemon /health payload")?;
+                let capability = read_capability(&paths.memory_operator_capability()).ok();
+                let proof_valid = capability.as_deref().is_some_and(|cap| {
+                    verify_daemon_identity_proof(cap, DAEMON_API_VERSION, &paths.root, &nonce, &proof)
+                });
+                anyhow::ensure!(
+                    proof_valid,
+                    "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
+                );
+                return Ok(capability.expect("proof_valid implies capability"));
+            }
+            Ok(Err(error)) if tokio::time::Instant::now() >= deadline => {
+                return Err(error)
+                    .with_context(|| format!("failed to verify daemon identity on 127.0.0.1:{port}"));
+            }
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                anyhow::bail!("timed out verifying daemon identity on 127.0.0.1:{port}");
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
 }
 
 impl DaemonClient {
@@ -272,13 +277,14 @@ impl DaemonClient {
 
     #[cfg(test)]
     pub(crate) fn disconnected_for_test() -> Self {
-        Self {
-            client: build_daemon_http_client(),
-            base_url: "test://disconnected".to_string(),
-            auth_token: None,
-            memory_operator_capability: "test-capability-0000000000000000".to_string(),
-            active_chat_requests: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::connected_for_test(0, "test-capability-0000000000000000".to_string())
+            .with_base_url("test://disconnected".to_string())
+    }
+
+    #[cfg(test)]
+    fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
     }
 
     pub async fn connect_for_setup(paths: &RuntimePaths) -> anyhow::Result<Self> {
@@ -299,57 +305,16 @@ impl DaemonClient {
         let response: crate::daemon::protocol::SetupResponse =
             self.post_json("/v1/setup", request).await?;
         if response.saved && !response.restart_required {
-            // First setup transfers the same authenticated socket to Runtime.
-            // Wait here so a following bootstrap cannot race the setup listener.
-            tokio::time::timeout(std::time::Duration::from_secs(45), async {
-                loop {
-                    if let Ok(Ok(bootstrap)) =
-                        tokio::time::timeout(std::time::Duration::from_secs(2), self.bootstrap())
-                            .await
-                    {
-                        anyhow::ensure!(
-                            bootstrap.api_version == DAEMON_API_VERSION,
-                            "daemon API version mismatch after setup"
-                        );
-                        return Ok::<(), anyhow::Error>(());
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            })
-            .await
-            .context("configuration saved, but daemon runtime did not become ready")??;
+            self.wait_for_bootstrap(false)
+                .await
+                .context("configuration saved, but daemon runtime did not become ready")?;
         }
         Ok(response)
     }
 
     pub async fn connect_or_start(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let client = Self::connect_control(paths).await?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
-        let bootstrap = loop {
-            match client.bootstrap().await {
-                Ok(bootstrap) => break bootstrap,
-                Err(error) => {
-                    // The setup listener hands this socket to the full runtime.
-                    let status = client
-                        .client
-                        .get(format!("{}/health", client.base_url))
-                        .send()
-                        .await;
-                    if let Ok(response) = status {
-                        if let Ok(value) = response.json::<serde_json::Value>().await {
-                            anyhow::ensure!(
-                                value["status"] != "setup",
-                                "daemon requires configuration; run miumiu setup"
-                            );
-                        }
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(error);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
-        };
+        let bootstrap = client.wait_for_bootstrap(true).await?;
         anyhow::ensure!(
             bootstrap.api_version == DAEMON_API_VERSION,
             "daemon API version mismatch"
@@ -363,12 +328,45 @@ impl DaemonClient {
         Ok(client)
     }
 
+    async fn wait_for_bootstrap(&self, fail_on_setup: bool) -> anyhow::Result<DaemonBootstrap> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), self.bootstrap()).await {
+                Ok(Ok(bootstrap)) => {
+                    anyhow::ensure!(
+                        bootstrap.api_version == DAEMON_API_VERSION,
+                        "daemon API version mismatch"
+                    );
+                    return Ok(bootstrap);
+                }
+                Ok(Err(error)) if fail_on_setup => {
+                    if let Ok(resp) = self.client.get(format!("{}/health", self.base_url)).send().await {
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            anyhow::ensure!(
+                                val["status"] != "setup",
+                                "daemon requires configuration; run miumiu setup"
+                            );
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                }
+                Err(_) if tokio::time::Instant::now() >= deadline => {
+                    anyhow::bail!("timed out waiting for daemon bootstrap");
+                }
+                Ok(Err(error)) if tokio::time::Instant::now() >= deadline => return Err(error),
+                _ => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     async fn connect_control(paths: &RuntimePaths) -> anyhow::Result<Self> {
         paths.bootstrap_directories()?;
         let config = crate::runtime::config::load_daemon_config(paths)?;
-        let status = crate::daemon::service::service_status(paths);
-        if !status.running {
-            let started = crate::daemon::service::service_start(paths);
+        if !crate::daemon::service::service_status(paths).running {
+            let started = crate::daemon::service::service_start(paths).await;
             anyhow::ensure!(
                 started.started,
                 "failed to start required miumiu daemon: {}",
@@ -377,22 +375,13 @@ impl DaemonClient {
                     .unwrap_or_else(|| "unknown startup failure".to_string())
             );
         }
-        anyhow::ensure!(
-            poll_health(config.port, 45_000).await,
-            "miumiu daemon did not become healthy on port {}",
-            config.port
-        );
         let http = build_daemon_http_client();
         let memory_operator_capability =
             verify_daemon_health_identity(&http, config.port, paths).await?;
         Ok(Self {
             client: http,
             base_url: format!("http://127.0.0.1:{}", config.port),
-            auth_token: config.auth_token.or_else(|| {
-                std::env::var("MIUMIU_DAEMON_TOKEN")
-                    .ok()
-                    .filter(|token| !token.is_empty())
-            }),
+            auth_token: config.effective_auth_token(),
             memory_operator_capability,
             active_chat_requests: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -411,25 +400,29 @@ impl DaemonClient {
         }
     }
 
-    async fn decode_json<T: serde::de::DeserializeOwned>(
+    async fn decode_json_limited<T: serde::de::DeserializeOwned>(
         &self,
         response: reqwest::Response,
+        max_bytes: usize,
     ) -> anyhow::Result<T> {
         let status = response.status();
-        let bytes = collect_response_bytes(response, MAX_CONTROL_RESPONSE_BYTES).await?;
+        let bytes = collect_response_bytes(response, max_bytes).await?;
         if !status.is_success() {
             let message = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
-                .and_then(|value| {
-                    value
-                        .get("error")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
+                .and_then(|value| value.get("error").and_then(|v| v.as_str()).map(str::to_owned))
                 .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
             anyhow::bail!("daemon returned HTTP {status}: {message}");
         }
         serde_json::from_slice(&bytes).context("daemon returned invalid control-plane JSON")
+    }
+
+    async fn decode_json<T: serde::de::DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> anyhow::Result<T> {
+        self.decode_json_limited(response, MAX_CONTROL_RESPONSE_BYTES)
+            .await
     }
 
     pub async fn bootstrap(&self) -> anyhow::Result<DaemonBootstrap> {
@@ -437,12 +430,8 @@ impl DaemonClient {
     }
 
     pub async fn session(&self, session_id: &str) -> anyhow::Result<SessionSnapshot> {
-        let mut url = reqwest::Url::parse(&self.base_url)?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("invalid daemon URL"))?
-            .extend(["v1", "sessions", session_id]);
-        // Clear/undo or a running turn can invalidate a cursor. Retry a bounded
-        // number of complete reads, never combine pages from different views.
+        let seg = path_segment(session_id)?;
+        let path = format!("/v1/sessions/{seg}");
         for attempt in 0..3 {
             let mut snapshot = SessionSnapshot {
                 session_id: session_id.to_owned(),
@@ -453,11 +442,11 @@ impl DaemonClient {
             let mut cursor: Option<String> = None;
             let mut seen_cursors = std::collections::HashSet::new();
             loop {
-                let mut request = self.client.get(url.clone());
-                if let Some(cursor) = &cursor {
-                    request = request.query(&[("cursor", cursor)]);
+                let mut req = self.client.get(format!("{}{path}", self.base_url));
+                if let Some(c) = &cursor {
+                    req = req.query(&[("cursor", c)]);
                 }
-                let response = self.request(request).send().await?;
+                let response = self.request(req).send().await?;
                 if response.status() == reqwest::StatusCode::CONFLICT
                     && cursor.is_some()
                     && attempt < 2
@@ -467,12 +456,13 @@ impl DaemonClient {
                 if !response.status().is_success() {
                     return self.decode_json(response).await;
                 }
-                let bytes = collect_response_bytes(response, MAX_SESSION_PAGE_BYTES).await?;
+                let bytes = collect_response_bytes(
+                    response,
+                    crate::daemon::protocol::MAX_SESSION_PAGE_BYTES,
+                )
+                .await?;
                 let page: SessionSnapshot = serde_json::from_slice(&bytes)?;
-                anyhow::ensure!(
-                    page.session_id == session_id,
-                    "session page identity changed"
-                );
+                anyhow::ensure!(page.session_id == session_id, "session page identity changed");
                 cursor = page.next_cursor.clone();
                 merge_session_page(&mut snapshot, page)?;
                 let Some(next) = &cursor else {
@@ -487,164 +477,23 @@ impl DaemonClient {
         anyhow::bail!("session kept changing during pagination; retry opening it")
     }
 
-    pub async fn read_working_context(
-        &self,
-        session: &str,
-        run: &str,
-    ) -> anyhow::Result<Option<crate::daemon::protocol::WorkingContextView>> {
-        anyhow::ensure!(
-            ![session, run].iter().any(|s| matches!(*s, "" | "." | "..")),
-            "invalid working-context identity"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url)?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("invalid daemon URL"))?
-            .pop_if_empty()
-            .extend(["v1", "sessions", session, "runs", run, "working-context"]);
-        let response = self.request(self.client.get(url)).send().await?;
-        self.decode_json(response).await
-    }
-
-    pub async fn clear_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let response = self
-            .request(
-                self.client
-                    .post(format!("{}/v1/sessions/{session_id}/clear", self.base_url)),
-            )
-            .send()
-            .await?;
-        let _: serde_json::Value = self.decode_json(response).await?;
-        Ok(())
-    }
-
-    pub async fn update_session_history(
-        &self,
-        session_id: &str,
-        request: &SessionHistoryRequest,
-    ) -> anyhow::Result<SessionHistoryResponse> {
-        self.post_json(&format!("/v1/sessions/{session_id}/history"), request)
-            .await
-    }
-
-    pub async fn run_session_command(
-        &self,
-        session_id: &str,
-        request: &crate::daemon::protocol::SessionCommandRequest,
-    ) -> anyhow::Result<crate::runtime::conversation::ConversationTurnRecord> {
-        self.post_json(&format!("/v1/sessions/{session_id}/commands"), request)
-            .await
-    }
-
-    pub async fn add_session_notice(
-        &self,
-        session_id: &str,
-        request: &crate::daemon::protocol::SessionNoticeRequest,
-    ) -> anyhow::Result<crate::runtime::conversation::ConversationTurnRecord> {
-        self.post_json(&format!("/v1/sessions/{session_id}/notices"), request)
-            .await
-    }
-
-    pub async fn read_context(
-        &self,
-        request: &crate::runtime::context::ContextReadRequest,
-    ) -> anyhow::Result<serde_json::Value> {
-        let response: crate::daemon::protocol::ContextReadResponse =
-            self.post_json("/context/read", request).await?;
-        anyhow::ensure!(response.ok, "context read failed");
-        Ok(response.value)
-    }
-
-    pub async fn read_context_text(
-        &self,
-        request: &crate::daemon::protocol::ContextTextRequest,
-    ) -> anyhow::Result<crate::daemon::protocol::ContextTextResponse> {
-        self.post_json("/context/source-text", request).await
-    }
-
-    pub async fn update_graph_constraints(
-        &self,
-        run_id: &str,
-        request: &crate::daemon::protocol::GraphConstraintsRequest,
-    ) -> anyhow::Result<crate::runtime::graph::model::GraphRun> {
-        let response: crate::daemon::protocol::GraphConstraintsResponse = self
-            .post_json(&format!("/graph/runs/{run_id}/constraints"), request)
-            .await?;
-        anyhow::ensure!(response.ok, "constraint update failed");
-        Ok(response.run)
-    }
-
-    pub async fn execute_tool(
-        &self,
-        operation_id: &str,
-        session_id: &str,
-        tool: &str,
-        input: serde_json::Value,
-    ) -> anyhow::Result<ToolExecuteResponse> {
-        self.post_json(
-            "/v1/tools/execute",
-            &ToolExecuteRequest {
-                operation_id: operation_id.to_string(),
-                session_id: session_id.to_string(),
-                tool: tool.to_string(),
-                input,
-            },
-        )
-        .await
-    }
-
-    pub async fn tool_call(
-        &self,
-        tool_call_id: &str,
-    ) -> anyhow::Result<crate::runtime::store::ToolCallEntry> {
-        self.get_json(&format!("/v1/tools/calls/{tool_call_id}"), &[])
-            .await
-    }
-
-    pub async fn workspace_files(&self) -> anyhow::Result<Vec<String>> {
-        let response: crate::daemon::protocol::WorkspaceFiles =
-            self.get_json("/v1/workspace/files", &[]).await?;
-        Ok(response.files)
-    }
-
-    pub async fn create_session_in_project(
-        &self,
-        project_id: Option<String>,
-        title: Option<String>,
-    ) -> anyhow::Result<ChatSessionSummary> {
-        #[derive(serde::Deserialize)]
-        struct Resp {
-            session: ChatSessionSummary,
-        }
-        let resp: Resp = self
-            .post_json("/chat/new", &ChatNewRequest { project_id, title })
-            .await?;
-        Ok(resp.session)
-    }
-
-    pub async fn create_session(&self) -> anyhow::Result<String> {
-        let body: serde_json::Value = self
-            .post_json("/chat/new", &ChatNewRequest::default())
-            .await?;
-        body.get("sessionId")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("daemon session response is missing sessionId"))
-    }
-
-    pub async fn chat(&self, session_id: &str, message: &str) -> anyhow::Result<reqwest::Response> {
-        self.send_chat_submission(
-            session_id,
-            &ChatSubmission::new(message.into(), message.into()),
-        )
-        .await
-    }
-
     pub async fn submit_chat(
         &self,
         session_id: &str,
         submission: &ChatSubmission,
     ) -> anyhow::Result<ChatResponse> {
-        let response = self.send_chat_submission(session_id, submission).await?;
+        let response = self
+            .request(self.chat_submission_request(session_id, submission))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = collect_response_bytes(response, MAX_DAEMON_ERROR_BYTES).await?;
+            anyhow::bail!(
+                "daemon chat failed with HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
         if response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -656,10 +505,35 @@ impl DaemonClient {
         let request_id = response
             .headers()
             .get(DAEMON_REQUEST_ID_HEADER)
-            .context("missing request id")?
-            .to_str()?
+            .context("daemon chat response is missing its request id")?
+            .to_str()
+            .context("daemon chat response request id is invalid")?
             .to_string();
-        let events = self.agent_event_connection(response, session_id.into())?;
+        self.active_chat_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), request_id.clone());
+        let client = self.clone();
+        let sess = session_id.to_string();
+        let req_id_close = request_id.clone();
+        let events = spawn_sse_connection(
+            response,
+            |event_type, data| {
+                let Some(data) = data.filter(|_| !event_type.is_empty()) else {
+                    return SseAction::Skip;
+                };
+                let terminal = matches!(event_type, "done" | "error");
+                match parse_agent_event(event_type, data) {
+                    Ok(event) => SseAction::Emit(event, terminal),
+                    Err(error) => SseAction::Error {
+                        message: error.to_string(),
+                        stop: true,
+                    },
+                }
+            },
+            Some("daemon chat stream ended before a terminal event"),
+            move || client.clear_chat_request(&sess, &req_id_close),
+        );
         Ok(ChatResponse::Stream { request_id, events })
     }
 
@@ -682,131 +556,38 @@ impl DaemonClient {
         session: &str,
         submission: &ChatSubmission,
     ) -> reqwest::RequestBuilder {
-        self.client.post(format!("{}/chat", self.base_url)).header("x-miumiu-harness-drafts","1").json(&serde_json::json!({
-            "sessionId":session, "messageId":submission.message_id, "inputKind":submission.input_kind,
-            "message":submission.canonical_message, "canonicalMessage":submission.canonical_message,
-            "modelMessage":submission.model_message, "harness":submission.harness,
-            "attachments":submission.attachments,
-        }))
+        self.client
+            .post(format!("{}/chat", self.base_url))
+            .header("x-miumiu-harness-drafts", "1")
+            .json(&serde_json::json!({
+                "sessionId": session,
+                "messageId": submission.message_id,
+                "inputKind": submission.input_kind,
+                "canonicalMessage": submission.canonical_message,
+                "modelMessage": submission.model_message,
+                "harness": submission.harness,
+                "attachments": submission.attachments,
+            }))
     }
 
     pub async fn session_harness(
         &self,
         session: &str,
     ) -> anyhow::Result<crate::daemon::harness::SessionHarnessView> {
-        self.get_json(
-            &format!("/v1/sessions/{}/harness", Self::path_segment(session)?),
-            &[],
-        )
-        .await
+        self.get_json(&format!("/v1/sessions/{}/harness", path_segment(session)?), &[])
+            .await
     }
+
     pub async fn prefer_harness(
         &self,
         session: &str,
         profile: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
         self.post_json(
-            &format!("/v1/sessions/{}/harness", Self::path_segment(session)?),
-            &serde_json::json!({"profile":profile}),
+            &format!("/v1/sessions/{}/harness", path_segment(session)?),
+            &serde_json::json!({ "profile": profile }),
         )
         .await
-    }
-    pub(crate) fn path_segment(value: &str) -> anyhow::Result<String> {
-        anyhow::ensure!(
-            !value.is_empty()
-                && !matches!(value, "." | "..")
-                && !value.chars().any(char::is_control),
-            "invalid path component"
-        );
-        let mut url = reqwest::Url::parse("http://localhost/")?;
-        url.path_segments_mut()
-            .expect("hierarchical URL")
-            .push(value);
-        Ok(url.path().trim_start_matches('/').to_string())
-    }
-
-    async fn send_chat_submission(
-        &self,
-        session_id: &str,
-        submission: &ChatSubmission,
-    ) -> anyhow::Result<reqwest::Response> {
-        let response = self
-            .request(self.chat_submission_request(session_id, submission))
-            .send()
-            .await?;
-        if response.status().is_success() {
-            let request_id = response
-                .headers()
-                .get(DAEMON_REQUEST_ID_HEADER)
-                .context("daemon chat response is missing its request id")?
-                .to_str()
-                .context("daemon chat response request id is invalid")?
-                .to_string();
-            self.active_chat_requests
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(session_id.to_string(), request_id);
-            Ok(response)
-        } else {
-            let status = response.status();
-            let body = collect_response_bytes(response, MAX_DAEMON_ERROR_BYTES).await?;
-            anyhow::bail!(
-                "daemon chat failed with HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            )
-        }
-    }
-
-    pub async fn chat_events(
-        &self,
-        session_id: &str,
-        message: &str,
-    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>> {
-        let response = self.chat(session_id, message).await?;
-        self.agent_event_receiver(response, session_id.to_string())
-    }
-
-    fn agent_event_receiver(
-        &self,
-        response: reqwest::Response,
-        session_id: String,
-    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>> {
-        Ok(self
-            .agent_event_connection(response, session_id)?
-            .into_receiver())
-    }
-
-    fn agent_event_connection(
-        &self,
-        response: reqwest::Response,
-        session_id: String,
-    ) -> anyhow::Result<OwnedAgentEvents> {
-        let request_id = response
-            .headers()
-            .get(DAEMON_REQUEST_ID_HEADER)
-            .context("daemon chat response is missing its request id")?
-            .to_str()
-            .context("daemon chat response request id is invalid")?
-            .to_string();
-        let client = self.clone();
-        Ok(spawn_sse_connection(
-            response,
-            |event_type, data| {
-                let Some(data) = data.filter(|_| !event_type.is_empty()) else {
-                    return SseAction::Skip;
-                };
-                let terminal = matches!(event_type, "done" | "error");
-                match parse_agent_event(event_type, data) {
-                    Ok(event) => SseAction::Emit(event, terminal),
-                    Err(error) => SseAction::Error {
-                        message: error.to_string(),
-                        stop: true,
-                    },
-                }
-            },
-            Some("daemon chat stream ended before a terminal event"),
-            move || client.clear_chat_request(&session_id, &request_id),
-        ))
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> anyhow::Result<()> {
@@ -814,28 +595,19 @@ impl DaemonClient {
         if self.base_url == "test://disconnected" {
             return Ok(());
         }
-
-        let request_id = self
+        let Some(request_id) = self
             .active_chat_requests
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .get(session_id)
-            .cloned();
-        let Some(request_id) = request_id else {
+            .cloned()
+        else {
             return Ok(());
         };
-        self.cancel_chat_request(session_id, &request_id).await
-    }
-
-    pub async fn cancel_chat_request(
-        &self,
-        session_id: &str,
-        request_id: &str,
-    ) -> anyhow::Result<()> {
         let response = self
             .request(
                 self.client
-                    .post(format!("{}/chat/{session_id}/cancel", self.base_url))
+                    .post(format!("{}/chat/{}/cancel", self.base_url, path_segment(session_id)?))
                     .header(DAEMON_REQUEST_ID_HEADER, request_id),
             )
             .send()
@@ -848,69 +620,107 @@ impl DaemonClient {
         let mut active = self
             .active_chat_requests
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if active
-            .get(session_id)
-            .is_some_and(|active_request_id| active_request_id == request_id)
-        {
+            .unwrap_or_else(|e| e.into_inner());
+        if active.get(session_id).is_some_and(|id| id == request_id) {
             active.remove(session_id);
         }
-    }
-
-    pub async fn recent_logs(&self, limit: usize) -> anyhow::Result<RecentLogs> {
-        self.get_json("/v1/logs", &[("limit", limit.to_string())])
-            .await
-    }
-
-    pub async fn set_chat_route(
-        &self,
-        provider: &str,
-        model: &str,
-        reasoning_effort: Option<crate::llm::types::ReasoningEffort>,
-    ) -> anyhow::Result<()> {
-        let _: serde_json::Value = self
-            .post_json(
-                "/v1/models/chat-route",
-                &ModelRouteRequest {
-                    provider: provider.to_string(),
-                    model: model.to_string(),
-                    reasoning_effort,
-                },
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub async fn get_settings(&self) -> anyhow::Result<SettingsSnapshot> {
-        self.get_json("/v1/settings", &[]).await
-    }
-
-    pub async fn update_settings(
-        &self,
-        request: &UpdateSettingsRequest,
-    ) -> anyhow::Result<UpdateSettingsResponse> {
-        self.post_json("/v1/settings", request).await
     }
 
     pub async fn execute_memory(
         &self,
         command: &OperatorMemoryCommand,
     ) -> anyhow::Result<MemoryResponse> {
-        let port = self
-            .base_url
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse::<u16>().ok())
-            .ok_or_else(|| anyhow::anyhow!("invalid daemon base URL"))?;
-        post_memory_operator(
-            port,
-            self.auth_token.as_deref(),
-            &self.memory_operator_capability,
-            command,
+        let response = self
+            .request(self.client.post(format!("{}/memory/operator", self.base_url)).json(command))
+            .send()
+            .await?;
+        self.decode_json_limited(response, MAX_OPERATOR_RESPONSE_BYTES)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_artifact_snapshot(
+        &self,
+        operation_id: OperationId,
+        collection_id: ArtifactCollectionId,
+        expected_collection_revision: u64,
+        observed_at_ms: i64,
+        media_type: &str,
+        file_path: &Path,
+    ) -> anyhow::Result<MemoryResponse> {
+        let file =
+            open_bounded_regular_file(file_path, MAX_ARTIFACT_SNAPSHOT_BYTES, "artifact snapshot")?;
+        let byte_len = file.metadata()?.len();
+        let query = crate::daemon::protocol::ArtifactUploadQuery {
+            operation_id,
+            collection_id: crate::runtime::memory_record::record_ref_label(
+                RecordRef::ArtifactCollection(collection_id),
+            ),
+            expected_collection_revision,
+            observed_at_ms,
+            media_type: media_type.to_string(),
+        };
+        let request = self
+            .request(
+                self.client
+                    .post(format!("{}/memory/artifacts/snapshots", self.base_url))
+                    .query(&query)
+                    .header(reqwest::header::CONTENT_TYPE, media_type)
+                    .header(reqwest::header::CONTENT_LENGTH, byte_len)
+                    .body(reqwest::Body::wrap_stream(ReaderStream::new(
+                        tokio::fs::File::from_std(file),
+                    ))),
+            )
+            .send()
+            .await?;
+        self.decode_json_limited(request, MAX_OPERATOR_RESPONSE_BYTES)
+            .await
+    }
+
+    pub async fn download_artifact_snapshot(
+        &self,
+        snapshot_id: ArtifactSnapshotId,
+        output: &Path,
+    ) -> anyhow::Result<MemoryDownloadReceipt> {
+        self.download_memory_file(
+            &format!("/memory/artifacts/snapshots/{snapshot_id}/content"),
+            output,
+            MAX_ARTIFACT_SNAPSHOT_BYTES,
         )
         .await
     }
 
-    pub async fn events(&self, session_id: &str) -> anyhow::Result<reqwest::Response> {
+    pub async fn download_evidence_source(
+        &self,
+        evidence_id: EvidenceId,
+        output: &Path,
+    ) -> anyhow::Result<MemoryDownloadReceipt> {
+        self.download_memory_file(
+            &format!("/memory/evidence/{evidence_id}/source"),
+            output,
+            MAX_EVIDENCE_TEXT_BYTES,
+        )
+        .await
+    }
+
+    async fn download_memory_file(
+        &self,
+        path: &str,
+        output: &Path,
+        max_bytes: usize,
+    ) -> anyhow::Result<MemoryDownloadReceipt> {
+        let response = self
+            .request(self.client.get(format!("{}{}", self.base_url, path)))
+            .send()
+            .await?;
+        stream_verified_download(response, output, max_bytes).await
+    }
+
+    pub fn parse_runtime_event(data: &str) -> anyhow::Result<DaemonEvent> {
+        serde_json::from_str(data).context("daemon returned an invalid runtime event")
+    }
+
+    pub async fn runtime_events(&self, session_id: &str) -> anyhow::Result<OwnedRuntimeEvents> {
         let response = self
             .request(
                 self.client
@@ -919,39 +729,9 @@ impl DaemonClient {
             )
             .send()
             .await?;
-        if response.status().is_success() {
-            Ok(response)
-        } else {
-            let status = response.status();
-            anyhow::bail!("daemon event stream failed with HTTP {status}")
+        if !response.status().is_success() {
+            anyhow::bail!("daemon event stream failed with HTTP {}", response.status());
         }
-    }
-
-    pub fn parse_runtime_event(data: &str) -> anyhow::Result<DaemonEvent> {
-        serde_json::from_str(data).context("daemon returned an invalid runtime event")
-    }
-
-    pub async fn runtime_events(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<Result<DaemonEvent, String>>> {
-        let mut stream = self.owned_runtime_events(session_id).await?;
-        stream.task.take();
-        Ok(stream.receiver.take().expect("live receiver"))
-    }
-
-    pub async fn owned_runtime_events(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<OwnedRuntimeEvents> {
-        let response = self.events(session_id).await?;
-        self.runtime_event_connection(response)
-    }
-
-    fn runtime_event_connection(
-        &self,
-        response: reqwest::Response,
-    ) -> anyhow::Result<OwnedRuntimeEvents> {
         Ok(spawn_sse_connection(
             response,
             |event_type, data| {
@@ -978,6 +758,7 @@ impl DaemonClient {
         self.work_post("/v1/work-items", body.operation_id, body)
             .await
     }
+
     pub async fn work_command(
         &self,
         id: miumiu_core::WorkId,
@@ -990,17 +771,20 @@ impl DaemonClient {
         )
         .await
     }
+
     async fn work_post(
         &self,
         path: &str,
         operation: OperationId,
         body: &impl serde::Serialize,
     ) -> anyhow::Result<crate::work::WorkReceipt> {
-        let request = self
+        let response = self
             .request(self.client.post(format!("{}{}", self.base_url, path)))
             .header(DAEMON_REQUEST_ID_HEADER, operation.to_string())
-            .json(body);
-        self.decode_json(request.send().await?).await
+            .json(body)
+            .send()
+            .await?;
+        self.decode_json(response).await
     }
 
     pub async fn get_json<T: serde::de::DeserializeOwned>(
@@ -1036,17 +820,10 @@ impl DaemonClient {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryDownloadReceipt {
-    pub byte_len: u64,
-    pub content_digest: String,
-    pub media_type: String,
-    pub source_session_id: Option<String>,
-    pub source_run_id: Option<String>,
-    pub source_state_revision: Option<u64>,
-}
-
-fn merge_session_page(snapshot: &mut SessionSnapshot, page: SessionSnapshot) -> anyhow::Result<()> {
+fn merge_session_page(
+    snapshot: &mut SessionSnapshot,
+    page: SessionSnapshot,
+) -> anyhow::Result<()> {
     for mut turn in page.conversations {
         if let Some(previous) = snapshot
             .conversations
@@ -1082,155 +859,76 @@ fn merge_session_page(snapshot: &mut SessionSnapshot, page: SessionSnapshot) -> 
     Ok(())
 }
 
-#[derive(Default)]
-struct SseDecoder {
-    buffer: Vec<u8>,
-}
-
-impl SseDecoder {
-    /// Process even a coalesced HTTP chunk one frame at a time. No allocation
-    /// can grow with the chunk or with the cumulative stream length.
-    fn push(&mut self, byte: u8) -> anyhow::Result<Option<String>> {
-        anyhow::ensure!(
-            self.buffer.len() < MAX_SSE_BUFFER_BYTES,
-            "daemon SSE frame exceeded the buffer limit"
-        );
-        self.buffer.push(byte);
-        let delimiter = if self.buffer.ends_with(b"\r\n\r\n") {
-            4
-        } else if self.buffer.ends_with(b"\n\n") {
-            2
-        } else {
-            return Ok(None);
-        };
-        let frame = std::str::from_utf8(&self.buffer[..self.buffer.len() - delimiter])?
-            .replace("\r\n", "\n");
-        self.buffer.clear();
-        Ok(Some(frame))
-    }
-}
-
-fn sse_fields(frame: &str) -> (&str, Option<String>) {
-    let mut event_type = "";
-    let mut data: Option<String> = None;
-    for line in frame.split('\n') {
-        if let Some(value) = line.strip_prefix("event:") {
-            event_type = value.trim();
-        } else if let Some(value) = line
-            .strip_prefix("data:")
-            .or_else(|| (line == "data").then_some(""))
-        {
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match &mut data {
-                Some(data) => {
-                    data.push('\n');
-                    data.push_str(value);
-                }
-                None => data = Some(value.to_owned()),
-            }
-        }
-    }
-    // Axum omits the data field entirely for `.data("")`. Only these
-    // payload types permit an empty value; unnamed heartbeats stay ignored.
-    if data.is_none() && matches!(event_type, "text_delta" | "reasoning") {
-        data = Some(String::new());
-    }
-    (event_type, data)
-}
-
-pub async fn parse_sse(body: &[u8]) -> anyhow::Result<Vec<AgentEvent>> {
-    anyhow::ensure!(
-        body.len() <= MAX_SSE_BUFFER_BYTES,
-        "daemon SSE response exceeded the buffer limit"
-    );
-    let mut decoder = SseDecoder::default();
-    let mut events = Vec::new();
-    for byte in body {
-        if let Some(frame) = decoder.push(*byte)? {
-            let (event_type, data) = sse_fields(&frame);
-            if let Some(data) = data.filter(|_| !event_type.is_empty()) {
-                events.push(parse_agent_event(event_type, &data)?);
-            }
-        }
-    }
-    Ok(events)
-}
-
 pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEvent> {
-    let event = match event_type {
-        "text_delta" => AgentEvent::TextDelta {
-            delta: data.to_string(),
-        },
+    #[derive(serde::Deserialize)]
+    struct TurnStartData {
+        turn: usize,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ProgressData {
+        epoch: u64,
+        model_iterations: u64,
+        compacted_messages: u64,
+        usage: crate::agent::types::TokenUsage,
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolStartData {
+        tool_name: String,
+        tool_call_id: String,
+        arguments: serde_json::Value,
+        effect_contract: crate::tools::types::ToolEffectContract,
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolEndData {
+        tool_name: String,
+        tool_call_id: String,
+        result: String,
+        outcome: ToolOutcome,
+        error: Option<String>,
+    }
+
+    Ok(match event_type {
+        "text_delta" => AgentEvent::TextDelta { delta: data.into() },
+        "reasoning" => AgentEvent::Reasoning { delta: data.into() },
+        "error" => AgentEvent::Error { message: data.into() },
         "harness_draft" => AgentEvent::HarnessDraft {
             draft: serde_json::from_str(data).context("invalid harness draft event")?,
         },
-        "reasoning" => AgentEvent::Reasoning {
-            delta: data.to_string(),
+        "turn_start" => AgentEvent::TurnStart {
+            turn: serde_json::from_str::<TurnStartData>(data)
+                .context("invalid turn_start event")?
+                .turn,
         },
-        "turn_start" => {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct TurnStartData {
-                turn: usize,
-            }
-            let parsed: TurnStartData =
-                serde_json::from_str(data).context("invalid turn_start event")?;
-            AgentEvent::TurnStart { turn: parsed.turn }
-        }
         "progress" => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase", deny_unknown_fields)]
-            struct ProgressData {
-                epoch: u64,
-                model_iterations: u64,
-                compacted_messages: u64,
-                usage: crate::agent::types::TokenUsage,
-            }
-            let parsed: ProgressData =
-                serde_json::from_str(data).context("invalid progress event")?;
+            let p: ProgressData = serde_json::from_str(data).context("invalid progress event")?;
             AgentEvent::Progress {
-                epoch: parsed.epoch,
-                model_iterations: parsed.model_iterations,
-                compacted_messages: parsed.compacted_messages,
-                usage: parsed.usage,
+                epoch: p.epoch,
+                model_iterations: p.model_iterations,
+                compacted_messages: p.compacted_messages,
+                usage: p.usage,
             }
         }
         "tool_start" => {
-            #[derive(serde::Deserialize)]
-            struct ToolStartData {
-                tool_name: String,
-                tool_call_id: String,
-                arguments: serde_json::Value,
-                effect_contract: crate::tools::types::ToolEffectContract,
-            }
-            let parsed: ToolStartData =
+            let p: ToolStartData =
                 serde_json::from_str(data).context("invalid tool_start event")?;
             AgentEvent::ToolStart {
-                tool_name: parsed.tool_name,
-                tool_call_id: parsed.tool_call_id,
-                arguments: parsed.arguments,
-                effect_contract: parsed.effect_contract,
+                tool_name: p.tool_name,
+                tool_call_id: p.tool_call_id,
+                arguments: p.arguments,
+                effect_contract: p.effect_contract,
                 memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             }
         }
         "tool_end" => {
-            #[derive(serde::Deserialize)]
-            struct ToolEndData {
-                tool_name: String,
-                tool_call_id: String,
-                result: String,
-                outcome: ToolOutcome,
-                error: Option<String>,
-            }
-            let parsed: ToolEndData =
-                serde_json::from_str(data).context("invalid tool_end event")?;
+            let p: ToolEndData = serde_json::from_str(data).context("invalid tool_end event")?;
             AgentEvent::ToolEnd {
-                tool_name: parsed.tool_name,
-                tool_call_id: parsed.tool_call_id,
-                result: parsed.result,
-                success: parsed.outcome.is_success(),
-                outcome: parsed.outcome,
-                error: parsed.error,
+                tool_name: p.tool_name,
+                tool_call_id: p.tool_call_id,
+                result: p.result,
+                success: p.outcome.is_success(),
+                outcome: p.outcome,
+                error: p.error,
             }
         }
         "done" => AgentEvent::Done {
@@ -1247,175 +945,8 @@ pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEv
             },
             usage: Default::default(),
         },
-        "error" => AgentEvent::Error {
-            message: data.to_string(),
-        },
         _ => anyhow::bail!("daemon returned unsupported SSE event `{event_type}`"),
-    };
-    Ok(event)
-}
-
-pub async fn poll_health(port: u16, timeout_ms: u64) -> bool {
-    let client = build_daemon_http_client();
-    let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    loop {
-        if let Ok(Ok(response)) = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            client.get(&url).send(),
-        )
-        .await
-        {
-            if response.status().is_success() {
-                return true;
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
-pub async fn post_memory_operator(
-    port: u16,
-    auth_token: Option<&str>,
-    memory_operator_capability: &str,
-    command: &OperatorMemoryCommand,
-) -> anyhow::Result<MemoryResponse> {
-    let wire = MemoryOperatorRequestV1::from_application(command)?;
-    let request_id = wire.request_id.clone();
-    let client = build_daemon_http_client();
-    let url = format!("http://127.0.0.1:{port}/memory/operator");
-    let request = authenticated(
-        client.post(&url).json(&wire),
-        auth_token,
-        memory_operator_capability,
-    );
-    let response = request.send().await?;
-    let status = response.status();
-    let response: MemoryOperatorResponseV1 =
-        collect_json_response(response, MAX_OPERATOR_RESPONSE_BYTES).await?;
-    anyhow::ensure!(
-        response.request_id == request_id,
-        "memory operator response request id mismatch"
-    );
-    if !status.is_success() && response.ok {
-        anyhow::bail!("daemon returned HTTP {status} with a successful response body");
-    }
-    response.into_application()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn post_artifact_snapshot(
-    port: u16,
-    auth_token: Option<&str>,
-    memory_operator_capability: &str,
-    operation_id: OperationId,
-    collection_id: ArtifactCollectionId,
-    expected_collection_revision: u64,
-    observed_at_ms: i64,
-    media_type: &str,
-    file_path: &Path,
-) -> anyhow::Result<MemoryResponse> {
-    let file =
-        open_bounded_regular_file(file_path, MAX_ARTIFACT_SNAPSHOT_BYTES, "artifact snapshot")?;
-    let byte_len = file.metadata()?.len();
-    let file = tokio::fs::File::from_std(file);
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let url = format!("http://127.0.0.1:{port}/memory/artifacts/snapshots");
-    let request = build_daemon_http_client()
-        .post(url)
-        .header(MEMORY_API_VERSION_HEADER, MEMORY_OPERATOR_API_VERSION)
-        .header(MEMORY_REQUEST_ID_HEADER, &request_id)
-        .header(MEMORY_OPERATION_ID_HEADER, operation_id.to_string())
-        .header(
-            MEMORY_COLLECTION_ID_HEADER,
-            crate::runtime::memory_record::record_ref_label(RecordRef::ArtifactCollection(
-                collection_id,
-            )),
-        )
-        .header(
-            MEMORY_EXPECTED_REVISION_HEADER,
-            expected_collection_revision.to_string(),
-        )
-        .header(MEMORY_OBSERVED_AT_HEADER, observed_at_ms.to_string())
-        .header(reqwest::header::CONTENT_TYPE, media_type)
-        .header(reqwest::header::CONTENT_LENGTH, byte_len)
-        .body(reqwest::Body::wrap_stream(ReaderStream::new(file)));
-    let response = authenticated(request, auth_token, memory_operator_capability)
-        .send()
-        .await?;
-    let status = response.status();
-    let response: MemoryOperatorResponseV1 =
-        collect_json_response(response, MAX_OPERATOR_RESPONSE_BYTES).await?;
-    anyhow::ensure!(
-        response.request_id == request_id,
-        "artifact import response request id mismatch"
-    );
-    if !status.is_success() && response.ok {
-        anyhow::bail!("daemon returned HTTP {status} with a successful response body");
-    }
-    response.into_application()
-}
-
-pub async fn download_artifact_snapshot(
-    port: u16,
-    auth_token: Option<&str>,
-    memory_operator_capability: &str,
-    snapshot_id: ArtifactSnapshotId,
-    output: &Path,
-) -> anyhow::Result<MemoryDownloadReceipt> {
-    let url = format!("http://127.0.0.1:{port}/memory/artifacts/snapshots/{snapshot_id}/content");
-    let response = authenticated(
-        build_daemon_http_client().get(url),
-        auth_token,
-        memory_operator_capability,
-    )
-    .send()
-    .await?;
-    stream_verified_download(response, output, MAX_ARTIFACT_SNAPSHOT_BYTES).await
-}
-
-pub async fn download_evidence_source(
-    port: u16,
-    auth_token: Option<&str>,
-    memory_operator_capability: &str,
-    evidence_id: EvidenceId,
-    output: &Path,
-) -> anyhow::Result<MemoryDownloadReceipt> {
-    let url = format!("http://127.0.0.1:{port}/memory/evidence/{evidence_id}/source");
-    let response = authenticated(
-        build_daemon_http_client().get(url),
-        auth_token,
-        memory_operator_capability,
-    )
-    .send()
-    .await?;
-    stream_verified_download(response, output, MAX_EVIDENCE_TEXT_BYTES).await
-}
-
-fn authenticated(
-    mut request: reqwest::RequestBuilder,
-    auth_token: Option<&str>,
-    memory_operator_capability: &str,
-) -> reqwest::RequestBuilder {
-    request = request.header(
-        MEMORY_OPERATOR_CAPABILITY_HEADER,
-        memory_operator_capability,
-    );
-    if let Some(token) = auth_token {
-        request = request.bearer_auth(token);
-    }
-    request
-}
-
-async fn collect_json_response<T: serde::de::DeserializeOwned>(
-    response: reqwest::Response,
-    max_bytes: usize,
-) -> anyhow::Result<T> {
-    let bytes = collect_response_bytes(response, max_bytes).await?;
-    serde_json::from_slice(&bytes).context("daemon returned invalid versioned memory JSON")
+    })
 }
 
 async fn collect_response_bytes(
@@ -1455,10 +986,6 @@ async fn stream_verified_download(
         anyhow::bail!("memory download failed with HTTP {status}: {error}");
     }
     let headers = response.headers();
-    anyhow::ensure!(
-        header_value(headers, MEMORY_API_VERSION_HEADER)? == MEMORY_OPERATOR_API_VERSION,
-        "unsupported memory download API version"
-    );
     let byte_len = header_value(headers, reqwest::header::CONTENT_LENGTH.as_str())?
         .parse::<u64>()
         .context("invalid memory download content length")?;
@@ -1468,7 +995,7 @@ async fn stream_verified_download(
     );
     let expected_digest = header_value(headers, MEMORY_CONTENT_DIGEST_HEADER)?.to_string();
     anyhow::ensure!(
-        expected_digest.len() == 64 && expected_digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        expected_digest.len() == 64 && expected_digest.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid memory download digest"
     );
     let media_type = header_value(headers, reqwest::header::CONTENT_TYPE.as_str())?.to_string();
@@ -1499,7 +1026,7 @@ async fn stream_verified_download(
         }
         anyhow::ensure!(observed == byte_len, "memory download was truncated");
         anyhow::ensure!(
-            digest_hex(hasher.finalize().as_bytes()) == expected_digest.to_ascii_lowercase(),
+            hasher.finalize().to_hex().as_str() == expected_digest.to_ascii_lowercase(),
             "memory download digest mismatch"
         );
         file.sync_all().await?;
@@ -1612,92 +1139,34 @@ fn optional_header(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn sse_parser_preserves_text_whitespace_and_decodes_progress() {
-        let events = parse_sse(
-            b"event: text_delta\ndata:  hello \n\nevent: turn_start\ndata: {\"turn\":2}\n\nevent: progress\ndata: {\"epoch\":3,\"modelIterations\":4,\"compactedMessages\":5,\"usage\":{\"input_tokens\":6,\"output_tokens\":7,\"total_tokens\":13}}\n\n",
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(
-            &events[0],
-            AgentEvent::TextDelta { delta } if delta == " hello "
-        ));
-        assert!(matches!(&events[1], AgentEvent::TurnStart { turn: 2 }));
-        assert!(matches!(
-            &events[2],
-            AgentEvent::Progress {
-                epoch: 3,
-                model_iterations: 4,
-                compacted_messages: 5,
-                usage,
-            } if usage.total_tokens == 13
-        ));
-    }
-
-    #[tokio::test]
-    async fn sse_empty_data_and_newlines_survive_fragmented_frames() {
-        let body = b"event: text_delta\r\ndata: A\r\n\r\nevent: text_delta\ndata: \ndata: \n\nevent: text_delta\ndata: B\n\nevent: reasoning\ndata:\n\nevent: text_delta\ndata:\ndata: \ndata: C\ndata:\n\n";
-        let events = parse_sse(body).await.unwrap();
-        let texts: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                AgentEvent::TextDelta { delta } => Some(delta.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(texts, ["A", "\n", "B", "\n\nC\n"]);
-        assert!(matches!(&events[3], AgentEvent::Reasoning { delta } if delta.is_empty()));
-        assert_eq!(texts[..3].concat(), "A\nB");
+    fn decode_sse_bytes(body: &[u8]) -> Vec<AgentEvent> {
         let mut decoder = SseDecoder::default();
-        let mut frames = Vec::new();
-        for chunk in body.chunks(3) {
-            for byte in chunk {
-                if let Some(frame) = decoder.push(*byte).unwrap() {
-                    frames.push(frame);
+        let mut out = Vec::new();
+        for b in body {
+            if let Some(frame) = decoder.push(*b).unwrap() {
+                let (ev, data) = sse_fields(&frame);
+                if let Some(data) = data.filter(|_| !ev.is_empty()) {
+                    out.push(parse_agent_event(ev, &data).unwrap());
                 }
             }
         }
-        assert_eq!(frames.len(), events.len());
-        assert_eq!(sse_fields(&frames[1]).1.as_deref(), Some("\n"));
-        assert_eq!(sse_fields(": heartbeat").1, None);
-        let empty_events = parse_sse(b"event: reasoning\n\nevent: text_delta\n\n: heartbeat\n\n")
-            .await
-            .unwrap();
-        assert!(
-            matches!(empty_events.as_slice(), [AgentEvent::Reasoning { delta: reasoning }, AgentEvent::TextDelta { delta: text }] if reasoning.is_empty() && text.is_empty())
-        );
-        let (_, runtime_json) = sse_fields("event: runtime\ndata:\ndata: {\ndata: \"sequence\":1,\ndata: \"payload\":{\"event\":\"resync_required\"}\ndata: }\ndata:");
-        assert_eq!(
-            DaemonClient::parse_runtime_event(&runtime_json.unwrap())
-                .unwrap()
-                .sequence,
-            1
-        );
+        out
     }
 
     #[test]
-    fn sse_decoder_bounds_each_frame_even_when_http_chunks_are_coalesced() {
-        let frame = format!(
-            "event: text_delta\ndata: {}\n\n",
-            "x".repeat(MAX_SSE_BUFFER_BYTES / 3)
-        );
-        let mut decoder = SseDecoder::default();
-        let mut seen = 0;
-        for _ in 0..6 {
-            for byte in frame.bytes() {
-                seen += usize::from(decoder.push(byte).unwrap().is_some());
-                assert!(decoder.buffer.len() <= MAX_SSE_BUFFER_BYTES);
-            }
-        }
-        assert_eq!(seen, 6);
-        let mut oversized = SseDecoder::default();
-        for _ in 0..MAX_SSE_BUFFER_BYTES {
-            assert!(oversized.push(b'x').unwrap().is_none());
-        }
-        assert!(oversized.push(b'x').is_err());
-        assert_eq!(oversized.buffer.len(), MAX_SSE_BUFFER_BYTES);
+    fn sse_parser_preserves_whitespace_empty_deltas_and_progress() {
+        let body = b"event: text_delta\r\ndata:  hello \r\n\r\nevent: text_delta\ndata: \ndata: \n\nevent: reasoning\ndata:\n\nevent: reasoning\n\nevent: turn_start\ndata: {\"turn\":2}\n\nevent: progress\ndata: {\"epoch\":3,\"modelIterations\":4,\"compactedMessages\":5,\"usage\":{\"input_tokens\":6,\"output_tokens\":7,\"total_tokens\":13}}\n\n: heartbeat\n\n";
+        let events = decode_sse_bytes(body);
+        assert!(matches!(&events[0], AgentEvent::TextDelta { delta } if delta == " hello "));
+        assert!(matches!(&events[1], AgentEvent::TextDelta { delta } if delta == "\n"));
+        assert!(matches!(&events[2], AgentEvent::Reasoning { delta } if delta.is_empty()));
+        assert!(matches!(&events[3], AgentEvent::Reasoning { delta } if delta.is_empty()));
+        assert!(matches!(&events[4], AgentEvent::TurnStart { turn: 2 }));
+        assert!(matches!(
+            &events[5],
+            AgentEvent::Progress { epoch: 3, model_iterations: 4, compacted_messages: 5, usage }
+            if usage.total_tokens == 13
+        ));
     }
 
     #[test]
@@ -1709,11 +1178,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             start,
-            AgentEvent::ToolStart {
-                effect_contract,
-                ..
-            } if effect_contract
-                == ToolEffectContract::idempotent_write().with_idempotency_key_support()
+            AgentEvent::ToolStart { effect_contract, .. }
+            if effect_contract == ToolEffectContract::idempotent_write().with_idempotency_key_support()
         ));
 
         let end = parse_agent_event(
@@ -1723,11 +1189,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             end,
-            AgentEvent::ToolEnd {
-                success: false,
-                outcome: ToolOutcome::EffectUnknown,
-                ..
-            }
+            AgentEvent::ToolEnd { success: false, outcome: ToolOutcome::EffectUnknown, .. }
         ));
     }
 
@@ -1758,25 +1220,23 @@ mod tests {
         let leaked_secret = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let leaked_secret_srv = leaked_secret.clone();
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                if req.contains("x-miumiu-memory-capability")
-                    || req.contains("authorization:")
-                    || req.contains("/v1/setup")
-                {
-                    leaked_secret_srv.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                let body = r#"{"status":"setup"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                socket.write_all(resp.as_bytes()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req.contains("x-miumiu-memory-capability")
+                || req.contains("authorization:")
+                || req.contains("/v1/setup")
+            {
+                leaked_secret_srv.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            let body = r#"{"status":"setup"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
         });
 
         let err = DaemonClient::connect_for_setup(&paths)

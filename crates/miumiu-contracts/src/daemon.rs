@@ -17,6 +17,7 @@ pub const DAEMON_HEALTH_NONCE_HEADER: &str = "x-miumiu-health-nonce";
 pub const DAEMON_IDENTITY_PROOF_HEADER: &str = "x-miumiu-identity-proof";
 pub const MEMORY_OPERATOR_CAPABILITY_HEADER: &str = "x-miumiu-memory-capability";
 pub const DAEMON_MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 /// Graceful stop budget accommodating the daemon's 10s HTTP server drain,
 /// event-bus teardown, and 10s runtime shutdown with headroom.
 pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -63,6 +64,145 @@ pub fn verify_daemon_identity_proof(
     }
     let expected = daemon_identity_proof(capability, api_version, data_root, nonce);
     blake3::hash(expected.as_bytes()) == blake3::hash(presented.as_bytes())
+}
+
+pub fn capability_matches(expected: &str, presented: &str) -> bool {
+    blake3::hash(expected.as_bytes()) == blake3::hash(presented.as_bytes())
+}
+
+pub fn validate_request_id(request_id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !request_id.is_empty()
+            && request_id.len() <= 128
+            && request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')),
+        "invalid memory operator request id"
+    );
+    Ok(())
+}
+
+pub fn path_segment(value: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !value.is_empty() && !matches!(value, "." | "..") && !value.chars().any(char::is_control),
+        "invalid path component"
+    );
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
+                    | b'+' | b',' | b';' | b'=' | b':' | b'@'
+            );
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+pub struct SseDecoder {
+    buffer: Vec<u8>,
+}
+
+impl SseDecoder {
+    /// Process even a coalesced HTTP chunk one frame at a time. No allocation
+    /// can grow with the chunk or with the cumulative stream length.
+    pub fn push(&mut self, byte: u8) -> anyhow::Result<Option<String>> {
+        anyhow::ensure!(
+            self.buffer.len() < MAX_SSE_BUFFER_BYTES,
+            "daemon SSE frame exceeded the buffer limit"
+        );
+        self.buffer.push(byte);
+        let delimiter = if self.buffer.ends_with(b"\r\n\r\n") {
+            4
+        } else if self.buffer.ends_with(b"\n\n") {
+            2
+        } else {
+            return Ok(None);
+        };
+        let frame = std::str::from_utf8(&self.buffer[..self.buffer.len() - delimiter])?
+            .replace("\r\n", "\n");
+        self.buffer.clear();
+        Ok(Some(frame))
+    }
+
+    pub fn buffer_len(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+pub fn sse_fields(frame: &str) -> (&str, Option<String>) {
+    let mut event_type = "";
+    let mut data: Option<String> = None;
+    for line in frame.split('\n') {
+        if let Some(value) = line.strip_prefix("event:") {
+            event_type = value.trim();
+        } else if let Some(value) = line
+            .strip_prefix("data:")
+            .or_else(|| (line == "data").then_some(""))
+        {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match &mut data {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(value);
+                }
+                None => data = Some(value.to_owned()),
+            }
+        }
+    }
+    // Axum omits the data field entirely for `.data("")`. Only these
+    // payload types permit an empty value; unnamed heartbeats stay ignored.
+    if data.is_none() && matches!(event_type, "text_delta" | "reasoning") {
+        data = Some(String::new());
+    }
+    (event_type, data)
+}
+
+pub fn spawn_daemon_process(exe: &Path, data_root: &str, daemon_log: &str) -> anyhow::Result<Child> {
+    let log_path = Path::new(daemon_log);
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let stdout_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .with_context(|| format!("cannot open daemon log `{}`", log_path.display()))?;
+    let stderr_log = stdout_log.try_clone()?;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env("MIUMIU_DAEMON_DATA_ROOT", data_root)
+        .arg("service")
+        .arg("start")
+        .arg("--foreground")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout_log))
+        .stderr(std::process::Stdio::from(stderr_log));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    cmd.spawn()
+        .with_context(|| format!("failed to launch daemon `{}`", exe.display()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,5 +464,30 @@ mod tests {
         ] {
             assert!(!verify_daemon_identity_proof(c, v, r, n, &proof));
         }
+    }
+
+    #[test]
+    fn sse_decoder_bounds_each_frame_even_when_http_chunks_are_coalesced() {
+        let frame = format!(
+            "event: text_delta\ndata: {}\n\n",
+            "x".repeat(MAX_SSE_BUFFER_BYTES / 3)
+        );
+        let mut decoder = SseDecoder::default();
+        let mut seen = 0;
+        for _ in 0..6 {
+            for byte in frame.bytes() {
+                seen += usize::from(decoder.push(byte).unwrap().is_some());
+                assert!(decoder.buffer_len() <= MAX_SSE_BUFFER_BYTES);
+            }
+        }
+        assert_eq!(seen, 6);
+        let mut oversized = SseDecoder::default();
+        for _ in 0..MAX_SSE_BUFFER_BYTES {
+            assert!(oversized.push(b'x').unwrap().is_none());
+        }
+        assert!(oversized.push(b'x').is_err());
+        assert_eq!(oversized.buffer_len(), MAX_SSE_BUFFER_BYTES);
+        assert_eq!(path_segment("a b/c").unwrap(), "a%20b%2Fc");
+        assert!(path_segment("..").is_err());
     }
 }

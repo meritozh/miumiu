@@ -1,17 +1,72 @@
 //! Authenticated HTTP adapter; the WorkRuntime owns durable admission.
-use super::work_wire::*;
+use super::protocol::validate_request_id;
+use super::server::ApiError;
 use crate::{runtime::chat_runtime::Runtime, work::*};
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
 use miumiu_core::WorkId;
-use serde::Serialize;
+use mmdb::context::{PayloadPage, RecordPin};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkListQuery {
+    pub phase: Option<WorkPhase>,
+    pub after: Option<String>,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorQuery {
+    pub after: Option<String>,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceQuery {
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactQuery {
+    pub version: u64,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default = "body_page")]
+    pub limit: usize,
+}
+fn body_page() -> usize {
+    64 * 1024
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArtifactResponse {
+    pub record: ContentRecord,
+    pub page: PayloadPage,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentRequest {
+    pub pin: RecordPin,
+    pub offset: u64,
+    pub limit: usize,
+}
 
 pub(super) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
@@ -32,7 +87,7 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES))
 }
 
-pub(super) fn failure(error: WorkError) -> Response {
+fn work_api_error(error: WorkError) -> ApiError {
     let (status, code) = match &error {
         WorkError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         WorkError::FeatureUnavailable => (StatusCode::NOT_IMPLEMENTED, "feature_unavailable"),
@@ -52,100 +107,78 @@ pub(super) fn failure(error: WorkError) -> Response {
         | WorkError::StaleExecution => (StatusCode::CONFLICT, "work_blocked"),
         _ => (StatusCode::BAD_REQUEST, "invalid_command"),
     };
-    let mut body = json!({"error":error.to_string(),"code":code});
+    let mut body = json!({ "error": error.to_string(), "code": code });
     if let WorkError::RevisionConflict { expected, actual } = error {
         body["expected_revision"] = expected.into();
         body["current_revision"] = actual.into();
     }
-    (status, Json(body)).into_response()
+    ApiError(status, body)
 }
 
 async fn execute<T: Serialize + Send + 'static>(
     runtime: Arc<Runtime>,
     call: impl FnOnce(&WorkRuntime) -> WorkResult<T> + Send + 'static,
-) -> Response {
-    let work = match runtime.work() {
-        Ok(work) => work.clone(),
-        Err(error) => return failure(error),
-    };
+) -> Result<impl IntoResponse, ApiError> {
+    let work = runtime.work().map_err(work_api_error)?.clone();
     let owner = work.clone();
     // A blocking lease survives request cancellation and is drained by shutdown.
-    match work
+    let value = work
         .blocking(move || call(&owner).map_err(Into::into))
         .await
-    {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => match error.downcast::<WorkError>() {
-            Ok(error) => failure(error),
+        .map_err(|error| match error.downcast::<WorkError>() {
+            Ok(error) => work_api_error(error),
             Err(error) => {
                 tracing::error!(%error, "work request failed");
-                failure(WorkError::Corrupt("work request failed".into()))
+                work_api_error(WorkError::Corrupt("work request failed".into()))
             }
-        },
-    }
+        })?;
+    Ok(Json(value))
 }
-fn request_id(headers: &HeaderMap) -> WorkResult<()> {
+
+fn parse_command<T>(headers: &HeaderMap, body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     let id = headers
         .get(super::protocol::DAEMON_REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
-        .ok_or(WorkError::Invalid("missing x-miumiu-request-id"))?;
-    super::memory_wire::validate_request_id(id)
-        .map_err(|_| WorkError::Invalid("invalid x-miumiu-request-id"))
+        .ok_or_else(|| work_api_error(WorkError::Invalid("missing x-miumiu-request-id")))?;
+    validate_request_id(id)
+        .map_err(|_| work_api_error(WorkError::Invalid("invalid x-miumiu-request-id")))?;
+    body.map(|Json(v)| v)
+        .map_err(|e| ApiError(e.status(), json!({ "error": e.body_text(), "code": "invalid_body" })))
 }
-fn parse_command<T>(
-    headers: &HeaderMap,
-    body: Result<Json<T>, axum::extract::rejection::JsonRejection>,
-) -> Result<T, Response> {
-    if let Err(error) = request_id(headers) {
-        return Err(failure(error));
-    }
-    body.map(|Json(v)| v).map_err(|error| {
-        (
-            error.status(),
-            Json(json!({"error":error.body_text(),"code":"invalid_body"})),
-        )
-            .into_response()
-    })
-}
+
 async fn create(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
-    body: Result<Json<WorkCreateRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    match parse_command(&headers, body) {
-        Ok(body) => {
-            let features = runtime.feature_snapshot().clone();
-            execute(runtime, move |work| work.create(features, body)).await
-        }
-        Err(resp) => resp,
-    }
+    body: Result<Json<WorkCreateRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let body = parse_command(&headers, body)?;
+    let features = runtime.feature_snapshot().clone();
+    execute(runtime, move |work| work.create(features, body)).await
 }
+
 async fn command(
     State(runtime): State<Arc<Runtime>>,
     Path(id): Path<WorkId>,
     headers: HeaderMap,
-    body: Result<Json<WorkCommandRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    match parse_command(&headers, body) {
-        Ok(body) => {
-            let features = runtime.feature_snapshot().clone();
-            execute(runtime, move |work| work.command(features, id, body)).await
-        }
-        Err(resp) => resp,
-    }
+    body: Result<Json<WorkCommandRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let body = parse_command(&headers, body)?;
+    let features = runtime.feature_snapshot().clone();
+    execute(runtime, move |work| work.command(features, id, body)).await
 }
-async fn show(State(runtime): State<Arc<Runtime>>, Path(id): Path<WorkId>) -> Response {
+
+async fn show(
+    State(runtime): State<Arc<Runtime>>,
+    Path(id): Path<WorkId>,
+) -> Result<impl IntoResponse, ApiError> {
     execute(runtime, move |work| work.query(WorkQuery::Get(id))).await
 }
 
 async fn goals(
     State(runtime): State<Arc<Runtime>>,
     Path(session): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    if q.phase.is_some() {
-        return failure(WorkError::Invalid("goals does not accept phase"));
-    }
+    Query(q): Query<CursorQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     let features = runtime.feature_snapshot().clone();
     execute(runtime, move |w| {
         w.session_goals(
@@ -157,68 +190,67 @@ async fn goals(
     })
     .await
 }
-async fn list(State(runtime): State<Arc<Runtime>>, Query(query): Query<ListQuery>) -> Response {
+
+async fn list(
+    State(runtime): State<Arc<Runtime>>,
+    Query(q): Query<WorkListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     execute(runtime, move |work| {
         work.query(WorkQuery::List {
-            phase: query.phase,
-            after: query.after,
-            limit: query.limit,
+            phase: q.phase,
+            after: q.after,
+            limit: q.limit,
         })
     })
     .await
 }
+
 async fn artifacts(
     State(runtime): State<Arc<Runtime>>,
     Path(id): Path<WorkId>,
-    Query(query): Query<ListQuery>,
-) -> Response {
-    if query.phase.is_some() {
-        return failure(WorkError::Invalid("artifacts does not accept phase"));
-    }
-    execute(runtime, move |work| {
-        work.artifacts(id, query.after.as_deref(), query.limit)
-    })
-    .await
+    Query(q): Query<CursorQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    execute(runtime, move |work| work.artifacts(id, q.after.as_deref(), q.limit)).await
 }
+
 async fn pending_attention(
     State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<ListQuery>,
-) -> Response {
-    if query.phase.is_some() {
-        return failure(WorkError::Invalid("attention does not accept phase"));
-    }
+    Query(q): Query<CursorQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     execute(runtime, move |work| {
         work.query(WorkQuery::PendingAttention {
-            after: query.after,
-            limit: query.limit,
+            after: q.after,
+            limit: q.limit,
         })
     })
     .await
 }
+
 async fn changes(
     State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<SequenceQuery>,
-) -> Response {
+    Query(q): Query<SequenceQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     execute(runtime, move |work| {
         work.query(WorkQuery::Changes {
-            after: query.after,
-            limit: query.limit,
+            after: q.after,
+            limit: q.limit,
         })
     })
     .await
 }
+
 macro_rules! sequence_endpoint {
     ($name:ident, $variant:ident) => {
         async fn $name(
             State(runtime): State<Arc<Runtime>>,
             Path(id): Path<WorkId>,
-            Query(query): Query<SequenceQuery>,
-        ) -> Response {
+            Query(q): Query<SequenceQuery>,
+        ) -> Result<impl IntoResponse, ApiError> {
             execute(runtime, move |work| {
                 work.query(WorkQuery::$variant {
                     work_id: id,
-                    after: query.after,
-                    limit: query.limit,
+                    after: q.after,
+                    limit: q.limit,
                 })
             })
             .await
@@ -230,27 +262,26 @@ sequence_endpoint!(inputs, Inputs);
 sequence_endpoint!(attention, Attention);
 sequence_endpoint!(deliveries, Deliveries);
 sequence_endpoint!(cycles, Cycles);
+
 async fn artifact(
     State(runtime): State<Arc<Runtime>>,
     Path((id, artifact)): Path<(WorkId, String)>,
-    Query(query): Query<ArtifactQuery>,
-) -> Response {
+    Query(q): Query<ArtifactQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     execute(runtime, move |work| {
-        let record = work.artifact(id, &artifact, query.version)?;
-        let page = work.read(id, &record.pin, query.offset, query.limit)?;
+        let record = work.artifact(id, &artifact, q.version)?;
+        let page = work.read(id, &record.pin, q.offset, q.limit)?;
         Ok(ArtifactResponse { record, page })
     })
     .await
 }
+
 async fn content(
     State(runtime): State<Arc<Runtime>>,
     Path(id): Path<WorkId>,
     Json(body): Json<ContentRequest>,
-) -> Response {
-    execute(runtime, move |work| {
-        work.read(id, &body.pin, body.offset, body.limit)
-    })
-    .await
+) -> Result<impl IntoResponse, ApiError> {
+    execute(runtime, move |work| work.read(id, &body.pin, body.offset, body.limit)).await
 }
 
 #[cfg(all(test, feature = "feature-work"))]
@@ -260,7 +291,7 @@ mod tests {
     use mmdb::native_memory::OperationId;
     use std::time::Duration;
 
-    pub(super) async fn setup(enabled: bool) -> (tempfile::TempDir, Arc<Runtime>) {
+    async fn setup(enabled: bool) -> (tempfile::TempDir, Arc<Runtime>) {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -314,13 +345,13 @@ mod tests {
             text: "Pause".into(),
             action: WorkUserAction::Pause,
         };
-        let error = server
+        assert!(server
             .client
             .work_command(first.work_id, &stale)
             .await
             .unwrap_err()
-            .to_string();
-        assert!(error.contains("revision conflict"));
+            .to_string()
+            .contains("revision conflict"));
         let view: WorkQueryResult = server
             .client
             .get_json(&format!("/v1/work-items/{}", first.work_id), &[])
@@ -341,7 +372,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(changes,WorkQueryResult::Events(ref p) if p.items.len()==1));
+        assert!(matches!(changes, WorkQueryResult::Events(ref p) if p.items.len() == 1));
         let mut forged = serde_json::to_value(&request).unwrap();
         forged["actor"] = "system".into();
         assert!(serde_json::from_value::<WorkCreateRequest>(forged).is_err());
@@ -349,15 +380,16 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
         drop(runtime);
         drop(dir);
+
         let (_dir, disabled) = setup(false).await;
         let server = crate::daemon::testing::TestServer::start(disabled.clone()).await;
-        let error = server
+        assert!(server
             .client
             .get_json::<serde_json::Value>("/v1/work-items", &[])
             .await
             .unwrap_err()
-            .to_string();
-        assert!(error.contains("feature_unavailable"));
+            .to_string()
+            .contains("feature_unavailable"));
         drop(server);
         disabled.shutdown(Duration::from_secs(5)).await.unwrap();
     }

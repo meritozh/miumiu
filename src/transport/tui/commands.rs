@@ -134,7 +134,7 @@ impl ChatTuiApp {
     }
 
     async fn harness_command(&mut self, input: &str) -> Result<String> {
-        use crate::daemon::client::{ChatSubmission, DaemonClient};
+        use crate::daemon::client::ChatSubmission;
         use crate::daemon::harness::BoundCommand;
         use crate::harness::{
             inbox::InputKind, ledger::ControlReceipt, HarnessSelection, RoutingDecision,
@@ -198,7 +198,7 @@ impl ChatTuiApp {
             "goals" => {
                 let url = format!(
                     "/v1/sessions/{}/goals",
-                    DaemonClient::path_segment(session)?
+                    crate::daemon::protocol::path_segment(session)?
                 );
                 self.daemon.get_json(&url, &[]).await?
             }
@@ -292,7 +292,18 @@ impl ChatTuiApp {
             }
             SlashEntryKind::Command(SlashCommand::Clear) => {
                 let session_id = self.active_session.as_str().to_string();
-                if let Err(error) = self.daemon.clear_session(&session_id).await {
+                if let Err(error) = self
+                    .daemon
+                    .post_json::<Value, _>(
+                        &format!(
+                            "/v1/sessions/{}/clear",
+                            crate::daemon::protocol::path_segment(&session_id)
+                                .unwrap_or_else(|_| session_id.clone())
+                        ),
+                        &serde_json::json!({}),
+                    )
+                    .await
+                {
                     self.push_system_message(&format!("Could not clear the conversation: {error}"));
                     return Ok(());
                 }
@@ -426,11 +437,14 @@ impl ChatTuiApp {
                     };
                     let page: mmdb::context::HistoryPage = serde_json::from_value(
                         self.daemon
-                            .read_context(&crate::runtime::context::ContextReadRequest::History {
-                                session: self.active_session.clone(),
-                                after,
-                                limit: 20,
-                            })
+                            .post_json::<Value, _>(
+                                "/context/read",
+                                &crate::runtime::context::ContextReadRequest::History {
+                                    session: self.active_session.clone(),
+                                    after,
+                                    limit: 20,
+                                },
+                            )
                             .await?,
                     )?;
                     let rows = page
@@ -465,14 +479,17 @@ impl ChatTuiApp {
                         .parse::<u64>()?;
                     let offset = args.next().map(str::parse::<u64>).transpose()?.unwrap_or(0);
                     anyhow::ensure!(args.next().is_none(), "Usage: /source <sequence> [offset]");
-                    let source = self
+                    let source: crate::daemon::protocol::ContextTextResponse = self
                         .daemon
-                        .read_context_text(&crate::daemon::protocol::ContextTextRequest {
-                            session: self.active_session.clone(),
-                            sequence,
-                            offset,
-                            limit: 8192,
-                        })
+                        .post_json(
+                            "/context/source-text",
+                            &crate::daemon::protocol::ContextTextRequest {
+                                session: self.active_session.clone(),
+                                sequence,
+                                offset,
+                                limit: 8192,
+                            },
+                        )
                         .await?;
                     Ok::<_, anyhow::Error>(format!(
                         "Source {sequence} at byte {offset}:\n{}\nNext offset: {:?}",
@@ -683,9 +700,12 @@ impl ChatTuiApp {
                     DaemonUiRequest::Post { path, body } => {
                         let value: Value = daemon.post_json(&path, &body).await?;
                         if let Some(run_id) = value.pointer("/run/runId").and_then(Value::as_str) {
-                            let turn = daemon
-                                .run_session_command(
-                                    &session_id,
+                            let turn: crate::runtime::conversation::ConversationTurnRecord = daemon
+                                .post_json(
+                                    &format!(
+                                        "/v1/sessions/{}/commands",
+                                        crate::daemon::protocol::path_segment(&session_id)?
+                                    ),
                                     &crate::daemon::protocol::SessionCommandRequest {
                                         operation_id: uuid::Uuid::new_v4().to_string(),
                                         command:
@@ -915,7 +935,11 @@ impl ChatTuiApp {
 
     async fn handle_logs_command(&mut self, tail: &str) {
         let (kind, limit) = parse_log_args(tail);
-        let logs = match self.daemon.recent_logs(limit).await {
+        let logs: crate::daemon::protocol::RecentLogs = match self
+            .daemon
+            .get_json("/v1/logs", &[("limit", limit.to_string())])
+            .await
+        {
             Ok(logs) => logs,
             Err(error) => {
                 self.push_system_message(&format!("Log query failed: {error}"));
@@ -1277,11 +1301,14 @@ impl ChatTuiApp {
         let operation_id = uuid::Uuid::new_v4().to_string();
         match self
             .daemon
-            .execute_tool(
-                &operation_id,
-                &self.active_session,
-                "write",
-                serde_json::json!({ "path": path, "content": content }),
+            .post_json::<crate::daemon::protocol::ToolExecuteResponse, _>(
+                "/v1/tools/execute",
+                &crate::daemon::protocol::ToolExecuteRequest {
+                    operation_id: operation_id.clone(),
+                    session_id: self.active_session.clone(),
+                    tool: "write".to_string(),
+                    input: serde_json::json!({ "path": path, "content": content }),
+                },
             )
             .await
         {
@@ -1311,8 +1338,12 @@ impl ChatTuiApp {
         }
         match self
             .daemon
-            .update_session_history(
-                &self.active_session,
+            .post_json::<crate::daemon::protocol::SessionHistoryResponse, _>(
+                &format!(
+                    "/v1/sessions/{}/history",
+                    crate::daemon::protocol::path_segment(&self.active_session)
+                        .unwrap_or_else(|_| self.active_session.clone())
+                ),
                 &crate::daemon::protocol::SessionHistoryRequest::Undo,
             )
             .await
@@ -1360,8 +1391,12 @@ impl ChatTuiApp {
 
         match self
             .daemon
-            .update_session_history(
-                &self.active_session,
+            .post_json::<crate::daemon::protocol::SessionHistoryResponse, _>(
+                &format!(
+                    "/v1/sessions/{}/history",
+                    crate::daemon::protocol::path_segment(&self.active_session)
+                        .unwrap_or_else(|_| self.active_session.clone())
+                ),
                 &crate::daemon::protocol::SessionHistoryRequest::Compact { keep_recent: 6 },
             )
             .await
@@ -1380,8 +1415,12 @@ impl ChatTuiApp {
     async fn push_durable_notice(&mut self, text: &str, level: NoticeLevel) {
         match self
             .daemon
-            .add_session_notice(
-                &self.active_session,
+            .post_json::<crate::runtime::conversation::ConversationTurnRecord, _>(
+                &format!(
+                    "/v1/sessions/{}/notices",
+                    crate::daemon::protocol::path_segment(&self.active_session)
+                        .unwrap_or_else(|_| self.active_session.clone())
+                ),
                 &crate::daemon::protocol::SessionNoticeRequest {
                     text: text.to_string(),
                     level,
@@ -1443,15 +1482,22 @@ impl ChatTuiApp {
         let session_id = self.active_session.clone();
         let events_tx = self.events_tx.clone();
         tokio::spawn(async move {
-            let result = daemon
-                .run_session_command(
-                    &session_id,
-                    &crate::daemon::protocol::SessionCommandRequest {
-                        operation_id: uuid::Uuid::new_v4().to_string(),
-                        command,
-                    },
-                )
-                .await;
+            let result: anyhow::Result<crate::runtime::conversation::ConversationTurnRecord> = async {
+                let path = format!(
+                    "/v1/sessions/{}/commands",
+                    crate::daemon::protocol::path_segment(&session_id)?
+                );
+                daemon
+                    .post_json(
+                        &path,
+                        &crate::daemon::protocol::SessionCommandRequest {
+                            operation_id: uuid::Uuid::new_v4().to_string(),
+                            command,
+                        },
+                    )
+                    .await
+            }
+            .await;
             let result = match result {
                 Ok(turn) => {
                     let _ = events_tx
@@ -1627,8 +1673,19 @@ impl ChatTuiApp {
                     );
                     return;
                 };
-                match self.daemon.set_chat_route(provider, model, None).await {
-                    Ok(()) => {
+                match self
+                    .daemon
+                    .post_json::<Value, _>(
+                        "/v1/models/chat-route",
+                        &crate::daemon::protocol::ModelRouteRequest {
+                            provider: provider.to_string(),
+                            model: model.to_string(),
+                            reasoning_effort: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
                         self.chat_route = Some(crate::llm::types::RouteConfig {
                             provider: provider.to_string(),
                             model: model.to_string(),
@@ -1840,7 +1897,12 @@ impl ChatTuiApp {
         };
 
         if !self.file_candidates_loaded {
-            self.file_candidates = self.daemon.workspace_files().await.unwrap_or_default();
+            self.file_candidates = self
+                .daemon
+                .get_json::<crate::daemon::protocol::WorkspaceFiles>("/v1/workspace/files", &[])
+                .await
+                .map(|w| w.files)
+                .unwrap_or_default();
             self.file_candidates_loaded = true;
         }
 
@@ -2696,7 +2758,12 @@ mod tests {
         std::fs::write(tmp.path().join("Cargo.toml"), "[package]").unwrap();
         std::fs::create_dir_all(tmp.path().join("target/debug")).unwrap();
         std::fs::write(tmp.path().join("target/debug/noise"), "compiled").unwrap();
-        let files = app.daemon.workspace_files().await.unwrap();
+        let files = app
+            .daemon
+            .get_json::<crate::daemon::protocol::WorkspaceFiles>("/v1/workspace/files", &[])
+            .await
+            .unwrap()
+            .files;
         assert!(files.contains(&"Cargo.toml".to_string()));
         assert!(!files.iter().any(|path| path.starts_with("target/")));
         runtime

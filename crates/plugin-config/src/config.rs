@@ -228,6 +228,19 @@ pub struct DaemonConfig {
     pub session_cleanup_interval_secs: u64,
 }
 
+impl DaemonConfig {
+    pub fn effective_auth_token(&self) -> Option<String> {
+        self.auth_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                std::env::var("MIUMIU_DAEMON_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty())
+            })
+    }
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -357,7 +370,7 @@ pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigEr
     Ok(config)
 }
 
-fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile) -> serde_json::Value {
+pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile) -> serde_json::Value {
     let route = |model: &str| RouteConfig {
         provider: "openrouter".into(),
         model: model.into(),

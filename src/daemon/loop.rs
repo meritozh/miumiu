@@ -1,6 +1,8 @@
 use crate::memory::paths::RuntimePaths;
+use miumiu_contracts::daemon::{is_pid_alive, read_pid_file, try_remove_pid_file_if_matches};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -11,37 +13,24 @@ pub async fn run_daemon_loop(
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let pid = std::process::id();
-    // Atomic check-and-claim: refuse to start if the PID file already exists
-    // and points to a live process. If it points to a dead one, take it over.
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&paths.pid_file)
-    {
-        Ok(mut file) => {
-            writeln!(file, "{pid}")?;
-        }
+    let pid_path = Path::new(&paths.pid_file);
+    match OpenOptions::new().write(true).create_new(true).open(pid_path) {
+        Ok(mut file) => writeln!(file, "{pid}")?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = std::fs::read_to_string(&paths.pid_file)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            if let Some(p) = existing {
-                if miumiu_contracts::daemon::is_pid_alive(p) {
-                    anyhow::bail!("daemon already running (pid {p})");
-                }
+            if let Some(p) = read_pid_file(pid_path).filter(|p| is_pid_alive(*p)) {
+                anyhow::bail!("daemon already running (pid {p})");
             }
-            // Stale PID file — overwrite.
-            std::fs::write(&paths.pid_file, format!("{pid}\n"))?;
+            std::fs::write(pid_path, format!("{pid}\n"))?;
         }
         Err(e) => return Err(e.into()),
     }
 
     // Setup stays inside the daemon process even before credentials exist.
-    let setup_listener = if !crate::daemon::setup::runtime_configuration_ready(&paths) {
-        match crate::daemon::setup::serve_until_configured(&paths, &mut shutdown).await? {
+    let setup_listener = if !super::setup::runtime_configuration_ready(&paths) {
+        match super::setup::serve_until_configured(&paths, &mut shutdown).await? {
             Some(listener) => Some(listener),
             None => {
-                let _ = std::fs::remove_file(&paths.pid_file);
+                try_remove_pid_file_if_matches(pid_path, pid);
                 return Ok(());
             }
         }
@@ -49,7 +38,7 @@ pub async fn run_daemon_loop(
         None
     };
     let memory_operator_capability =
-        crate::daemon::memory_wire::load_or_create_capability(&paths.memory_operator_capability())?;
+        super::protocol::load_or_create_capability(&paths.memory_operator_capability())?;
     let daemon_config = crate::runtime::config::load_daemon_config(&paths)?;
     let listener = match setup_listener {
         Some(listener) => listener,
@@ -64,44 +53,20 @@ pub async fn run_daemon_loop(
             .await?,
     );
     let workflow_runner = runtime.workflow_runner_if_available().cloned();
-
-    // Set up event bus for Rhai workflow event sources.
-    // Scripts with `// @schedule N` in their header get a timer source.
     let mut event_bus = crate::workflow::event_sources::EventBus::new();
-    let scheduled = workflow_runner
-        .as_ref()
-        .map(|runner| {
-            crate::workflow::event_sources::auto_discover_timers(
-                runner.rhai_scripts(),
-                &mut event_bus,
-            )
-        })
-        .unwrap_or_default();
-    if !scheduled.is_empty() {
-        for (name, interval) in &scheduled {
+    if let Some(runner) = workflow_runner.as_ref() {
+        for (name, interval) in
+            crate::workflow::event_sources::auto_discover_timers(runner.rhai_scripts(), &mut event_bus)
+        {
             tracing::info!(
                 "scheduled Rhai workflow '{name}' every {interval}s via @schedule annotation"
             );
         }
     }
-    // Auth token: prefer explicit config, fall back to MIUMIU_DAEMON_TOKEN
-    // env var so secrets don't have to live in the config file.
-    let auth_token =
-        daemon_config
-            .auth_token
-            .clone()
-            .or_else(|| match std::env::var("MIUMIU_DAEMON_TOKEN") {
-                Ok(val) if !val.is_empty() => {
-                    tracing::info!(
-                        "auth token loaded from MIUMIU_DAEMON_TOKEN environment variable"
-                    );
-                    Some(val)
-                }
-                _ => None,
-            });
+    let auth_token = daemon_config.effective_auth_token();
 
     let (tx, rx) = watch::channel(false);
-    let server = match crate::daemon::server::ChatServer::start_with_listener(
+    let server = match super::server::ChatServer::start_with_listener(
         runtime.clone(),
         listener,
         auth_token,
@@ -121,7 +86,7 @@ pub async fn run_daemon_loop(
         }
     };
 
-    if let Some(runner) = workflow_runner.clone() {
+    if let Some(runner) = workflow_runner {
         event_bus.start(runner);
     }
 
@@ -130,23 +95,17 @@ pub async fn run_daemon_loop(
     let mut session_cleanup_interval = tokio::time::interval(std::time::Duration::from_secs(
         daemon_config.session_cleanup_interval_secs,
     ));
-    session_cleanup_interval.tick().await; // skip first immediate tick
+    session_cleanup_interval.tick().await;
     let session_idle_timeout =
         std::time::Duration::from_secs(daemon_config.session_idle_timeout_secs);
 
-    // Optional SIGHUP handler for config reload. If registration fails (e.g.
-    // in environments without signal support), we log and continue without
-    // this capability rather than aborting startup.
-    let mut sighup: Option<tokio::signal::unix::Signal> =
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::warn!(
-                    "failed to install SIGHUP handler: {e} — config reload via signal unavailable"
-                );
-                None
-            }
-        };
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|e| {
+            tracing::warn!(
+                "failed to install SIGHUP handler: {e} — config reload via signal unavailable"
+            );
+        })
+        .ok();
 
     loop {
         tokio::select! {
@@ -156,13 +115,10 @@ pub async fn run_daemon_loop(
                 break;
             }
             _ = async {
-                match sighup.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                    }
-                    None => {
-                        std::future::pending::<()>().await;
-                    }
+                if let Some(s) = sighup.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
             } => {
                 tracing::info!("SIGHUP received — reloading configuration");
@@ -180,30 +136,18 @@ pub async fn run_daemon_loop(
         }
     }
 
-    // Stop accepting requests and let in-flight HTTP work drain while the
-    // runtime it depends on is still available.
     let server_result = server
         .wait_for_shutdown(std::time::Duration::from_secs(SERVER_SHUTDOWN_TIMEOUT_SECS))
         .await;
     if let Err(e) = &server_result {
         tracing::warn!("daemon server shutdown error: {e}");
     }
-
-    // Cleanup still runs after a server failure, but a timed-out or failed
-    // work shutdown must reach the foreground process exit status.
     event_bus.shutdown().await;
     let runtime_result = runtime.shutdown(std::time::Duration::from_secs(10)).await;
     if let Err(e) = &runtime_result {
         tracing::warn!("runtime shutdown error: {e}");
     }
-
-    // Only remove the PID file if it still names this process. Avoids racing
-    // with a fresh daemon that may have replaced it after a stale-PID takeover.
-    if let Ok(contents) = std::fs::read_to_string(&paths.pid_file) {
-        if contents.trim().parse::<u32>().ok() == Some(pid) {
-            let _ = std::fs::remove_file(&paths.pid_file);
-        }
-    }
+    try_remove_pid_file_if_matches(pid_path, pid);
     match (server_result, runtime_result) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(server), Err(runtime)) => Err(anyhow::anyhow!("{server}; {runtime}")),

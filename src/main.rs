@@ -11,6 +11,7 @@ use miumiu::memory::reset::{commit_memory_reset, preview_memory_reset};
 use miumiu::memory::system::{
     MemoryResponse, OperatorMemoryCommand, ProposalQueue, PurgeSelector, UserClaimDomain,
 };
+#[cfg(test)]
 use miumiu::runtime::config::load_daemon_config;
 use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
@@ -36,78 +37,6 @@ const MAX_GRAPH_LIST_LIMIT: usize = 100;
 const MAX_GRAPH_EVENT_LIMIT: usize = 500;
 const MAX_ARTIFACT_PASSAGE_JSON_BYTES: usize = MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
 const MAX_MEMORY_TERMINAL_EXCERPT_CHARS: usize = 1_024;
-
-struct MemoryOperatorTarget {
-    port: u16,
-    auth_token: Option<String>,
-    memory_operator_capability: String,
-}
-
-impl MemoryOperatorTarget {
-    async fn execute_operator(&self, command: OperatorMemoryCommand) -> Result<MemoryResponse> {
-        daemon_client::post_memory_operator(
-            self.port,
-            self.auth_token.as_deref(),
-            &self.memory_operator_capability,
-            &command,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn import_artifact_snapshot(
-        &self,
-        operation_id: OperationId,
-        collection_id: mmdb::native_memory::ArtifactCollectionId,
-        expected_collection_revision: u64,
-        observed_at_ms: i64,
-        media_type: String,
-        file: &Path,
-    ) -> Result<MemoryResponse> {
-        daemon_client::post_artifact_snapshot(
-            self.port,
-            self.auth_token.as_deref(),
-            &self.memory_operator_capability,
-            operation_id,
-            collection_id,
-            expected_collection_revision,
-            observed_at_ms,
-            &media_type,
-            file,
-        )
-        .await
-    }
-
-    async fn export_artifact_snapshot(
-        &self,
-        snapshot_id: mmdb::native_memory::ArtifactSnapshotId,
-        output: &Path,
-    ) -> Result<daemon_client::MemoryDownloadReceipt> {
-        daemon_client::download_artifact_snapshot(
-            self.port,
-            self.auth_token.as_deref(),
-            &self.memory_operator_capability,
-            snapshot_id,
-            output,
-        )
-        .await
-    }
-
-    async fn export_evidence_source(
-        &self,
-        evidence_id: mmdb::native_memory::EvidenceId,
-        output: &Path,
-    ) -> Result<daemon_client::MemoryDownloadReceipt> {
-        daemon_client::download_evidence_source(
-            self.port,
-            self.auth_token.as_deref(),
-            &self.memory_operator_capability,
-            evidence_id,
-            output,
-        )
-        .await
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,8 +231,15 @@ async fn run_chat(plain: bool) -> Result<()> {
             break;
         }
 
-        let events = client.chat_events(&session_id, input).await?;
-        print_daemon_agent_output(events).await?;
+        let submission = daemon_client::ChatSubmission::new(input.into(), input.into());
+        match client.submit_chat(&session_id, &submission).await? {
+            daemon_client::ChatResponse::Stream { events, .. } => {
+                print_daemon_agent_output(events).await?;
+            }
+            daemon_client::ChatResponse::Existing(_) => {
+                anyhow::bail!("unexpected replay receipt for new chat turn");
+            }
+        }
     }
 
     Ok(())
@@ -329,7 +265,7 @@ async fn run_service(subcommand: ServiceCommands) -> Result<()> {
             if foreground {
                 service::run_foreground(paths).await?;
             } else {
-                let result = service::service_start(&paths);
+                let result = service::service_start(&paths).await;
                 match (result.started, result.pid) {
                     (true, Some(pid)) => println!("started (pid: {pid})"),
                     (true, None) => println!("started"),
@@ -376,12 +312,12 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
     if let MemoryCommands::Reset = &subcommand {
         return run_memory_reset(&paths);
     }
-    let operator = open_memory_operator_target(&paths)?;
+    let operator = daemon_client::DaemonClient::connect_or_start(&paths).await?;
 
     match subcommand {
         MemoryCommands::Search { query, limit, json } => {
             let MemoryResponse::Recall { batch } = operator
-                .execute_operator(OperatorMemoryCommand::Recall { query, limit })
+                .execute_memory(&OperatorMemoryCommand::Recall { query, limit })
                 .await?
             else {
                 anyhow::bail!("native memory returned an unexpected recall response");
@@ -415,7 +351,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             let operation_id = parse_operation_id(&operation_id)?;
             let observed_at_ms = operation_observed_at_ms(operation_id)?;
             let response = operator
-                .execute_operator(OperatorMemoryCommand::RememberUserClaim {
+                .execute_memory(&OperatorMemoryCommand::RememberUserClaim {
                     operation_id,
                     domain: match domain {
                         MemoryClaimDomainArg::Profile => UserClaimDomain::Profile,
@@ -443,7 +379,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
         MemoryCommands::Inspect { record, revision } => {
             let record = parse_record_ref(&record)?;
             let response = operator
-                .execute_operator(OperatorMemoryCommand::Inspect { record, revision })
+                .execute_memory(&OperatorMemoryCommand::Inspect { record, revision })
                 .await?;
             let MemoryResponse::Inspected { record } = response else {
                 anyhow::bail!("native memory returned an unexpected inspect response");
@@ -464,7 +400,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                 _ => anyhow::bail!("correction target must use claim:<ulid>"),
             };
             let response = operator
-                .execute_operator(OperatorMemoryCommand::CorrectUserClaim {
+                .execute_memory(&OperatorMemoryCommand::CorrectUserClaim {
                     operation_id,
                     claim_id,
                     expected_revision,
@@ -499,7 +435,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
         } => {
             let record = parse_record_ref(&record)?;
             let response = operator
-                .execute_operator(OperatorMemoryCommand::Retract {
+                .execute_memory(&OperatorMemoryCommand::Retract {
                     record,
                     expected_revision,
                 })
@@ -513,7 +449,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             MemoryPurgeCommands::Preview { record } => {
                 let record = parse_record_ref(&record)?;
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::PreviewPurge {
+                    .execute_memory(&OperatorMemoryCommand::PreviewPurge {
                         selector: PurgeSelector::Record { record },
                     })
                     .await?;
@@ -535,7 +471,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             }
             MemoryPurgeCommands::Confirm { preview_token } => {
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::ConfirmPurge { preview_token })
+                    .execute_memory(&OperatorMemoryCommand::ConfirmPurge { preview_token })
                     .await?;
                 let MemoryResponse::PurgeCommitted {
                     target,
@@ -560,7 +496,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                     }
                 };
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::ListProposals { queue, limit })
+                    .execute_memory(&OperatorMemoryCommand::ListProposals { queue, limit })
                     .await?;
                 let MemoryResponse::Proposals { entries, .. } = response else {
                     anyhow::bail!("native memory returned an unexpected proposal-list response");
@@ -612,14 +548,14 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             MemoryJobCommands::List { limit } => {
                 print_memory_jobs(
                     operator
-                        .execute_operator(OperatorMemoryCommand::ListUnresolvedJobs { limit })
+                        .execute_memory(&OperatorMemoryCommand::ListUnresolvedJobs { limit })
                         .await?,
                 )?;
             }
             MemoryJobCommands::Dead { limit } => {
                 print_memory_jobs(
                     operator
-                        .execute_operator(OperatorMemoryCommand::ListDeadLetterJobs { limit })
+                        .execute_memory(&OperatorMemoryCommand::ListDeadLetterJobs { limit })
                         .await?,
                 )?;
             }
@@ -630,7 +566,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             } => {
                 let operation_id = parse_operation_id(&operation_id)?;
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::RetryDeadLetterJob {
+                    .execute_memory(&OperatorMemoryCommand::RetryDeadLetterJob {
                         operation_id,
                         run_id,
                         expected_revision,
@@ -648,7 +584,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             } => {
                 let operation_id = parse_operation_id(&operation_id)?;
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::DiscardDeadLetterJob {
+                    .execute_memory(&OperatorMemoryCommand::DiscardDeadLetterJob {
                         operation_id,
                         run_id,
                         expected_revision,
@@ -688,7 +624,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                 }
             };
             let response = operator
-                .execute_operator(OperatorMemoryCommand::RecordRecallFeedback {
+                .execute_memory(&OperatorMemoryCommand::RecordRecallFeedback {
                     operation_id,
                     recall_case_id,
                     recall_case_revision: case_revision,
@@ -715,7 +651,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                     ),
                 };
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::RecallArtifactCollection {
+                    .execute_memory(&OperatorMemoryCommand::RecallArtifactCollection {
                         query,
                         collection_id,
                         limit,
@@ -764,7 +700,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             } => {
                 let operation_id = parse_operation_id(&operation_id)?;
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::CreateArtifactCollection {
+                    .execute_memory(&OperatorMemoryCommand::CreateArtifactCollection {
                         operation_id,
                         label,
                     })
@@ -791,12 +727,12 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                     _ => anyhow::bail!("snapshot collection must use artifact-collection:<ulid>"),
                 };
                 let response = operator
-                    .import_artifact_snapshot(
+                    .post_artifact_snapshot(
                         operation_id,
                         collection_id,
                         expected_collection_revision,
                         observed_at_ms,
-                        media_type,
+                        &media_type,
                         Path::new(&file),
                     )
                     .await?;
@@ -834,7 +770,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                     .map(NewArtifactPassage::from)
                     .collect();
                 let response = operator
-                    .execute_operator(OperatorMemoryCommand::CreateArtifactPassages {
+                    .execute_memory(&OperatorMemoryCommand::CreateArtifactPassages {
                         operation_id,
                         snapshot_id,
                         expected_snapshot_revision,
@@ -852,7 +788,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                     _ => anyhow::bail!("export target must use artifact-snapshot:<ulid>"),
                 };
                 let receipt = operator
-                    .export_artifact_snapshot(snapshot_id, Path::new(&output))
+                    .download_artifact_snapshot(snapshot_id, Path::new(&output))
                     .await?;
                 println!("wrote {} exact bytes to {output}", receipt.byte_len);
             }
@@ -863,7 +799,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                 _ => anyhow::bail!("source export requires evidence:<ulid>"),
             };
             let receipt = operator
-                .export_evidence_source(evidence_id, Path::new(&output))
+                .download_evidence_source(evidence_id, Path::new(&output))
                 .await?;
             println!(
                 "wrote {} verified canonical bytes from {} / {} to {output}",
@@ -881,7 +817,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
 }
 
 async fn run_proposal_adjudication(
-    operator: &MemoryOperatorTarget,
+    operator: &daemon_client::DaemonClient,
     operation_id: String,
     proposal: String,
     proposal_revision: u64,
@@ -899,7 +835,7 @@ async fn run_proposal_adjudication(
         _ => anyhow::bail!("review must use review:<ulid>"),
     };
     let response = operator
-        .execute_operator(OperatorMemoryCommand::AdjudicateProposal {
+        .execute_memory(&OperatorMemoryCommand::AdjudicateProposal {
             operation_id,
             proposal_id,
             expected_proposal_revision: proposal_revision,
@@ -978,32 +914,6 @@ fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {
     Ok(())
 }
 
-fn open_memory_operator_target(paths: &RuntimePaths) -> Result<MemoryOperatorTarget> {
-    if !service::service_status(paths).running {
-        let started = service::service_start(paths);
-        anyhow::ensure!(
-            started.started,
-            "failed to start required miumiu daemon: {}",
-            started
-                .reason
-                .unwrap_or_else(|| "unknown startup failure".to_string())
-        );
-    }
-    let daemon = load_daemon_config(paths)?;
-    let memory_operator_capability =
-        miumiu::daemon::memory_wire::read_capability(&paths.memory_operator_capability())?;
-    let auth_token = daemon.auth_token.or_else(|| {
-        std::env::var("MIUMIU_DAEMON_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty())
-    });
-    Ok(MemoryOperatorTarget {
-        port: daemon.port,
-        auth_token,
-        memory_operator_capability,
-    })
-}
-
 fn parse_operation_id(value: &str) -> Result<OperationId> {
     parse_ulid(value, "operation").map(OperationId)
 }
@@ -1066,7 +976,7 @@ async fn run_context_at(
         },
     };
     let client = daemon_client::DaemonClient::connect_or_start(paths).await?;
-    let result = client.read_context(&request).await?;
+    let result: Value = client.post_json("/context/read", &request).await?;
     if let Ok(source) =
         serde_json::from_value::<miumiu::runtime::context::ContextSourcePage>(result.clone())
     {
@@ -1123,9 +1033,12 @@ async fn run_graph_command_remote(
             constraints,
         } => {
             anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
-            let run = client
-                .update_graph_constraints(
-                    &run_id,
+            let run: miumiu::runtime::graph::model::GraphRun = client
+                .post_json(
+                    &format!(
+                        "/graph/runs/{}/constraints",
+                        miumiu::daemon::protocol::path_segment(&run_id)?
+                    ),
                     &miumiu::daemon::protocol::GraphConstraintsRequest {
                         expected_revision,
                         constraints: serde_json::from_str(&constraints)?,
@@ -1429,7 +1342,9 @@ async fn run_log(subcommand: LogCommands) -> Result<()> {
         LogCommands::Turns { limit } => ("turns", limit),
         LogCommands::Tools { limit } => ("tools", limit),
     };
-    let logs = client.recent_logs(limit).await?;
+    let logs: miumiu::daemon::protocol::RecentLogs = client
+        .get_json("/v1/logs", &[("limit", limit.to_string())])
+        .await?;
     let value = if kind == "turns" {
         serde_json::to_value(logs.turns)?
     } else {
@@ -1447,9 +1362,7 @@ fn is_exit_command(input: &str) -> bool {
     matches!(input, "/quit" | "/exit")
 }
 
-async fn print_daemon_agent_output(
-    mut events: tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>,
-) -> Result<()> {
+async fn print_daemon_agent_output(mut events: daemon_client::OwnedAgentEvents) -> Result<()> {
     while let Some(event) = events.recv().await {
         match event.map_err(anyhow::Error::msg)? {
             AgentEvent::TextDelta { delta } => {
@@ -1598,7 +1511,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let capability = miumiu::daemon::memory_wire::load_or_create_capability(
+        let capability = miumiu::daemon::protocol::load_or_create_capability(
             &paths.memory_operator_capability(),
         )
         .unwrap();
@@ -1694,16 +1607,17 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
-        let installed_capability = miumiu::daemon::memory_wire::load_or_create_capability(
+        let installed_capability = miumiu::daemon::protocol::load_or_create_capability(
             &paths.memory_operator_capability(),
         )
         .unwrap();
+        let read_cap =
+            miumiu::daemon::protocol::read_capability(&paths.memory_operator_capability()).unwrap();
+        let daemon = load_daemon_config(&paths).unwrap();
 
-        let target = open_memory_operator_target(&paths).unwrap();
-
-        assert_eq!(target.port, 43141);
-        assert_eq!(target.auth_token.as_deref(), Some("local-secret"));
-        assert_eq!(target.memory_operator_capability, installed_capability);
+        assert_eq!(daemon.port, 43141);
+        assert_eq!(daemon.effective_auth_token().as_deref(), Some("local-secret"));
+        assert_eq!(read_cap, installed_capability);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(paths.memory_operator_capability())

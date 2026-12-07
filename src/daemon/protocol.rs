@@ -1,5 +1,12 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use anyhow::Context;
+use miumiu_contracts::progress::{TaskEvent, TaskInfo};
+use serde::{Deserialize, Serialize};
 
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::features::FeatureSnapshot;
@@ -10,17 +17,93 @@ use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::metrics::MetricsSnapshot;
 use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::skills::SkillPackage;
-use miumiu_contracts::progress::{TaskEvent, TaskInfo};
 
+pub use miumiu_contracts::context::ContextTextPage as ContextTextResponse;
 pub use miumiu_contracts::daemon::{
-    SetupProviderOption, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    capability_matches, path_segment, read_capability, validate_request_id, SetupProviderOption,
+    DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
+    MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
+pub use miumiu_contracts::log::RecentLogs;
+
+pub const MEMORY_CONTENT_DIGEST_HEADER: &str = "x-miumiu-content-digest";
+pub const MEMORY_SOURCE_SESSION_HEADER: &str = "x-miumiu-source-session";
+pub const MEMORY_SOURCE_RUN_HEADER: &str = "x-miumiu-source-run";
+pub const MEMORY_SOURCE_STATE_REVISION_HEADER: &str = "x-miumiu-source-state-revision";
+
 /// Transport budgets are independent of the size of durable originals.
-// Retain the control-plane ceiling for the first page's existing tool catalog.
-// History pages are also bounded by item count and per-field previews.
 pub(crate) const MAX_SESSION_PAGE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_TRANSPORT_FIELD_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_RUNTIME_EVENT_BYTES: usize = 256 * 1024;
+
+pub fn load_or_create_capability(path: &Path) -> anyhow::Result<String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("memory operator capability path has no parent"))?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "cannot create memory operator capability directory `{}`",
+            parent.display()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("memory operator capability path has no file name"))?
+        .to_string_lossy();
+    let staging = parent.join(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let capability = format!(
+        "{}.{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let mut staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&staging)
+        .with_context(|| format!("cannot stage capability beside `{}`", path.display()))?;
+    staged.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    staged.write_all(capability.as_bytes())?;
+    staged.write_all(b"\n")?;
+    staged.sync_all()?;
+    drop(staged);
+
+    match std::fs::hard_link(&staging, path) {
+        Ok(()) => {
+            std::fs::remove_file(&staging)?;
+            std::fs::File::open(parent)?.sync_all()?;
+            Ok(capability)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&staging)?;
+            read_capability(path)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            Err(error).with_context(|| {
+                format!(
+                    "cannot install memory operator capability `{}`",
+                    path.display()
+                )
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactUploadQuery {
+    pub operation_id: mmdb::native_memory::OperationId,
+    pub collection_id: String,
+    pub expected_collection_revision: u64,
+    pub observed_at_ms: i64,
+    pub media_type: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -160,7 +243,6 @@ pub struct DaemonBootstrap {
     pub api_version: u32,
     pub process_id: u32,
     pub bundle_name: String,
-    /// Empty for older API v2 daemons that did not publish build capabilities.
     #[serde(default)]
     pub compiled_features: Vec<String>,
     pub data_root: String,
@@ -188,7 +270,6 @@ pub struct SessionSnapshot {
     pub session_id: String,
     pub conversations: Vec<ConversationTurnRecord>,
     pub tools: Vec<crate::agent::types::AgentTool>,
-    /// A page may continue the last turn's items. Clients merge by run/item id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
@@ -199,7 +280,9 @@ pub struct SessionPageQuery {
     pub cursor: Option<String>,
 }
 
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -355,13 +438,6 @@ pub struct SessionHistoryResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContextReadResponse {
-    pub ok: bool,
-    pub value: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContextTextRequest {
     pub session: String,
     pub sequence: u64,
@@ -370,26 +446,10 @@ pub struct ContextTextRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextTextResponse {
-    pub text: String,
-    pub offset: u64,
-    pub next_offset: Option<u64>,
-    pub total_bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GraphConstraintsRequest {
     pub expected_revision: u64,
     pub constraints: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphConstraintsResponse {
-    pub ok: bool,
-    pub run: crate::runtime::graph::model::GraphRun,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,8 +479,6 @@ pub struct DaemonEvent {
     pub payload: DaemonEventPayload,
 }
 
-pub use miumiu_contracts::log::RecentLogs;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceFiles {
@@ -446,8 +504,6 @@ pub struct ChatReplayReceipt {
     pub work_receipts: Vec<serde_json::Value>,
 }
 
-/// Current ordinary-chat projection. No opaque pins, user/tool originals or
-/// work-owned records are serialized across this endpoint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkingContextView {
@@ -469,4 +525,28 @@ pub struct WorkingDispatchView {
     pub provider_input_tokens: Option<u64>,
     pub ttft_ms: Option<u64>,
     pub candidate_delta_tokens: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_is_stable_private_and_rejects_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory-operator.capability");
+        assert!(read_capability(&path).is_err());
+        assert!(!path.exists(), "a read-only client must not mint authority");
+        let first = load_or_create_capability(&path).unwrap();
+        let second = load_or_create_capability(&path).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let symlink = temp.path().join("symlink.capability");
+        std::os::unix::fs::symlink(&path, &symlink).unwrap();
+        assert!(read_capability(&symlink).is_err());
+    }
 }

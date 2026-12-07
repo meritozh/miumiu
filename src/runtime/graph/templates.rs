@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
 use super::frontier::graph_output;
@@ -14,17 +15,45 @@ use super::validator::validate_template_version;
 const BUILTIN_VALIDATOR: &str = "miumiu.graph-template-v1";
 const REDACTED: &str = "[REDACTED]";
 
-#[derive(Debug, Clone, PartialEq)]
+fn default_input_schema() -> Value {
+    json!({ "type": "object", "properties": {} })
+}
+fn default_empty_schema() -> Value {
+    json!({})
+}
+fn deserialize_schema_or<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    fallback: fn() -> Value,
+) -> Result<Value, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(fallback))
+}
+fn deserialize_input_schema<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    deserialize_schema_or(d, default_input_schema)
+}
+fn deserialize_empty_schema<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    deserialize_schema_or(d, default_empty_schema)
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveTemplateRequest {
     pub template_id: String,
     pub origin_run_id: String,
     pub name: String,
+    #[serde(default)]
     pub description: String,
     pub intent: String,
+    #[serde(default = "default_input_schema", deserialize_with = "deserialize_input_schema")]
     pub input_schema: Value,
+    #[serde(default = "default_empty_schema", deserialize_with = "deserialize_empty_schema")]
     pub state_schema: Value,
+    #[serde(default = "default_empty_schema", deserialize_with = "deserialize_empty_schema")]
     pub output_schema: Value,
+    #[serde(default)]
     pub tool_schema_hashes: BTreeMap<String, String>,
+    #[serde(skip_deserializing)]
     pub now_ts: u64,
 }
 

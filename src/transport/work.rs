@@ -3,7 +3,7 @@
 use crate::{
     daemon::{
         client::DaemonClient,
-        work_wire::{ArtifactResponse, ContentRequest},
+        work::{ArtifactResponse, ContentRequest},
     },
     memory::paths::RuntimePaths,
     work::*,
@@ -338,7 +338,7 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
                     .get_json::<Page<SessionGoal>>(
                         &format!(
                             "/v1/sessions/{}/goals",
-                            DaemonClient::path_segment(&session)?
+                            crate::daemon::protocol::path_segment(&session)?
                         ),
                         &list_query(after, limit, None),
                     )

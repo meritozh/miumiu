@@ -208,7 +208,7 @@ fn key(run_id: String, attempt_id: String, fence: u64) -> AttemptKey {
 
 pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<()> {
     let client = DaemonClient::connect_or_start(paths).await?;
-    let segment = DaemonClient::path_segment;
+    let segment = crate::daemon::protocol::path_segment;
     let value: Value = match cmd {
         HarnessCommands::Profiles => client.get_json("/v1/harness/profiles", &[]).await?,
         HarnessCommands::SaveProfile { file } => {

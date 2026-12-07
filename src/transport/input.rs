@@ -17,7 +17,15 @@ pub(crate) async fn build_file_reference_prefix(
         let input = serde_json::json!({ "path": path });
         let operation_id = uuid::Uuid::new_v4().to_string();
         match daemon
-            .execute_tool(&operation_id, session_id, "read", input)
+            .post_json::<crate::daemon::protocol::ToolExecuteResponse, _>(
+                "/v1/tools/execute",
+                &crate::daemon::protocol::ToolExecuteRequest {
+                    operation_id: operation_id.clone(),
+                    session_id: session_id.to_string(),
+                    tool: "read".to_string(),
+                    input,
+                },
+            )
             .await
         {
             Ok(response) if response.result.success => {

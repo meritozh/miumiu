@@ -1503,7 +1503,18 @@ impl ChatTuiApp {
                             summary,
                             ..
                         } => {
-                            let detail = match self.daemon.tool_call(&tool_call_id).await {
+                            let detail = match self
+                                .daemon
+                                .get_json::<crate::runtime::store::ToolCallEntry>(
+                                    &format!(
+                                        "/v1/tools/calls/{}",
+                                        crate::daemon::protocol::path_segment(&tool_call_id)
+                                            .unwrap_or_else(|_| tool_call_id.clone())
+                                    ),
+                                    &[],
+                                )
+                                .await
+                            {
                                 Ok(call) => {
                                     let arguments = pretty_json_or_text(
                                         call.arguments_json.as_deref().unwrap_or("null"),
