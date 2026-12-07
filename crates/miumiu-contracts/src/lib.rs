@@ -21,6 +21,5 @@ mod secret;
 pub mod session;
 pub mod tool;
 pub mod work;
-pub mod workflow;
 pub mod working_context;
 pub mod workspace;

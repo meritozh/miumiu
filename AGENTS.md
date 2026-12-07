@@ -23,7 +23,7 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。用户可以编写 
 - `crates/miumiu-contracts/` 定义能力包与宿主共享的接口及持久数据契约。`src/composition/` 在编译期静态装配各模块并管理有序停机，无 WASM 或运行时动态加载。
 - `crates/mmdb` 为工作区内嵌的记忆/上下文与运行时状态存储。
 - `nsh.json` 与 `nsh.lock` 位于仓库根目录，定义以 `desktop/App.tsx` 为入口、以 `desktop/theme.json` 为主题的标准 NSH (`0.8.1`) 应用；`desktop/` 存放 TSX 前端与 `desktop/tsconfig.json`；`crates/miumiu-native/` 提供原生模块 `"miumiu/native"` 及其默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）；`src/transport/desktop/mod.rs` 为 Cargo/CLI 的 macOS 桌面宿主入口。
-- `src/workflow/rhai_runtime.rs` 实现工作流脚本可调用的宿主函数。`src/workflow/compile.rs` 负责工作流定义的编译。
+- `src/workflow/rhai_runtime.rs` 实现工作流脚本可调用的宿主函数。
 - [个人智能体](docs/polaris/personal-agent.md)列出产品目标和现行功能契约。[术语表](docs/GLOSSARY.md)统一会话、运行、工作与插件术语。
 
 ### Gotchas

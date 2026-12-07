@@ -80,7 +80,6 @@ impl ChatTuiApp {
             tools: bootstrap.tools,
             models: bootstrap.models,
             chat_route: bootstrap.chat_route,
-            workflows: bootstrap.workflows,
             rhai_workflows: bootstrap.rhai_workflows,
             layout: Default::default(),
             events_tx,

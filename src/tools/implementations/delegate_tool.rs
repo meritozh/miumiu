@@ -15,7 +15,6 @@ use crate::runtime::graph::model::{
     GRAPH_SCHEMA_VERSION,
 };
 use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
-use crate::workflow::WorkflowStep;
 use serde_json::{json, Value};
 use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
@@ -172,10 +171,7 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
             kind: NodeKind::OpaqueLegacy {
                 adapter: "agent".to_string(),
                 config: json!({
-                    "step": WorkflowStep::Agent {
-                        id: Some("delegate".to_string()),
-                        prompt: task.to_string(),
-                    },
+                    "prompt": task,
                     "systemPrompt": format!(
                         "{system_prompt}\n\nYou are a focused sub-agent working on one task. \
                          Complete it and return the final result. Do not delegate."

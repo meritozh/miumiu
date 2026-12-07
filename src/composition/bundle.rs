@@ -214,7 +214,6 @@ pub struct CompositionCleanup {
     memory: Option<(Arc<AssistantMemory>, tokio::task::JoinHandle<()>)>,
     #[cfg(feature = "feature-mcp")]
     mcp: Option<(Arc<McpClientManager>, tokio::task::JoinHandle<()>)>,
-    workflows: Option<Arc<WorkflowRunner>>,
     harness: Option<(
         Arc<crate::harness::AttemptCoordinator>,
         Vec<ToolRegistration>,
@@ -234,7 +233,6 @@ impl CompositionCleanup {
             memory: None,
             #[cfg(feature = "feature-mcp")]
             mcp: None,
-            workflows: None,
             harness: None,
             sessions: None,
             work_driver: None,
@@ -255,9 +253,6 @@ impl CompositionCleanup {
             harness.stop_tasks();
             drop(registrations);
             harness.join_tasks().await;
-        }
-        if let Some(workflows) = self.workflows.take() {
-            workflows.wait_for_idle_drivers().await;
         }
         #[cfg(feature = "feature-mcp")]
         if let Some((manager, reconnect)) = self.mcp.take() {
@@ -602,7 +597,6 @@ async fn start_services<B: Bundle>(
             WorkflowRunner::load(
                 &workflow_paths,
                 WorkflowRuntimeDependencies {
-                    store: store.clone(),
                     registry: tools.clone(),
                     router: llm_router.clone(),
                     graph_engine: g.engine.clone(),
@@ -614,10 +608,6 @@ async fn start_services<B: Bundle>(
             )
             .await?,
         );
-        for diagnostic in runner.diagnostics() {
-            tracing::warn!("workflow diagnostic: {diagnostic}");
-        }
-        cleanup.workflows = Some(runner.clone());
         Some(runner)
     } else {
         None

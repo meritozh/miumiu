@@ -1089,12 +1089,6 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     let paths = resolve_paths();
     let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
     let value = match subcommand {
-        WorkflowCommands::List => client.get_json("/workflows", &[]).await?,
-        WorkflowCommands::Run { id } => {
-            client
-                .post_json(&format!("/workflows/{id}/run"), &json!({}))
-                .await?
-        }
         WorkflowCommands::PlanRun {
             goal,
             inputs,

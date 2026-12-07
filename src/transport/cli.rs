@@ -381,10 +381,6 @@ pub enum MemoryArtifactCommands {
 
 #[derive(Subcommand)]
 pub enum WorkflowCommands {
-    /// List legacy declarative workflows.
-    List,
-    /// Run a legacy declarative workflow by ID.
-    Run { id: String },
     /// Ask the configured planner to create a one-run graph and execute it.
     PlanRun {
         /// Natural-language goal for the dynamic planner.
@@ -659,25 +655,6 @@ mod tests {
     #[test]
     fn command_definition_builds_without_duplicate_subcommands() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn legacy_workflow_commands_remain_parseable() {
-        let list = Cli::try_parse_from(["miumiu", "workflow", "list"]).unwrap();
-        assert!(matches!(
-            list.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::List
-            }
-        ));
-
-        let run = Cli::try_parse_from(["miumiu", "workflow", "run", "daily"]).unwrap();
-        assert!(matches!(
-            run.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::Run { id }
-            } if id == "daily"
-        ));
     }
 
     #[test]

@@ -5,15 +5,14 @@ use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
 use crate::agent::types::{AgentConfig, AgentRunBudget};
-use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY, NETWORK_WEB};
+use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
-use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
+use crate::memory::system::RuntimeMemoryHandle;
 use crate::runtime::run::RunContext;
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext};
 use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
-use crate::workflow::{WorkflowStep, MAX_MEMORY_RECALL_LIMIT};
 
 use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
@@ -32,7 +31,6 @@ pub(crate) use super::MAX_NODE_INPUT_BYTES;
 pub struct RuntimeGraphExecutor {
     registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
-    memory: RuntimeMemoryHandle,
     rhai: RhaiWorkflowEngine,
     context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
     feature_scope: FeatureScopeId,
@@ -49,7 +47,7 @@ impl RuntimeGraphExecutor {
         feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
         let rhai = RhaiWorkflowEngine::new(
-            memory.clone(),
+            memory,
             registry.clone(),
             router.clone(),
             feature_scope,
@@ -69,7 +67,6 @@ impl RuntimeGraphExecutor {
         Self {
             registry,
             router,
-            memory,
             rhai,
             context: None,
             feature_scope,
@@ -364,209 +361,138 @@ impl RuntimeGraphExecutor {
             result.context_sources = output.sources;
             return Ok(result);
         }
-        let step_value = config.get("step").unwrap_or(config).clone();
+        if adapter != "agent" {
+            return Err(NodeExecutionFailure::permanent(
+                "invalid_legacy_adapter",
+                format!("unsupported legacy adapter '{adapter}'"),
+            ));
+        }
+        let prompt = config
+            .get("prompt")
+            .or_else(|| config.pointer("/step/prompt"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                NodeExecutionFailure::permanent(
+                    "invalid_legacy_adapter",
+                    "agent adapter config is missing prompt",
+                )
+            })?
+            .to_string();
         let legacy_system_prompt = config
             .get("systemPrompt")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let step: WorkflowStep = serde_json::from_value(step_value).map_err(|error| {
-            NodeExecutionFailure::permanent(
-                "invalid_legacy_adapter",
-                format!("invalid legacy workflow step: {error}"),
-            )
-        })?;
 
-        match (adapter, step) {
-            ("agent", WorkflowStep::Agent { prompt, .. }) => {
-                let agent = Agent::new(
-                    self.router.clone(),
-                    self.registry.clone(),
-                    AgentConfig {
-                        run_budget: AgentRunBudget {
-                            max_duration: request
-                                .node
-                                .timeout_ms
-                                .map(std::time::Duration::from_millis),
-                            ..Default::default()
-                        },
-                        feature_scope: self.feature_scope,
-                        feature_snapshot: self.worker_feature_snapshot.clone(),
-                        system_prompt: legacy_system_prompt.unwrap_or_default(),
-                        ..Default::default()
-                    },
-                );
-                let mut run_context = RunContext::external(
-                    &request.thread_id,
-                    &request.execution_id,
-                    &self.worker_feature_snapshot,
-                );
-                run_context.parent_run_id = Some(request.run_id.clone());
-                let mut sources = Vec::new();
-                if let Some(context) = &self.context {
-                    use crate::llm::types::ChatContentPart;
-                    use crate::runtime::conversation::ConversationTurnRecord;
-                    let parts = vec![ChatContentPart::Text {
-                        text: prompt.clone(),
-                    }];
-                    let turn = context
-                        .begin_turn(
-                            run_context.clone(),
-                            parts.clone(),
-                            ConversationTurnRecord::new(
-                                &request.thread_id,
-                                &request.execution_id,
-                                crate::runtime::run::RunKind::Subagent,
-                                &prompt,
-                            ),
-                            None,
-                        )
-                        .await
-                        .map_err(|error| {
-                            NodeExecutionFailure::permanent("context_write", error.to_string())
-                        })?;
-                    turn.add_context_sources(vec![turn.user.pin.clone()])
-                        .await
-                        .map_err(|error| {
-                            NodeExecutionFailure::permanent("context_budget", error.to_string())
-                        })?;
-                    let mut prefixes = Vec::new();
-                    if self
-                        .worker_feature_snapshot
-                        .contains_feature_id(KNOWLEDGE_MEMORY)
-                    {
-                        let (prefix, selected) = context
-                            .recall_prefix_with_sources(
-                                &run_context,
-                                prompt.chars().take(4096).collect(),
-                                Some(turn.user.pin.clone()),
-                            )
-                            .await
-                            .map_err(|error| {
-                                NodeExecutionFailure::permanent("context_read", error.to_string())
-                            })?;
-                        turn.add_context_sources(selected).await.map_err(|error| {
-                            NodeExecutionFailure::permanent("context_budget", error.to_string())
-                        })?;
-                        prefixes.push(ChatContentPart::text(prefix));
-                    }
-                    agent
-                        .prompt_parts_durable(
-                            parts.clone(),
-                            parts,
-                            prefixes,
-                            run_context,
-                            turn.clone(),
-                        )
-                        .await
-                        .map_err(|error| {
-                            classify_failure(request.node.effect_class, error.to_string())
-                        })?;
-                    sources = turn.context_sources().await;
-                    let (completed, _) = turn.projected_turn().await;
-                    context
-                        .runtime
-                        .cache_conversation_turn(&completed)
-                        .map_err(|error| {
-                            NodeExecutionFailure::permanent("context_projection", error.to_string())
-                        })?;
-                } else {
-                    agent
-                        .prompt_with_context(&prompt, run_context)
-                        .await
-                        .map_err(|error| {
-                            classify_failure(request.node.effect_class, error.to_string())
-                        })?;
-                }
-                let text = agent
-                    .messages()
-                    .await
-                    .into_iter()
-                    .rev()
-                    .find(|message| message.role() == "assistant")
-                    .map(|message| message.text_for_storage())
-                    .unwrap_or_else(|| "(no output)".to_string());
-                let mut output =
-                    unbounded_output(json!({ "text": text }), request.node.effect_class)?;
-                output.context_sources = sources;
-                Ok(output)
-            }
-            (
-                "httpFetch",
-                WorkflowStep::HttpFetch {
-                    url, method, body, ..
+        let agent = Agent::new(
+            self.router.clone(),
+            self.registry.clone(),
+            AgentConfig {
+                run_budget: AgentRunBudget {
+                    max_duration: request
+                        .node
+                        .timeout_ms
+                        .map(std::time::Duration::from_millis),
+                    ..Default::default()
                 },
-            ) => {
-                self.require_feature(NETWORK_WEB)?;
-                let client = reqwest::Client::new();
-                let outgoing = if method.eq_ignore_ascii_case("POST") {
-                    client.post(url)
-                } else {
-                    client.get(url)
-                };
-                let outgoing = if let Some(body) = body {
-                    outgoing.json(&body)
-                } else {
-                    outgoing
-                };
-                let response = outgoing.send().await.map_err(|error| {
-                    classify_failure(request.node.effect_class, error.to_string())
-                })?;
-                let status = response.status().as_u16();
-                let body = response.text().await.map_err(|error| {
-                    classify_failure(request.node.effect_class, error.to_string())
-                })?;
-                unbounded_output(
-                    json!({
-                        "status": status,
-                        "body": body,
-                    }),
-                    request.node.effect_class,
+                feature_scope: self.feature_scope,
+                feature_snapshot: self.worker_feature_snapshot.clone(),
+                system_prompt: legacy_system_prompt.unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+        let mut run_context = RunContext::external(
+            &request.thread_id,
+            &request.execution_id,
+            &self.worker_feature_snapshot,
+        );
+        run_context.parent_run_id = Some(request.run_id.clone());
+        let mut sources = Vec::new();
+        if let Some(context) = &self.context {
+            use crate::llm::types::ChatContentPart;
+            use crate::runtime::conversation::ConversationTurnRecord;
+            let parts = vec![ChatContentPart::Text {
+                text: prompt.clone(),
+            }];
+            let turn = context
+                .begin_turn(
+                    run_context.clone(),
+                    parts.clone(),
+                    ConversationTurnRecord::new(
+                        &request.thread_id,
+                        &request.execution_id,
+                        crate::runtime::run::RunKind::Subagent,
+                        &prompt,
+                    ),
+                    None,
                 )
-            }
-            ("memorySearch", WorkflowStep::MemorySearch { query, limit, .. }) => {
-                self.require_feature(KNOWLEDGE_MEMORY)?;
-                let limit = validate_memory_recall_limit(limit)?;
-                let response = self
-                    .memory
-                    .execute(RuntimeMemoryCommand::Recall { query, limit })
+                .await
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_write", error.to_string())
+                })?;
+            turn.add_context_sources(vec![turn.user.pin.clone()])
+                .await
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_budget", error.to_string())
+                })?;
+            let mut prefixes = Vec::new();
+            if self
+                .worker_feature_snapshot
+                .contains_feature_id(KNOWLEDGE_MEMORY)
+            {
+                let (prefix, selected) = context
+                    .recall_prefix_with_sources(
+                        &run_context,
+                        prompt.chars().take(4096).collect(),
+                        Some(turn.user.pin.clone()),
+                    )
                     .await
                     .map_err(|error| {
-                        NodeExecutionFailure::transient("memory_recall", error.to_string())
+                        NodeExecutionFailure::permanent("context_read", error.to_string())
                     })?;
-                match response {
-                    MemoryResponse::Recall { batch } => unbounded_output(
-                        json!(batch
-                            .citations
-                            .into_iter()
-                            .map(graph_memory_search_result_json)
-                            .collect::<Vec<_>>()),
-                        request.node.effect_class,
-                    ),
-                    _ => Err(NodeExecutionFailure::permanent(
-                        "unexpected_memory_response",
-                        "native memory recall returned an unexpected response",
-                    )),
-                }
+                turn.add_context_sources(selected).await.map_err(|error| {
+                    NodeExecutionFailure::permanent("context_budget", error.to_string())
+                })?;
+                prefixes.push(ChatContentPart::text(prefix));
             }
-            (expected, actual) => Err(NodeExecutionFailure::permanent(
-                "legacy_adapter_mismatch",
-                format!(
-                    "legacy adapter '{expected}' cannot execute '{}' step",
-                    workflow_step_kind(&actual)
-                ),
-            )),
-        }
-    }
-
-    fn require_feature(&self, feature: &str) -> Result<(), NodeExecutionFailure> {
-        if self.feature_snapshot.contains_feature_id(feature) {
-            Ok(())
+            agent
+                .prompt_parts_durable(
+                    parts.clone(),
+                    parts,
+                    prefixes,
+                    run_context,
+                    turn.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    classify_failure(request.node.effect_class, error.to_string())
+                })?;
+            sources = turn.context_sources().await;
+            let (completed, _) = turn.projected_turn().await;
+            context
+                .runtime
+                .cache_conversation_turn(&completed)
+                .map_err(|error| {
+                    NodeExecutionFailure::permanent("context_projection", error.to_string())
+                })?;
         } else {
-            Err(NodeExecutionFailure::permanent(
-                "feature_unavailable",
-                format!("feature `{feature}` is not available in this graph scope"),
-            ))
+            agent
+                .prompt_with_context(&prompt, run_context)
+                .await
+                .map_err(|error| {
+                    classify_failure(request.node.effect_class, error.to_string())
+                })?;
         }
+        let text = agent
+            .messages()
+            .await
+            .into_iter()
+            .rev()
+            .find(|message| message.role() == "assistant")
+            .map(|message| message.text_for_storage())
+            .unwrap_or_else(|| "(no output)".to_string());
+        let mut output = unbounded_output(json!({ "text": text }), request.node.effect_class)?;
+        output.context_sources = sources;
+        Ok(output)
     }
 }
 
@@ -595,23 +521,6 @@ pub(crate) fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<V
             })
         })
         .collect()
-}
-
-fn validate_memory_recall_limit(limit: Option<usize>) -> Result<usize, NodeExecutionFailure> {
-    let limit = limit.unwrap_or(10);
-    if limit == 0 {
-        return Err(NodeExecutionFailure::permanent(
-            "invalid_memory_recall_limit",
-            "memorySearch limit must be positive",
-        ));
-    }
-    if limit > MAX_MEMORY_RECALL_LIMIT {
-        return Err(NodeExecutionFailure::permanent(
-            "invalid_memory_recall_limit",
-            format!("memorySearch limit must not exceed {MAX_MEMORY_RECALL_LIMIT}"),
-        ));
-    }
-    Ok(limit)
 }
 
 impl RuntimeGraphExecutor {
@@ -1030,31 +939,6 @@ fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecution
     }
 }
 
-fn workflow_step_kind(step: &WorkflowStep) -> &'static str {
-    match step {
-        WorkflowStep::Tool { .. } => "tool",
-        WorkflowStep::Agent { .. } => "agent",
-        WorkflowStep::McpTool { .. } => "mcpTool",
-        WorkflowStep::HttpFetch { .. } => "httpFetch",
-        WorkflowStep::MemorySearch { .. } => "memorySearch",
-    }
-}
-
-fn graph_memory_search_result_json(record: crate::memory::system::MemoryCitation) -> Value {
-    json!({
-        "id": crate::runtime::memory_record::record_ref_label(record.record),
-        "record": record.record,
-        "revision": record.revision,
-        "text": record.text,
-        "scope": record.scope,
-        "temporal": record.temporal,
-        "evidenceIds": record.evidence_ids,
-        "evidence": record.evidence,
-        "exactMatch": record.exact_match,
-        "matchedTermCount": record.matched_term_count,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,9 +949,7 @@ mod tests {
     use crate::runtime::context::ContextCoordinator;
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
-    use mmdb::native_memory::{
-        Actor, ClaimId, EvidenceId, MemoryDatabase, OperationId, RecordRef, Scope, TemporalFacts,
-    };
+    use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
 
     async fn assert_inspected_graph_copies_follow_source_purge(through_rhai: bool) {
         let temp = tempfile::tempdir().unwrap();
@@ -1278,47 +1160,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rhai_context_inspect_inner_and_outer_graph_results_follow_source_purge() {
         assert_inspected_graph_copies_follow_source_purge(true).await;
-    }
-
-    #[test]
-    fn memory_search_output_preserves_native_identity_and_evidence() {
-        let claim_id = ClaimId::new();
-        let evidence_id = EvidenceId::new();
-        let result = graph_memory_search_result_json(crate::memory::system::MemoryCitation {
-            record: RecordRef::Claim(claim_id),
-            revision: 4,
-            scope: Scope::Personal,
-            temporal: TemporalFacts::observed_at(10),
-            evidence_ids: vec![evidence_id],
-            evidence: Vec::new(),
-            text: "prefers oolong tea".to_string(),
-            exact_match: true,
-            matched_term_count: 3,
-        });
-
-        assert_eq!(result["id"], format!("claim:{claim_id}"));
-        assert_eq!(result["revision"], 4);
-        assert_eq!(result["evidenceIds"], json!([evidence_id]));
-        assert_eq!(result["text"], "prefers oolong tea");
-    }
-
-    #[test]
-    fn oversized_memory_recall_limit_is_a_permanent_pre_dispatch_failure() {
-        assert_eq!(validate_memory_recall_limit(None).unwrap(), 10);
-        assert_eq!(
-            validate_memory_recall_limit(Some(MAX_MEMORY_RECALL_LIMIT)).unwrap(),
-            MAX_MEMORY_RECALL_LIMIT
-        );
-
-        let failure = validate_memory_recall_limit(Some(0)).unwrap_err();
-        assert_eq!(failure.code, "invalid_memory_recall_limit");
-        assert!(!failure.retryable);
-        assert!(!failure.effect_unknown);
-
-        let failure = validate_memory_recall_limit(Some(MAX_MEMORY_RECALL_LIMIT + 1)).unwrap_err();
-        assert_eq!(failure.code, "invalid_memory_recall_limit");
-        assert!(!failure.retryable);
-        assert!(!failure.effect_unknown);
     }
 
     #[test]

@@ -64,7 +64,6 @@ pub async fn run_daemon_loop(
             .await?,
     );
     let workflow_runner = runtime.workflow_runner_if_available().cloned();
-    let workflow_interval_secs = 60;
 
     // Set up event bus for Rhai workflow event sources.
     // Scripts with `// @schedule N` in their header get a timer source.
@@ -128,9 +127,6 @@ pub async fn run_daemon_loop(
 
     tracing::info!("miumiu daemon started on port {}", server.port);
 
-    let mut workflow_interval =
-        tokio::time::interval(std::time::Duration::from_secs(workflow_interval_secs));
-    workflow_interval.tick().await; // skip first immediate tick
     let mut session_cleanup_interval = tokio::time::interval(std::time::Duration::from_secs(
         daemon_config.session_cleanup_interval_secs,
     ));
@@ -173,20 +169,6 @@ pub async fn run_daemon_loop(
                 match runtime.reload_config().await {
                     Ok(result) => tracing::info!("config reload: {result}"),
                     Err(e) => tracing::warn!("config reload failed: {e}"),
-                }
-            }
-            _ = workflow_interval.tick() => {
-                if let Some(runner) = &workflow_runner {
-                    for result in runner.run_due().await {
-                        match result {
-                            Ok(run) => tracing::info!(
-                                "workflow {} run {} completed",
-                                run.workflow_id,
-                                run.run_id
-                            ),
-                            Err(error) => tracing::warn!("workflow run failed: {error}"),
-                        }
-                    }
                 }
             }
             _ = session_cleanup_interval.tick() => {

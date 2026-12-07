@@ -149,13 +149,6 @@ pub struct ModelSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkflowSummary {
-    pub id: String,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RhaiWorkflowSummary {
     pub name: String,
     pub path: String,
@@ -186,7 +179,6 @@ pub struct DaemonBootstrap {
     pub metrics: MetricsSnapshot,
     pub mcp: Vec<McpConnectionStatus>,
     pub skills: Vec<SkillPackage>,
-    pub workflows: Vec<WorkflowSummary>,
     pub rhai_workflows: Vec<RhaiWorkflowSummary>,
 }
 
@@ -498,7 +490,6 @@ pub(crate) async fn bootstrap_for_test(
             Err(_) => Vec::new(),
         },
         skills: runtime.skills().to_vec(),
-        workflows: Vec::new(),
         rhai_workflows: Vec::new(),
     }
 }

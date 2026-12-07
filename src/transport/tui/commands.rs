@@ -777,7 +777,6 @@ impl ChatTuiApp {
         let mcp_tools: usize = mcp_statuses.iter().map(|status| status.tool_count).sum();
         let metrics = &bootstrap.metrics;
         let named_sessions = bootstrap.sessions.len();
-        let workflow_count = bootstrap.workflows.len();
         let rhai_count = bootstrap.rhai_workflows.len();
         let running_tasks = self
             .tasks
@@ -804,7 +803,7 @@ impl ChatTuiApp {
             .join(", ");
 
         let body = format!(
-            "Bundle: {}\nProfile: {} r{} ({})\nFeatures: {feature_ids}\nSession: {}\nModel: {model}\nAgent: {}\nSkill: {}\nProviders: {enabled_provider_count}/{provider_count} enabled\nMCP: {connected_mcp}/{} connected, {mcp_tools} tool(s)\nWorkflows: {workflow_count} definition(s), {rhai_count} Rhai script(s)\nTasks: {running_tasks} running, {} visible\nSub-agents: {running_sub_agents} running, {} visible\nSessions: {} named, {} total\nMetrics: {} turn(s), {} active, {} tool call(s), {} memory write(s), {}s uptime",
+            "Bundle: {}\nProfile: {} r{} ({})\nFeatures: {feature_ids}\nSession: {}\nModel: {model}\nAgent: {}\nSkill: {}\nProviders: {enabled_provider_count}/{provider_count} enabled\nMCP: {connected_mcp}/{} connected, {mcp_tools} tool(s)\nWorkflows: {rhai_count} Rhai script(s)\nTasks: {running_tasks} running, {} visible\nSub-agents: {running_sub_agents} running, {} visible\nSessions: {} named, {} total\nMetrics: {} turn(s), {} active, {} tool call(s), {} memory write(s), {}s uptime",
             bootstrap.bundle_name,
             feature_profile.profile_id,
             feature_profile.profile_revision,
@@ -1484,7 +1483,6 @@ impl ChatTuiApp {
         self.chat_route = bootstrap.chat_route;
         self.tasks = bootstrap.tasks;
         self.sub_agents = bootstrap.sub_agents;
-        self.workflows = bootstrap.workflows;
         self.rhai_workflows = bootstrap.rhai_workflows;
         self.skills = super::support::load_skill_entries(&bootstrap.skills);
         self.providers = bootstrap

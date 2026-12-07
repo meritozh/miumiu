@@ -13,9 +13,7 @@ use tokio::sync::mpsc;
 use super::slash::SlashRegistry;
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::daemon::client::DaemonClient;
-use crate::daemon::protocol::{
-    ModelSummary, RhaiWorkflowSummary, SessionSnapshot, WorkflowSummary,
-};
+use crate::daemon::protocol::{ModelSummary, RhaiWorkflowSummary, SessionSnapshot};
 use crate::features::FeatureSnapshot;
 use crate::llm::registry::KeySource;
 use crate::llm::types::{ProviderId, RouteConfig};
@@ -139,7 +137,6 @@ pub(crate) struct ChatTuiApp {
     pub(crate) tools: Vec<crate::agent::types::AgentTool>,
     pub(crate) models: Vec<ModelSummary>,
     pub(crate) chat_route: Option<RouteConfig>,
-    pub(crate) workflows: Vec<WorkflowSummary>,
     pub(crate) rhai_workflows: Vec<RhaiWorkflowSummary>,
     pub(crate) layout: LayoutState,
     pub(crate) events_tx: mpsc::Sender<AppEvent>,

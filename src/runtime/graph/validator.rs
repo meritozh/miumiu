@@ -839,13 +839,13 @@ fn validate_node(
                 errors,
             );
         }
-        NodeKind::OpaqueLegacy { adapter, config } => {
+        NodeKind::OpaqueLegacy { adapter, .. } => {
             require_nonempty(errors, format!("{base}.adapter"), adapter, "legacy adapter");
             require_opaque_effect_safety(
                 node,
                 &base,
                 "OpaqueLegacy",
-                opaque_legacy_minimum_effect(adapter, config),
+                EffectClass::NonIdempotentWrite,
                 errors,
             );
         }
@@ -876,23 +876,6 @@ fn require_opaque_effect_safety(
             format!("{base}.retryPolicy.maxAttempts"),
             format!("{label} with non-idempotent effects cannot be retried automatically"),
         );
-    }
-}
-
-fn opaque_legacy_minimum_effect(adapter: &str, config: &serde_json::Value) -> EffectClass {
-    match adapter {
-        "memorySearch" => EffectClass::ReadOnly,
-        "httpFetch"
-            if config
-                .get("step")
-                .unwrap_or(config)
-                .get("method")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|method| method.eq_ignore_ascii_case("GET")) =>
-        {
-            EffectClass::ReadOnly
-        }
-        _ => EffectClass::NonIdempotentWrite,
     }
 }
 

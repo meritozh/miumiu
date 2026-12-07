@@ -1628,23 +1628,6 @@ async fn drain_tasks(
     tracing::info!("drained {completed} {label} task(s)");
 }
 
-async fn wait_for_runtime_drivers(
-    workflow: Option<&Arc<WorkflowRunner>>,
-    graph: Option<&Arc<GraphEngine>>,
-) {
-    match (workflow, graph) {
-        (Some(workflow), Some(graph)) => {
-            tokio::join!(
-                workflow.wait_for_idle_drivers(),
-                graph.wait_for_idle_drivers()
-            );
-        }
-        (Some(workflow), None) => workflow.wait_for_idle_drivers().await,
-        (None, Some(graph)) => graph.wait_for_idle_drivers().await,
-        (None, None) => {}
-    }
-}
-
 pub struct Runtime {
     pub(crate) run_log: Arc<dyn miumiu_contracts::log::RunLog>,
     pub(crate) context: Arc<ContextCoordinator>,
@@ -1962,27 +1945,27 @@ impl Runtime {
             }
 
             #[cfg(feature = "feature-workflow")]
-            if let (Some(runner), Some(graph)) = (&runtime.workflow_runner, &graph) {
-                let recovery = runner.reconcile_startup_runs().await?;
-                for diagnostic in &recovery.diagnostics {
-                    tracing::warn!("workflow startup reconciliation: {diagnostic}");
-                }
-                let mut resumable = graph
+            if let Some(graph) = &graph {
+                let resumable: std::collections::HashSet<_> = graph
                     .recovery
                     .resumable_run_ids
                     .iter()
                     .cloned()
-                    .collect::<std::collections::HashSet<_>>();
-                resumable.extend(recovery.active_run_ids.iter().cloned());
-                let mut recovered = graph
-                    .recovery
-                    .recovered_run_ids
-                    .iter()
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>();
-                recovered.extend(recovery.active_run_ids);
-                for run_id in recovered {
-                    runner.spawn_recovered_graph_run(run_id.clone(), resumable.contains(&run_id))?;
+                    .collect();
+                for run_id in &graph.recovery.recovered_run_ids {
+                    if resumable.contains(run_id) {
+                        graph.engine.authorize_graph_control(run_id)?;
+                        let future = graph.engine.run_to_completion(run_id);
+                        let run_id = run_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = future.await {
+                                tracing::error!(
+                                    run_id = %run_id,
+                                    "failed to drive recovered graph run: {error}"
+                                );
+                            }
+                        });
+                    }
                 }
             }
 
@@ -2116,38 +2099,8 @@ impl Runtime {
         let Some(engine) = self.graph_engine.clone() else {
             return unavailable_graph();
         };
-        let Some(workflow_runner) = self.workflow_runner.clone() else {
-            let task = tokio::spawn(async move {
-                match transition.await {
-                    Ok(run)
-                        if matches!(
-                            run.status,
-                            GraphRunStatus::Planned
-                                | GraphRunStatus::Running
-                                | GraphRunStatus::Replanning
-                        ) =>
-                    {
-                        engine.run_to_completion(&run_id).await
-                    }
-                    result => result,
-                }
-            });
-            return Box::pin(async move {
-                task.await
-                    .map_err(|error| anyhow::anyhow!("graph operator task failed: {error}"))?
-            });
-        };
-        let projection_guard = match workflow_runner.acquire_graph_projection_guard(&run_id) {
-            Ok(guard) => guard,
-            Err(error) => return Box::pin(async move { Err(error) }),
-        };
-        let activity = workflow_runner.driver_activity();
         let task = tokio::spawn(async move {
-            let _activity = activity;
-            // Keep workflow exclusion through graph advancement, datasource
-            // cursor writes, and the final legacy summary write.
-            let _projection_guard = projection_guard;
-            let run_result = match transition.await {
+            match transition.await {
                 Ok(run) if run.run_id != run_id => Err(anyhow::anyhow!(
                     "graph operator transition returned run '{}' while '{}' was requested",
                     run.run_id,
@@ -2164,20 +2117,6 @@ impl Runtime {
                     engine.run_to_completion(&run_id).await
                 }
                 result => result,
-            };
-            let engine_error = run_result.as_ref().err().map(ToString::to_string);
-            let reconciliation = workflow_runner
-                .reconcile_recovered_graph_run_with_error(&run_id, engine_error.as_deref())
-                .await;
-
-            match (run_result, reconciliation) {
-                (Ok(run), Ok(_)) => Ok(run),
-                (Err(error), Ok(_)) => Err(error),
-                (Ok(_), Err(error)) => Err(error),
-                (Err(engine_error), Err(reconciliation_error)) => Err(anyhow::anyhow!(
-                    "graph operator failed: {engine_error}; workflow reconciliation also failed: \
-                     {reconciliation_error}"
-                )),
             }
         });
         Box::pin(async move {
@@ -2582,34 +2521,19 @@ impl Runtime {
             drain_tasks(&self.turn_tasks, drain_timeout, "turn").await;
             self.harness().join_tasks().await;
 
-            // 3. Let runtime-owned workflow/graph drivers reach a durable
+            // 3. Let runtime-owned graph drivers reach a durable
             // boundary before their tool transports are torn down.
             let driver_timeout =
                 std::time::Duration::min(timeout.mul_f64(0.3), std::time::Duration::from_secs(8));
-            let has_drivers = self.workflow_runner.is_some() || self.graph_engine.is_some();
-            if has_drivers
-                && tokio::time::timeout(
-                    driver_timeout,
-                    wait_for_runtime_drivers(
-                        self.workflow_runner.as_ref(),
-                        self.graph_engine.as_ref(),
-                    ),
-                )
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    graph_drivers = self
-                        .graph_engine
-                        .as_ref()
-                        .map_or(0, |engine| engine.active_driver_count()),
-                    workflow_drivers = self
-                        .workflow_runner
-                        .as_ref()
-                        .map_or(0, |runner| runner.active_driver_count()),
-                    "graph drivers did not drain; cancelling active durable runs"
-                );
-                if let Some(graph) = &self.graph_engine {
+            if let Some(graph) = &self.graph_engine {
+                if tokio::time::timeout(driver_timeout, graph.wait_for_idle_drivers())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        graph_drivers = graph.active_driver_count(),
+                        "graph drivers did not drain; cancelling active durable runs"
+                    );
                     let active_run_ids = graph
                         .store()
                         .list_runs(usize::MAX)?
@@ -2632,28 +2556,18 @@ impl Runtime {
                             );
                         }
                     }
-                }
-                if tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    wait_for_runtime_drivers(
-                        self.workflow_runner.as_ref(),
-                        self.graph_engine.as_ref(),
-                    ),
-                )
-                .await
-                .is_err()
-                {
-                    tracing::warn!(
-                        graph_drivers = self
-                            .graph_engine
-                            .as_ref()
-                            .map_or(0, |engine| engine.active_driver_count()),
-                        workflow_drivers = self
-                            .workflow_runner
-                            .as_ref()
-                            .map_or(0, |runner| runner.active_driver_count()),
-                        "runtime-owned drivers remain after shutdown cancellation"
-                    );
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        graph.wait_for_idle_drivers(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!(
+                            graph_drivers = graph.active_driver_count(),
+                            "runtime-owned drivers remain after shutdown cancellation"
+                        );
+                    }
                 }
             }
 
@@ -4662,9 +4576,10 @@ mod tests {
             let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
             assert_eq!(
                 composition
-                    .workflows
+                    .graph
                     .as_ref()
                     .unwrap()
+                    .engine
                     .active_driver_count(),
                 0
             );
@@ -4811,7 +4726,7 @@ mod tests {
             let restarted = tokio::time::timeout(Duration::from_secs(15), async {
                 let runtime = Runtime::start::<DefaultBundle>(&paths).await.unwrap();
                 runtime
-                    .workflow_runner()
+                    .graph_engine()
                     .unwrap()
                     .wait_for_idle_drivers()
                     .await;

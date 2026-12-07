@@ -13,7 +13,7 @@ use crate::daemon::protocol::{
     ProviderSummary, RhaiWorkflowSummary, SessionHistoryRequest, SessionHistoryResponse,
     SessionPageQuery, SessionSnapshot, SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse,
     UpdateProjectRequest, UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse,
-    WorkflowSummary, WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
+    WorkspaceFiles, WorkspaceFilesQuery, DAEMON_API_VERSION,
     DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
 };
 use crate::llm::types::ChatContentPart;
@@ -223,7 +223,6 @@ fn requires_daemon_api_version(path: &str) -> bool {
         || path.starts_with("/context/")
         || path.starts_with("/chat")
         || path.starts_with("/graph")
-        || path.starts_with("/workflows")
         || path.starts_with("/rhai")
         || matches!(path, "/metrics" | "/reload")
 }
@@ -859,11 +858,6 @@ struct MemoryRetractRequest {
 }
 
 #[derive(Deserialize)]
-struct RunsQuery {
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GraphRunsQuery {
     limit: Option<usize>,
@@ -1148,27 +1142,17 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
         Ok(manager) => manager.get_statuses().await,
         Err(_) => Vec::new(),
     };
-    let (workflows, rhai_workflows) = runtime
+    let rhai_workflows = runtime
         .workflow_runner_if_available()
         .map(|runner| {
-            (
-                runner
-                    .definitions()
-                    .iter()
-                    .map(|definition| WorkflowSummary {
-                        id: definition.id.clone(),
-                        enabled: definition.enabled,
-                    })
-                    .collect(),
-                runner
-                    .rhai_scripts()
-                    .iter()
-                    .map(|script| RhaiWorkflowSummary {
-                        name: script.name.clone(),
-                        path: script.path.clone(),
-                    })
-                    .collect(),
-            )
+            runner
+                .rhai_scripts()
+                .iter()
+                .map(|script| RhaiWorkflowSummary {
+                    name: script.name.clone(),
+                    path: script.path.clone(),
+                })
+                .collect()
         })
         .unwrap_or_default();
     let mut response = Json(DaemonBootstrap {
@@ -1197,7 +1181,6 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
         metrics: runtime.metrics.snapshot(),
         mcp,
         skills: runtime.skills().to_vec(),
-        workflows,
         rhai_workflows,
     })
     .into_response();
@@ -3700,18 +3683,6 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> anyhow::Re
     Ok(())
 }
 
-async fn workflows_handler(State(runtime): State<Arc<Runtime>>) -> Response {
-    match runtime.workflow_runner() {
-        Ok(runner) => Json(json!({
-            "workflows": runner.definitions(),
-            "rhaiScripts": runner.rhai_scripts(),
-            "diagnostics": runner.diagnostics(),
-        }))
-        .into_response(),
-        Err(error) => feature_unavailable(&error),
-    }
-}
-
 async fn rhai_run_handler(
     Path(name): Path<String>,
     State(runtime): State<Arc<Runtime>>,
@@ -3727,65 +3698,6 @@ async fn rhai_run_handler(
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": sanitize_error(&error) })),
-            )
-                .into_response()
-        }
-    }
-}
-
-async fn workflow_run_handler(
-    Path(id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-) -> axum::response::Response {
-    let runner = match runtime.workflow_runner() {
-        Ok(runner) => runner,
-        Err(error) => return feature_unavailable(&error),
-    };
-    match runner.run_once(&id).await {
-        Ok(mut run) => {
-            if let Some(err) = run.error.take() {
-                run.error = Some(sanitize_error_str(&err));
-            }
-            Json(json!({ "ok": true, "run": run })).into_response()
-        }
-        Err(error) => {
-            tracing::error!("/workflows/{id}/run failed: {error}");
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": sanitize_error(&error) })),
-            )
-                .into_response()
-        }
-    }
-}
-
-async fn workflow_runs_handler(
-    Path(id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<RunsQuery>,
-) -> axum::response::Response {
-    let runner = match runtime.workflow_runner() {
-        Ok(runner) => runner,
-        Err(error) => return feature_unavailable(&error),
-    };
-    match runner.list_runs(&id, query.limit.unwrap_or(20)).await {
-        Ok(runs) => {
-            let sanitized_runs: Vec<Value> = runs
-                .into_iter()
-                .map(|mut r| {
-                    if let Some(err) = r.error.take() {
-                        r.error = Some(sanitize_error_str(&err));
-                    }
-                    serde_json::to_value(&r).unwrap_or(Value::Null)
-                })
-                .collect();
-            Json(json!({ "workflowId": id, "runs": sanitized_runs })).into_response()
-        }
-        Err(error) => {
-            tracing::error!("/workflows/{id}/runs failed: {error}");
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": sanitize_error(&error) })),
             )
                 .into_response()
         }
@@ -5526,9 +5438,6 @@ impl ChatServer {
                 "/memory/evidence/{evidence_id}/source",
                 get(evidence_source_download_handler),
             )
-            .route("/workflows", get(workflows_handler))
-            .route("/workflows/{id}/run", post(workflow_run_handler))
-            .route("/workflows/{id}/runs", get(workflow_runs_handler))
             .route("/rhai/{name}/run", post(rhai_run_handler))
             .route("/graph/runs/dynamic", post(graph_dynamic_run_handler))
             .route("/graph/runs", get(graph_runs_handler))

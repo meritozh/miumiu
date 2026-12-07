@@ -90,7 +90,6 @@ function createNativeStubs(opts: {
     metrics: { totalTurns: 0, totalToolCalls: 0, totalTokens: 0 },
     mcp: [],
     skills: [],
-    workflows: [],
     rhaiWorkflows: [],
   };
 
