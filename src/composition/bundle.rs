@@ -207,10 +207,6 @@ pub struct CompositionCleanup {
     adapter_registrations: Vec<LlmAdapterRegistration>,
     tool_registrations: Vec<ToolRegistration>,
     prompt_registrations: Vec<PromptRegistration>,
-    working_context: Option<(
-        Arc<ContextCoordinator>,
-        Arc<crate::runtime::context::working_store::WorkingContext>,
-    )>,
     #[cfg(feature = "feature-memory")]
     memory: Option<(Arc<AssistantMemory>, tokio::task::JoinHandle<()>)>,
     #[cfg(feature = "feature-mcp")]
@@ -229,7 +225,6 @@ impl CompositionCleanup {
             adapter_registrations: Vec::new(),
             tool_registrations: Vec::new(),
             prompt_registrations: Vec::new(),
-            working_context: None,
             #[cfg(feature = "feature-memory")]
             memory: None,
             #[cfg(feature = "feature-mcp")]
@@ -276,13 +271,6 @@ impl CompositionCleanup {
         self.tool_registrations.clear();
         self.prompt_registrations.clear();
         self.adapter_registrations.clear();
-        if let Some((coordinator, wc)) = self.working_context.take() {
-            if let Err(err) =
-                crate::runtime::context::detach_working_context(coordinator, wc).await
-            {
-                errors.push(err.to_string());
-            }
-        }
         anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
         Ok(())
     }
@@ -355,16 +343,7 @@ async fn start_services<B: Bundle>(
     let compiled = B::compiled_features();
     let database = Arc::new(crate::runtime::context::open_native(&paths.memory_store_dir)?);
     let context = ContextCoordinator::new(database, store.clone())?;
-    context.recover_pending().await?;
-
-    let trace: Arc<dyn miumiu_contracts::log::DispatchTrace> =
-        Arc::new(miumiu_contracts::log::TracingSink);
-    let wc = crate::runtime::context::attach_working_context(
-        &context,
-        config.shadow_planner_enabled,
-        trace,
-    )?;
-    cleanup.working_context = Some((context.clone(), wc));
+    context.set_shadow_planner(config.shadow_planner_enabled);
 
     let catalog = crate::llm::catalog::load_catalog(paths)?;
     let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);

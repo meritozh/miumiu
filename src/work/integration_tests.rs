@@ -271,7 +271,6 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     let run = f.view(id).core.active_run.unwrap();
     let original = ledger.current(&run).unwrap().unwrap();
     ledger.recover().unwrap();
-    ctx.recover_pending().await.unwrap();
     runs.recover_incomplete().await.unwrap();
     let quiet = MockCompletionModel::default();
     let (sess2, _ad2) = super::execution_tests::sessions(&f, &rt, ctx, reg.clone(), quiet.clone()).await;

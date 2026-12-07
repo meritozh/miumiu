@@ -1015,7 +1015,7 @@ where
                         continue;
                     }
                     if let Some(o) = observation.take() {
-                        o.finish(crate::runtime::context::working_store::DispatchStatus::Failed, None);
+                        o.finish(crate::runtime::context::working::DispatchStatus::Failed, None);
                     }
                     return Err(error);
                 }
@@ -1050,7 +1050,7 @@ where
             if let Err(error) = permit.settle(actual_usage.clone()).await {
                 if let Some(o) = observation {
                     o.finish(
-                        crate::runtime::context::working_store::DispatchStatus::Failed,
+                        crate::runtime::context::working::DispatchStatus::Failed,
                         observed_usage,
                     );
                 }
@@ -1082,7 +1082,7 @@ where
             Err(error) => {
                 if let Some(o) = observation {
                     o.finish(
-                        crate::runtime::context::working_store::DispatchStatus::Failed,
+                        crate::runtime::context::working::DispatchStatus::Failed,
                         observed_usage,
                     );
                 }
@@ -1102,7 +1102,7 @@ where
             {
                 if let Some(o) = observation {
                     o.finish(
-                        crate::runtime::context::working_store::DispatchStatus::Failed,
+                        crate::runtime::context::working::DispatchStatus::Failed,
                         observed_usage,
                     );
                 }
@@ -1122,7 +1122,7 @@ where
             .require_reported_usage(reported_usage.as_ref())?;
         if let Some(o) = observation {
             o.finish(
-                crate::runtime::context::working_store::DispatchStatus::Succeeded,
+                crate::runtime::context::working::DispatchStatus::Succeeded,
                 observed_usage,
             );
         }
@@ -1245,8 +1245,8 @@ async fn emit_progress(params: &AgentRunParams, epoch: u64, compacted_messages: 
     .await
 }
 
-fn dispatch_status(stop: ControlledStop) -> crate::runtime::context::working_store::DispatchStatus {
-    use crate::runtime::context::working_store::DispatchStatus;
+fn dispatch_status(stop: ControlledStop) -> crate::runtime::context::working::DispatchStatus {
+    use crate::runtime::context::working::DispatchStatus;
     match stop {
         ControlledStop::Reported | ControlledStop::Cancelled => DispatchStatus::Cancelled,
         ControlledStop::Deadline | ControlledStop::TokenBudget | ControlledStop::IterationLimit => {

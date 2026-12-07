@@ -3615,12 +3615,6 @@ mod tests {
                     ..
                 })
             )));
-        assert!(runtime
-            .store
-            .state()
-            .scan_prefix("context.pending_history", [], 1)
-            .unwrap()
-            .is_empty());
 
         runtime
             .shutdown(std::time::Duration::from_millis(100))
@@ -3695,12 +3689,6 @@ mod tests {
                                 .event_id
                                 == format!("{run_id}:terminal"))
                         ));
-                    assert!(runtime
-                        .store
-                        .state()
-                        .scan_prefix("context.pending_history", [], 1)
-                        .unwrap()
-                        .is_empty());
                     break;
                 }
                 ConversationEvent::TurnCompleted { status, .. } => {
@@ -3816,12 +3804,6 @@ mod tests {
                                 .event_id
                                 == format!("{run_id}:terminal"))
                         ));
-                    assert!(runtime
-                        .store
-                        .state()
-                        .scan_prefix("context.pending_history", [], 1)
-                        .unwrap()
-                        .is_empty());
                     break;
                 }
                 ConversationEvent::TurnCompleted { status, .. } => {

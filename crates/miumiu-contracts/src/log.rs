@@ -29,11 +29,6 @@ pub struct DispatchOutcome<'a> {
     pub shadow_delta_tokens: Option<i64>,
 }
 
-/// Content-free telemetry delivered to the process-selected diagnostic sink.
-pub trait DispatchTrace: Send + Sync {
-    fn model_iteration(&self, outcome: DispatchOutcome<'_>);
-}
-
 pub fn model_iteration(outcome: DispatchOutcome<'_>) {
     let cache_status = match outcome.cached_input_tokens {
         Some(0) => "miss",
@@ -53,13 +48,6 @@ pub fn model_iteration(outcome: DispatchOutcome<'_>) {
         shadow_delta_tokens = outcome.shadow_delta_tokens,
         "model dispatch settled"
     );
-}
-
-pub struct TracingSink;
-impl DispatchTrace for TracingSink {
-    fn model_iteration(&self, outcome: DispatchOutcome<'_>) {
-        model_iteration(outcome);
-    }
 }
 
 /// Bounded views of persisted turns and tool receipts, in newest-first order.

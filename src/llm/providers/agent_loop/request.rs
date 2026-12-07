@@ -86,9 +86,9 @@ impl FrozenStep {
         });
         let binding = json!({
             "schema_version":1, "step":step, "request_kind":kind, "model":route.map(|r| &r.snapshot),
-            "step_inputs":context.staged_input_bindings(),
+            "step_inputs":context.step_input_bindings(false),
             "request_digest":hash_json(request)?, "prompt_revision":hash_json(&system)?,
-            "tool_schema_revision":hash_json(&request.tools)?, "sources":sources, "accepted_inputs":context.step_input_bindings(),
+            "tool_schema_revision":hash_json(&request.tools)?, "sources":sources, "accepted_inputs":context.step_input_bindings(true),
             "availability_epoch":epoch, "feature_revision":context.run.profile_revision, "tool_generation":tools.map(|s|s.generation()),
             "tool_contract_digest": hash_json(&execution_tools)?, "feature_digest":context.run.feature_digest,
             "estimated_input_tokens":estimated_input, "max_output_tokens":request.max_tokens,
@@ -166,7 +166,7 @@ pub(super) async fn stream_response<M: CompletionModel>(
     model: &M,
     params: &AgentRunParams,
     request: rig_core::completion::CompletionRequest,
-    mut observation: Option<&mut crate::runtime::context::working_store::DispatchObservation>,
+    mut observation: Option<&mut crate::runtime::context::working::DispatchObservation>,
     draft: bool,
 ) -> std::result::Result<
     (
