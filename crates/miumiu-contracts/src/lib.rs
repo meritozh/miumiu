@@ -12,7 +12,6 @@ pub mod llm;
 pub mod log;
 pub mod mcp;
 pub mod memory;
-pub mod metrics;
 pub mod model;
 pub mod progress;
 pub mod prompt;

@@ -281,10 +281,7 @@ pub struct CoreComposition {
     pub(crate) sandbox: Arc<crate::tools::sandbox::Sandbox>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
-    #[cfg(test)]
-    pub(crate) runs: Arc<RunEngine>,
     pub(crate) subagents: Arc<crate::agent::subagent::SubAgentRegistry>,
-    pub(crate) tasks: Arc<crate::runtime::task_broker::TaskBroker>,
     #[cfg(test)]
     pub(crate) extensions: Arc<ExtensionCatalog>,
     pub(crate) sessions: Arc<SessionRuntime>,
@@ -392,7 +389,6 @@ async fn start_services<B: Bundle>(
     }
 
     let subagents = Arc::new(crate::agent::subagent::SubAgentRegistry::new());
-    let tasks = Arc::new(crate::runtime::task_broker::TaskBroker::new());
     let prompts = Arc::new(PromptRuntime::new());
     register_core_prompts(&prompts, &config, &sandbox, &store, cleanup)?;
 
@@ -632,10 +628,7 @@ async fn start_services<B: Bundle>(
         sandbox,
         tools,
         metrics,
-        #[cfg(test)]
-        runs,
         subagents,
-        tasks,
         #[cfg(test)]
         extensions,
         sessions,
@@ -929,21 +922,8 @@ async fn start_mcp(
             "duplicate MCP server id `{name}`"
         );
     }
-    let attempts = servers.iter().map(|(name, server)| {
-        let manager = manager.clone();
-        let name = name.clone();
-        let server = server.clone();
-        async move { (name.clone(), manager.connect(&name, &server).await) }
-    });
-    if let Ok(results) =
-        tokio::time::timeout(Duration::from_secs(35), futures::future::join_all(attempts)).await
-    {
-        for (name, result) in results {
-            if let Err(error) = result {
-                tracing::warn!(server = %name, "MCP connection failed: {error}");
-            }
-        }
-    }
+    let connected = connect_mcp_batch(&manager, &servers).await;
+    drop(connected);
     let bridge = Arc::new(McpToolBridge::new(manager.clone(), FeatureScopeId::GLOBAL));
     bridge.reconcile(tools).await?;
 
@@ -970,6 +950,31 @@ async fn start_mcp(
         plugin_servers: Arc::new(extension_servers),
         bridge,
     }))
+}
+
+pub(crate) async fn connect_mcp_batch(
+    manager: &Arc<McpClientManager>,
+    servers: &BTreeMap<String, McpServerConfig>,
+) -> Vec<String> {
+    let attempts = servers.iter().map(|(name, server)| {
+        let manager = manager.clone();
+        let name = name.clone();
+        let server = server.clone();
+        async move { (name.clone(), manager.connect(&name, &server).await) }
+    });
+    let mut connected = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(35), futures::future::join_all(attempts)).await {
+        Ok(results) => {
+            for (name, result) in results {
+                match result {
+                    Ok(()) => connected.push(name),
+                    Err(error) => tracing::warn!(server = %name, "MCP connection failed: {error}"),
+                }
+            }
+        }
+        Err(_) => tracing::warn!("MCP connection budget exhausted; pending servers will reconnect in the background"),
+    }
+    connected
 }
 
 #[cfg(feature = "feature-work")]

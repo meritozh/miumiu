@@ -611,7 +611,7 @@ impl ContextCoordinator {
                         ),
                     };
                     self.runtime
-                        .record_tool_call_start_with_memory_exposure(
+                        .record_tool_call_start(
                             &run.thread_id,
                             &run.run_id,
                             call_id,
@@ -619,6 +619,7 @@ impl ContextCoordinator {
                             &arguments,
                             effect,
                             exposure,
+                            true,
                         )
                         .await?;
                 }

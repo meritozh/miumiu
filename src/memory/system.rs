@@ -2135,6 +2135,8 @@ mod tests {
                     "calendar.create",
                     &json!({"title": "Durable source"}),
                     ToolEffectContract::idempotent_write(),
+                    crate::tools::types::MemoryExposureContract::none(),
+                    true,
                 )
                 .await
                 .unwrap();

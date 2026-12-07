@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wr
 use crate::agent::subagent::{SubAgentInfo, SubAgentStatus};
 use crate::llm::registry::KeySource;
 use crate::runtime::conversation::{ConversationItemContent, ConversationStatus, NoticeLevel};
-use crate::runtime::task_broker::{TaskInfo, TaskKind, TaskStatus};
+use miumiu_contracts::progress::{TaskInfo, TaskKind, TaskStatus};
 
 use super::markdown::markdown_lines;
 use super::state::{

@@ -700,7 +700,7 @@ pub(crate) async fn record_durable_tool_start(
         .map_err(|e| ("context_write", e))?;
     context
         .runtime
-        .record_tool_call_start_with_memory_exposure(
+        .record_tool_call_start(
             &run.thread_id,
             &run.run_id,
             call_id,
@@ -708,6 +708,7 @@ pub(crate) async fn record_durable_tool_start(
             arguments,
             effect_contract,
             memory_exposure,
+            true,
         )
         .await
         .map_err(|e| ("context_projection", e))

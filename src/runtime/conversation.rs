@@ -7,6 +7,7 @@ use miumiu_contracts::{agent_event::AgentEvent, llm::TokenUsage};
 use miumiu_core::RunKind;
 
 pub use miumiu_contracts::session::*;
+
 fn append_delta(content: &mut ConversationItemContent, delta: &str) -> bool {
     match content {
         ConversationItemContent::AssistantMessage { text }
@@ -38,29 +39,32 @@ impl ConversationProjection {
         }
         match event {
             ConversationEvent::TurnStarted { turn, .. } => {
-                if turn == &self.turn {
-                    false
-                } else if turn.items.len() >= self.turn.items.len() {
-                    self.turn = turn.clone();
-                    true
-                } else {
-                    false
+                if turn == &self.turn || turn.items.len() < self.turn.items.len() {
+                    return false;
                 }
+                self.turn = turn.clone();
+                true
             }
             ConversationEvent::ItemStarted { item, .. }
-            | ConversationEvent::ItemCompleted { item, .. } => self.upsert_item(item),
+            | ConversationEvent::ItemCompleted { item, .. } => {
+                if let Some(existing) = self.turn.items.iter_mut().find(|e| e.item_id == item.item_id) {
+                    if item.revision <= existing.revision {
+                        return false;
+                    }
+                    *existing = item.clone();
+                } else {
+                    self.turn.items.push(item.clone());
+                    self.turn.items.sort_by_key(|e| e.sequence);
+                }
+                true
+            }
             ConversationEvent::ItemDelta {
                 item_id,
                 revision,
                 delta,
                 ..
             } => {
-                let Some(item) = self
-                    .turn
-                    .items
-                    .iter_mut()
-                    .find(|item| item.item_id == *item_id)
-                else {
+                let Some(item) = self.turn.items.iter_mut().find(|i| i.item_id == *item_id) else {
                     return false;
                 };
                 if *revision <= item.revision || !append_delta(&mut item.content, delta) {
@@ -89,29 +93,6 @@ impl ConversationProjection {
             }
         }
     }
-
-    fn upsert_item(&mut self, item: &ConversationItemRecord) -> bool {
-        if let Some(existing) = self
-            .turn
-            .items
-            .iter_mut()
-            .find(|existing| existing.item_id == item.item_id)
-        {
-            if item.revision <= existing.revision {
-                return false;
-            }
-            *existing = item.clone();
-        } else {
-            self.turn.items.push(item.clone());
-            self.turn.items.sort_by_key(|item| item.sequence);
-        }
-        true
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ActiveItem {
-    item_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -124,8 +105,8 @@ pub struct ConversationProjector {
     projection: ConversationProjection,
     next_sequence: u64,
     event_at_ms: u64,
-    active_assistant: Option<ActiveItem>,
-    active_reasoning: Option<ActiveItem>,
+    active_assistant: Option<String>,
+    active_reasoning: Option<String>,
     active_tools: HashMap<String, ActiveTool>,
     source: Option<mmdb::context::RecordPin>,
     message_id: Option<String>,
@@ -133,13 +114,7 @@ pub struct ConversationProjector {
 
 impl ConversationProjector {
     pub fn new(turn: ConversationTurnRecord) -> Self {
-        let next_sequence = turn
-            .items
-            .iter()
-            .map(|item| item.sequence)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let next_sequence = turn.items.iter().map(|i| i.sequence).max().unwrap_or(0) + 1;
         Self {
             event_at_ms: turn.started_at_ts,
             projection: ConversationProjection::new(turn),
@@ -156,7 +131,6 @@ impl ConversationProjector {
         self.projection.turn()
     }
 
-    /// A queued human input can join an existing turn at a native step.
     pub fn apply_step_input(
         &mut self,
         id: String,
@@ -187,15 +161,6 @@ impl ConversationProjector {
         Some(event)
     }
 
-    pub fn apply_saved_event(
-        &mut self,
-        event: AgentEvent,
-        source: mmdb::context::RecordPin,
-        message_id: Option<String>,
-    ) -> Vec<ConversationEvent> {
-        self.apply_saved_event_at(event, source, message_id, now_u64())
-    }
-
     pub fn apply_saved_event_at(
         &mut self,
         event: AgentEvent,
@@ -220,18 +185,17 @@ impl ConversationProjector {
         match event {
             AgentEvent::HarnessDraft { .. } => {}
             AgentEvent::TextDelta { delta } => {
-                self.finish_reasoning(ConversationStatus::Completed, &mut events);
-                let item_id = self.ensure_assistant(&mut events);
+                self.finish_stream(false, ConversationStatus::Completed, &mut events);
+                let item_id = self.ensure_stream(true, &mut events);
                 self.push_delta(&item_id, delta, &mut events);
             }
             AgentEvent::Reasoning { delta } => {
-                self.finish_assistant(ConversationStatus::Completed, &mut events);
-                let item_id = self.ensure_reasoning(&mut events);
+                self.finish_stream(true, ConversationStatus::Completed, &mut events);
+                let item_id = self.ensure_stream(false, &mut events);
                 self.push_delta(&item_id, delta, &mut events);
             }
             AgentEvent::TurnStart { .. } | AgentEvent::Progress { .. } => {
-                self.finish_assistant(ConversationStatus::Completed, &mut events);
-                self.finish_reasoning(ConversationStatus::Completed, &mut events);
+                self.finish_streams(ConversationStatus::Completed, &mut events);
             }
             AgentEvent::ToolStart {
                 tool_name,
@@ -239,29 +203,11 @@ impl ConversationProjector {
                 arguments,
                 ..
             } => {
-                self.finish_assistant(ConversationStatus::Completed, &mut events);
-                self.finish_reasoning(ConversationStatus::Completed, &mut events);
-                let (category, summary) = tool_summary(&tool_name, &arguments, None, true, None);
-                let item_id = format!("tool:{tool_call_id}");
-                let item = self.new_item(
-                    item_id.clone(),
-                    ConversationItemContent::ToolCall {
-                        tool_call_id: tool_call_id.clone(),
-                        tool_name,
-                        category,
-                        summary,
-                    },
-                );
+                self.finish_streams(ConversationStatus::Completed, &mut events);
+                let item_id =
+                    self.start_tool_item(&tool_call_id, &tool_name, &arguments, &mut events);
                 self.active_tools
                     .insert(tool_call_id, ActiveTool { item_id, arguments });
-                self.emit(
-                    ConversationEvent::ItemStarted {
-                        session_id: self.turn().session_id.clone(),
-                        run_id: self.turn().run_id.clone(),
-                        item,
-                    },
-                    &mut events,
-                );
             }
             AgentEvent::ToolEnd {
                 tool_name,
@@ -280,26 +226,8 @@ impl ConversationProjector {
                 let item_id = active
                     .map(|tool| tool.item_id)
                     .unwrap_or_else(|| format!("tool:{tool_call_id}"));
-                if !self.turn().items.iter().any(|item| item.item_id == item_id) {
-                    let (category, summary) =
-                        tool_summary(&tool_name, &arguments, None, true, None);
-                    let item = self.new_item(
-                        item_id.clone(),
-                        ConversationItemContent::ToolCall {
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            category,
-                            summary,
-                        },
-                    );
-                    self.emit(
-                        ConversationEvent::ItemStarted {
-                            session_id: self.turn().session_id.clone(),
-                            run_id: self.turn().run_id.clone(),
-                            item,
-                        },
-                        &mut events,
-                    );
+                if self.item(&item_id).is_none() {
+                    self.start_tool_item(&tool_call_id, &tool_name, &arguments, &mut events);
                 }
                 let parsed_result = serde_json::from_str::<Value>(&result).ok();
                 let (category, summary) = tool_summary(
@@ -323,33 +251,21 @@ impl ConversationProjector {
                         category,
                         summary,
                     };
-                    self.emit(
-                        ConversationEvent::ItemCompleted {
-                            session_id: self.turn().session_id.clone(),
-                            run_id: self.turn().run_id.clone(),
-                            item,
-                        },
-                        &mut events,
-                    );
+                    self.emit_item_completed(item, &mut events);
                 }
             }
             AgentEvent::Done { usage, .. } => {
-                self.finish_assistant(ConversationStatus::Completed, &mut events);
-                self.finish_reasoning(ConversationStatus::Completed, &mut events);
+                self.finish_streams(ConversationStatus::Completed, &mut events);
                 self.finish_turn(ConversationStatus::Completed, None, usage, &mut events);
             }
             AgentEvent::Error { message } => {
-                self.finish_assistant(ConversationStatus::Failed, &mut events);
-                self.finish_reasoning(ConversationStatus::Failed, &mut events);
-                self.finish_running_tools(ConversationStatus::Failed, &mut events);
+                self.finish_all(ConversationStatus::Failed, &mut events);
                 self.finish_turn(ConversationStatus::Failed, Some(message), None, &mut events);
             }
         }
         events
     }
 
-    /// Pin a visible streamed draft to the completed original. Retries close
-    /// the preceding draft independently of the enclosing turn.
     pub fn settle_draft(
         &mut self,
         status: ConversationStatus,
@@ -359,23 +275,16 @@ impl ConversationProjector {
         self.source = Some(source.clone());
         self.event_at_ms = at;
         let mut updates = Vec::new();
-        for active in [self.active_assistant.take(), self.active_reasoning.take()]
+        for item_id in [self.active_assistant.take(), self.active_reasoning.take()]
             .into_iter()
             .flatten()
         {
-            if let Some(mut item) = self.item(&active.item_id).cloned() {
+            if let Some(mut item) = self.item(&item_id).cloned() {
                 item.source = Some(source.clone());
                 item.status = status;
                 item.completed_at_ts = Some(at);
                 item.revision += 1;
-                self.emit(
-                    ConversationEvent::ItemCompleted {
-                        session_id: self.turn().session_id.clone(),
-                        run_id: self.turn().run_id.clone(),
-                        item,
-                    },
-                    &mut updates,
-                );
+                self.emit_item_completed(item, &mut updates);
             }
         }
         updates
@@ -384,9 +293,7 @@ impl ConversationProjector {
     pub fn interrupt(&mut self, error: impl Into<String>) -> Vec<ConversationEvent> {
         self.event_at_ms = now_u64();
         let mut events = Vec::new();
-        self.finish_assistant(ConversationStatus::Interrupted, &mut events);
-        self.finish_reasoning(ConversationStatus::Interrupted, &mut events);
-        self.finish_running_tools(ConversationStatus::Interrupted, &mut events);
+        self.finish_all(ConversationStatus::Interrupted, &mut events);
         self.finish_turn(
             ConversationStatus::Interrupted,
             Some(error.into()),
@@ -396,47 +303,39 @@ impl ConversationProjector {
         events
     }
 
-    fn ensure_assistant(&mut self, events: &mut Vec<ConversationEvent>) -> String {
-        if let Some(active) = &self.active_assistant {
-            return active.item_id.clone();
+    fn ensure_stream(
+        &mut self,
+        is_assistant: bool,
+        events: &mut Vec<ConversationEvent>,
+    ) -> String {
+        let existing = if is_assistant {
+            &mut self.active_assistant
+        } else {
+            &mut self.active_reasoning
+        };
+        if let Some(item_id) = existing {
+            return item_id.clone();
         }
-        let item_id = self.next_item_id();
-        let item = self.new_item(
-            item_id,
+        let item_id = format!(
+            "{}:{}",
+            self.message_id.as_deref().unwrap_or(&self.turn().run_id),
+            self.next_sequence
+        );
+        let content = if is_assistant {
             ConversationItemContent::AssistantMessage {
                 text: String::new(),
-            },
-        );
-        let item_id = item.item_id.clone();
-        self.active_assistant = Some(ActiveItem {
-            item_id: item_id.clone(),
-        });
-        self.emit(
-            ConversationEvent::ItemStarted {
-                session_id: self.turn().session_id.clone(),
-                run_id: self.turn().run_id.clone(),
-                item,
-            },
-            events,
-        );
-        item_id
-    }
-
-    fn ensure_reasoning(&mut self, events: &mut Vec<ConversationEvent>) -> String {
-        if let Some(active) = &self.active_reasoning {
-            return active.item_id.clone();
-        }
-        let item_id = self.next_item_id();
-        let item = self.new_item(
-            item_id,
+            }
+        } else {
             ConversationItemContent::Reasoning {
                 text: String::new(),
-            },
-        );
-        let item_id = item.item_id.clone();
-        self.active_reasoning = Some(ActiveItem {
-            item_id: item_id.clone(),
-        });
+            }
+        };
+        let item = self.new_item(item_id.clone(), content);
+        if is_assistant {
+            self.active_assistant = Some(item_id.clone());
+        } else {
+            self.active_reasoning = Some(item_id.clone());
+        }
         self.emit(
             ConversationEvent::ItemStarted {
                 session_id: self.turn().session_id.clone(),
@@ -448,36 +347,63 @@ impl ConversationProjector {
         item_id
     }
 
-    fn finish_assistant(
+    fn start_tool_item(
         &mut self,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        events: &mut Vec<ConversationEvent>,
+    ) -> String {
+        let (category, summary) = tool_summary(tool_name, arguments, None, true, None);
+        let item_id = format!("tool:{tool_call_id}");
+        let item = self.new_item(
+            item_id.clone(),
+            ConversationItemContent::ToolCall {
+                tool_call_id: tool_call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                category,
+                summary,
+            },
+        );
+        self.emit(
+            ConversationEvent::ItemStarted {
+                session_id: self.turn().session_id.clone(),
+                run_id: self.turn().run_id.clone(),
+                item,
+            },
+            events,
+        );
+        item_id
+    }
+
+    fn finish_stream(
+        &mut self,
+        is_assistant: bool,
         status: ConversationStatus,
         events: &mut Vec<ConversationEvent>,
     ) {
-        if let Some(active) = self.active_assistant.take() {
-            self.complete_item(&active.item_id, status, events);
+        let slot = if is_assistant {
+            &mut self.active_assistant
+        } else {
+            &mut self.active_reasoning
+        };
+        if let Some(item_id) = slot.take() {
+            self.complete_item(&item_id, status, events);
         }
     }
 
-    fn finish_reasoning(
+    fn finish_streams(
         &mut self,
         status: ConversationStatus,
         events: &mut Vec<ConversationEvent>,
     ) {
-        if let Some(active) = self.active_reasoning.take() {
-            self.complete_item(&active.item_id, status, events);
-        }
+        self.finish_stream(true, status, events);
+        self.finish_stream(false, status, events);
     }
 
-    fn finish_running_tools(
-        &mut self,
-        status: ConversationStatus,
-        events: &mut Vec<ConversationEvent>,
-    ) {
-        let item_ids = self
-            .active_tools
-            .drain()
-            .map(|(_, tool)| tool.item_id)
-            .collect::<Vec<_>>();
+    fn finish_all(&mut self, status: ConversationStatus, events: &mut Vec<ConversationEvent>) {
+        self.finish_streams(status, events);
+        let item_ids: Vec<_> = self.active_tools.drain().map(|(_, t)| t.item_id).collect();
         for item_id in item_ids {
             self.complete_item(&item_id, status, events);
         }
@@ -495,6 +421,14 @@ impl ConversationProjector {
         item.revision += 1;
         item.status = status;
         item.completed_at_ts = Some(self.event_at_ms);
+        self.emit_item_completed(item, events);
+    }
+
+    fn emit_item_completed(
+        &mut self,
+        item: ConversationItemRecord,
+        events: &mut Vec<ConversationEvent>,
+    ) {
         self.emit(
             ConversationEvent::ItemCompleted {
                 session_id: self.turn().session_id.clone(),
@@ -545,19 +479,7 @@ impl ConversationProjector {
     }
 
     fn item(&self, item_id: &str) -> Option<&ConversationItemRecord> {
-        self.turn()
-            .items
-            .iter()
-            .find(|item| item.item_id == item_id)
-    }
-
-    fn next_item_id(&mut self) -> String {
-        let id = format!(
-            "{}:{}",
-            self.message_id.as_deref().unwrap_or(&self.turn().run_id),
-            self.next_sequence
-        );
-        id
+        self.turn().items.iter().find(|item| item.item_id == item_id)
     }
 
     fn new_item(
@@ -587,104 +509,57 @@ pub fn tool_summary(
     success: bool,
     error: Option<&str>,
 ) -> (ToolCategory, String) {
-    let category = tool_category(tool_name);
-    if !success {
-        return (
-            category,
-            format!(
-                "{} failed{}",
-                tool_action(tool_name, arguments),
-                error
-                    .filter(|error| !error.trim().is_empty())
-                    .map(|error| format!(": {}", truncate(error, 80)))
-                    .unwrap_or_default()
-            ),
-        );
-    }
-
-    let action = tool_action(tool_name, arguments);
-    let detail = result.and_then(|value| match tool_name {
-        "read" => value["file_size_bytes"]
-            .as_u64()
-            .map(|bytes| format!("{bytes} bytes")),
-        "glob" => value["files"]
-            .as_array()
-            .map(|files| format!("{} files", files.len())),
-        "grep" => value["matches"]
-            .as_array()
-            .map(|matches| format!("{} matches", matches.len())),
-        "shell" => {
-            let exit = value["exit_code"]
-                .as_i64()
-                .map(|code| format!("exit {code}"));
-            let duration = value["duration_ms"].as_u64().map(format_duration_ms);
-            match (exit, duration) {
-                (Some(exit), Some(duration)) => Some(format!("{exit}, {duration}")),
-                (Some(exit), None) => Some(exit),
-                (None, Some(duration)) => Some(duration),
-                (None, None) => None,
-            }
-        }
-        "web_search" => value["results"]
-            .as_array()
-            .map(|results| format!("{} results", results.len())),
-        "web_fetch" => {
-            let status = value["status"].as_u64();
-            let bytes = value["content"].as_str().map(str::len);
-            match (status, bytes) {
-                (Some(status), Some(bytes)) => Some(format!("HTTP {status}, {bytes} bytes")),
-                (Some(status), None) => Some(format!("HTTP {status}")),
-                (None, Some(bytes)) => Some(format!("{bytes} bytes")),
-                (None, None) => None,
-            }
-        }
-        _ => None,
-    });
-    (
-        category,
-        detail.map_or(action.clone(), |detail| format!("{action} ({detail})")),
-    )
-}
-
-fn tool_category(tool_name: &str) -> ToolCategory {
-    match tool_name {
+    let category = match tool_name {
         "read" | "glob" | "grep" => ToolCategory::Explore,
         "write" | "edit" => ToolCategory::Change,
         "web_search" | "web_fetch" => ToolCategory::Web,
         "shell" => ToolCategory::Command,
         "delegate" => ToolCategory::Delegate,
         _ => ToolCategory::Other,
-    }
-}
-
-fn tool_action(tool_name: &str, arguments: &Value) -> String {
-    match tool_name {
+    };
+    let action = match tool_name {
         "read" => format!("Read {}", value_text(arguments, "path", "file")),
         "write" => format!("Wrote {}", value_text(arguments, "path", "file")),
         "edit" => format!("Edited {}", value_text(arguments, "path", "file")),
         "glob" => format!("Matched {}", value_text(arguments, "pattern", "files")),
-        "grep" => format!(
-            "Searched for {}",
-            value_text(arguments, "pattern", "content")
-        ),
-        "shell" => format!(
-            "Ran {}",
-            truncate(&value_text(arguments, "command", "command"), 96)
-        ),
-        "web_search" => format!(
-            "Searched the web for {}",
-            truncate(&value_text(arguments, "query", "query"), 80)
-        ),
-        "web_fetch" => format!(
-            "Read {}",
-            truncate(&value_text(arguments, "url", "page"), 96)
-        ),
-        "delegate" => format!(
-            "Delegated {}",
-            truncate(&value_text(arguments, "label", "task"), 64)
-        ),
+        "grep" => format!("Searched for {}", value_text(arguments, "pattern", "content")),
+        "shell" => format!("Ran {}", truncate(&value_text(arguments, "command", "command"), 96)),
+        "web_search" => format!("Searched the web for {}", truncate(&value_text(arguments, "query", "query"), 80)),
+        "web_fetch" => format!("Read {}", truncate(&value_text(arguments, "url", "page"), 96)),
+        "delegate" => format!("Delegated {}", truncate(&value_text(arguments, "label", "task"), 64)),
         _ => format!("Used {tool_name}"),
+    };
+    if !success {
+        let suffix = error
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| format!(": {}", truncate(e, 80)))
+            .unwrap_or_default();
+        return (category, format!("{action} failed{suffix}"));
     }
+
+    let detail = result.and_then(|value| match tool_name {
+        "read" => value["file_size_bytes"].as_u64().map(|b| format!("{b} bytes")),
+        "glob" => value["files"].as_array().map(|f| format!("{} files", f.len())),
+        "grep" => value["matches"].as_array().map(|m| format!("{} matches", m.len())),
+        "shell" => match (
+            value["exit_code"].as_i64().map(|c| format!("exit {c}")),
+            value["duration_ms"].as_u64().map(format_duration_ms),
+        ) {
+            (Some(e), Some(d)) => Some(format!("{e}, {d}")),
+            (Some(e), None) => Some(e),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        },
+        "web_search" => value["results"].as_array().map(|r| format!("{} results", r.len())),
+        "web_fetch" => match (value["status"].as_u64(), value["content"].as_str().map(str::len)) {
+            (Some(s), Some(b)) => Some(format!("HTTP {s}, {b} bytes")),
+            (Some(s), None) => Some(format!("HTTP {s}")),
+            (None, Some(b)) => Some(format!("{b} bytes")),
+            (None, None) => None,
+        },
+        _ => None,
+    });
+    (category, detail.map_or(action.clone(), |d| format!("{action} ({d})")))
 }
 
 fn value_text(value: &Value, key: &str, fallback: &str) -> String {
@@ -697,7 +572,7 @@ fn value_text(value: &Value, key: &str, fallback: &str) -> String {
 
 fn truncate(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
-    let prefix = chars.by_ref().take(max_chars).collect::<String>();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         format!("{prefix}...")
     } else {
@@ -721,20 +596,17 @@ fn now_u64() -> u64 {
 mod tests {
     use super::*;
     use miumiu_contracts::llm::StopReason;
+    use miumiu_core::tool::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
 
     fn projector() -> ConversationProjector {
-        ConversationProjector::new(ConversationTurnRecord::new(
-            "session",
-            "run",
-            RunKind::Chat,
-            "hello",
-        ))
+        ConversationProjector::new(ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello"))
     }
 
     #[test]
-    fn projection_ignores_duplicate_deltas() {
+    fn projection_deduplicates_deltas_and_boundary_events() {
         let turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
-        let mut projection = ConversationProjection::new(turn);
+        let mut projection = ConversationProjection::new(turn.clone());
+        assert!(!projection.apply(&ConversationEvent::TurnStarted { session_id: "session".into(), run_id: "run".into(), turn }));
         let item = ConversationItemRecord {
             source: None,
             item_id: "answer".into(),
@@ -743,237 +615,92 @@ mod tests {
             status: ConversationStatus::Running,
             started_at_ts: 1,
             completed_at_ts: None,
-            content: ConversationItemContent::AssistantMessage {
-                text: String::new(),
-            },
+            content: ConversationItemContent::AssistantMessage { text: String::new() },
         };
-        projection.apply(&ConversationEvent::ItemStarted {
-            session_id: "session".into(),
-            run_id: "run".into(),
-            item,
-        });
-        let delta = ConversationEvent::ItemDelta {
-            session_id: "session".into(),
-            run_id: "run".into(),
-            item_id: "answer".into(),
-            revision: 2,
-            delta: "hi".into(),
-        };
-        assert!(projection.apply(&delta));
-        assert!(!projection.apply(&delta));
-        assert_eq!(
-            projection.turn.items[1].content,
-            ConversationItemContent::AssistantMessage { text: "hi".into() }
-        );
+        projection.apply(&ConversationEvent::ItemStarted { session_id: "session".into(), run_id: "run".into(), item });
+        let delta = ConversationEvent::ItemDelta { session_id: "session".into(), run_id: "run".into(), item_id: "answer".into(), revision: 2, delta: "hi".into() };
+        assert!(projection.apply(&delta) && !projection.apply(&delta));
+        assert_eq!(projection.turn().items[1].content, ConversationItemContent::AssistantMessage { text: "hi".into() });
+        let completed = ConversationEvent::TurnCompleted { session_id: "session".into(), run_id: "run".into(), status: ConversationStatus::Completed, completed_at_ts: 2, error: None, usage: None };
+        assert!(projection.apply(&completed) && !projection.apply(&completed));
+        assert_eq!(serde_json::to_value(ConversationStatus::Cancelled).unwrap(), serde_json::json!("cancelled"));
     }
 
     #[test]
-    fn projector_preserves_tool_lineage_and_segments() {
+    fn projector_tracks_cycles_tools_and_orphans() {
         let mut projector = projector();
-        projector.apply_agent_event(AgentEvent::Reasoning {
-            delta: "think".into(),
-        });
+        projector.apply_agent_event(AgentEvent::Reasoning { delta: "first thought".into() });
+        projector.apply_agent_event(AgentEvent::TextDelta { delta: "first answer".into() });
+        projector.apply_agent_event(AgentEvent::TurnStart { turn: 2 });
         projector.apply_agent_event(AgentEvent::ToolStart {
             tool_name: "read".into(),
             tool_call_id: "call-1".into(),
-            arguments: serde_json::json!({"path": "src/lib.rs"}),
-            effect_contract: miumiu_core::tool::ToolEffectContract::read_only(),
-            memory_exposure: miumiu_core::tool::MemoryExposureContract::none(),
+            arguments: serde_json::json!({"path": "one"}),
+            effect_contract: ToolEffectContract::read_only(),
+            memory_exposure: MemoryExposureContract::none(),
+        });
+        projector.apply_agent_event(AgentEvent::ToolStart {
+            tool_name: "grep".into(),
+            tool_call_id: "call-2".into(),
+            arguments: serde_json::json!({"pattern": "two"}),
+            effect_contract: ToolEffectContract::read_only(),
+            memory_exposure: MemoryExposureContract::none(),
+        });
+        projector.apply_agent_event(AgentEvent::ToolEnd {
+            tool_name: "grep".into(),
+            tool_call_id: "call-2".into(),
+            result: serde_json::json!({"matches": []}).to_string(),
+            success: true,
+            outcome: ToolOutcome::Succeeded,
+            error: None,
         });
         projector.apply_agent_event(AgentEvent::ToolEnd {
             tool_name: "read".into(),
             tool_call_id: "call-1".into(),
             result: serde_json::json!({"file_size_bytes": 42}).to_string(),
             success: true,
-            outcome: miumiu_core::tool::ToolOutcome::Succeeded,
+            outcome: ToolOutcome::Succeeded,
             error: None,
         });
-        projector.apply_agent_event(AgentEvent::TextDelta {
-            delta: "done".into(),
-        });
-        projector.apply_agent_event(AgentEvent::Done {
-            stop_reason: StopReason::Stop,
-            usage: Some(TokenUsage::default()),
-        });
-
-        assert_eq!(projector.turn().status, ConversationStatus::Completed);
-        assert!(projector.turn().items.iter().any(|item| {
-            matches!(
-                &item.content,
-                ConversationItemContent::ToolCall {
-                    tool_call_id,
-                    summary,
-                    ..
-                } if tool_call_id == "call-1" && summary.contains("42 bytes")
-            )
-        }));
-        assert!(projector.turn().items.iter().any(|item| {
-            matches!(
-                &item.content,
-                ConversationItemContent::AssistantMessage { text } if text == "done"
-            )
-        }));
-    }
-
-    #[test]
-    fn orphan_tool_end_becomes_a_visible_item() {
-        let mut projector = projector();
         projector.apply_agent_event(AgentEvent::ToolEnd {
             tool_name: "mcp.weather".into(),
             tool_call_id: "orphan".into(),
             result: "{}".into(),
             success: false,
-            outcome: miumiu_core::tool::ToolOutcome::FailedNoEffect,
+            outcome: ToolOutcome::FailedNoEffect,
             error: Some("offline".into()),
         });
-
-        assert!(projector.turn().items.iter().any(|item| {
-            item.item_id == "tool:orphan" && item.status == ConversationStatus::Failed
-        }));
-    }
-
-    #[test]
-    fn multiple_model_cycles_and_interleaved_tools_keep_stable_order() {
-        let mut projector = projector();
-        projector.apply_agent_event(AgentEvent::Reasoning {
-            delta: "first thought".into(),
-        });
-        projector.apply_agent_event(AgentEvent::TextDelta {
-            delta: "first answer".into(),
-        });
-        projector.apply_agent_event(AgentEvent::TurnStart { turn: 2 });
-        projector.apply_agent_event(AgentEvent::ToolStart {
-            tool_name: "read".into(),
-            tool_call_id: "call-1".into(),
-            arguments: serde_json::json!({"path":"one"}),
-            effect_contract: miumiu_core::tool::ToolEffectContract::read_only(),
-            memory_exposure: miumiu_core::tool::MemoryExposureContract::none(),
-        });
-        projector.apply_agent_event(AgentEvent::ToolStart {
-            tool_name: "grep".into(),
-            tool_call_id: "call-2".into(),
-            arguments: serde_json::json!({"pattern":"two"}),
-            effect_contract: miumiu_core::tool::ToolEffectContract::read_only(),
-            memory_exposure: miumiu_core::tool::MemoryExposureContract::none(),
-        });
-        projector.apply_agent_event(AgentEvent::ToolEnd {
-            tool_name: "grep".into(),
-            tool_call_id: "call-2".into(),
-            result: serde_json::json!({"matches":[]}).to_string(),
-            success: true,
-            outcome: miumiu_core::tool::ToolOutcome::Succeeded,
-            error: None,
-        });
-        projector.apply_agent_event(AgentEvent::ToolEnd {
-            tool_name: "read".into(),
-            tool_call_id: "call-1".into(),
-            result: serde_json::json!({"file_size_bytes":1}).to_string(),
-            success: true,
-            outcome: miumiu_core::tool::ToolOutcome::Succeeded,
-            error: None,
-        });
         projector.apply_agent_event(AgentEvent::TurnStart { turn: 3 });
-        projector.apply_agent_event(AgentEvent::TextDelta {
-            delta: "final answer".into(),
-        });
-        projector.apply_agent_event(AgentEvent::Done {
-            stop_reason: StopReason::Stop,
-            usage: Some(TokenUsage::default()),
-        });
+        projector.apply_agent_event(AgentEvent::TextDelta { delta: "final answer".into() });
+        projector.apply_agent_event(AgentEvent::Done { stop_reason: StopReason::Stop, usage: Some(TokenUsage::default()) });
 
         let turn = projector.turn();
-        assert!(turn
-            .items
-            .windows(2)
-            .all(|items| items[0].sequence < items[1].sequence));
-        assert_eq!(
-            turn.items
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item.content,
-                        ConversationItemContent::AssistantMessage { .. }
-                    )
-                })
-                .count(),
-            2
-        );
-        assert!(["tool:call-1", "tool:call-2"].iter().all(|id| {
-            turn.items
-                .iter()
-                .any(|item| item.item_id == *id && item.status == ConversationStatus::Completed)
-        }));
+        assert_eq!(turn.status, ConversationStatus::Completed);
+        assert!(turn.items.windows(2).all(|items| items[0].sequence < items[1].sequence));
+        assert_eq!(turn.items.iter().filter(|i| matches!(i.content, ConversationItemContent::AssistantMessage { .. })).count(), 2);
+        assert!(turn.items.iter().any(|i| matches!(&i.content, ConversationItemContent::ToolCall { tool_call_id, summary, .. } if tool_call_id == "call-1" && summary.contains("42 bytes"))));
+        assert!(turn.items.iter().any(|i| i.item_id == "tool:orphan" && i.status == ConversationStatus::Failed));
     }
 
     #[test]
     fn failure_and_interrupt_finalize_active_items() {
         let mut failed = projector();
-        failed.apply_agent_event(AgentEvent::Reasoning {
-            delta: "thinking".into(),
-        });
+        failed.apply_agent_event(AgentEvent::Reasoning { delta: "thinking".into() });
         failed.apply_agent_event(AgentEvent::ToolStart {
             tool_name: "shell".into(),
             tool_call_id: "call".into(),
-            arguments: serde_json::json!({"command":"false"}),
-            effect_contract: miumiu_core::tool::ToolEffectContract::non_idempotent_write(),
-            memory_exposure: miumiu_core::tool::MemoryExposureContract::none(),
+            arguments: serde_json::json!({"command": "false"}),
+            effect_contract: ToolEffectContract::non_idempotent_write(),
+            memory_exposure: MemoryExposureContract::none(),
         });
-        failed.apply_agent_event(AgentEvent::Error {
-            message: "provider failed".into(),
-        });
+        failed.apply_agent_event(AgentEvent::Error { message: "provider failed".into() });
         assert_eq!(failed.turn().status, ConversationStatus::Failed);
-        assert!(failed
-            .turn()
-            .items
-            .iter()
-            .all(|item| { item.sequence == 0 || item.status != ConversationStatus::Running }));
+        assert!(failed.turn().items.iter().all(|i| i.sequence == 0 || i.status != ConversationStatus::Running));
 
         let mut interrupted = projector();
-        interrupted.apply_agent_event(AgentEvent::TextDelta {
-            delta: "partial".into(),
-        });
+        interrupted.apply_agent_event(AgentEvent::TextDelta { delta: "partial".into() });
         let events = interrupted.interrupt("cancelled");
-        assert!(matches!(
-            events.last(),
-            Some(ConversationEvent::TurnCompleted {
-                status: ConversationStatus::Interrupted,
-                ..
-            })
-        ));
-        assert_eq!(
-            interrupted.turn().items[1].status,
-            ConversationStatus::Interrupted
-        );
-    }
-
-    #[test]
-    fn duplicate_boundary_events_are_idempotent() {
-        let turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
-        let mut projection = ConversationProjection::new(turn.clone());
-        let start = ConversationEvent::TurnStarted {
-            session_id: "session".into(),
-            run_id: "run".into(),
-            turn,
-        };
-        assert!(!projection.apply(&start));
-
-        let completed = ConversationEvent::TurnCompleted {
-            session_id: "session".into(),
-            run_id: "run".into(),
-            status: ConversationStatus::Completed,
-            completed_at_ts: 2,
-            error: None,
-            usage: None,
-        };
-        assert!(projection.apply(&completed));
-        assert!(!projection.apply(&completed));
-    }
-
-    #[test]
-    fn cancelled_is_a_first_class_terminal_conversation_status() {
-        assert_eq!(
-            serde_json::to_value(ConversationStatus::Cancelled).unwrap(),
-            serde_json::json!("cancelled")
-        );
+        assert!(matches!(events.last(), Some(ConversationEvent::TurnCompleted { status: ConversationStatus::Interrupted, .. })));
+        assert_eq!(interrupted.turn().items[1].status, ConversationStatus::Interrupted);
     }
 }

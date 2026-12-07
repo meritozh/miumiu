@@ -16,7 +16,7 @@ use crate::runtime::conversation::{
     ConversationEvent, ConversationItemContent, ConversationProjection, ConversationStatus,
     ConversationTurnRecord, NoticeLevel,
 };
-use crate::runtime::task_broker::{TaskEvent, TaskStatus};
+use miumiu_contracts::progress::{TaskEvent, TaskStatus};
 
 use super::commands::build_file_reference_prefix;
 use super::slash::SlashRegistry;
@@ -1623,7 +1623,7 @@ fn neutralize_markdown_fence(text: &str) -> String {
 
 /// Drop oldest finished tasks when the mirror exceeds `MAX_TASKS_ENTRIES`.
 /// Running tasks are never evicted.
-fn evict_tasks(entries: &mut Vec<crate::runtime::task_broker::TaskInfo>) {
+fn evict_tasks(entries: &mut Vec<miumiu_contracts::progress::TaskInfo>) {
     while entries.len() > MAX_TASKS_ENTRIES {
         let position = entries
             .iter()

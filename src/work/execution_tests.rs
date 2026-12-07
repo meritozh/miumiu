@@ -151,7 +151,7 @@ async fn input_notice_recovers_lost_ack_and_uncertain_grants_cannot_start_model(
     assert_eq!(context.restore_window(&input.run.thread_id).await.unwrap().len(), 1);
     assert!(matches!(context.conversation(&input.run.thread_id).await.unwrap()[0].items[0].content, crate::runtime::conversation::ConversationItemContent::Notice { .. }));
     assert!(f.runtime.ensure_chat_session(&input.run.thread_id, "chat").await.is_err());
-    assert!(f.runtime.clear_conversation_turns(&input.run.thread_id).await.is_err());
+    assert!(f.runtime.clear_chat_session_data_unchecked(&input.run.thread_id).await.is_err());
     assert!(f.runtime.commit_session_undo(&input.run.thread_id, &input.run.run_id).await.is_err());
     start.scope.handle().finish_active(12).await.unwrap();
     drop((start, context));
@@ -350,7 +350,7 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
 
     let normal = sessions.try_create_session("normal").await.unwrap();
     assert!(normal.feature_snapshot().contains_feature_id(crate::features::WORKSPACE_READ) && normal.agent.prompt_with_context("forged work run", input.run).await.is_err());
-    normal.run_turn("ordinary chat input").await.unwrap();
+    normal.run_test_turn("ordinary chat input").await.unwrap();
     assert_eq!((model.request_count(), f.view(id).usage.model_calls), (3, 2));
     let chat = context.conversation("normal").await.unwrap();
     assert!(chat[0].run_kind == RunKind::Chat && matches!(chat[0].items[0].content, crate::runtime::conversation::ConversationItemContent::UserMessage { .. }));

@@ -4,7 +4,6 @@ use crate::llm::types::ChatContentPart;
 use crate::runtime::run::RunContext;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const NS: &str = "runtime.chat_requests_v1";
@@ -64,10 +63,7 @@ pub(crate) fn content_digest(
     canonical: &[ChatContentPart],
     model: &[ChatContentPart],
 ) -> anyhow::Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(canonical, model))?)
-    ))
+    Ok(blake3::hash(&serde_json::to_vec(&(canonical, model))?).to_hex().to_string())
 }
 
 pub(crate) fn submission_digest(
@@ -78,22 +74,20 @@ pub(crate) fn submission_digest(
     if selection.is_default() {
         return content_digest(canonical, model);
     }
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(
-            "harness-selection-v1",
-            canonical,
-            model,
-            selection
-        ))?)
-    ))
+    Ok(blake3::hash(&serde_json::to_vec(&(
+        "harness-selection-v1",
+        canonical,
+        model,
+        selection
+    ))?)
+    .to_hex()
+    .to_string())
 }
 
 fn key(session: &str, message: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(session, message)).expect("string tuple"))
-    )
+    blake3::hash(&serde_json::to_vec(&(session, message)).expect("string tuple"))
+        .to_hex()
+        .to_string()
 }
 
 pub(crate) fn lookup(

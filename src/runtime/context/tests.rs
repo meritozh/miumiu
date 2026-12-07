@@ -691,7 +691,7 @@ async fn clear_and_undo_preserve_originals_and_advance_dialogue_revision() {
         .pin;
     assert!(!reopened.read_payload(first_user_pin, 0, 8192).await.unwrap().bytes.is_empty());
     assert!(!orig.is_empty());
-    reopened.runtime.clear_conversation_turns("undo-clear").await.unwrap();
+    reopened.runtime.clear_chat_session_data_unchecked("undo-clear").await.unwrap();
     assert!(reopened.dialogue_revision("undo-clear").unwrap() > after_undo_rev);
     assert!(reopened.conversation("undo-clear").await.unwrap().is_empty());
 }

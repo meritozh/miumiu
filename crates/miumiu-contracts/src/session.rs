@@ -1,4 +1,4 @@
-//! Durable conversation records, session events and resident lifecycle.
+//! Durable conversation records and session events.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -6,12 +6,6 @@ use crate::llm::TokenUsage;
 use miumiu_core::RunKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-pub trait Resident: Send + Sync {
-    fn active(&self) -> bool;
-    fn last_active_seconds(&self) -> u64;
-    fn cancel(&self);
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

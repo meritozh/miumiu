@@ -101,16 +101,26 @@ impl DispatchObservation {
         let latency_ms = self.started.elapsed().as_millis() as u64;
         let u_num = |k: &str| usage.as_ref().and_then(|u| u.get(k)).and_then(Value::as_u64);
         let input_tokens = u_num("input_tokens");
-        miumiu_contracts::log::model_iteration(miumiu_contracts::log::DispatchOutcome {
-            iteration: self.iteration,
-            status: status.as_str(),
-            ttft_ms: self.ttft_ms,
-            latency_ms: Some(latency_ms),
+        let output_tokens = u_num("output_tokens");
+        let cached_input_tokens = u_num("cached_input_tokens");
+        let cache_status = match cached_input_tokens {
+            Some(0) => "miss",
+            Some(_) => "hit",
+            None => "not_reported",
+        };
+        tracing::info!(
+            target: "miumiu::model",
+            iteration = self.iteration,
+            status = status.as_str(),
+            ttft_ms = self.ttft_ms,
+            latency_ms = Some(latency_ms),
             input_tokens,
-            output_tokens: u_num("output_tokens"),
-            cached_input_tokens: u_num("cached_input_tokens"),
-            shadow_delta_tokens: self.candidate_delta_tokens,
-        });
+            output_tokens,
+            cached_input_tokens,
+            cache_status,
+            shadow_delta_tokens = self.candidate_delta_tokens,
+            "model dispatch settled"
+        );
         let stored = StoredDispatch {
             generation: self.generation,
             view: WorkingDispatchView {

@@ -4,6 +4,7 @@ use super::*;
 
 use miumiu_core::WorkId;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
+use serde::Deserialize;
 
 const NS_STARTS: &str = "runtime.work_starts";
 const NS_WORK_SESSIONS: &str = "runtime.work_sessions";
@@ -18,6 +19,7 @@ pub struct ReservedRunCommit {
     state: Arc<StateStore>,
     mutations: Vec<NamespacedStateMutation>,
 }
+
 impl ReservedRunCommit {
     pub fn apply_with(
         &self,
@@ -45,8 +47,9 @@ pub enum ReservedStart {
 
 impl RunEngine {
     pub fn shares_state(&self, state: &Arc<StateStore>) -> bool {
-        Arc::ptr_eq(&self.state.clone(), state)
+        Arc::ptr_eq(&self.store.shared_state(), state)
     }
+
     pub fn reserve_work(&self, input: &ExecutionInput) -> anyhow::Result<ReservedRunCommit> {
         input.model_text()?;
         let run = &input.run;
@@ -55,7 +58,7 @@ impl RunEngine {
             "root work reservation requires a root run"
         );
         let work = run.work.expect("validated work input");
-        let state = self.state.clone();
+        let state = self.store.shared_state();
         let mut mutations = Vec::new();
         if let Some(owner) = self.work_session_owner(&run.thread_id)? {
             anyhow::ensure!(owner == work.work_id, "session belongs to another work");
@@ -64,11 +67,8 @@ impl RunEngine {
                 state.get(NS_WORK_SESSIONS, &run.thread_id)?.is_none(),
                 "session is already claimed by chat"
             );
-            // A work cannot take over an existing ordinary chat session.
             anyhow::ensure!(
-                state
-                    .get("runtime.chat_sessions", &run.thread_id)?
-                    .is_none(),
+                state.get("runtime.chat_sessions", &run.thread_id)?.is_none(),
                 "session already belongs to chat"
             );
             mutations.push(put(NS_WORK_SESSIONS, &run.thread_id, &work.work_id, 0)?);
@@ -87,29 +87,23 @@ impl RunEngine {
     }
 
     pub fn work_session_owner(&self, session: &str) -> anyhow::Result<Option<WorkId>> {
-        self.projections.work_session_owner(session)
+        self.store.work_session_owner(session)
     }
 
     pub fn interrupt_unclaimed(&self, input: &ExecutionInput) -> anyhow::Result<()> {
-        let state = self.state.clone();
+        let state = self.state();
         let id = &input.run.run_id;
-        let row = state
-            .get(NS_STARTS, id)?
-            .ok_or_else(|| anyhow::anyhow!("missing reservation"))?;
+        let row = state.get(NS_STARTS, id)?.ok_or_else(|| anyhow::anyhow!("missing reservation"))?;
         let start: StartRecord = serde_json::from_value(row.value)?;
         anyhow::ensure!(start.input == *input, "invalid unclaimed run identity");
         if start.claimed {
             return Ok(());
         }
-        let run = state
-            .get(NS_RUNS, id)?
-            .ok_or_else(|| anyhow::anyhow!("missing reserved run"))?;
+        let run = state.get(NS_RUNS, id)?.ok_or_else(|| anyhow::anyhow!("missing reserved run"))?;
         let mut rec: RunRecord = serde_json::from_value(run.value)?;
         if rec.status != RunStatus::Running {
             return Ok(());
         }
-        // CAS the unchanged claim together with the terminal run: competing
-        // claimers must re-read it, and the ledger still says never started.
         rec.status = RunStatus::Interrupted;
         rec.updated_at_ts = now_u64();
         rec.completed_at_ts = Some(rec.updated_at_ts);
@@ -120,20 +114,21 @@ impl RunEngine {
         ])?;
         Ok(())
     }
+
     pub fn work_claimed(&self, input: &ExecutionInput) -> anyhow::Result<bool> {
         let entry = self
-            .state
+            .state()
             .get(NS_STARTS, &input.run.run_id)?
             .ok_or_else(|| anyhow::anyhow!("work reservation missing"))?;
         let start: StartRecord = serde_json::from_value(entry.value)?;
         anyhow::ensure!(start.input == *input, "run manifest conflict");
-        self.state.clone().confirm_durable()?;
+        self.store.shared_state().confirm_durable()?;
         Ok(start.claimed)
     }
 
     pub fn reserved_input(&self, run_id: &str) -> anyhow::Result<ExecutionInput> {
         let entry = self
-            .state
+            .state()
             .get(NS_STARTS, run_id)?
             .ok_or_else(|| anyhow::anyhow!("run has no work reservation"))?;
         Ok(serde_json::from_value::<StartRecord>(entry.value)?.input)
@@ -144,15 +139,12 @@ impl RunEngine {
         input: &ExecutionInput,
         mut owner_mutations: Vec<NamespacedStateMutation>,
     ) -> anyhow::Result<ReservedStart> {
-        let state = self.state.clone();
+        let state = self.store.shared_state();
         let entry = state
             .get(NS_STARTS, &input.run.run_id)?
             .ok_or_else(|| anyhow::anyhow!("run has no work reservation"))?;
         let mut start: StartRecord = serde_json::from_value(entry.value)?;
-        anyhow::ensure!(
-            start.input == *input,
-            "run reservation identity or input manifest conflict"
-        );
+        anyhow::ensure!(start.input == *input, "run reservation identity or input manifest conflict");
         let record = self
             .get_run(&input.run.run_id)?
             .ok_or_else(|| anyhow::anyhow!("reserved run is missing"))?;
@@ -187,8 +179,6 @@ impl RunEngine {
                 self.get_run(&input.run.run_id)?
                     .ok_or_else(|| anyhow::anyhow!("claimed run disappeared"))?,
             )),
-            // No guard is returned following an uncertain claim. Recovery must
-            // reconcile this identity instead of dispatching it again.
             Err(error) => Err(error.into()),
         }
     }

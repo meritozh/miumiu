@@ -102,23 +102,3 @@ pub struct ToolReceiptFact {
     pub outcome: Option<miumiu_core::tool::ToolOutcome>,
     pub terminal: bool,
 }
-
-/// Session projections participate in the same runtime store as run facts.
-/// The application implements the ownership checks and receipt lookup used
-/// during recovery.
-#[async_trait::async_trait]
-pub trait RunProjections: Send + Sync {
-    /// A host-owned dispatch may outlive its local observer. Restart cleanup
-    /// cannot settle it from the absence of a process-local RunGuard.
-    fn preserve_unresolved_run(&self, _run: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    fn claim_chat_session(&self, id: &str) -> anyhow::Result<()>;
-    fn work_session_owner(&self, id: &str) -> anyhow::Result<Option<miumiu_core::WorkId>>;
-    fn tool_receipts(
-        &self,
-        run: &str,
-        after: Option<&[u8]>,
-    ) -> anyhow::Result<(Vec<ToolReceiptFact>, Option<Vec<u8>>)>;
-    async fn interrupt_running_conversation_turns(&self, error: &str) -> anyhow::Result<usize>;
-}

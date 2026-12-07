@@ -9,8 +9,8 @@ use crate::mcp::client::McpConnectionStatus;
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::metrics::MetricsSnapshot;
 use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
-use crate::runtime::task_broker::{TaskEvent, TaskInfo};
 use crate::skills::SkillPackage;
+use miumiu_contracts::progress::{TaskEvent, TaskInfo};
 
 pub use miumiu_contracts::daemon::{
     SetupProviderOption, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,

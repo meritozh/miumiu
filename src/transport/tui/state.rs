@@ -18,7 +18,7 @@ use crate::features::FeatureSnapshot;
 use crate::llm::registry::KeySource;
 use crate::llm::types::{ProviderId, RouteConfig};
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
-use crate::runtime::task_broker::{TaskEvent, TaskInfo};
+use miumiu_contracts::progress::{TaskEvent, TaskInfo};
 
 pub(crate) const RIGHT_PANEL_WIDTH: u16 = 42;
 pub(crate) const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(16);

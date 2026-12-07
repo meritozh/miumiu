@@ -1,6 +1,5 @@
 //! Process-scoped snapshots and live events for background tasks and child agents.
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
@@ -47,10 +46,6 @@ pub enum TaskEvent {
     },
 }
 
-pub trait TaskProgress: Send + Sync {
-    fn snapshot(&self) -> Vec<TaskInfo>;
-    fn subscribe(&self) -> broadcast::Receiver<TaskEvent>;
-}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SubAgentStatus {
@@ -93,9 +88,4 @@ pub enum SubAgentEvent {
         status: SubAgentStatus,
         error: Option<String>,
     },
-}
-
-pub trait SubagentProgress: Send + Sync {
-    fn snapshot(&self) -> Vec<SubAgentInfo>;
-    fn subscribe(&self) -> broadcast::Receiver<SubAgentEvent>;
 }

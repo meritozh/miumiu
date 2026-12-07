@@ -21,9 +21,7 @@ const SNAPSHOT_CAP: usize = 32;
 const CHANNEL_CAP: usize = 256;
 const LAST_TEXT_MAX: usize = 240;
 
-pub use miumiu_contracts::progress::{
-    SubAgentEvent, SubAgentInfo, SubAgentStatus, SubagentProgress,
-};
+pub use miumiu_contracts::progress::{SubAgentEvent, SubAgentInfo, SubAgentStatus};
 pub struct SubAgentRegistry {
     inner: Mutex<Vec<SubAgentInfo>>,
     tx: broadcast::Sender<SubAgentEvent>,
@@ -532,14 +530,5 @@ mod tests {
         let s: String = (0..300).map(|_| 'a').collect();
         let trimmed = truncate_tail(&s, 10);
         assert_eq!(trimmed.chars().count(), 10);
-    }
-}
-
-impl SubagentProgress for SubAgentRegistry {
-    fn snapshot(&self) -> Vec<SubAgentInfo> {
-        SubAgentRegistry::snapshot(self)
-    }
-    fn subscribe(&self) -> broadcast::Receiver<SubAgentEvent> {
-        SubAgentRegistry::subscribe(self)
     }
 }

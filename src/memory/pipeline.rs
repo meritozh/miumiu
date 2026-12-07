@@ -1718,7 +1718,7 @@ mod tests {
             .unwrap();
 
         runtime
-            .record_tool_call_start_with_memory_exposure(
+            .record_tool_call_start(
                 "session-1",
                 "run-1",
                 "tool-1",
@@ -1737,6 +1737,7 @@ mod tests {
                     512,
                 )
                 .unwrap(),
+                true,
             )
             .await
             .unwrap();
@@ -2102,6 +2103,8 @@ mod tests {
                     "bulk_tool",
                     &serde_json::json!({"payload": payload}),
                     ToolEffectContract::read_only(),
+                    MemoryExposureContract::none(),
+                    true,
                 )
                 .await
                 .unwrap();

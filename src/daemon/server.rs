@@ -787,8 +787,8 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
         tools: runtime.default_session().agent.tool_definitions(),
         projects,
         sessions,
-        tasks: runtime.task_broker.snapshot(),
-        sub_agents: runtime.sub_agents.snapshot(),
+        tasks: Vec::new(),
+        sub_agents: runtime.subagent_registry.snapshot(),
         providers,
         models,
         chat_route: runtime
@@ -1218,7 +1218,7 @@ async fn execute_tool_request(
     let operation_id = request.operation_id.clone();
     if let Err(error) = runtime
         .store
-        .create_tool_call_start_with_memory_exposure(
+        .record_tool_call_start(
             &request.session_id,
             &operation_id,
             &operation_id,
@@ -1226,6 +1226,7 @@ async fn execute_tool_request(
             &request.input,
             tool.effect,
             tool.memory_exposure.clone(),
+            false,
         )
         .await
     {
@@ -1689,11 +1690,11 @@ async fn recent_logs_handler(
     Query(query): Query<LimitQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(20).min(1_000);
-    let turns = match runtime.run_log.recent_turns(limit).await {
+    let turns = match runtime.store.list_recent_turns(limit).await {
         Ok(turns) => turns,
         Err(error) => return internal_error("listTurns", &error),
     };
-    let tools = match runtime.run_log.recent_tool_calls(limit).await {
+    let tools = match runtime.store.list_recent_tool_calls(limit).await {
         Ok(tools) => tools,
         Err(error) => return internal_error("listToolCalls", &error),
     };
@@ -1999,7 +2000,7 @@ async fn workspace_files_handler(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        match runtime.store.session_project(session_id).await {
+        match runtime.store.session_project_sync(session_id) {
             Ok(Some(project)) => project
                 .workspace_root
                 .map(std::path::PathBuf::from)
@@ -2584,8 +2585,7 @@ async fn event_stream_handler(
     };
     let mut conversation = session.subscribe_conversation();
     let mut presentations = runtime.context.subscribe_presentations();
-    let mut tasks = runtime.task_broker.subscribe();
-    let mut sub_agents = runtime.sub_agents.subscribe();
+    let mut sub_agents = runtime.subagent_registry.subscribe();
     let mut control = runtime.subscribe_control_events();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let session_guard = session;
@@ -2630,11 +2630,6 @@ async fn event_stream_handler(
                     event = presentations.recv() => match event {
                         Ok(event) if event.session_id()==_session_guard.session_id() => DaemonEventPayload::Conversation(event),
                         Ok(_) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    },
-                    event = tasks.recv() => match event {
-                        Ok(event) => DaemonEventPayload::Task(event),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => DaemonEventPayload::ResyncRequired,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
@@ -3283,7 +3278,7 @@ async fn graph_cancel_handler(
     if let Err(error) = validate_identifier("runId", &run_id) {
         return bad_graph_request(error);
     }
-    match runtime.cancel_graph_operator_run(run_id).await {
+    match runtime.run_graph_op(run_id, |e, id| async move { e.cancel(&id).await }).await {
         Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
         Err(error) => graph_operation_error("cancelRun", &error),
     }
@@ -3299,8 +3294,9 @@ async fn graph_suspend_handler(
     {
         return bad_graph_request(error);
     }
+    let reason = body.reason;
     match runtime
-        .suspend_graph_operator_run(run_id, body.reason)
+        .run_graph_op(run_id, move |e, id| async move { e.suspend(&id, reason).await })
         .await
     {
         Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
@@ -3315,7 +3311,7 @@ async fn graph_resume_handler(
     if let Err(error) = validate_identifier("runId", &run_id) {
         return bad_graph_request(error);
     }
-    match runtime.resume_graph_operator_run(run_id).await {
+    match runtime.run_graph_op(run_id, |e, id| async move { e.resume(&id).await }).await {
         Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
         Err(error) => graph_operation_error("resumeRun", &error),
     }
@@ -3335,8 +3331,12 @@ async fn graph_approval_handler(
     }) {
         return bad_graph_request(error);
     }
+    let payload = body.payload;
+    let approved = body.approved;
     match runtime
-        .resolve_graph_approval_operator_run(run_id, body.approved, body.payload)
+        .run_graph_op(run_id, move |e, id| async move {
+            e.resolve_approval(&id, approved, payload).await
+        })
         .await
     {
         Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
@@ -3386,7 +3386,9 @@ async fn graph_effect_handler(
         }
     };
     match runtime
-        .resolve_graph_effect_operator_run(run_id, resolution)
+        .run_graph_op(run_id, move |e, id| async move {
+            e.resolve_effect(&id, resolution).await
+        })
         .await
     {
         Ok(run) => Json(json!({ "ok": true, "run": public_json(&run) })).into_response(),
@@ -5338,9 +5340,13 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let session = runtime.create_session("cancel-me").await.unwrap();
+        let session = runtime.try_create_session("cancel-me").await.unwrap();
         assert!(!session.cancel_active_turn());
-        let mut prepared = session.prepare_turn("cancel this");
+        let mut prepared = session.prepare_turn_with_attachments(
+            "cancel this",
+            vec![crate::llm::types::ChatContentPart::text("cancel this")],
+            Vec::new(),
+        );
         prepared.bind_request_id("request-1".to_string());
         assert!(session.try_reserve_turn(&prepared));
 
@@ -5816,7 +5822,7 @@ mod tests {
         }
         assert_eq!(bytes, expected);
 
-        if runtime.graph_engine_if_available().is_some() {
+        if runtime.graph_engine().is_ok() {
             let graph: crate::runtime::graph::model::GraphDefinition = serde_json::from_value(json!({
                 "graphId":"http-constraint-plan", "entryNodeId":"ready", "terminalNodeIds":["ready"],
                 "nodes":[{"nodeId":"ready", "kind":"guard", "predicate":{"op":"truthy", "value":{"source":"literal","value":true}}}]

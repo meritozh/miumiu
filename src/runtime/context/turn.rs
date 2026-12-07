@@ -341,7 +341,7 @@ impl ContextTurn {
             } => {
                 self.coordinator
                     .runtime
-                    .record_tool_call_start_with_memory_exposure(
+                    .record_tool_call_start(
                         &self.run.thread_id,
                         &self.run.run_id,
                         tool_call_id,
@@ -349,6 +349,7 @@ impl ContextTurn {
                         arguments,
                         *effect_contract,
                         memory_exposure.clone(),
+                        true,
                     )
                     .await?;
             }

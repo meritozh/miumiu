@@ -18,7 +18,7 @@ use crate::runtime::memory_record::{
     inspected_record_revision, parse_record_ref, record_ref_label,
 };
 use crate::runtime::run::RunKind;
-use crate::runtime::task_broker::{TaskKind, TaskStatus};
+use miumiu_contracts::progress::{TaskKind, TaskStatus};
 
 use super::slash::{SlashCommand, SlashEntry, SlashEntryKind};
 use super::state::{AppEvent, ChatTuiApp, FocusPane, ProviderSummary, SessionPickerEntry};
@@ -3172,7 +3172,9 @@ mod tests {
             .await
             .unwrap();
         runtime
-            .suspend_graph_operator_run(run.run_id.clone(), json!({"reason":"test"}))
+            .run_graph_op(run.run_id.clone(), |e, id| async move {
+                e.suspend(&id, json!({"reason":"test"})).await
+            })
             .await
             .unwrap();
         app.handle_command(&format!("/graph resume {}", run.run_id))
