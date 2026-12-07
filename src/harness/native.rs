@@ -157,7 +157,11 @@ impl NativeAttempt {
                     return Ok(handler);
                 }
                 ApprovalPhase::Pending => {
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        self.ledger.notified(),
+                    )
+                    .await;
                 }
                 _ => anyhow::bail!("action approval denied or invalidated"),
             }

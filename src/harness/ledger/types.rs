@@ -50,6 +50,16 @@ pub struct AttemptRecord {
     pub approvals: Vec<Approval>,
     pub handoff: Option<Handoff>,
     pub stop_requested: bool,
+    #[serde(default)]
+    pub(crate) model_calls: u64,
+    #[serde(default = "default_model_tokens")]
+    pub(crate) model_tokens: Option<u64>,
+    #[serde(default)]
+    pub(crate) open_model_requests: u64,
+}
+
+fn default_model_tokens() -> Option<u64> {
+    Some(0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,5 +194,16 @@ impl AttemptRecord {
             at_ms: super::now(),
         });
         Ok(())
+    }
+
+    pub(super) fn invalidate_approvals(&mut self) {
+        for approval in &mut self.approvals {
+            if matches!(
+                approval.phase,
+                ApprovalPhase::Pending | ApprovalPhase::Approved
+            ) {
+                approval.phase = ApprovalPhase::Invalidated;
+            }
+        }
     }
 }

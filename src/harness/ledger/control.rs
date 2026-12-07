@@ -123,7 +123,7 @@ impl AttemptLedger {
         bounded_id(&command.command_id)?;
         let sum = digest(&(key, command))?;
         let name = format!("cmd/{}/{}", hash(&key.run_id), hash(&command.command_id));
-        self.transaction(&key.run_id, None, |tx| {
+        let receipt = self.transaction(&key.run_id, None, |tx| {
             if let Some((record, _)) = get::<RecordedCommand>(&self.state, &name)? {
                 ensure!(record.digest == sum, "idempotency_conflict");
                 return Ok(record.receipt);
@@ -177,7 +177,11 @@ impl AttemptLedger {
                 json!({"action":command.action,"receipt":receipt}),
             )?;
             Ok(receipt)
-        })
+        })?;
+        if receipt.status == ControlStatus::Accepted {
+            self.notify.notify_waiters();
+        }
+        Ok(receipt)
     }
 
     fn apply_control(
@@ -204,7 +208,7 @@ impl AttemptLedger {
                     a.phase = AttemptPhase::Stopping;
                 }
                 a.stop_requested = true;
-                invalidate_approvals(a);
+                a.invalidate_approvals();
             }
             ControlAction::Handoff { profile_id, reason } => {
                 bounded_id(profile_id)?;
@@ -225,7 +229,7 @@ impl AttemptLedger {
                 if !a.phase.is_terminal() {
                     a.phase = AttemptPhase::Stopping;
                     a.stop_requested = true;
-                    invalidate_approvals(a);
+                    a.invalidate_approvals();
                 }
             }
             ControlAction::Approve {
@@ -331,16 +335,5 @@ impl AttemptLedger {
             }
         }
         Ok(ControlStatus::Accepted)
-    }
-}
-
-fn invalidate_approvals(a: &mut AttemptRecord) {
-    for approval in &mut a.approvals {
-        if matches!(
-            approval.phase,
-            ApprovalPhase::Pending | ApprovalPhase::Approved
-        ) {
-            approval.phase = ApprovalPhase::Invalidated;
-        }
     }
 }

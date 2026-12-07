@@ -4,7 +4,6 @@ mod coordinator;
 mod disclosure;
 mod draft;
 mod evidence;
-pub(crate) mod git_tools;
 mod handoff;
 pub(crate) mod drivers;
 pub mod inbox;
@@ -14,7 +13,6 @@ mod profiles;
 mod routing;
 pub use profiles::{HarnessProfile, ModelBinding};
 mod recovery;
-mod transfer;
 
 pub use coordinator::AttemptCoordinator;
 pub(crate) use coordinator::TurnRequest;

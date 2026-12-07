@@ -141,3 +141,71 @@ impl Checkout {
 fn valid_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
+
+struct PinnedRead {
+    name: &'static str,
+    checkout: std::sync::Arc<Checkout>,
+}
+
+#[async_trait::async_trait]
+impl miumiu_contracts::tool::NativeHandler for PinnedRead {
+    async fn execute(
+        &self,
+        input: &Value,
+        stopped: &miumiu_contracts::tool::Stopped<'_>,
+    ) -> Result<Value> {
+        ensure!(!stopped(), "read cancelled");
+        self.checkout.tool(self.name, input).await
+    }
+}
+
+pub(crate) async fn snapshot(
+    path: &Path,
+    revision: &str,
+    scope: crate::features::FeatureScopeId,
+    features: &crate::features::FeatureSnapshot,
+) -> Result<crate::tools::registry::ToolSetSnapshot> {
+    use miumiu_contracts::tool::{MemoryExposureContract, NativeTool, ToolEffectContract};
+    let checkout = std::sync::Arc::new(Checkout::open(path).await?);
+    ensure!(
+        checkout.commit == revision,
+        "checkout moved after admission"
+    );
+    let registry = crate::tools::registry::ToolRegistry::new();
+    let mut registrations = Vec::new();
+    for (name, description, properties, required) in [
+        (
+            "list_files",
+            "List regular files in the pinned revision. Use after to continue.",
+            json!({"prefix":{"type":"string"},"after":{"type":"string"}}),
+            json!([]),
+        ),
+        (
+            "read_file",
+            "Read a UTF-8 blob from the pinned revision. Continue at next_offset.",
+            json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}),
+            json!(["path"]),
+        ),
+    ] {
+        let tool = NativeTool {
+            name: name.into(),
+            description: description.into(),
+            input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+            output_schema: json!({"type":"object"}),
+            feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ)?,
+            effect: ToolEffectContract::read_only().with_concurrent_reads(),
+            memory_exposure: MemoryExposureContract::none(),
+            handler: std::sync::Arc::new(PinnedRead {
+                name,
+                checkout: checkout.clone(),
+            }),
+        };
+        registrations.push(registry.register_scoped(scope, crate::tools::native::bind(tool))?);
+    }
+    let snapshot = registry.snapshot(scope, features);
+    ensure!(
+        snapshot.list_tools().len() == 2,
+        "pinned Git read access unavailable"
+    );
+    Ok(snapshot)
+}

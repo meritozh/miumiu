@@ -153,21 +153,16 @@ impl AttemptCoordinator {
             let store = context
                 .database
                 .context(context.access(None, mmdb::native_memory::Actor::System))?;
-            match store.validate_current_guard(&pins, None, None) {
-                Ok(_guard) => {
-                    self.ledger().finish(&record.key, phase, report)?;
-                }
-                Err(_) => {
-                    self.ledger().finish(
-                        &record.key,
-                        AttemptPhase::Cancelled,
-                        json!({"error":"original source authorization expired","observed":true}),
-                    )?;
-                }
-            };
-        } else {
-            self.ledger().finish(&record.key, phase, report)?;
+            if store.validate_current_guard(&pins, None, None).is_err() {
+                self.ledger().finish(
+                    &record.key,
+                    AttemptPhase::Cancelled,
+                    json!({"error":"original source authorization expired","observed":true}),
+                )?;
+                return Ok(());
+            }
         }
+        self.ledger().finish(&record.key, phase, report)?;
         Ok(())
     }
 

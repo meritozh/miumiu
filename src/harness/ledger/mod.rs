@@ -4,7 +4,6 @@
 mod control;
 mod effects;
 mod leases;
-mod model;
 pub use leases::LeaseConflict;
 mod recovery;
 mod types;
@@ -24,6 +23,14 @@ const MAX_FACT_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AttemptLedger {
     state: Arc<StateStore>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+pub(crate) fn usage_tokens(usage: &Value) -> Option<u64> {
+    let parts = usage["input_tokens"]
+        .as_u64()?
+        .checked_add(usage["output_tokens"].as_u64()?)?;
+    Some(parts.max(usage["total_tokens"].as_u64()?))
 }
 
 fn hash(text: &str) -> String {
@@ -162,7 +169,14 @@ impl Transaction<'_> {
 
 impl AttemptLedger {
     pub fn new(state: Arc<StateStore>) -> Self {
-        Self { state }
+        Self {
+            state,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.notify.notified()
     }
 
     fn transaction<T>(
@@ -361,6 +375,9 @@ impl AttemptLedger {
                 approvals: Vec::new(),
                 handoff: None,
                 stop_requested: false,
+                model_calls: 0,
+                model_tokens: Some(0),
+                open_model_requests: 0,
             };
             leases::acquire(tx, &key, &scope)?;
             tx.run.current = Some(attempt.clone());
@@ -407,6 +424,50 @@ impl AttemptLedger {
         })
     }
 
+    pub(crate) fn model_intent(
+        &self,
+        key: &AttemptKey,
+        id: &str,
+        binding: Value,
+        claims: Vec<NamespacedStateMutation>,
+    ) -> Result<()> {
+        bounded_id(id)?;
+        digest(&binding)?;
+        ensure!(
+            claims
+                .iter()
+                .all(|m| m.namespace() == "runtime.harness_inbox_v1"),
+            "invalid model intent participant"
+        );
+        let name = format!("model/{}/{}", hash(&key.attempt_id), hash(id));
+        self.transaction(&key.run_id, None, |tx| {
+            ensure!(
+                tx.current(key)?.phase == AttemptPhase::Running
+                    && tx.current(key)?.pending_actions.is_empty(),
+                "model admission closed"
+            );
+            ensure!(
+                self.state.get(NS, &name)?.is_none(),
+                "model request already dispatched"
+            );
+            if let Some(binding) = tx.current(key)?.work {
+                tx.writes.push(crate::work::harness_dispatch_guard(
+                    &self.state,
+                    binding,
+                    &key.run_id,
+                )?);
+            }
+            let a = tx.current_mut(key)?;
+            a.model_calls = a.model_calls.saturating_add(1);
+            a.open_model_requests = a.open_model_requests.saturating_add(1);
+            tx.save_attempt()?;
+            tx.writes.extend(claims.iter().cloned());
+            let event = tx.event(Some(key), "model_request_intent", Some(id), binding.clone())?;
+            tx.writes.push(put(name.clone(), &event.cursor, 0)?);
+            Ok(())
+        })
+    }
+
     /// Record one bounded observation on an active attempt.
     pub fn record_event(
         &self,
@@ -423,6 +484,22 @@ impl AttemptLedger {
                 tx.current(key).is_ok_and(|a| !a.phase.is_terminal()),
                 "attempt closed"
             );
+            if kind == "model_response" {
+                ensure!(
+                    payload.get("request_id").and_then(Value::as_str).is_some(),
+                    "response has no request"
+                );
+                let a = tx.current_mut(key)?;
+                a.open_model_requests = a
+                    .open_model_requests
+                    .checked_sub(1)
+                    .context("model response has no matching intent")?;
+                a.model_tokens = a
+                    .model_tokens
+                    .zip(usage_tokens(&payload["actual_usage"]))
+                    .and_then(|(cur, delta)| cur.checked_add(delta));
+                tx.save_attempt()?;
+            }
             tx.event(Some(key), kind, Some(source_event_id), payload.clone())
         })
     }

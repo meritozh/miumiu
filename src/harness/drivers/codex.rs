@@ -325,12 +325,13 @@ async fn drive(
         storage_id: state.id.clone(),
         profile_rev: req.profile_rev.clone(),
     };
-    events
-        .send(ExternalEvent::Accepted {
+    emit(
+        &events,
+        ExternalEvent::Accepted {
             binding: binding.clone(),
-        })
-        .await
-        .context("attempt event sink closed")?;
+        },
+    )
+    .await?;
     let mut interrupt = None;
     let mut interrupt_deadline = None;
     let mut report = None;
@@ -349,12 +350,12 @@ async fn drive(
         }
         let msg = if let Some(m) = queued.pop_front() {
             m
-        } else if let Some(deadline) = interrupt_deadline {
-            tokio::time::timeout_at(deadline, peer.wire.recv())
-                .await
-                .context("Codex stop outcome unknown")??
         } else {
-            tokio::select! { biased; _=stop.cancelled()=>continue, m=peer.wire.recv()=>m? }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled(), if interrupt_deadline.is_none() => continue,
+                m = peer.wire.recv_until(interrupt_deadline, "Codex stop outcome unknown") => m?,
+            }
         };
         let p = &msg["params"];
         let method = msg["method"].as_str();
@@ -362,15 +363,14 @@ async fn drive(
             && (p["turnId"] == binding.turn_id || p["turn"]["id"] == binding.turn_id);
         if msg.get("id").is_some() && method.is_some() {
             if method == Some("item/tool/call") && same && !stop.is_cancelled() {
-                let answer = reads
-                    .tool(p["tool"].as_str().unwrap_or(""), &p["arguments"], &events)
-                    .await;
-                let ok = answer.is_ok() && !stop.is_cancelled();
-                let text = match answer {
-                    Ok(v) if ok => serde_json::to_string(&v)?,
-                    Err(e) => e.to_string(),
-                    _ => "attempt stopping".into(),
-                };
+                let (ok, text) = reads
+                    .answer_tool(
+                        p["tool"].as_str().unwrap_or(""),
+                        &p["arguments"],
+                        &stop,
+                        &events,
+                    )
+                    .await?;
                 peer.wire.send(&json!({"id":msg["id"],"result":{"contentItems":[{"type":"inputText","text":text}],"success":ok}})).await?;
             } else {
                 peer.deny(&msg).await?;
@@ -383,10 +383,7 @@ async fn drive(
         match method {
             Some("item/agentMessage/delta") => {
                 if let Some(s) = p["delta"].as_str() {
-                    events
-                        .send(ExternalEvent::Progress { text: s.to_owned() })
-                        .await
-                        .context("attempt event sink closed")?;
+                    emit(&events, ExternalEvent::Progress { text: s.to_owned() }).await?;
                 }
             }
             Some("item/completed") => {
@@ -404,13 +401,14 @@ async fn drive(
             }
             Some("turn/completed") => {
                 if let Some((input_tokens, output_tokens)) = fresh_thread_usage {
-                    events
-                        .send(ExternalEvent::Usage {
+                    emit(
+                        &events,
+                        ExternalEvent::Usage {
                             input_tokens,
                             output_tokens,
-                        })
-                        .await
-                        .context("attempt event sink closed")?;
+                        },
+                    )
+                    .await?;
                 }
                 return terminal(&p["turn"], report, &binding);
             }

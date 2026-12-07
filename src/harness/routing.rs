@@ -30,6 +30,70 @@ pub(super) struct Requirements<'a> {
     pub recent_success: Option<&'a str>,
 }
 
+fn candidate_exclusion<'a>(
+    read_feature: bool,
+    workspace_root: &Path,
+    selection: &HarnessSelection,
+    req: &'a Requirements<'a>,
+    native: bool,
+    readonly: bool,
+    approvals: bool,
+    workspace: Option<&Path>,
+    pinned_checkout: Option<&str>,
+) -> Option<(&'static str, &'a str)> {
+    if (selection.workspace.is_some() || readonly && !req.is_work) && workspace.is_none() {
+        return Some((
+            "workspace_unavailable",
+            "checkout does not resolve inside the authorized root",
+        ));
+    }
+    if (readonly || selection.workspace.is_some()) && !read_feature {
+        return Some((
+            "insufficient_isolation",
+            "this bundle has no workspace read grant",
+        ));
+    }
+    if readonly && req.needs_work_mutation {
+        return Some((
+            "scope_unavailable",
+            "a read-only reviewer cannot provide the required coding Work mutation and evidence",
+        ));
+    }
+    if !native {
+        if !readonly || workspace.is_none() || selection.workspace.is_none() && !req.is_work {
+            return Some((
+                "insufficient_isolation",
+                "external review needs a read-only grant for an explicit checkout",
+            ));
+        }
+        if req.hard_model_budget {
+            return Some((
+                "budget_unenforceable",
+                "this adapter cannot enforce hard model limits",
+            ));
+        }
+        return req.external_exclusion.map(|reason| ("scope_unavailable", reason));
+    }
+    if readonly && selection.workspace.is_some() && pinned_checkout.is_none() {
+        return Some((
+            "insufficient_isolation",
+            "the requested checkout has no verifiable Git baseline",
+        ));
+    }
+    if !readonly
+        && !approvals
+        && selection.workspace.is_some()
+        && !req.is_work
+        && workspace != Some(workspace_root)
+    {
+        return Some((
+            "insufficient_isolation",
+            "a narrower chat checkout requires the read-only profile",
+        ));
+    }
+    None
+}
+
 impl HarnessRouter {
     pub fn driver(&self, id: &str) -> Option<ExternalDriver> {
         self.external_drivers.get(id).copied()
@@ -148,57 +212,17 @@ impl HarnessRouter {
                 detail: None,
                 probed_at_ms: chrono::Utc::now().timestamp_millis(),
             };
-            let exclusion = if (selection.workspace.is_some() || readonly && !req.is_work)
-                && workspace.is_none()
-            {
-                Some((
-                    "workspace_unavailable",
-                    "checkout does not resolve inside the authorized root",
-                ))
-            } else if (readonly || selection.workspace.is_some()) && !self.read_feature {
-                Some((
-                    "insufficient_isolation",
-                    "this bundle has no workspace read grant",
-                ))
-            } else if readonly && req.needs_work_mutation {
-                Some(("scope_unavailable","a read-only reviewer cannot provide the required coding Work mutation and evidence"))
-            } else if native {
-                if readonly && selection.workspace.is_some() && pinned_checkout.is_none() {
-                    Some((
-                        "insufficient_isolation",
-                        "the requested checkout has no verifiable Git baseline",
-                    ))
-                } else if !readonly
-                    && !approvals
-                    && selection.workspace.is_some()
-                    && !req.is_work
-                    && workspace.as_deref() != Some(self.workspace.as_path())
-                {
-                    Some((
-                        "insufficient_isolation",
-                        "a narrower chat checkout requires the read-only profile",
-                    ))
-                } else {
-                    None
-                }
-            } else if !readonly
-                || workspace.is_none()
-                || selection.workspace.is_none() && !req.is_work
-            {
-                Some((
-                    "insufficient_isolation",
-                    "external review needs a read-only grant for an explicit checkout",
-                ))
-            } else if req.hard_model_budget {
-                Some((
-                    "budget_unenforceable",
-                    "this adapter cannot enforce hard model limits",
-                ))
-            } else if let Some(reason) = req.external_exclusion {
-                Some(("scope_unavailable", reason))
-            } else {
-                None
-            };
+            let exclusion = candidate_exclusion(
+                self.read_feature,
+                &self.workspace,
+                selection,
+                &req,
+                native,
+                readonly,
+                approvals,
+                workspace.as_deref(),
+                pinned_checkout.as_deref(),
+            );
             if let Some((code, detail)) = exclusion {
                 candidate.available = false;
                 candidate.reason = Some(code.into());

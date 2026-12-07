@@ -111,28 +111,28 @@ impl AttemptCoordinator {
                         .iter()
                         .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
                         .and_then(|c| c.checkout_revision.as_deref());
-                    let checkout = match checkout::Checkout::open(root).await {
-                        Ok(checkout) if expected_commit == Some(checkout.commit.as_str()) => {
-                            checkout
+                    let prepared: std::result::Result<_, String> = async {
+                        let checkout = checkout::Checkout::open(root)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if expected_commit != Some(checkout.commit.as_str()) {
+                            return Err("checkout changed since dispatch".into());
                         }
-                        Ok(_) => {
+                        review
+                            .prepare_report(work, &key.attempt_id, &text, &checkout)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match prepared {
+                        Ok(draft) => Some(draft),
+                        Err(err) => {
                             return self.ledger.finish(
                                 key,
                                 AttemptPhase::Failed,
-                                json!({"error":"invalid work report: checkout changed since dispatch","artifact":artifact,"projection":"external","usage":usage}),
+                                json!({"error":format!("invalid work report: {err}"),"artifact":artifact,"projection":"external","usage":usage}),
                             )
                         }
-                        Err(e) => {
-                            return self.ledger.finish(
-                                key,
-                                AttemptPhase::Failed,
-                                json!({"error":format!("invalid work report: {e}"),"artifact":artifact,"projection":"external","usage":usage}),
-                            )
-                        }
-                    };
-                    match review.prepare_report(work, &key.attempt_id, &text, &checkout).await {
-                        Ok(draft)=>Some(draft),
-                        Err(e)=>return self.ledger.finish(key,AttemptPhase::Failed,json!({"error":format!("invalid work report: {e}"),"artifact":artifact,"projection":"external","usage":usage})),
                     }
                 } else {
                     None
@@ -163,16 +163,16 @@ impl AttemptCoordinator {
             let store = owner
                 .database
                 .context(owner.access(Some(&req.run), Actor::System))?;
-            let _scope =
-                match store.validate_current_guard(&pkg.sources, None, Some(pkg.epoch)) {
-                    Ok(guard) => guard,
-                    Err(_) => return self.ledger.finish(
-                        key,
-                        AttemptPhase::Cancelled,
-                        json!({"error":"authorization changed before settlement","usage":usage}),
-                    ),
-                };
-            return self.ledger.finish(key, phase, report);
+            if store
+                .validate_current_guard(&pkg.sources, None, Some(pkg.epoch))
+                .is_err()
+            {
+                return self.ledger.finish(
+                    key,
+                    AttemptPhase::Cancelled,
+                    json!({"error":"authorization changed before settlement","usage":usage}),
+                );
+            }
         }
         self.ledger.finish(key, phase, report)
     }

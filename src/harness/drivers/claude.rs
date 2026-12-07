@@ -5,7 +5,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{timeout, Instant};
 use uuid::Uuid;
 
 pub(super) const VERSION: &str = "claude-agent-sdk/0.3.322";
@@ -165,19 +165,10 @@ async fn drive(
             .await?;
             stop_deadline = Some(Instant::now() + Duration::from_secs(10));
         }
-        let frame = async {
-            if let Some(deadline) = stop_deadline.or(receipt_deadline) {
-                timeout_at(deadline, wire.recv())
-                    .await
-                    .context("Claude SDK outcome unknown")?
-            } else {
-                wire.recv().await
-            }
-        };
         let msg = tokio::select! {
             biased;
-            _=stop.cancelled(),if stop_deadline.is_none()=>continue,
-            m=frame=>m?,
+            _ = stop.cancelled(), if stop_deadline.is_none() => continue,
+            m = wire.recv_until(stop_deadline.or(receipt_deadline), "Claude SDK outcome unknown") => m?,
         };
         ensure!(
             msg["session"] == binding.thread_id && msg["turn"] == binding.turn_id,
@@ -187,49 +178,47 @@ async fn drive(
             Some("accepted") if !accepted => {
                 accepted = true;
                 receipt_deadline = None;
-                events
-                    .send(ExternalEvent::Accepted {
+                emit(
+                    &events,
+                    ExternalEvent::Accepted {
                         binding: binding.clone(),
-                    })
-                    .await
-                    .context("attempt event sink closed")?;
+                    },
+                )
+                .await?;
             }
             Some("read") => {
-                let read = if accepted && !stop.is_cancelled() {
+                let (ok, text) = if accepted {
                     reads
-                        .tool(msg["tool"].as_str().unwrap_or(""), &msg["args"], &events)
-                        .await
+                        .answer_tool(
+                            msg["tool"].as_str().unwrap_or(""),
+                            &msg["args"],
+                            stop,
+                            &events,
+                        )
+                        .await?
                 } else {
-                    Err(anyhow::anyhow!("attempt cannot read"))
-                };
-                let ok = read.is_ok() && !stop.is_cancelled();
-                let text = match read {
-                    Ok(v) if ok => serde_json::to_string(&v)?,
-                    Err(e) => e.to_string(),
-                    _ => "attempt stopping".into(),
+                    (false, "attempt cannot read".into())
                 };
                 wire.send(&json!({"kind":"read_result","id":msg["id"],"ok":ok,"text":text}))
                     .await?;
             }
             Some("progress") if accepted => {
                 if let Some(s) = msg["text"].as_str() {
-                    events
-                        .send(ExternalEvent::Progress { text: s.into() })
-                        .await
-                        .context("attempt event sink closed")?;
+                    emit(&events, ExternalEvent::Progress { text: s.into() }).await?;
                 }
             }
             Some("result") if accepted => {
                 if let (Some(input_tokens), Some(output_tokens)) =
                     (msg["input_tokens"].as_u64(), msg["output_tokens"].as_u64())
                 {
-                    events
-                        .send(ExternalEvent::Usage {
+                    emit(
+                        &events,
+                        ExternalEvent::Usage {
                             input_tokens,
                             output_tokens,
-                        })
-                        .await
-                        .context("attempt event sink closed")?;
+                        },
+                    )
+                    .await?;
                 }
                 return outcome(&msg, binding);
             }

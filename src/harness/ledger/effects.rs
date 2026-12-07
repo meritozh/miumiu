@@ -244,14 +244,7 @@ impl AttemptLedger {
         a.work_report_applicable = applicable;
         a.phase = phase;
         a.report = Some(report);
-        for approval in &mut a.approvals {
-            if matches!(
-                approval.phase,
-                ApprovalPhase::Pending | ApprovalPhase::Approved
-            ) {
-                approval.phase = ApprovalPhase::Invalidated;
-            }
-        }
+        a.invalidate_approvals();
         if phase.is_terminal() {
             if tx.current(key)?.handoff.is_none() {
                 super::leases::release(tx, key)?;

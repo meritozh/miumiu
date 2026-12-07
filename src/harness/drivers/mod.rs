@@ -24,6 +24,16 @@ pub enum ExternalDriver {
 pub use miumiu_contracts::harness::{
     ExternalEvent, ExternalOutcome, ExternalStart, NativeBinding, Probe,
 };
+pub(super) async fn emit(
+    events: &mpsc::Sender<ExternalEvent>,
+    event: ExternalEvent,
+) -> Result<()> {
+    events
+        .send(event)
+        .await
+        .context("attempt event sink closed")
+}
+
 /// A backend can only receive a blob page after the host has committed the
 /// exact text and its offset. Enumeration uses the same frozen tree.
 struct ReviewReads<'a> {
@@ -91,6 +101,27 @@ impl<'a> ReviewReads<'a> {
         self.reads += 1;
         self.bytes += text.len();
         Ok(page)
+    }
+
+    async fn answer_tool(
+        &mut self,
+        name: &str,
+        args: &serde_json::Value,
+        stop: &CancellationToken,
+        events: &mpsc::Sender<ExternalEvent>,
+    ) -> Result<(bool, String)> {
+        let answer = if stop.is_cancelled() {
+            Err(anyhow::anyhow!("attempt cannot read"))
+        } else {
+            self.tool(name, args, events).await
+        };
+        let ok = answer.is_ok() && !stop.is_cancelled();
+        let text = match answer {
+            Ok(v) if ok => serde_json::to_string(&v)?,
+            Err(e) => e.to_string(),
+            _ => "attempt stopping".into(),
+        };
+        Ok((ok, text))
     }
 }
 

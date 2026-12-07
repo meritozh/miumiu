@@ -16,56 +16,7 @@ pub(super) struct Lease {
     pub key: AttemptKey,
     session_id: String,
     read_only: bool,
-    workspace: Option<Workspace>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Workspace {
-    path: PathBuf,
-    // Canonical names alone can miss a renamed directory or case-insensitive
-    // aliases. Compare the captured object and its ancestors where available.
-    #[cfg(unix)]
-    lineage: Vec<(u64, u64)>,
-}
-
-impl Workspace {
-    fn capture(path: &Path) -> Result<Self> {
-        let path = path
-            .canonicalize()
-            .context("workspace unavailable at dispatch")?;
-        ensure!(path.is_dir(), "workspace is not a directory");
-        #[cfg(unix)]
-        let lineage = {
-            use std::os::unix::fs::MetadataExt;
-            path.ancestors()
-                .map(|p| {
-                    let stat = std::fs::metadata(p)?;
-                    Ok::<_, std::io::Error>((stat.dev(), stat.ino()))
-                })
-                .collect::<std::io::Result<Vec<_>>>()?
-        };
-        Ok(Self {
-            path,
-            #[cfg(unix)]
-            lineage,
-        })
-    }
-
-    fn overlaps(&self, other: &Self) -> bool {
-        #[cfg(unix)]
-        if self
-            .lineage
-            .first()
-            .is_some_and(|id| other.lineage.contains(id))
-            || other
-                .lineage
-                .first()
-                .is_some_and(|id| self.lineage.contains(id))
-        {
-            return true;
-        }
-        self.path.starts_with(&other.path) || other.path.starts_with(&self.path)
-    }
+    workspace: Option<PathBuf>,
 }
 
 const GATE: &str = "meta/lease_revision";
@@ -81,8 +32,13 @@ pub(super) fn acquire(tx: &mut Transaction<'_>, key: &AttemptKey, scope: &Value)
         workspace: scope
             .get("workspace")
             .and_then(Value::as_str)
-            .map(Path::new)
-            .map(Workspace::capture)
+            .map(|p| -> Result<PathBuf> {
+                let path = Path::new(p)
+                    .canonicalize()
+                    .context("workspace unavailable at dispatch")?;
+                ensure!(path.is_dir(), "workspace is not a directory");
+                Ok(path)
+            })
             .transpose()?,
     };
     let revision = tx.ledger.state.get(NS, GATE)?.map_or(0, |r| r.revision);
@@ -113,7 +69,7 @@ pub(super) fn acquire(tx: &mut Transaction<'_>, key: &AttemptKey, scope: &Value)
                     .workspace
                     .as_ref()
                     .zip(active.workspace.as_ref())
-                    .is_some_and(|(a, b)| a.overlaps(b))
+                    .is_some_and(|(a, b)| a.starts_with(b) || b.starts_with(a))
             {
                 Some("workspace_busy")
             } else {

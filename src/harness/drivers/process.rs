@@ -6,7 +6,7 @@ use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -107,6 +107,17 @@ impl Connection {
                 self.partial.clear();
                 return Ok(message);
             }
+        }
+    }
+
+    pub(super) async fn recv_until(
+        &mut self,
+        deadline: Option<Instant>,
+        timeout_msg: &'static str,
+    ) -> Result<Value> {
+        match deadline {
+            Some(at) => timeout_at(at, self.recv()).await.context(timeout_msg)?,
+            None => self.recv().await,
         }
     }
 
