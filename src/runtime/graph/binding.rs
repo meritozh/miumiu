@@ -355,7 +355,7 @@ fn escape_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
 }
 
-fn unescape_pointer_segment(value: &str) -> anyhow::Result<String> {
+pub(crate) fn unescape_pointer_segment(value: &str) -> anyhow::Result<String> {
     let mut output = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {

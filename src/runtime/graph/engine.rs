@@ -28,9 +28,11 @@ use super::model::{
 use super::planner::{
     GraphPlanner, InitialPlanRequest, PlannerObservation, ReplanRequest, ToolContract,
 };
-use super::runtime_executor::{MAX_NODE_INPUT_BYTES, MAX_NODE_OUTPUT_BYTES};
+use super::runtime_executor::{post_dispatch_failure, MAX_NODE_INPUT_BYTES, MAX_NODE_OUTPUT_BYTES};
 use super::store::{CasWrite, GraphStore, Stored};
-use super::templates::{candidate_content_hash, template_content_hash};
+use super::templates::{
+    candidate_content_hash, template_content_hash, validate_schema_instance,
+};
 use super::validator::{validate_graph, validate_plan_revision};
 
 #[cfg(test)]
@@ -1966,7 +1968,7 @@ impl GraphEngine {
                             )
                             .unwrap_or(children);
                         let _ = self.cancel_child_runs(&all_children).await;
-                        return DispatchResult::Failed(post_dispatch_graph_failure(
+                        return DispatchResult::Failed(post_dispatch_failure(
                             attempt.node.effect_class,
                             "child_lineage_limit",
                             anyhow::anyhow!(
@@ -1976,7 +1978,7 @@ impl GraphEngine {
                         ));
                     }
                     Err(error) => {
-                        return DispatchResult::Failed(post_dispatch_graph_failure(
+                        return DispatchResult::Failed(post_dispatch_failure(
                             attempt.node.effect_class,
                             "child_lineage_lookup_failed",
                             error,
@@ -1990,7 +1992,7 @@ impl GraphEngine {
                         &new_child_run_ids,
                     ) {
                         let _ = self.cancel_child_runs(&new_child_run_ids).await;
-                        return DispatchResult::Failed(post_dispatch_graph_failure(
+                        return DispatchResult::Failed(post_dispatch_failure(
                             attempt.node.effect_class,
                             "child_lineage_link_failed",
                             error,
@@ -1999,7 +2001,7 @@ impl GraphEngine {
                 }
                 if result.is_err() {
                     if let Err(error) = self.cancel_child_runs(&new_child_run_ids).await {
-                        return DispatchResult::Failed(post_dispatch_graph_failure(
+                        return DispatchResult::Failed(post_dispatch_failure(
                             attempt.node.effect_class,
                             "child_lineage_cleanup_failed",
                             error,
@@ -2244,7 +2246,7 @@ impl GraphEngine {
                 return self.finish_failure(
                     stored,
                     attempt,
-                    post_dispatch_graph_failure(attempt.node.effect_class, "invalid_output", error),
+                    post_dispatch_failure(attempt.node.effect_class, "invalid_output", error),
                 )
             }
         };
@@ -2252,7 +2254,7 @@ impl GraphEngine {
             return self.finish_failure(
                 stored,
                 attempt,
-                post_dispatch_graph_failure(
+                post_dispatch_failure(
                     attempt.node.effect_class,
                     "output_too_large",
                     anyhow::anyhow!(
@@ -2293,7 +2295,7 @@ impl GraphEngine {
                     revision: stored_revision,
                 },
                 attempt,
-                post_dispatch_graph_failure(
+                post_dispatch_failure(
                     attempt.node.effect_class,
                     "output_record_failed",
                     error,
@@ -2320,7 +2322,7 @@ impl GraphEngine {
                             revision: stored_revision,
                         },
                         attempt,
-                        post_dispatch_graph_failure(
+                        post_dispatch_failure(
                             attempt.node.effect_class,
                             "postcondition_evaluation_failed",
                             error,
@@ -2377,7 +2379,7 @@ impl GraphEngine {
                             revision: stored_revision,
                         },
                         attempt,
-                        post_dispatch_graph_failure(
+                        post_dispatch_failure(
                             attempt.node.effect_class,
                             "edge_evaluation_failed",
                             error,
@@ -2402,7 +2404,7 @@ impl GraphEngine {
                                 revision: stored_revision,
                             },
                             attempt,
-                            post_dispatch_graph_failure(
+                            post_dispatch_failure(
                                 attempt.node.effect_class,
                                 "expansion_enqueue_failed",
                                 error,
@@ -2436,7 +2438,7 @@ impl GraphEngine {
                     revision: stored_revision,
                 },
                 attempt,
-                post_dispatch_graph_failure(
+                post_dispatch_failure(
                     attempt.node.effect_class,
                     "run_state_too_large",
                     error,
@@ -3938,28 +3940,6 @@ fn ensure_run_state_bound(state: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn post_dispatch_graph_failure(
-    effect_class: EffectClass,
-    code: impl Into<String>,
-    error: impl std::fmt::Display,
-) -> NodeExecutionFailure {
-    let message = error.to_string();
-    if effect_class.is_write() {
-        NodeExecutionFailure::effect_unknown(code, message)
-    } else {
-        NodeExecutionFailure::permanent(code, message)
-    }
-}
-
-fn validate_schema_instance(label: &str, schema: &Value, instance: &Value) -> anyhow::Result<()> {
-    let validator = jsonschema::Validator::new(schema)
-        .map_err(|error| anyhow::anyhow!("{label} schema is invalid: {error}"))?;
-    if validator.validate(instance).is_err() {
-        anyhow::bail!("{label} does not satisfy its JSON Schema");
-    }
-    Ok(())
-}
-
 fn push_ready(ready: &mut Vec<String>, node_id: String) {
     if !ready.contains(&node_id) {
         ready.push(node_id);
@@ -4077,7 +4057,6 @@ mod tests {
     };
     use crate::runtime::graph::planner::{
         GraphPlanner, GraphPlannerError, InitialPlanRequest, ReplanRequest, ReplanResult,
-        StaticGraphPlanner,
     };
 
     struct QueueExecutor {
@@ -4157,7 +4136,7 @@ mod tests {
         }
 
         async fn replan(&self, _request: ReplanRequest) -> Result<ReplanResult, GraphPlannerError> {
-            Err(GraphPlannerError::NoStaticReplan)
+            Err(GraphPlannerError::InvalidJson("unexpected replan".to_string()))
         }
     }
 
@@ -4837,10 +4816,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let initial = graph(vec![restricted_node("first")], Vec::new());
         let replacement = graph(vec![restricted_node("second")], Vec::new());
-        let planner = StaticGraphPlanner::new(initial.clone()).with_replan(ReplanResult {
-            graph: replacement,
-            explanation: "use the corrected reasoning node".to_string(),
-        });
+        struct StaticReplanPlanner {
+            initial: GraphDefinition,
+            replan: ReplanResult,
+        }
+        #[async_trait]
+        impl GraphPlanner for StaticReplanPlanner {
+            async fn plan(
+                &self,
+                _request: InitialPlanRequest,
+            ) -> Result<GraphDefinition, GraphPlannerError> {
+                Ok(self.initial.clone())
+            }
+            async fn replan(
+                &self,
+                _request: ReplanRequest,
+            ) -> Result<ReplanResult, GraphPlannerError> {
+                Ok(self.replan.clone())
+            }
+        }
+        let planner = StaticReplanPlanner {
+            initial: initial.clone(),
+            replan: ReplanResult {
+                graph: replacement,
+                explanation: "use the corrected reasoning node".to_string(),
+            },
+        };
         let engine = engine_at(tmp.path().join("store"), executor).with_planner(Arc::new(planner));
 
         let run = engine

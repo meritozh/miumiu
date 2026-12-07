@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 
+use super::frontier::graph_output;
 use super::model::{
     CandidateTestRef, GraphDefinition, GraphRunStatus, NodeKind, TemplateAlias, TemplateCandidate,
     TemplateCandidateStatus, TemplateValidationReport, ValueBinding, WorkflowTemplateVersion,
@@ -885,22 +886,7 @@ fn decode_pointer(pointer: &str) -> Result<Vec<String>> {
     }
     pointer[1..]
         .split('/')
-        .map(|token| {
-            let mut decoded = String::with_capacity(token.len());
-            let mut chars = token.chars();
-            while let Some(ch) = chars.next() {
-                if ch == '~' {
-                    match chars.next() {
-                        Some('0') => decoded.push('~'),
-                        Some('1') => decoded.push('/'),
-                        _ => anyhow::bail!("invalid JSON Pointer escape in '{pointer}'"),
-                    }
-                } else {
-                    decoded.push(ch);
-                }
-            }
-            Ok(decoded)
-        })
+        .map(super::binding::unescape_pointer_segment)
         .collect()
 }
 
@@ -929,7 +915,7 @@ fn redact_graph(graph: &mut GraphDefinition, source_inputs: Option<&Value>) -> R
     Ok(())
 }
 
-fn collect_sensitive_strings(
+pub(crate) fn collect_sensitive_strings(
     value: &Value,
     sensitive_context: bool,
     output: &mut BTreeSet<String>,
@@ -952,7 +938,7 @@ fn collect_sensitive_strings(
     }
 }
 
-fn redact_graph_value(
+pub(crate) fn redact_graph_value(
     value: &mut Value,
     sensitive_context: bool,
     sensitive_strings: &BTreeSet<String>,
@@ -1275,24 +1261,7 @@ fn materialize_node_input_bindings(graph: &mut GraphDefinition, inputs: &Value) 
     Ok(())
 }
 
-fn graph_output(graph: &GraphDefinition, state: &Value) -> Value {
-    let nodes = state.get("nodes").and_then(Value::as_object);
-    if graph.terminal_node_ids.len() == 1 {
-        return nodes
-            .and_then(|nodes| nodes.get(&graph.terminal_node_ids[0]))
-            .cloned()
-            .unwrap_or(Value::Null);
-    }
-    let mut output = Map::new();
-    for terminal_node_id in &graph.terminal_node_ids {
-        if let Some(value) = nodes.and_then(|nodes| nodes.get(terminal_node_id)) {
-            output.insert(terminal_node_id.clone(), value.clone());
-        }
-    }
-    Value::Object(output)
-}
-
-fn validate_schema_instance(label: &str, schema: &Value, instance: &Value) -> Result<()> {
+pub(crate) fn validate_schema_instance(label: &str, schema: &Value, instance: &Value) -> Result<()> {
     let validator = jsonschema::Validator::new(schema)
         .map_err(|error| anyhow::anyhow!("{label} schema is invalid: {error}"))?;
     validator

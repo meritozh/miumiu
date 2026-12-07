@@ -119,8 +119,6 @@ pub enum GraphPlannerError {
     InvalidGraph(#[source] GraphValidationErrors),
     #[error("planner generated an incompatible graph: {0}")]
     IncompatibleGraph(String),
-    #[error("no static replan result was configured")]
-    NoStaticReplan,
 }
 
 #[async_trait]

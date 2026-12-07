@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -257,65 +257,6 @@ impl GraphPlanner for LlmGraphPlanner {
 
 /// A deterministic planner for engine tests and offline operation.
 ///
-/// It applies the same request, tool-contract, graph-limit, and graph validation
-/// gates as the LLM-backed planner.
-#[derive(Debug, Clone)]
-pub struct StaticGraphPlanner {
-    initial: GraphDefinition,
-    replan: Option<ReplanResult>,
-    policy: PlannerPolicy,
-}
-
-impl StaticGraphPlanner {
-    pub fn new(initial: GraphDefinition) -> Self {
-        Self {
-            initial,
-            replan: None,
-            policy: PlannerPolicy::default(),
-        }
-    }
-
-    pub fn with_replan(mut self, replan: ReplanResult) -> Self {
-        self.replan = Some(replan);
-        self
-    }
-
-    pub fn with_policy(mut self, policy: PlannerPolicy) -> Self {
-        self.policy = policy;
-        self
-    }
-}
-
-#[async_trait]
-impl GraphPlanner for StaticGraphPlanner {
-    async fn plan(
-        &self,
-        request: InitialPlanRequest,
-    ) -> Result<GraphDefinition, GraphPlannerError> {
-        validate_policy(&self.policy)?;
-        validate_initial_request(&request, &self.policy)?;
-        validate_generated_graph(&self.initial, &request.available_tools, &self.policy, None)?;
-        Ok(self.initial.clone())
-    }
-
-    async fn replan(&self, request: ReplanRequest) -> Result<ReplanResult, GraphPlannerError> {
-        validate_policy(&self.policy)?;
-        validate_replan_request(&request, &self.policy)?;
-        let result = self
-            .replan
-            .as_ref()
-            .ok_or(GraphPlannerError::NoStaticReplan)?;
-        validate_explanation(&result.explanation, &self.policy)?;
-        validate_generated_graph(
-            &result.graph,
-            &request.available_tools,
-            &self.policy,
-            Some(&request.current_plan),
-        )?;
-        Ok(result.clone())
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InitialPrompt<'a> {
@@ -416,11 +357,11 @@ fn serialize_sanitized_prompt(
     prompt: &impl Serialize,
     source_inputs: &Value,
 ) -> Result<String, GraphPlannerError> {
-    let mut sensitive_strings = HashSet::new();
-    collect_sensitive_strings(source_inputs, false, &mut sensitive_strings);
+    let mut sensitive_strings = BTreeSet::new();
+    super::templates::collect_sensitive_strings(source_inputs, false, &mut sensitive_strings);
     let mut value = serde_json::to_value(prompt)
         .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))?;
-    sanitize_planner_value(&mut value, false, &sensitive_strings);
+    super::templates::redact_graph_value(&mut value, false, &sensitive_strings);
     serde_json::to_string(&value)
         .map_err(|error| GraphPlannerError::InvalidRequest(error.to_string()))
 }
@@ -454,130 +395,6 @@ fn build_replan_prompt(
         replans_already_used: request.replan_count,
     };
     serialize_sanitized_prompt(&prompt, &request.source_inputs)
-}
-
-fn collect_sensitive_strings(value: &Value, sensitive_context: bool, output: &mut HashSet<String>) {
-    match value {
-        Value::Object(object) => {
-            for (key, child) in object {
-                collect_sensitive_strings(child, sensitive_context || is_secret_key(key), output);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_sensitive_strings(item, sensitive_context, output);
-            }
-        }
-        Value::String(text) if sensitive_context || looks_like_credential(text) => {
-            output.insert(text.clone());
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-    }
-}
-
-fn sanitize_planner_value(
-    value: &mut Value,
-    sensitive_context: bool,
-    sensitive_strings: &HashSet<String>,
-) {
-    match value {
-        Value::Object(object) => {
-            for (key, child) in object {
-                let sensitive = sensitive_context || is_secret_key(key);
-                if sensitive {
-                    redact_typed_value(child);
-                } else {
-                    sanitize_planner_value(child, false, sensitive_strings);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                sanitize_planner_value(item, sensitive_context, sensitive_strings);
-            }
-        }
-        Value::String(text)
-            if sensitive_context
-                || sensitive_strings.contains(text)
-                || looks_like_credential(text) =>
-        {
-            *text = "[REDACTED]".to_string();
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-    }
-}
-
-fn redact_typed_value(value: &mut Value) {
-    *value = match value {
-        Value::Null => Value::Null,
-        Value::Bool(_) => Value::Bool(false),
-        Value::Number(_) => Value::from(0),
-        Value::String(_) => Value::String("[REDACTED]".to_string()),
-        Value::Array(_) => Value::Array(Vec::new()),
-        Value::Object(_) => Value::Object(Default::default()),
-    };
-}
-
-fn is_secret_key(key: &str) -> bool {
-    let normalized = key
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    matches!(
-        normalized.as_str(),
-        "password"
-            | "passwd"
-            | "secret"
-            | "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "apikey"
-            | "authorization"
-            | "cookie"
-            | "sessioncookie"
-            | "privatekey"
-            | "clientsecret"
-            | "accesskey"
-            | "secretkey"
-            | "credential"
-            | "credentials"
-    ) || normalized.ends_with("password")
-        || normalized.ends_with("secret")
-        || normalized.ends_with("token")
-        || normalized.ends_with("apikey")
-        || normalized.ends_with("privatekey")
-        || normalized.ends_with("clientsecret")
-}
-
-fn looks_like_credential(text: &str) -> bool {
-    let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("bearer ")
-        || lower.contains("basic ")
-        || lower.starts_with("sk-")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("github_pat_")
-        || lower.starts_with("xox")
-        || trimmed.starts_with("AIza")
-        || trimmed.contains("-----BEGIN PRIVATE KEY-----")
-    {
-        return true;
-    }
-    let jwt_like = trimmed.len() >= 32
-        && trimmed.split('.').count() == 3
-        && trimmed
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
-    let entropy_like = trimmed.len() >= 32
-        && !trimmed.chars().any(char::is_whitespace)
-        && trimmed
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '+' | '/' | '='))
-        && trimmed.chars().any(|ch| ch.is_ascii_lowercase())
-        && trimmed.chars().any(|ch| ch.is_ascii_uppercase())
-        && trimmed.chars().any(|ch| ch.is_ascii_digit());
-    jwt_like || entropy_like
 }
 
 fn parse_initial_response(
@@ -1302,10 +1119,10 @@ fn replan_sources(request: &ReplanRequest) -> Vec<mmdb::context::RecordPin> {
 }
 
 pub(crate) fn sanitized_observation(mut value: Value, source_inputs: &Value) -> Value {
-    let mut secrets = HashSet::new();
-    collect_sensitive_strings(source_inputs, false, &mut secrets);
-    collect_sensitive_strings(&value, false, &mut secrets);
-    sanitize_planner_value(&mut value, false, &secrets);
+    let mut secrets = BTreeSet::new();
+    super::templates::collect_sensitive_strings(source_inputs, false, &mut secrets);
+    super::templates::collect_sensitive_strings(&value, false, &mut secrets);
+    super::templates::redact_graph_value(&mut value, false, &secrets);
     value
 }
 

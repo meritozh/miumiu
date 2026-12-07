@@ -802,11 +802,12 @@ fn bounded_output(
     })
 }
 
-fn post_dispatch_failure(
+pub(crate) fn post_dispatch_failure(
     effect_class: EffectClass,
     code: impl Into<String>,
-    message: impl Into<String>,
+    error: impl std::fmt::Display,
 ) -> NodeExecutionFailure {
+    let message = error.to_string();
     if effect_class.is_write() {
         NodeExecutionFailure::effect_unknown(code, message)
     } else {
