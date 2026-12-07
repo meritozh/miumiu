@@ -114,29 +114,6 @@ pub struct ToolSetSnapshot {
 }
 
 impl ToolSetSnapshot {
-    /// A host grant may narrow the existing delegate operation for this
-    /// request. Its feature instance and effect classification stay intact.
-    pub(crate) fn bind_delegate(
-        &mut self,
-        granted: &Self,
-        handler: Arc<dyn crate::tools::types::ToolHandler>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.scope == granted.scope && self.feature_digest == granted.feature_digest,
-            "delegate scope changed"
-        );
-        let mut entry = granted
-            .tools
-            .get("delegate")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("delegate feature not granted"))?;
-        entry.tool.handler = handler;
-        entry.tool.description="Execute the child review authorized for this turn and return its report. The host supplies the exact task, profile and checkout.".into();
-        entry.tool.input_schema =
-            serde_json::json!({"type":"object","properties":{},"additionalProperties":false});
-        Arc::make_mut(&mut self.tools).insert("delegate".into(), entry);
-        Ok(())
-    }
     pub(crate) fn execution(&self) -> Option<&crate::runtime::execution::ExecutionHandle> {
         self.execution.as_ref()
     }

@@ -150,7 +150,6 @@ impl EffectiveGrant {
         &mut self,
         selected: &Candidate,
         external: bool,
-        has_delegate: bool,
         work_transfer: bool,
     ) -> Result<()> {
         self.read_only |= selected.capabilities.read_only;
@@ -176,7 +175,7 @@ impl EffectiveGrant {
                 "target cannot enforce inherited budget or access scope"
             );
             ensure!(
-                !has_delegate && allowed("list_files") && allowed("read_file"),
+                allowed("list_files") && allowed("read_file"),
                 "target exceeds tool grant"
             );
             self.tools = Some(
@@ -185,13 +184,6 @@ impl EffectiveGrant {
                     .collect(),
             );
         } else {
-            ensure!(
-                !has_delegate
-                    || ["delegate", "list_files", "read_file"]
-                        .into_iter()
-                        .all(allowed),
-                "target cannot honor the child grant"
-            );
             ensure!(
                 !work_transfer || allowed("work_report") || allowed("work_request_input"),
                 "target has no granted Work reporting tool"
@@ -299,7 +291,6 @@ impl AttemptLedger {
         }
         let mut spend = Spend::zero();
         let mut requests = BTreeSet::new();
-        let mut children = BTreeSet::new();
         let mut cursor = 0;
         // Bound this observation to the head that was present at entry. Control
         // admission separately checks the same cursor in its MMDB transaction.
@@ -331,34 +322,11 @@ impl AttemptLedger {
                         ensure!(requests.remove(id), "model response has no matching intent");
                         spend.add(Some(0), tokens(&event.payload["actual_usage"]));
                     }
-                    "child_reserved" => {
-                        let id = event.payload["child_run_id"]
-                            .as_str()
-                            .context("child reservation has no identity")?;
-                        ensure!(children.insert(id.to_owned()), "repeated child reservation");
-                    }
-                    "child_usage" => {
-                        let id = event.payload["child_run_id"]
-                            .as_str()
-                            .context("child usage has no identity")?;
-                        ensure!(
-                            children.remove(id),
-                            "child usage has no matching reservation"
-                        );
-                        spend.add(
-                            event.payload["model_calls"].as_u64(),
-                            tokens(&event.payload["usage"]),
-                        );
-                    }
                     _ => {}
                 }
             }
         }
         if !requests.is_empty() {
-            spend.tokens = None;
-        }
-        if !children.is_empty() {
-            spend.calls = None;
             spend.tokens = None;
         }
         Ok(spend)
@@ -401,7 +369,6 @@ impl AttemptCoordinator {
         let evaluate = async {
             ensure!(
                 key.fence < 16
-                    && attempt.scope["parent"].is_null()
                     && attempt.pending_actions.is_empty()
                     && matches!(
                         attempt.phase,
@@ -449,40 +416,8 @@ impl AttemptCoordinator {
             grant.narrow(
                 candidate,
                 self.registry.driver(profile).is_some(),
-                !attempt.scope["delegate"].is_null(),
                 attempt.work.is_some(),
             )?;
-            if !attempt.scope["delegate"].is_null() {
-                let child: super::delegate::GrantRevision =
-                    serde_json::from_value(attempt.scope["delegate"].clone())?;
-                let selection = HarnessSelection {
-                    fixed: Some(child.profile.clone()),
-                    workspace: Some(child.workspace.clone()),
-                    read_only: true,
-                    ..Default::default()
-                };
-                let child_route = self
-                    .registry
-                    .evaluate(
-                        &selection,
-                        Requirements {
-                            work_root: None,
-                            is_work: false,
-                            needs_work_mutation: false,
-                            hard_model_budget: grant.hard(),
-                            external_exclusion: None,
-                            recent_success: None,
-                        },
-                    )
-                    .await;
-                ensure!(
-                    child_route.selected.as_ref() == Some(&child.profile)
-                        && child_route.candidates.iter().any(|c| c.available
-                            && c.profile_rev == child.revision
-                            && c.checkout_revision.as_deref() == Some(&child.checkout)),
-                    "delegated profile or checkout changed"
-                );
-            }
             Ok::<_, anyhow::Error>(candidate.profile_rev.clone())
         }
         .await;

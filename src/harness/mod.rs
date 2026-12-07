@@ -1,13 +1,11 @@
 //! The daemon owns routing, attempt identity and settlement across all harnesses.
 mod adviser;
 mod coordinator;
-pub(crate) mod delegate;
 mod disclosure;
 mod draft;
 mod evidence;
 pub(crate) mod git_tools;
 mod handoff;
-pub use delegate::DelegateGrant;
 mod driver;
 pub(crate) mod drivers;
 pub mod inbox;

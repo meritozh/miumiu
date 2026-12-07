@@ -20,15 +20,6 @@ pub struct SelectionArgs {
     /// Require this exact profile, or omit for automatic routing.
     #[arg(long)]
     profile: Option<String>,
-    /// Authorize one child execution by the specified profile in this checkout.
-    #[arg(long,requires_all=["delegate_task","checkout"])]
-    delegate_profile: Option<String>,
-    /// The exact task approved for this child.
-    #[arg(long, requires = "delegate_profile")]
-    delegate_task: Option<String>,
-    /// Copy only eligible settled parent facts into the child.
-    #[arg(long, requires = "delegate_profile")]
-    delegate_fork: bool,
     /// Explicitly authorize a read-only review in this checkout.
     #[arg(long)]
     checkout: Option<PathBuf>,
@@ -51,14 +42,6 @@ fn parse_pin(input: &str) -> Result<mmdb::context::RecordPin, String> {
 impl SelectionArgs {
     fn selection(self) -> HarnessSelection {
         HarnessSelection {
-            delegate: self
-                .delegate_profile
-                .zip(self.delegate_task)
-                .map(|(profile, task)| crate::harness::DelegateGrant {
-                    profile,
-                    task,
-                    fork: self.delegate_fork,
-                }),
             fixed: self.profile,
             read_only: self.checkout.is_some(),
             workspace: self.checkout,

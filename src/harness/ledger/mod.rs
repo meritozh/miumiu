@@ -1,7 +1,6 @@
 //! The dispatch commit is the last durable boundary before driver I/O. The
 //! run head serializes all facts for that run, including control and replay.
 //! A receipt found after a lost commit acknowledgement requires a durable read.
-mod child;
 mod control;
 mod effects;
 mod leases;

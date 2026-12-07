@@ -979,7 +979,6 @@ impl SessionAgent {
         let result = self
             .harness
             .execute(crate::harness::TurnRequest {
-                parent: None,
                 selection: input.selection,
                 run: model_context,
                 turn: agent_turn,

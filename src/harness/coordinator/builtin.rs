@@ -39,10 +39,8 @@ impl AttemptCoordinator {
         } else {
             None
         };
-        let delegate = crate::harness::delegate::BoundDelegate::bind(self, req, key)?;
         let native = NativeAttempt {
             grant: grant.clone(),
-            delegate,
             key: key.clone(),
             ledger: self.ledger.clone(),
             tools,
@@ -52,7 +50,7 @@ impl AttemptCoordinator {
         let local = req.turn.attempt_turn();
         let previous_items = req.context.projected_turn().await.0.items.len();
         let mut prefixes = Vec::new();
-        if req.work.is_none() && req.parent.is_none() {
+        if req.work.is_none() {
             let prompt = req.prompts.render(
                 req.agent.feature_scope(),
                 req.features,
@@ -140,7 +138,7 @@ impl AttemptCoordinator {
         };
         if grant.unresolved(self, &self.ledger.attempt(key)?.context("missing attempt")?)? {
             phase = AttemptPhase::NeedsReconciliation;
-            report["error"] = "model or child usage requires reconciliation".into();
+            report["error"] = "model usage requires reconciliation".into();
         }
         if phase == AttemptPhase::Settled {
             let (turn, _) = req.context.projected_turn().await;

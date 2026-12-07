@@ -84,7 +84,6 @@ pub(crate) struct AgentRunControl {
     budget: AgentRunBudget,
     started_at: tokio::time::Instant,
     model_iterations: AtomicUsize,
-    child_meter: Mutex<(usize, u64)>,
     usage: Mutex<Option<TokenUsage>>,
     stop: Mutex<Option<ControlledStop>>,
 }
@@ -96,7 +95,6 @@ impl AgentRunControl {
             budget,
             started_at: tokio::time::Instant::now(),
             model_iterations: AtomicUsize::new(0),
-            child_meter: Default::default(),
             usage: Mutex::new(None),
             stop: Mutex::new(None),
         }
@@ -216,12 +214,10 @@ impl AgentRunControl {
         self.model_iterations.load(Ordering::SeqCst)
     }
     fn charged_tokens(&self) -> u64 {
-        let held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner()).1;
-        self.usage().total_tokens.saturating_add(held)
+        self.usage().total_tokens
     }
     fn charged_calls(&self) -> usize {
-        let held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner()).0;
-        self.model_iterations().saturating_add(held)
+        self.model_iterations()
     }
     pub(crate) fn output_bound(
         &self,
@@ -245,62 +241,6 @@ impl AgentRunControl {
         } else {
             requested.min(left)
         })
-    }
-    pub(crate) fn stop_if_budget_uncertain(&self) {
-        if self.budget.max_total_tokens.is_some() || self.budget.max_model_iterations.is_some() {
-            self.stop(ControlledStop::TokenBudget);
-        }
-    }
-    pub(crate) fn child_budget(
-        &self,
-        external: bool,
-    ) -> Result<crate::harness::delegate::ChildBudget> {
-        let model_calls = self.budget.max_model_iterations.map_or(8, |limit| {
-            limit.get().saturating_sub(self.charged_calls()).min(8)
-        });
-        let tokens = self.budget.max_total_tokens.map_or(65536, |limit| {
-            limit.get().saturating_sub(self.charged_tokens()).min(65536)
-        });
-        let duration_ms = self.deadline().map_or(300_000, |end| {
-            end.saturating_duration_since(tokio::time::Instant::now())
-                .as_millis()
-                .min(300_000) as u64
-        });
-        anyhow::ensure!(
-            model_calls > 0 && tokens > 0 && duration_ms > 0,
-            "parent budget exhausted"
-        );
-        anyhow::ensure!(
-            !external
-                || self.budget.max_total_tokens.is_none()
-                    && self.budget.max_model_iterations.is_none()
-                    && self.budget.max_duration.is_none(),
-            "child backend cannot enforce parent budget"
-        );
-        Ok(crate::harness::delegate::ChildBudget {
-            model_calls: (!external).then_some(model_calls),
-            tokens: (!external).then_some(tokens),
-            duration_ms,
-        })
-    }
-    pub(crate) fn hold_child(&self, b: &crate::harness::delegate::ChildBudget) {
-        let mut held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner());
-        held.0 = held.0.saturating_add(b.model_calls.unwrap_or_default());
-        held.1 = held.1.saturating_add(b.tokens.unwrap_or_default());
-    }
-    pub(crate) fn settle_child(
-        &self,
-        b: &crate::harness::delegate::ChildBudget,
-        calls: usize,
-        usage: TokenUsage,
-    ) {
-        self.record_usage(usage);
-        let mut held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner());
-        held.0 = held
-            .0
-            .saturating_sub(b.model_calls.unwrap_or_default())
-            .saturating_add(calls);
-        held.1 = held.1.saturating_sub(b.tokens.unwrap_or_default());
     }
     pub(crate) fn require_reported_usage(&self, usage: Option<&TokenUsage>) -> Result<()> {
         if self.budget.max_total_tokens.is_some() && usage.is_none() {
@@ -806,9 +746,7 @@ where
             {
                 attempt.check()?;
                 let mut selected = attempt.tools.unwrap_or_else(|| snapshot.clone());
-                if let Some(delegate) = attempt.delegate {
-                    selected.bind_delegate(&snapshot, delegate.handler(params.control.clone()))?;
-                } else if params.control.execution.is_none() {
+                if params.control.execution.is_none() {
                     // A chat child needs its own explicit grant and fenced Run.
                     selected.remove_tool("delegate");
                 }

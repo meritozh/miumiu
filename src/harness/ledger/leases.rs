@@ -71,7 +71,6 @@ impl Workspace {
 const GATE: &str = "meta/lease_revision";
 
 pub(super) fn acquire(tx: &mut Transaction<'_>, key: &AttemptKey, scope: &Value) -> Result<()> {
-    let parent = super::child::guard(tx, scope)?;
     let next = Lease {
         key: key.clone(),
         session_id: tx.run.session_id.clone(),
@@ -95,11 +94,6 @@ pub(super) fn acquire(tx: &mut Transaction<'_>, key: &AttemptKey, scope: &Value)
             .scan_page_after(NS, "open/", after.as_deref(), 32, 128)?;
         for item in page.entries {
             let active: Lease = serde_json::from_value(item.value)?;
-            // The child only reads immutable Git objects through the parent's
-            // pinned grant. It cannot touch the parent's working tree.
-            if parent.as_ref() == Some(&active.key) {
-                continue;
-            }
             if tx.run.current.as_ref().is_some_and(|a| {
                 a.key == active.key && a.phase.is_terminal() && a.handoff.is_some()
             }) {

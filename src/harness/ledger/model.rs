@@ -36,8 +36,6 @@ impl AttemptLedger {
                     &key.run_id,
                 )?);
             }
-            let scope = tx.current(key)?.scope.clone();
-            super::child::guard(tx, &scope)?;
             tx.writes.extend(claims.iter().cloned());
             let event = tx.event(Some(key), "model_request_intent", Some(id), binding.clone())?;
             tx.writes.push(put(name.clone(), &event.cursor, 0)?);

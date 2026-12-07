@@ -51,7 +51,6 @@ pub struct AttemptCoordinator {
 }
 
 pub(crate) struct TurnRequest<'a> {
-    pub parent: Option<&'a super::delegate::ChildBinding>,
     pub selection: HarnessSelection,
     pub run: RunContext,
     pub turn: &'a AgentTurn,
@@ -195,7 +194,7 @@ impl AttemptCoordinator {
         &self,
         mut req: TurnRequest<'_>,
     ) -> Result<Option<ConversationTurnRecord>> {
-        if req.work.is_none() && req.parent.is_none() && req.selection.preference.is_none() {
+        if req.work.is_none() && req.selection.preference.is_none() {
             req.selection.preference = self.preference(&req.run.thread_id)?;
         }
         let recent = self.ledger.recent_success(&req.run.thread_id)?;
@@ -354,21 +353,10 @@ impl AttemptCoordinator {
             grant.narrow(
                 selected,
                 driver.is_some(),
-                req.selection.delegate.is_some(),
                 prior.is_some() && req.work.is_some(),
             )?;
-            if let Some(parent) = req.parent {
-                parent.check_candidate(selected)?;
-            }
-            let delegate = super::delegate::validate_grant(self, &req, selected, &decision).await?;
-            if let Some(previous) = &prior {
-                ensure!(
-                    serde_json::to_value(&delegate)? == previous.scope["delegate"],
-                    "delegated authority changed during handoff"
-                );
-            }
             let scope = json!({"run":req.run,"external_driver":driver.is_some(),"checkout_revision":selected.checkout_revision,"host":decision.host,"effective_grant":grant,"read_only":grant.read_only,"approve_writes":grant.approve_writes,
-                "delegate":delegate,"parent":req.parent,"sources":package.sources,"epoch":package.epoch,"disclose_history":req.selection.disclose_history,
+                "sources":package.sources,"epoch":package.epoch,"disclose_history":req.selection.disclose_history,
                 "disclose_preferences":req.selection.disclose_preferences,"preferences_digest":self.orders_digest(&req.selection),
                 "workspace":decision.workspace,"work":req.run.work,"spec_revision":req.work.map(|w|w.spec_revision),
                 "control_revision":req.work.map(|w|w.control_revision),"input_digest":blake3::hash(&serde_json::to_vec(req.canonical)?).to_hex().to_string(),
@@ -538,10 +526,7 @@ impl AttemptCoordinator {
             .ledger
             .current(&key.run_id)?
             .context("lost dispatch authority")?;
-        let stopped = req.turn.is_aborted()
-            || req
-                .parent
-                .is_some_and(|p| !self.ledger.child_parent_active(&p.key).unwrap_or(false));
+        let stopped = req.turn.is_aborted();
         if stopped
             && matches!(
                 current.phase,
@@ -564,5 +549,14 @@ impl AttemptCoordinator {
                 AttemptPhase::Dispatching | AttemptPhase::Running
             )
             || req.lease.as_ref().and_then(|l| l.stopped()).is_some())
+    }
+
+    pub(crate) fn stop_tasks(&self) {
+        self.shutdown.cancel();
+        self.tasks.close();
+    }
+
+    pub(crate) async fn join_tasks(&self) {
+        self.tasks.wait().await;
     }
 }

@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub(crate) struct NativeAttempt {
-    pub delegate: Option<super::delegate::BoundDelegate>,
     pub profile: Option<super::HarnessProfile>,
     pub grant: super::handoff::EffectiveGrant,
     pub ledger: AttemptLedger,
@@ -36,13 +35,6 @@ impl NativeAttempt {
             current.key == self.key && current.phase == AttemptPhase::Running,
             "attempt cancelled or fenced"
         );
-        if let Some(binding) = current.scope.get("parent").filter(|p| !p.is_null()) {
-            let parent: super::delegate::ChildBinding = serde_json::from_value(binding.clone())?;
-            ensure!(
-                self.ledger.child_parent_active(&parent.key)?,
-                "parent grant expired"
-            );
-        }
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 mod input;
 mod tool_receipt;
 pub use input::*;
-use miumiu_core::{RunContext, RunKind, RunPhase};
+use miumiu_core::{RunKind, RunPhase};
 use serde::{Deserialize, Serialize};
 pub use tool_receipt::ToolCallEntry;
 
@@ -115,9 +115,6 @@ pub trait RunProjections: Send + Sync {
         Ok(false)
     }
     fn claim_chat_session(&self, id: &str) -> anyhow::Result<()>;
-    fn claim_delegated_session(&self, _context: &RunContext) -> anyhow::Result<()> {
-        anyhow::bail!("delegation unavailable")
-    }
     fn work_session_owner(&self, id: &str) -> anyhow::Result<Option<miumiu_core::WorkId>>;
     fn tool_receipts(
         &self,

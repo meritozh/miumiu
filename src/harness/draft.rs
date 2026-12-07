@@ -107,12 +107,6 @@ impl AttemptCoordinator {
         if draft.key != attempt.key || draft.base_cursor > snapshot.last_cursor {
             return None;
         }
-        if let Some(parent) = attempt.scope.pointer("/parent/key") {
-            let parent: AttemptKey = serde_json::from_value(parent.clone()).ok()?;
-            if !self.ledger().child_parent_active(&parent).ok()? {
-                return None;
-            }
-        }
         let context = self.context.get()?.upgrade()?;
         let store = context
             .database

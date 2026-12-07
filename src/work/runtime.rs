@@ -590,11 +590,6 @@ impl WorkRuntime {
                 }
                 *root = path;
             }
-            if spec.harness.delegate.is_some() {
-                return Err(WorkError::Invalid(
-                    "use the Work mandate for child execution",
-                ));
-            }
             if spec.harness.disclose_history
                 || spec.harness.disclose_preferences
                 || !spec.harness.preference_sources.is_empty()

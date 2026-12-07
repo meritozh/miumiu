@@ -178,10 +178,6 @@ pub struct RuntimeStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "purpose", rename_all = "snake_case")]
 pub(crate) enum InternalSessionPurpose {
-    HarnessChild {
-        parent_run_id: String,
-        run_id: String,
-    },
     WorkContent {
         work_id: miumiu_core::WorkId,
     },

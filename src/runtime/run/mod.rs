@@ -78,17 +78,6 @@ impl RunEngine {
         self.begin_owned(context).await
     }
 
-    pub async fn begin_delegated(&self, context: RunContext) -> anyhow::Result<RunGuard> {
-        anyhow::ensure!(
-            context.kind == RunKind::Subagent
-                && context.work.is_none()
-                && context.parent_run_id.is_some(),
-            "invalid child Run"
-        );
-        self.projections.claim_delegated_session(&context)?;
-        self.begin_owned(context).await
-    }
-
     async fn begin_owned(&self, context: RunContext) -> anyhow::Result<RunGuard> {
         anyhow::ensure!(
             self.get_run(&context.run_id)?
@@ -538,24 +527,6 @@ impl miumiu_contracts::run::RunProjections for RuntimeStore {
     }
     fn claim_chat_session(&self, id: &str) -> anyhow::Result<()> {
         RuntimeStore::claim_chat_session(self, id)
-    }
-    fn claim_delegated_session(&self, run: &RunContext) -> anyhow::Result<()> {
-        let parent = run
-            .parent_run_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("child lacks parent"))?;
-        let ledger = crate::harness::ledger::AttemptLedger::new(self.shared_state());
-        anyhow::ensure!(
-            ledger.owns_child(parent, &run.run_id)?,
-            "child lacks a parent reservation"
-        );
-        self.claim_internal_session(
-            &run.thread_id,
-            crate::runtime::store::InternalSessionPurpose::HarnessChild {
-                parent_run_id: parent.clone(),
-                run_id: run.run_id.clone(),
-            },
-        )
     }
     fn work_session_owner(&self, id: &str) -> anyhow::Result<Option<miumiu_core::WorkId>> {
         RuntimeStore::work_session_owner(self, id)
