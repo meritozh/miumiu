@@ -21,4 +21,4 @@ pub use planner::{
     ReplanResult, ToolContract,
 };
 pub use runtime_executor::RuntimeGraphExecutor;
-pub use templates::{SaveTemplateRequest, TemplateManager, TemplateSelector};
+pub use templates::{SaveTemplateRequest, TemplateSelector};

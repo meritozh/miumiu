@@ -491,8 +491,6 @@ async fn start_services<B: Bundle>(
                 &config,
                 &tools,
                 extension_skills,
-                graph.as_deref(),
-                &default_features,
                 cleanup,
             )
             .await?,
@@ -520,28 +518,15 @@ async fn start_services<B: Bundle>(
         cleanup
             .tool_registrations
             .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
-        graph_services
-            .engine
-            .set_tool_contracts(tool_contracts(&tools, &default_features)?)
-            .await;
     }
 
     #[cfg(feature = "feature-mcp")]
     let mcp = if compiled.contains(&crate::features::EXTENSION_MCP) {
-        let graph_services = graph
-            .as_deref()
-            .expect("graph runtime must be started for MCP feature");
-        Some(
-            start_mcp(
-                &config,
-                &tools,
-                graph_services,
-                &default_features,
-                extension_mcp_servers,
-                cleanup,
-            )
-            .await?,
-        )
+        anyhow::ensure!(
+            graph.is_some(),
+            "graph runtime must be started for MCP feature"
+        );
+        Some(start_mcp(&config, &tools, extension_mcp_servers, cleanup).await?)
     } else {
         None
     };
@@ -887,9 +872,6 @@ async fn start_graph(
                 LlmGraphPlanner::new(router.clone()).with_context(coordinator.clone()),
             )),
     );
-    engine
-        .set_tool_contracts(tool_contracts(tools, features)?)
-        .await;
     let recovery = engine.recover_incomplete().await?;
     #[cfg(not(feature = "feature-workflow"))]
     let _ = recovery;
@@ -901,14 +883,11 @@ async fn start_graph(
 }
 
 #[cfg(feature = "feature-skills")]
-#[allow(clippy::too_many_arguments)]
 async fn start_skills(
     paths: &RuntimePaths,
     config: &AppConfig,
     tools: &ToolRegistry,
     extension_skills: Vec<SkillPackage>,
-    graph: Option<&GraphRuntimeServices>,
-    features: &crate::features::FeatureSnapshot,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<Vec<SkillPackage>> {
     let roots = if config.skills.roots.is_empty() {
@@ -930,12 +909,6 @@ async fn start_skills(
             tools,
             FeatureScopeId::GLOBAL,
         )?);
-    if let Some(graph) = graph {
-        graph
-            .engine
-            .set_tool_contracts(tool_contracts(tools, features)?)
-            .await;
-    }
     Ok(packages)
 }
 
@@ -943,8 +916,6 @@ async fn start_skills(
 async fn start_mcp(
     config: &AppConfig,
     tools: &Arc<ToolRegistry>,
-    graph: &GraphRuntimeServices,
-    features: &Arc<crate::features::FeatureSnapshot>,
     extension_servers: BTreeMap<String, McpServerConfig>,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<Arc<McpRuntimeServices>> {
@@ -975,30 +946,18 @@ async fn start_mcp(
     }
     let bridge = Arc::new(McpToolBridge::new(manager.clone(), FeatureScopeId::GLOBAL));
     bridge.reconcile(tools).await?;
-    graph
-        .engine
-        .set_tool_contracts(tool_contracts(tools, features)?)
-        .await;
 
     let reconnect_manager = manager.clone();
     let reconnect_bridge = bridge.clone();
     let reconnect_tools = tools.clone();
-    let reconnect_graph = graph.engine.clone();
-    let reconnect_features = features.clone();
     let reconnect = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
         loop {
             interval.tick().await;
             let reconnected = reconnect_manager.reconnect_failed().await;
-            match reconnect_bridge.reconcile(&reconnect_tools).await {
-                Ok(changes) if changes.changed() => {
-                    if let Ok(contracts) = tool_contracts(&reconnect_tools, &reconnect_features) {
-                        reconnect_graph.set_tool_contracts(contracts).await;
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!("failed to reconcile MCP tools: {error}"),
+            if let Err(error) = reconnect_bridge.reconcile(&reconnect_tools).await {
+                tracing::warn!("failed to reconcile MCP tools: {error}");
             }
             if !reconnected.is_empty() {
                 tracing::info!(servers = reconnected.len(), "MCP servers reconnected");

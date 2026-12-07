@@ -1547,10 +1547,6 @@ impl Runtime {
         };
 
         let post_start = async {
-            if let Some(engine) = runtime.graph_engine_if_available() {
-                engine.set_tool_contracts(runtime.tool_contracts().await?).await;
-            }
-
             #[cfg(feature = "feature-workflow")]
             if let Some(graph) = &graph {
                 let resumable: std::collections::HashSet<_> = graph
@@ -1856,14 +1852,6 @@ impl Runtime {
 
         let tool_changes = mcp_tool_bridge.reconcile(&self.tool_registry).await?;
         if tool_changes.changed() {
-            if let Some(graph) = &self.graph_engine {
-                graph
-                    .set_tool_contracts(crate::composition::tool_contracts(
-                        &self.tool_registry,
-                        self.default_session().feature_snapshot(),
-                    )?)
-                    .await;
-            }
             changes.push("mcp_tools");
         }
 

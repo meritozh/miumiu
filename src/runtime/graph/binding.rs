@@ -98,21 +98,14 @@ fn apply_input_binding_bounded(
     maximum_bytes: usize,
 ) -> anyhow::Result<()> {
     let value = resolve_value_ref(&binding.value, context)?;
-
-    // Install a null placeholder first so pointer semantics and fixed overhead are
-    // checked before cloning potentially large referenced values.
-    set_pointer(input, &binding.target_pointer, Value::Null)?;
-    let placeholder_size = fits_within_budget(input, maximum_bytes)?
-        .ok_or_else(|| anyhow::anyhow!("materialized node input would exceed maximum of {maximum_bytes} bytes"))?;
-    let fixed_size = placeholder_size
-        .checked_sub(4)
-        .ok_or_else(|| anyhow::anyhow!("materialized input placeholder size underflow"))?;
-    let value_budget = maximum_bytes.saturating_sub(fixed_size);
-    if fits_within_budget(value, value_budget)?.is_none() {
+    if !fits_within_budget(value, maximum_bytes)? {
         anyhow::bail!("materialized node input would exceed maximum of {maximum_bytes} bytes");
     }
-
-    set_pointer(input, &binding.target_pointer, value.clone())
+    set_pointer(input, &binding.target_pointer, value.clone())?;
+    if !fits_within_budget(input, maximum_bytes)? {
+        anyhow::bail!("materialized node input would exceed maximum of {maximum_bytes} bytes");
+    }
+    Ok(())
 }
 
 fn resolve_value_ref<'a>(
@@ -133,18 +126,14 @@ fn resolve_value_ref<'a>(
     }
 }
 
-struct CapWriter {
-    remaining: usize,
-    exceeded: bool,
-}
+struct CapWriter(usize);
 
 impl Write for CapWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            self.exceeded = true;
-            return Err(io::Error::other("serialized value exceeds budget"));
-        }
-        self.remaining -= bytes.len();
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("exceeded"))?;
         Ok(bytes.len())
     }
 
@@ -153,14 +142,11 @@ impl Write for CapWriter {
     }
 }
 
-fn fits_within_budget(value: &Value, maximum_bytes: usize) -> anyhow::Result<Option<usize>> {
-    let mut writer = CapWriter {
-        remaining: maximum_bytes,
-        exceeded: false,
-    };
+fn fits_within_budget(value: &Value, maximum_bytes: usize) -> anyhow::Result<bool> {
+    let mut writer = CapWriter(maximum_bytes);
     match serde_json::to_writer(&mut writer, value) {
-        Ok(()) => Ok(Some(maximum_bytes - writer.remaining)),
-        Err(_) if writer.exceeded => Ok(None),
+        Ok(()) => Ok(true),
+        Err(error) if error.is_io() => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
@@ -266,7 +252,7 @@ fn escape_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
 }
 
-pub(crate) fn unescape_pointer_segment(value: &str) -> anyhow::Result<String> {
+fn unescape_pointer_segment(value: &str) -> anyhow::Result<String> {
     let mut output = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
@@ -372,75 +358,46 @@ mod tests {
     }
 
     #[test]
-    fn rejects_many_bindings_to_large_state_without_cloning_each_value() {
+    fn enforces_materialized_budget_without_cloning_and_allows_overwrites() {
         let large = "x".repeat((16 * 1024 * 1024) - 1_024);
-        let state = json!({"large": large});
-        let context = BindingContext {
-            inputs: &json!({}),
-            state: &state,
-        };
-        let bindings = (0..64)
-            .map(|index| NodeInputBinding {
-                target_pointer: format!("/copies/{index}"),
-                value: ValueBinding::State {
-                    pointer: "/large".into(),
-                },
+        let state = json!({"large": large, "chunk": "x".repeat(100 * 1024)});
+        let ctx = BindingContext { inputs: &json!({}), state: &state };
+        let large_bindings = (0..64)
+            .map(|i| NodeInputBinding {
+                target_pointer: format!("/copies/{i}"),
+                value: ValueBinding::State { pointer: "/large".into() },
             })
             .collect();
-
-        let error = build_node_input(&node(bindings), &context).unwrap_err();
-
-        assert!(error
+        assert!(build_node_input(&node(large_bindings), &ctx)
+            .unwrap_err()
             .to_string()
             .contains("materialized node input would exceed maximum"));
-    }
 
-    #[test]
-    fn enforces_the_materialized_budget_cumulatively() {
-        let state = json!({"chunk": "x".repeat(100 * 1024)});
-        let context = BindingContext {
-            inputs: &json!({}),
-            state: &state,
-        };
-        let bindings = (0..3)
-            .map(|index| NodeInputBinding {
-                target_pointer: format!("/chunks/{index}"),
-                value: ValueBinding::State {
-                    pointer: "/chunk".into(),
-                },
+        let chunk_bindings = (0..3)
+            .map(|i| NodeInputBinding {
+                target_pointer: format!("/chunks/{i}"),
+                value: ValueBinding::State { pointer: "/chunk".into() },
             })
             .collect();
-
-        let error = build_node_input(&node(bindings), &context).unwrap_err();
-
-        assert!(error
+        assert!(build_node_input(&node(chunk_bindings), &ctx)
+            .unwrap_err()
             .to_string()
             .contains("materialized node input would exceed maximum"));
-    }
 
-    #[test]
-    fn bounded_materialization_preserves_overwrite_semantics() {
-        let context = BindingContext {
-            inputs: &json!({}),
-            state: &json!({}),
-        };
         let input = build_node_input(
             &node(vec![
                 NodeInputBinding {
                     target_pointer: "/payload".into(),
-                    value: ValueBinding::Literal {
-                        value: Value::String("x".repeat(240 * 1024)),
-                    },
+                    value: ValueBinding::Literal { value: Value::String("x".repeat(240 * 1024)) },
                 },
                 NodeInputBinding {
                     target_pointer: "/payload".into(),
                     value: ValueBinding::Literal { value: json!("ok") },
                 },
             ]),
-            &context,
+            &BindingContext { inputs: &json!({}), state: &json!({}) },
         )
         .unwrap();
-
         assert_eq!(input, json!({"payload": "ok"}));
     }
 

@@ -394,11 +394,6 @@ pub struct GraphRun {
     pub tool_snapshot_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
-    /// Exact parent node attempt that created this run. New child runs always
-    /// persist this alongside `parent_run_id` in their atomic creation batch;
-    /// it is the authoritative causal link for effect recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<TemplateRef>,
     pub active_plan_revision: u32,

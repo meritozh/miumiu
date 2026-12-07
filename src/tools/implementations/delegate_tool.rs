@@ -76,10 +76,6 @@ impl ToolHandler for DelegateToolHandler {
             } else {
                 None
             },
-            parent_execution_id: context
-                .graph
-                .as_ref()
-                .map(|graph| graph.node_execution_id.clone()),
             template: None,
             graph,
             inputs: json!({"task": task, "label": label}),

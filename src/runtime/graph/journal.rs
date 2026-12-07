@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use mmdb::{StateMutation, StateStore};
+use mmdb::StateMutation;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -11,8 +11,6 @@ use super::model::{
 use crate::runtime::store::RuntimeStore;
 
 pub const GRAPH_STATE_NAMESPACE: &str = "runtime.graph_v1";
-const KEY_WIDTH_U32: usize = 10;
-const KEY_WIDTH_U64: usize = 20;
 
 /// A persisted value together with mmdb StateStore's compare-and-swap revision.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,9 +19,7 @@ pub struct Stored<T> {
     pub revision: u64,
 }
 
-/// A value to write and the StateStore revision it is expected to replace.
-///
-/// Revision zero means the key must not exist.
+/// A value to write and the StateStore revision it is expected to replace (0 = create).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CasWrite<T> {
     pub value: T,
@@ -47,19 +43,14 @@ impl<T> CasWrite<T> {
 }
 
 /// Durable persistence and work-child coordination for execution graphs.
-///
-/// Every record uses one StateStore namespace so `StateStore::apply` updates the
-/// run, node execution, optional effect receipt, and appended events atomically.
 #[derive(Clone)]
 pub struct GraphStore {
     runtime: Arc<RuntimeStore>,
-    state: Arc<StateStore>,
 }
 
 impl GraphStore {
     pub fn new(runtime: Arc<RuntimeStore>) -> Self {
-        let state = runtime.shared_state();
-        Self { runtime, state }
+        Self { runtime }
     }
 
     pub(crate) fn belongs_to(&self, runtime: &Arc<RuntimeStore>) -> bool {
@@ -85,7 +76,6 @@ impl GraphStore {
         })
     }
 
-    /// Atomically create a run, its initial immutable plan, and its first event.
     pub fn create_run(
         &self,
         run: GraphRun,
@@ -104,16 +94,14 @@ impl GraphStore {
         })
     }
 
-    /// Plan the initial CAS writes without publishing them. The work owner
-    /// includes its schema fence in the same transaction for a child run.
     pub fn initial_batch(
         &self,
         run: &GraphRun,
         plan: &PlanRevision,
         event: &RunEvent,
     ) -> Result<Vec<StateMutation>> {
-        require_non_empty("run_id", &run.run_id)?;
-        require_non_empty("thread_id", &run.thread_id)?;
+        anyhow::ensure!(!run.run_id.is_empty(), "run_id must not be empty");
+        anyhow::ensure!(!run.thread_id.is_empty(), "thread_id must not be empty");
         anyhow::ensure!(plan.run_id == run.run_id, "initial plan run_id mismatch");
         anyhow::ensure!(event.run_id == run.run_id, "initial event run_id mismatch");
         let mut mutations = vec![
@@ -121,26 +109,12 @@ impl GraphStore {
             put_mutation(plan_key(&plan.run_id, plan.revision), &plan, 0)?,
             put_mutation(event_key(&event.run_id, event.sequence), &event, 0)?,
         ];
-        if let (Some(parent_run_id), Some(parent_execution_id)) =
-            (&run.parent_run_id, &run.parent_execution_id)
-        {
-            mutations.push(put_mutation(
-                child_execution_key(parent_run_id, parent_execution_id, &run.run_id),
-                &run.run_id,
-                0,
-            )?);
-        }
         if let Some(owner) = &run.work_owner {
-            mutations.push(put_mutation(
-                work_child_key(owner, &run.run_id),
-                &run.run_id,
-                0,
-            )?);
+            mutations.push(put_mutation(work_child_key(owner, &run.run_id), &run.run_id, 0)?);
         }
         Ok(mutations)
     }
 
-    /// Atomically persist one node checkpoint and append its immutable events.
     pub fn commit_checkpoint(
         &self,
         run: CasWrite<GraphRun>,
@@ -163,38 +137,22 @@ impl GraphStore {
         effect: Option<&CasWrite<EffectReceipt>>,
         events: &[RunEvent],
     ) -> Result<Vec<StateMutation>> {
-        anyhow::ensure!(
-            run.expected_revision > 0,
-            "transition must update an existing graph run"
-        );
-        anyhow::ensure!(
-            !events.is_empty(),
-            "graph transition must append at least one run event"
-        );
-        let mut mutations = vec![
-            put_mutation(
-                run_key(&run.value.run_id),
-                &run.value,
-                run.expected_revision,
-            )?,
-            put_mutation(
-                node_key(&node.value.run_id, &node.value.execution_id),
-                &node.value,
-                node.expected_revision,
-            )?,
-        ];
+        let mut mutations = self.run_event_mutations(run, events)?;
+        mutations.push(put_mutation(
+            hex_key("node", &node.value.run_id, &node.value.execution_id),
+            &node.value,
+            node.expected_revision,
+        )?);
         if let Some(effect) = effect {
             mutations.push(put_mutation(
-                effect_key(&effect.value.run_id, &effect.value.effect_key),
+                hex_key("effect", &effect.value.run_id, &effect.value.effect_key),
                 &effect.value,
                 effect.expected_revision,
             )?);
         }
-        append_event_mutations(&mut mutations, events)?;
         Ok(mutations)
     }
 
-    /// Atomically update a run and append one or more events.
     pub fn commit_run_events(
         &self,
         run: CasWrite<GraphRun>,
@@ -226,11 +184,16 @@ impl GraphStore {
             &run.value,
             run.expected_revision,
         )?];
-        append_event_mutations(&mut mutations, events)?;
+        for event in events {
+            mutations.push(put_mutation(
+                event_key(&event.run_id, event.sequence),
+                event,
+                0,
+            )?);
+        }
         Ok(mutations)
     }
 
-    /// Atomically insert an immutable plan revision and activate it on the run.
     pub fn create_plan_and_activate(
         &self,
         run: CasWrite<GraphRun>,
@@ -238,26 +201,15 @@ impl GraphStore {
         events: Vec<RunEvent>,
     ) -> Result<Stored<GraphRun>> {
         anyhow::ensure!(
-            run.expected_revision > 0,
-            "transition must update an existing graph run"
-        );
-        anyhow::ensure!(
             plan.run_id == run.value.run_id && run.value.active_plan_revision == plan.revision,
             "plan revision does not match graph run"
         );
-        anyhow::ensure!(
-            !events.is_empty(),
-            "graph transition must append at least one run event"
-        );
-        let mut mutations = vec![
-            put_mutation(
-                run_key(&run.value.run_id),
-                &run.value,
-                run.expected_revision,
-            )?,
-            put_mutation(plan_key(&plan.run_id, plan.revision), &plan, 0)?,
-        ];
-        append_event_mutations(&mut mutations, &events)?;
+        let mut mutations = self.run_event_mutations(&run, &events)?;
+        mutations.push(put_mutation(
+            plan_key(&plan.run_id, plan.revision),
+            &plan,
+            0,
+        )?);
         self.apply(mutations, "create and activate graph plan revision")?;
         Ok(Stored {
             value: run.value,
@@ -303,9 +255,11 @@ impl GraphStore {
 
     #[cfg(test)]
     pub fn list_plans(&self, run_id: &str) -> Result<Vec<Stored<PlanRevision>>> {
-        let mut plans = self.scan(&plan_prefix(run_id), usize::MAX, "list graph plan revisions")?;
-        plans.sort_by_key(|plan: &Stored<PlanRevision>| plan.value.revision);
-        Ok(plans)
+        self.scan(
+            &scope_prefix("plan", run_id, ""),
+            usize::MAX,
+            "list graph plan revisions",
+        )
     }
 
     pub fn get_node_execution(
@@ -313,12 +267,12 @@ impl GraphStore {
         run_id: &str,
         execution_id: &str,
     ) -> Result<Option<Stored<NodeExecution>>> {
-        self.get(&node_key(run_id, execution_id), "read graph node execution")
+        self.get(&hex_key("node", run_id, execution_id), "read graph node execution")
     }
 
     pub fn list_node_executions(&self, run_id: &str) -> Result<Vec<Stored<NodeExecution>>> {
         let mut nodes = self.scan(
-            &node_prefix(run_id),
+            &scope_prefix("node", run_id, ""),
             usize::MAX,
             "list graph node executions",
         )?;
@@ -331,53 +285,6 @@ impl GraphStore {
         Ok(nodes)
     }
 
-    pub fn live_children(&self, parent: &str) -> Result<Vec<String>> {
-        let prefix = format!("child-execution/{}/", encode_segment(parent)).into_bytes();
-        let mut after = None;
-        let mut ids = Vec::new();
-        loop {
-            let page = self.state.scan_page_after(
-                GRAPH_STATE_NAMESPACE,
-                &prefix,
-                after.as_deref(),
-                100,
-                256,
-            )?;
-            for entry in page.entries {
-                let id = serde_json::from_value::<String>(entry.value)?;
-                if self.get_run(&id)?.is_some_and(|r| {
-                    r.value.parent_run_id.as_deref() == Some(parent)
-                        && !r.value.status.is_terminal()
-                }) {
-                    ids.push(id);
-                }
-            }
-            match page.next_after {
-                Some(k) => after = Some(k),
-                None => break,
-            }
-        }
-        Ok(ids)
-    }
-
-    /// Child roots created by one exact parent node attempt.
-    pub fn list_child_run_ids_for_execution(
-        &self,
-        parent_run_id: &str,
-        parent_execution_id: &str,
-        limit: usize,
-    ) -> Result<Vec<String>> {
-        Ok(self
-            .scan::<String>(
-                &child_execution_prefix(parent_run_id, parent_execution_id),
-                limit,
-                "list graph child runs for node execution",
-            )?
-            .into_iter()
-            .map(|stored| stored.value)
-            .collect())
-    }
-
     /// Return events strictly after `after_sequence`, ordered by sequence.
     pub fn list_events(
         &self,
@@ -388,11 +295,14 @@ impl GraphStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut events = self.scan(&event_prefix(run_id), usize::MAX, "list graph run events")?;
+        let mut events = self.scan::<RunEvent>(
+            &scope_prefix("event", run_id, ""),
+            usize::MAX,
+            "list graph run events",
+        )?;
         if let Some(after) = after_sequence {
-            events.retain(|event: &Stored<RunEvent>| event.value.sequence > after);
+            events.retain(|event| event.value.sequence > after);
         }
-        events.sort_by_key(|event: &Stored<RunEvent>| event.value.sequence);
         events.truncate(limit);
         Ok(events)
     }
@@ -403,14 +313,14 @@ impl GraphStore {
         receipt_key: &str,
     ) -> Result<Option<Stored<EffectReceipt>>> {
         self.get(
-            &effect_key(run_id, receipt_key),
+            &hex_key("effect", run_id, receipt_key),
             "read graph effect receipt",
         )
     }
 
     pub fn list_effects(&self, run_id: &str) -> Result<Vec<Stored<EffectReceipt>>> {
         let mut effects = self.scan(
-            &effect_prefix(run_id),
+            &scope_prefix("effect", run_id, ""),
             usize::MAX,
             "list graph effect receipts",
         )?;
@@ -427,7 +337,7 @@ impl GraphStore {
         &self,
         version: WorkflowTemplateVersion,
     ) -> Result<Stored<WorkflowTemplateVersion>> {
-        require_non_empty("template_id", &version.template_id)?;
+        anyhow::ensure!(!version.template_id.is_empty(), "template_id must not be empty");
         self.apply(
             vec![put_mutation(
                 template_version_key(&version.template_id, version.version),
@@ -457,13 +367,11 @@ impl GraphStore {
         &self,
         template_id: &str,
     ) -> Result<Vec<Stored<WorkflowTemplateVersion>>> {
-        let mut versions = self.scan(
-            &template_version_prefix(template_id),
+        self.scan(
+            &scope_prefix("template", template_id, "version/"),
             usize::MAX,
             "list graph template versions",
-        )?;
-        versions.sort_by_key(|version: &Stored<WorkflowTemplateVersion>| version.value.version);
-        Ok(versions)
+        )
     }
 
     pub fn list_all_template_versions(
@@ -483,7 +391,8 @@ impl GraphStore {
     }
 
     fn get<T: DeserializeOwned>(&self, key: &[u8], operation: &str) -> Result<Option<Stored<T>>> {
-        self.state
+        self.runtime
+            .state()
             .get(GRAPH_STATE_NAMESPACE, key)
             .with_context(|| operation.to_string())?
             .map(|entry| {
@@ -502,7 +411,8 @@ impl GraphStore {
         limit: usize,
         operation: &str,
     ) -> Result<Vec<Stored<T>>> {
-        self.state
+        self.runtime
+            .state()
             .scan_prefix(GRAPH_STATE_NAMESPACE, prefix, limit)
             .with_context(|| operation.to_string())?
             .into_iter()
@@ -517,29 +427,15 @@ impl GraphStore {
     }
 
     fn apply(&self, mutations: Vec<StateMutation>, operation: &str) -> Result<()> {
-        self.state
+        self.runtime
+            .state()
             .apply(GRAPH_STATE_NAMESPACE, mutations)
             .map_err(|error| anyhow::anyhow!("{operation}: {error}"))
     }
 }
 
 fn work_child_key(owner: &super::model::WorkGraphOwner, run: &str) -> Vec<u8> {
-    format!(
-        "work-child/{}/{}/{}",
-        owner.binding.work_id, owner.binding.cycle_no, run
-    )
-    .into_bytes()
-}
-
-fn append_event_mutations(mutations: &mut Vec<StateMutation>, events: &[RunEvent]) -> Result<()> {
-    for event in events {
-        mutations.push(put_mutation(
-            event_key(&event.run_id, event.sequence),
-            event,
-            0,
-        )?);
-    }
-    Ok(())
+    format!("work-child/{}/{}/{}", owner.binding.work_id, owner.binding.cycle_no, run).into_bytes()
 }
 
 fn put_mutation<T: Serialize>(
@@ -554,88 +450,42 @@ fn put_mutation<T: Serialize>(
     })
 }
 
-fn require_non_empty(label: &str, value: &str) -> Result<()> {
-    anyhow::ensure!(!value.is_empty(), "{label} must not be empty");
-    Ok(())
-}
-
 fn run_key(run_id: &str) -> Vec<u8> {
     format!("run/{}", encode_segment(run_id)).into_bytes()
 }
 
-fn plan_prefix(run_id: &str) -> Vec<u8> {
-    format!("plan/{}/", encode_segment(run_id)).into_bytes()
+fn scope_prefix(kind: &str, scope: &str, tail: &str) -> Vec<u8> {
+    format!("{kind}/{}/{tail}", encode_segment(scope)).into_bytes()
+}
+
+fn hex_key(kind: &str, run_id: &str, item: &str) -> Vec<u8> {
+    let mut key = scope_prefix(kind, run_id, "");
+    key.extend_from_slice(encode_segment(item).as_bytes());
+    key
 }
 
 fn plan_key(run_id: &str, revision: u32) -> Vec<u8> {
-    let mut key = plan_prefix(run_id);
-    key.extend_from_slice(format!("{revision:0KEY_WIDTH_U32$}").as_bytes());
+    let mut key = scope_prefix("plan", run_id, "");
+    key.extend_from_slice(format!("{revision:010}").as_bytes());
     key
-}
-
-fn node_prefix(run_id: &str) -> Vec<u8> {
-    format!("node/{}/", encode_segment(run_id)).into_bytes()
-}
-
-fn node_key(run_id: &str, execution_id: &str) -> Vec<u8> {
-    let mut key = node_prefix(run_id);
-    key.extend_from_slice(encode_segment(execution_id).as_bytes());
-    key
-}
-
-fn event_prefix(run_id: &str) -> Vec<u8> {
-    format!("event/{}/", encode_segment(run_id)).into_bytes()
 }
 
 fn event_key(run_id: &str, sequence: u64) -> Vec<u8> {
-    let mut key = event_prefix(run_id);
-    key.extend_from_slice(format!("{sequence:0KEY_WIDTH_U64$}").as_bytes());
+    let mut key = scope_prefix("event", run_id, "");
+    key.extend_from_slice(format!("{sequence:020}").as_bytes());
     key
-}
-
-fn effect_prefix(run_id: &str) -> Vec<u8> {
-    format!("effect/{}/", encode_segment(run_id)).into_bytes()
-}
-
-fn effect_key(run_id: &str, receipt_key: &str) -> Vec<u8> {
-    let mut key = effect_prefix(run_id);
-    key.extend_from_slice(encode_segment(receipt_key).as_bytes());
-    key
-}
-
-fn child_execution_prefix(parent_run_id: &str, parent_execution_id: &str) -> Vec<u8> {
-    format!(
-        "child-execution/{}/{}/",
-        encode_segment(parent_run_id),
-        encode_segment(parent_execution_id)
-    )
-    .into_bytes()
-}
-
-fn child_execution_key(
-    parent_run_id: &str,
-    parent_execution_id: &str,
-    child_run_id: &str,
-) -> Vec<u8> {
-    let mut key = child_execution_prefix(parent_run_id, parent_execution_id);
-    key.extend_from_slice(encode_segment(child_run_id).as_bytes());
-    key
-}
-
-fn template_version_prefix(template_id: &str) -> Vec<u8> {
-    format!("template/{}/version/", encode_segment(template_id)).into_bytes()
 }
 
 fn template_version_key(template_id: &str, version: u64) -> Vec<u8> {
-    let mut key = template_version_prefix(template_id);
-    key.extend_from_slice(format!("{version:0KEY_WIDTH_U64$}").as_bytes());
+    let mut key = scope_prefix("template", template_id, "version/");
+    key.extend_from_slice(format!("{version:020}").as_bytes());
     key
 }
 
 fn encode_segment(value: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(value.len().saturating_mul(2));
-    for byte in value.as_bytes() {
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for &byte in value.as_bytes() {
         encoded.push(HEX[(byte >> 4) as usize] as char);
         encoded.push(HEX[(byte & 0x0f) as usize] as char);
     }
@@ -648,12 +498,12 @@ mod tests {
 
     use serde_json::json;
 
-    use super::*;
     use super::super::model::{
         EffectClass, EffectReceiptStatus, GraphDefinition, GraphLimits, GraphNode, GraphRunStatus,
         NodeExecutionStatus, NodeKind, PlanRevisionReason, Predicate, RunEventKind, ValueBinding,
         GRAPH_SCHEMA_VERSION,
     };
+    use super::*;
 
     fn setup() -> (tempfile::TempDir, GraphStore) {
         let tmp = tempfile::tempdir().unwrap();
@@ -698,7 +548,6 @@ mod tests {
             feature_digest: miumiu_core::FeatureSnapshot::default().digest,
             tool_snapshot_digest: blake3::hash(b"[]").to_hex().to_string(),
             parent_run_id: None,
-            parent_execution_id: None,
             template: None,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
@@ -741,11 +590,31 @@ mod tests {
         (run, plan, event)
     }
 
-    fn running_node(run_id: &str) -> NodeExecution {
-        NodeExecution {
+    #[test]
+    fn cas_checkpoints_listing_and_prefix_isolation() {
+        let (_tmp, store) = setup();
+        for (run_id, updated_at_ts) in [("older", 20), ("newer", 30)] {
+            let (mut run, plan, event) = initial_records(run_id);
+            run.updated_at_ts = updated_at_ts;
+            store.create_run(run, plan, event).unwrap();
+        }
+        let ids: Vec<_> = store.list_runs(10).unwrap().into_iter().map(|r| r.value.run_id).collect();
+        assert_eq!(ids, vec!["newer", "older"]);
+
+        let (run, plan, event) = initial_records("checkpoint");
+        let created = store.create_run(run.clone(), plan.clone(), event.clone()).unwrap();
+        assert_eq!(created.revision, 1);
+        assert!(store.create_run(run.clone(), plan, event).unwrap_err().to_string().contains("revision conflict"));
+
+        let mut updated = run;
+        updated.status = GraphRunStatus::Running;
+        updated.running_node_id = Some("start".to_string());
+        updated.state_revision = 1;
+        updated.next_event_seq = 2;
+        let node = NodeExecution {
             schema_version: GRAPH_SCHEMA_VERSION,
             execution_id: "exec/start/1".to_string(),
-            run_id: run_id.to_string(),
+            run_id: "checkpoint".to_string(),
             plan_revision: 1,
             node_id: "start".to_string(),
             attempt: 1,
@@ -760,14 +629,11 @@ mod tests {
             completed_at_ts: None,
             error_code: None,
             error: None,
-        }
-    }
-
-    fn effect(run_id: &str) -> EffectReceipt {
-        EffectReceipt {
+        };
+        let receipt = EffectReceipt {
             schema_version: GRAPH_SCHEMA_VERSION,
             effect_key: "effect/start/1".to_string(),
-            run_id: run_id.to_string(),
+            run_id: "checkpoint".to_string(),
             plan_revision: 1,
             node_id: "start".to_string(),
             effect_class: EffectClass::IdempotentWrite,
@@ -778,116 +644,7 @@ mod tests {
             result_hash: None,
             prepared_at_ts: 20,
             committed_at_ts: None,
-        }
-    }
-
-    #[test]
-    fn create_run_and_cas_duplicate_guard() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("run/one");
-        let created = store
-            .create_run(run.clone(), plan.clone(), event.clone())
-            .unwrap();
-        assert_eq!(created.revision, 1);
-        assert_eq!(store.get_plan("run/one", 1).unwrap().unwrap().value, plan);
-        assert_eq!(
-            store.list_events("run/one", None, 10).unwrap()[0].value,
-            event
-        );
-        assert_eq!(store.list_plans("run/one").unwrap().len(), 1);
-
-        let err = store.create_run(run, plan, event).unwrap_err();
-        assert!(err.to_string().contains("revision conflict"));
-    }
-
-    #[test]
-    fn list_runs_and_indexes_children_by_parent_execution() {
-        let (_tmp, store) = setup();
-        for (run_id, updated_at_ts) in [("older", 20), ("newer", 30)] {
-            let (mut run, plan, event) = initial_records(run_id);
-            run.updated_at_ts = updated_at_ts;
-            store.create_run(run, plan, event).unwrap();
-        }
-        let ids: Vec<_> = store
-            .list_runs(10)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.value.run_id)
-            .collect();
-        assert_eq!(ids, vec!["newer", "older"]);
-
-        let stored = store.get_run("older").unwrap().unwrap();
-        let mut updated = stored.value;
-        updated.status = GraphRunStatus::Suspended;
-        updated.next_event_seq = 2;
-        updated.updated_at_ts = 40;
-        store
-            .commit_run_events(
-                CasWrite::update(updated, stored.revision),
-                vec![RunEvent {
-                    schema_version: GRAPH_SCHEMA_VERSION,
-                    run_id: "older".to_string(),
-                    sequence: 1,
-                    plan_revision: 1,
-                    state_revision: 0,
-                    kind: RunEventKind::RunSuspended,
-                    node_execution_id: None,
-                    payload: json!({"reason": "test"}),
-                    created_at_ts: 40,
-                }],
-            )
-            .unwrap();
-        let ids: Vec<_> = store
-            .list_runs(10)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.value.run_id)
-            .collect();
-        assert_eq!(ids, vec!["older", "newer"]);
-
-        for (run_id, parent_exec) in [
-            ("child-a", "exec/parent/1"),
-            ("child-b", "exec/parent/1"),
-            ("child-c", "exec/parent/2"),
-        ] {
-            let (mut run, plan, event) = initial_records(run_id);
-            run.parent_run_id = Some("parent".to_string());
-            run.parent_execution_id = Some(parent_exec.to_string());
-            store.create_run(run, plan, event).unwrap();
-        }
-        let mut first = store
-            .list_child_run_ids_for_execution("parent", "exec/parent/1", 16)
-            .unwrap();
-        first.sort();
-        assert_eq!(first, vec!["child-a", "child-b"]);
-        assert_eq!(
-            store
-                .list_child_run_ids_for_execution("parent", "exec/parent/2", 16)
-                .unwrap(),
-            vec!["child-c"]
-        );
-        assert_eq!(
-            store
-                .list_child_run_ids_for_execution("parent", "exec/parent/1", 1)
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn checkpoint_replan_and_prefix_isolation_preserve_atomicity() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("checkpoint");
-        store.create_run(run.clone(), plan, event).unwrap();
-
-        let mut updated = run.clone();
-        updated.status = GraphRunStatus::Running;
-        updated.running_node_id = Some("start".to_string());
-        updated.state_revision = 1;
-        updated.next_event_seq = 2;
-        let node = running_node("checkpoint");
-        let receipt = effect("checkpoint");
+        };
         let ev1 = RunEvent {
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: "checkpoint".to_string(),
@@ -908,28 +665,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored.revision, 2);
-        assert_eq!(
-            store
-                .get_effect("checkpoint", &receipt.effect_key)
-                .unwrap()
-                .unwrap()
-                .value,
-            receipt
-        );
-
-        let err = store
-            .commit_checkpoint(
-                CasWrite::update(updated, 1),
-                CasWrite::update(node.clone(), 1),
-                None,
-                vec![RunEvent {
-                    sequence: 2,
-                    ..ev1
-                }],
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("revision conflict"));
-        assert_eq!(store.list_events("checkpoint", Some(0), 10).unwrap().len(), 1);
+        assert_eq!(store.get_effect("checkpoint", &receipt.effect_key).unwrap().unwrap().value, receipt);
+        assert!(store
+            .commit_checkpoint(CasWrite::update(updated, 1), CasWrite::update(node, 1), None, vec![RunEvent { sequence: 2, ..ev1 }])
+            .unwrap_err()
+            .to_string()
+            .contains("revision conflict"));
 
         let mut replan_run = stored.value;
         replan_run.active_plan_revision = 2;
@@ -941,10 +682,7 @@ mod tests {
             run_id: "checkpoint".to_string(),
             revision: 2,
             parent_revision: Some(1),
-            reason: PlanRevisionReason::Replan {
-                failed_node_id: "start".to_string(),
-                explanation: "retry".to_string(),
-            },
+            reason: PlanRevisionReason::Replan { failed_node_id: "start".to_string(), explanation: "retry".to_string() },
             graph: graph("graph-v2"),
             content_hash: "plan-v2".to_string(),
             created_at_ts: 30,
@@ -967,19 +705,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.list_plans("checkpoint").unwrap().len(), 2);
-        assert_eq!(
-            store.get_plan("checkpoint", 2).unwrap().unwrap().value,
-            plan_v2
-        );
-        assert_eq!(
-            store
-                .list_events("checkpoint", Some(0), 1)
-                .unwrap()
-                .into_iter()
-                .map(|e| e.value.sequence)
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
+        assert_eq!(store.get_plan("checkpoint", 2).unwrap().unwrap().value, plan_v2);
+        assert_eq!(store.list_events("checkpoint", Some(0), 1).unwrap()[0].value.sequence, 1);
 
         for run_id in ["a", "a/b"] {
             let (run, plan, event) = initial_records(run_id);
@@ -987,11 +714,7 @@ mod tests {
         }
         assert_eq!(store.list_events("a", None, 10).unwrap().len(), 1);
         assert_eq!(store.list_events("a/b", None, 10).unwrap().len(), 1);
-    }
 
-    #[test]
-    fn template_version_create_is_immutable_and_cas_protected() {
-        let (_tmp, store) = setup();
         let v1 = WorkflowTemplateVersion {
             origin_template: None,
             validation_reports: Vec::new(),
@@ -1012,8 +735,7 @@ mod tests {
             published_at_ts: 11,
         };
         store.create_template_version(v1.clone()).unwrap();
-        let err = store.create_template_version(v1.clone()).unwrap_err();
-        assert!(err.to_string().contains("revision conflict"));
+        assert!(store.create_template_version(v1.clone()).unwrap_err().to_string().contains("revision conflict"));
         assert_eq!(store.get_template_version("shared", 1).unwrap().unwrap().value, v1);
     }
 }

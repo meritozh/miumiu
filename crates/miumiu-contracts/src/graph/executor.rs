@@ -92,12 +92,9 @@ impl std::error::Error for NodeExecutionFailure {}
 
 #[async_trait]
 pub trait GraphNodeExecutor: Send + Sync {
-    /// Authoritative contracts available to this executor now. Static executors
-    /// may return None and use the snapshot supplied to GraphEngine instead.
-    async fn current_tool_contracts(
-        &self,
-    ) -> anyhow::Result<Option<Vec<super::planner::ToolContract>>> {
-        Ok(None)
+    /// Authoritative tool contracts currently available to this executor.
+    async fn current_tool_contracts(&self) -> anyhow::Result<Vec<super::planner::ToolContract>> {
+        Ok(Vec::new())
     }
 
     fn effect_identity(&self, node: &GraphNode, input: &Value) -> anyhow::Result<String> {

@@ -9,7 +9,7 @@ use super::model::{
     GraphDefinition, GraphRunStatus, NodeKind, TemplateValidationReport, WorkflowTemplateVersion,
     GRAPH_SCHEMA_VERSION,
 };
-use super::validator::{validate_graph, validate_template_version};
+use super::validator::validate_template_version;
 
 const BUILTIN_VALIDATOR: &str = "miumiu.graph-template-v1";
 const REDACTED: &str = "[REDACTED]";
@@ -57,144 +57,134 @@ pub enum TemplateSelector {
     Version(u64),
 }
 
-#[derive(Clone)]
-pub struct TemplateManager {
-    store: GraphStore,
-}
+pub fn save_template_from_run(
+    store: &GraphStore,
+    request: SaveTemplateRequest,
+) -> Result<Stored<WorkflowTemplateVersion>> {
+    require_nonempty("template_id", &request.template_id)?;
+    require_nonempty("origin_run_id", &request.origin_run_id)?;
+    require_nonempty("name", &request.name)?;
+    require_nonempty("intent", &request.intent)?;
 
-impl TemplateManager {
-    pub fn new(store: GraphStore) -> Self {
-        Self { store }
+    let run = store
+        .get_run(&request.origin_run_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown source graph run: {}", request.origin_run_id))?;
+    if run.value.status != GraphRunStatus::Completed {
+        anyhow::bail!(
+            "source graph run '{}' is {:?}, not completed",
+            request.origin_run_id,
+            run.value.status
+        );
     }
-
-    /// Save an immutable template version directly from a durably completed graph run.
-    pub fn save_from_run(
-        &self,
-        request: SaveTemplateRequest,
-    ) -> Result<Stored<WorkflowTemplateVersion>> {
-        require_nonempty("template_id", &request.template_id)?;
-        require_nonempty("origin_run_id", &request.origin_run_id)?;
-        require_nonempty("name", &request.name)?;
-        require_nonempty("intent", &request.intent)?;
-
-        let run = self
-            .store
-            .get_run(&request.origin_run_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown source graph run: {}", request.origin_run_id))?;
-        if run.value.status != GraphRunStatus::Completed {
-            anyhow::bail!(
-                "source graph run '{}' is {:?}, not completed",
-                request.origin_run_id,
-                run.value.status
-            );
-        }
-        let plan = self
-            .store
-            .get_plan(&request.origin_run_id, run.value.active_plan_revision)?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "source graph run '{}' has no active plan",
-                    request.origin_run_id
-                )
-            })?;
-
-        let mut graph = plan.value.graph;
-        redact_graph(&mut graph, Some(&run.value.inputs))?;
-        let mut tool_schema_hashes = merge_tool_schema_hashes(&graph, request.tool_schema_hashes)?;
-        if !tool_schema_hashes.is_empty() {
-            pin_missing_tool_schema_hashes(&mut graph, &tool_schema_hashes)?;
-        }
-        validate_graph(&graph)
-            .map_err(|error| anyhow::anyhow!("template graph is invalid: {error}"))?;
-
-        let mut input_schema = request.input_schema;
-        let mut state_schema = request.state_schema;
-        let mut output_schema = request.output_schema;
-        for schema in [&mut input_schema, &mut state_schema, &mut output_schema] {
-            redact_schema_secrets(schema);
-        }
-
-        validate_schema_instance("template input", &input_schema, &run.value.inputs)?;
-        let mut public_state = run.value.state.clone();
-        if let Some(object) = public_state.as_object_mut() {
-            object.remove("_graph");
-        }
-        validate_schema_instance("template state", &state_schema, &public_state)?;
-        let output = graph_output(&graph, &run.value.state);
-        validate_schema_instance("template output", &output_schema, &output)?;
-        if !tool_schema_hashes.is_empty() {
-            tool_schema_hashes = merge_tool_schema_hashes(&graph, tool_schema_hashes)?;
-        }
-
-        let versions = self
-            .store
-            .list_template_versions(&request.template_id)
-            .context("list existing template versions")?;
-        let version_number = versions.last().map_or(Ok(1_u64), |existing| {
-            existing
-                .value
-                .version
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("template version overflow"))
+    let plan = store
+        .get_plan(&request.origin_run_id, run.value.active_plan_revision)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "source graph run '{}' has no active plan",
+                request.origin_run_id
+            )
         })?;
 
-        let mut version = WorkflowTemplateVersion {
-            origin_template: run.value.template.clone(),
-            validation_reports: vec![TemplateValidationReport {
-                validator: BUILTIN_VALIDATOR.to_string(),
-                passed: true,
-                diagnostics: Vec::new(),
-                tested_run_ids: vec![request.origin_run_id.clone()],
-                created_at_ts: request.now_ts,
-            }],
-            schema_version: GRAPH_SCHEMA_VERSION,
-            template_id: request.template_id,
-            version: version_number,
-            name: request.name,
-            description: request.description,
-            intent: request.intent,
-            input_schema,
-            state_schema,
-            output_schema,
-            graph,
-            tool_schema_hashes,
-            origin_run_ids: vec![request.origin_run_id],
-            content_hash: String::new(),
-            created_at_ts: request.now_ts,
-            published_at_ts: request.now_ts,
-        };
-        version.content_hash = template_content_hash(&version)?;
-        validate_template_version(&version)
-            .map_err(|error| anyhow::anyhow!("template version is invalid: {error}"))?;
-        self.store.create_template_version(version)
+    let mut graph = plan.value.graph;
+    redact_graph(&mut graph, Some(&run.value.inputs))?;
+    let tool_schema_hashes = merge_and_pin_tool_hashes(&mut graph, request.tool_schema_hashes)?;
+
+    let mut input_schema = request.input_schema;
+    let mut state_schema = request.state_schema;
+    let mut output_schema = request.output_schema;
+    for schema in [&mut input_schema, &mut state_schema, &mut output_schema] {
+        redact_json(
+            schema,
+            RedactOpts {
+                in_schema: true,
+                ..Default::default()
+            },
+        );
     }
 
-    pub fn resolve(
-        &self,
-        template_id: &str,
-        selector: TemplateSelector,
-    ) -> Result<Stored<WorkflowTemplateVersion>> {
-        require_nonempty("template_id", template_id)?;
-        let stored = match selector {
-            TemplateSelector::Latest => self
-                .store
-                .list_template_versions(template_id)?
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("workflow template '{template_id}' does not exist"))?,
-            TemplateSelector::Version(version) => {
-                if version == 0 {
-                    anyhow::bail!("template version must be at least 1");
-                }
-                self.store
-                    .get_template_version(template_id, version)?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("template version '{template_id}@{version}' is missing")
-                    })?
-            }
-        };
-        verify_template_version(&stored.value)?;
-        Ok(stored)
+    validate_schema_instance("template input", &input_schema, &run.value.inputs)?;
+    let mut public_state = run.value.state.clone();
+    if let Some(object) = public_state.as_object_mut() {
+        object.remove("_graph");
     }
+    validate_schema_instance("template state", &state_schema, &public_state)?;
+    let output = graph_output(&graph, &run.value.state);
+    validate_schema_instance("template output", &output_schema, &output)?;
+
+    let versions = store
+        .list_template_versions(&request.template_id)
+        .context("list existing template versions")?;
+    let version_number = versions.last().map_or(Ok(1_u64), |existing| {
+        existing
+            .value
+            .version
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("template version overflow"))
+    })?;
+
+    let mut version = WorkflowTemplateVersion {
+        origin_template: run.value.template.clone(),
+        validation_reports: vec![TemplateValidationReport {
+            validator: BUILTIN_VALIDATOR.to_string(),
+            passed: true,
+            diagnostics: Vec::new(),
+            tested_run_ids: vec![request.origin_run_id.clone()],
+            created_at_ts: request.now_ts,
+        }],
+        schema_version: GRAPH_SCHEMA_VERSION,
+        template_id: request.template_id,
+        version: version_number,
+        name: request.name,
+        description: request.description,
+        intent: request.intent,
+        input_schema,
+        state_schema,
+        output_schema,
+        graph,
+        tool_schema_hashes,
+        origin_run_ids: vec![request.origin_run_id],
+        content_hash: String::new(),
+        created_at_ts: request.now_ts,
+        published_at_ts: request.now_ts,
+    };
+    version.content_hash = template_content_hash(&version)?;
+    validate_template_version(&version)
+        .map_err(|error| anyhow::anyhow!("template version is invalid: {error}"))?;
+    store.create_template_version(version)
+}
+
+pub fn resolve_template(
+    store: &GraphStore,
+    template_id: &str,
+    selector: TemplateSelector,
+) -> Result<Stored<WorkflowTemplateVersion>> {
+    require_nonempty("template_id", template_id)?;
+    let stored = match selector {
+        TemplateSelector::Latest => store
+            .list_template_versions(template_id)?
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("workflow template '{template_id}' does not exist"))?,
+        TemplateSelector::Version(version) => {
+            if version == 0 {
+                anyhow::bail!("template version must be at least 1");
+            }
+            store
+                .get_template_version(template_id, version)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("template version '{template_id}@{version}' is missing")
+                })?
+        }
+    };
+    validate_template_version(&stored.value)
+        .map_err(|error| anyhow::anyhow!("template version is invalid: {error}"))?;
+    if template_content_hash(&stored.value)? != stored.value.content_hash {
+        anyhow::bail!(
+            "template version '{}@{}' content hash mismatch",
+            stored.value.template_id,
+            stored.value.version
+        );
+    }
+    Ok(stored)
 }
 
 pub fn template_content_hash(template: &WorkflowTemplateVersion) -> Result<String> {
@@ -220,28 +210,48 @@ pub(crate) fn validate_schema_instance(label: &str, schema: &Value, instance: &V
         .map_err(|_| anyhow::anyhow!("{label} does not satisfy its JSON Schema"))
 }
 
-pub(crate) fn redact_schema_secrets(schema: &mut Value) {
-    sanitize_value(schema, true, false, None, None);
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RedactOpts<'a> {
+    pub in_schema: bool,
+    pub public: Option<(fn(&str) -> String, fn(&str) -> String)>,
+    pub sensitive_strings: Option<&'a BTreeSet<String>>,
+    pub zero_typed: bool,
+    pub sensitive_context: bool,
 }
 
-/// Unified secret redaction for public API payloads, schemas, and error diagnostics.
+/// Unified secret redaction for public API payloads, schemas, diagnostics, and graphs.
 pub(crate) fn redact_public_json(
     value: &mut Value,
     sanitize_error: fn(&str) -> String,
     redact_tokens: fn(&str) -> String,
 ) {
-    sanitize_value(value, false, true, Some(sanitize_error), Some(redact_tokens));
+    redact_json(
+        value,
+        RedactOpts {
+            public: Some((sanitize_error, redact_tokens)),
+            ..Default::default()
+        },
+    );
 }
 
-fn sanitize_value(
+pub(crate) fn redact_with_secrets(
     value: &mut Value,
-    in_schema: bool,
-    sanitize_public_fields: bool,
-    sanitize_error: Option<fn(&str) -> String>,
-    redact_tokens: Option<fn(&str) -> String>,
+    sensitive_strings: &BTreeSet<String>,
+    zero_typed: bool,
 ) {
+    redact_json(
+        value,
+        RedactOpts {
+            sensitive_strings: Some(sensitive_strings),
+            zero_typed,
+            ..Default::default()
+        },
+    );
+}
+
+fn redact_json(value: &mut Value, opts: RedactOpts<'_>) {
     match value {
-        Value::Object(object) if in_schema => {
+        Value::Object(object) if opts.in_schema => {
             if let Some(Value::Object(properties)) = object.get_mut("properties") {
                 for (name, schema) in properties {
                     if is_secret_key(name) {
@@ -252,7 +262,7 @@ fn sanitize_value(
                             obj.insert("writeOnly".to_string(), Value::Bool(true));
                         }
                     }
-                    sanitize_value(schema, true, sanitize_public_fields, sanitize_error, redact_tokens);
+                    redact_json(schema, opts);
                 }
             }
             for (key, child) in object {
@@ -261,77 +271,90 @@ fn sanitize_value(
                         key.as_str(),
                         "default" | "const" | "enum" | "example" | "examples"
                     );
-                    sanitize_value(
+                    redact_json(
                         child,
-                        next_schema,
-                        sanitize_public_fields,
-                        sanitize_error,
-                        redact_tokens,
+                        RedactOpts {
+                            in_schema: next_schema,
+                            ..opts
+                        },
                     );
                 }
             }
         }
         Value::Object(object) => {
             for (key, child) in object {
-                if sanitize_public_fields {
+                if let Some((err_fn, _)) = opts.public {
                     if key.to_ascii_lowercase().ends_with("schema") {
-                        sanitize_value(child, true, true, sanitize_error, redact_tokens);
+                        redact_json(
+                            child,
+                            RedactOpts {
+                                in_schema: true,
+                                ..opts
+                            },
+                        );
                         continue;
                     }
                     if key == "toolSchemaHashes" {
                         continue;
                     }
-                    if let (Some(err_fn), true) = (sanitize_error, key.eq_ignore_ascii_case("error")) {
+                    if key.eq_ignore_ascii_case("error") {
                         if let Value::String(error) = child {
                             *error = err_fn(error);
                             continue;
                         }
                     }
-                    if let (Some(err_fn), true) =
-                        (sanitize_error, key.eq_ignore_ascii_case("diagnostics"))
-                    {
+                    if key.eq_ignore_ascii_case("diagnostics") {
                         if let Value::Array(items) = child {
                             for item in items {
                                 if let Value::String(msg) = item {
                                     *msg = err_fn(msg);
                                 }
                             }
+                            continue;
                         }
                     }
                 }
-                if is_secret_key(key) {
-                    *child = Value::String(REDACTED.to_string());
+                if opts.sensitive_context || is_secret_key(key) {
+                    if opts.zero_typed {
+                        *child = match child {
+                            Value::Null => Value::Null,
+                            Value::Bool(_) => Value::Bool(false),
+                            Value::Number(_) => Value::from(0),
+                            Value::String(_) => Value::String(REDACTED.to_string()),
+                            Value::Array(_) => Value::Array(Vec::new()),
+                            Value::Object(_) => Value::Object(Map::new()),
+                        };
+                    } else {
+                        *child = Value::String(REDACTED.to_string());
+                    }
                 } else {
-                    sanitize_value(
+                    redact_json(
                         child,
-                        false,
-                        sanitize_public_fields,
-                        sanitize_error,
-                        redact_tokens,
+                        RedactOpts {
+                            in_schema: false,
+                            ..opts
+                        },
                     );
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                sanitize_value(
-                    item,
-                    in_schema,
-                    sanitize_public_fields,
-                    sanitize_error,
-                    redact_tokens,
-                );
+                redact_json(item, opts);
             }
         }
         Value::String(text) => {
-            if let Some(tok_fn) = redact_tokens {
+            if let Some((_, tok_fn)) = opts.public {
                 let redacted = tok_fn(text);
                 if redacted.contains("<redacted>") {
                     *text = redacted;
                     return;
                 }
             }
-            if looks_like_credential(text) {
+            if opts.sensitive_context
+                || opts.sensitive_strings.is_some_and(|s| s.contains(text))
+                || looks_like_credential(text)
+            {
                 *text = REDACTED.to_string();
             }
         }
@@ -362,121 +385,62 @@ pub(crate) fn collect_sensitive_strings(
     }
 }
 
-pub(crate) fn redact_graph_value(
-    value: &mut Value,
-    sensitive_context: bool,
-    sensitive_strings: &BTreeSet<String>,
-) {
-    match value {
-        Value::Object(object) => {
-            for (key, child) in object {
-                if sensitive_context || is_secret_key(key) {
-                    *child = match child {
-                        Value::Null => Value::Null,
-                        Value::Bool(_) => Value::Bool(false),
-                        Value::Number(_) => Value::from(0),
-                        Value::String(_) => Value::String(REDACTED.to_string()),
-                        Value::Array(_) => Value::Array(Vec::new()),
-                        Value::Object(_) => Value::Object(Map::new()),
-                    };
-                } else {
-                    redact_graph_value(child, false, sensitive_strings);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_graph_value(item, sensitive_context, sensitive_strings);
-            }
-        }
-        Value::String(text)
-            if sensitive_context
-                || sensitive_strings.contains(text)
-                || looks_like_credential(text) =>
-        {
-            *text = REDACTED.to_string();
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-    }
-}
-
 fn redact_graph(graph: &mut GraphDefinition, source_inputs: Option<&Value>) -> Result<()> {
     let mut sensitive_strings = BTreeSet::new();
     if let Some(source_inputs) = source_inputs {
         collect_sensitive_strings(source_inputs, false, &mut sensitive_strings);
     }
     let mut value = serde_json::to_value(&*graph).context("encode graph for secret redaction")?;
-    redact_graph_value(&mut value, false, &sensitive_strings);
+    redact_with_secrets(&mut value, &sensitive_strings, true);
     *graph = serde_json::from_value(value).context("decode redacted graph")?;
     Ok(())
 }
 
-fn verify_template_version(template: &WorkflowTemplateVersion) -> Result<()> {
-    validate_template_version(template)
-        .map_err(|error| anyhow::anyhow!("template version is invalid: {error}"))?;
-    let actual = template_content_hash(template)?;
-    if actual != template.content_hash {
-        anyhow::bail!(
-            "template version '{}@{}' content hash mismatch",
-            template.template_id,
-            template.version
-        );
-    }
-    Ok(())
-}
-
-fn merge_tool_schema_hashes(
-    graph: &GraphDefinition,
+fn merge_and_pin_tool_hashes(
+    graph: &mut GraphDefinition,
     mut supplied: BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
     for node in &graph.nodes {
-        let NodeKind::Tool {
+        if let NodeKind::Tool {
             tool_name,
             tool_schema_hash: Some(hash),
         } = &node.kind
-        else {
-            continue;
-        };
-        if let Some(existing) = supplied.get(tool_name) {
-            if existing != hash {
-                anyhow::bail!(
-                    "tool schema hash for '{}' conflicts with node '{}'",
-                    tool_name,
-                    node.node_id
-                );
+        {
+            if let Some(existing) = supplied.get(tool_name) {
+                if existing != hash {
+                    anyhow::bail!(
+                        "tool schema hash for '{}' conflicts with node '{}'",
+                        tool_name,
+                        node.node_id
+                    );
+                }
+            } else {
+                supplied.insert(tool_name.clone(), hash.clone());
             }
-        } else {
-            supplied.insert(tool_name.clone(), hash.clone());
+        }
+    }
+    if !supplied.is_empty() {
+        for node in &mut graph.nodes {
+            if let NodeKind::Tool {
+                tool_name,
+                tool_schema_hash,
+            } = &mut node.kind
+            {
+                if tool_schema_hash.is_none() {
+                    let hash = supplied.get(tool_name).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "toolSchemaHashes: tool '{}' from node '{}' has no pinned contract hash",
+                            tool_name,
+                            node.node_id
+                        )
+                    })?;
+                    require_nonempty("toolSchemaHash", hash)?;
+                    *tool_schema_hash = Some(hash.clone());
+                }
+            }
         }
     }
     Ok(supplied)
-}
-
-fn pin_missing_tool_schema_hashes(
-    graph: &mut GraphDefinition,
-    supplied: &BTreeMap<String, String>,
-) -> Result<()> {
-    for node in &mut graph.nodes {
-        let NodeKind::Tool {
-            tool_name,
-            tool_schema_hash,
-        } = &mut node.kind
-        else {
-            continue;
-        };
-        if tool_schema_hash.is_none() {
-            let hash = supplied.get(tool_name).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "toolSchemaHashes: tool '{}' from node '{}' has no pinned contract hash",
-                    tool_name,
-                    node.node_id
-                )
-            })?;
-            require_nonempty("toolSchemaHash", hash)?;
-            *tool_schema_hash = Some(hash.clone());
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn is_secret_key(key: &str) -> bool {
@@ -550,7 +514,6 @@ fn require_nonempty(label: &str, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::graph::journal::GraphStore;
     use crate::runtime::graph::model::{
         EffectClass, GraphDefinition, GraphLimits, GraphNode, GraphRun, GraphRunStatus, NodeKind,
         PlanRevision, PlanRevisionReason, Predicate, RunEvent, RunEventKind, TemplateRef,
@@ -559,15 +522,13 @@ mod tests {
     use crate::runtime::store::RuntimeStore;
     use std::sync::Arc;
 
-    fn setup() -> (tempfile::TempDir, GraphStore, TemplateManager) {
+    fn store() -> (tempfile::TempDir, GraphStore) {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = Arc::new(RuntimeStore::open(tmp.path().join("store")).unwrap());
-        let store = GraphStore::new(runtime);
-        let manager = TemplateManager::new(store.clone());
-        (tmp, store, manager)
+        (tmp, GraphStore::new(runtime))
     }
 
-    fn seed_completed_run(
+    fn seed_run(
         store: &GraphStore,
         run_id: &str,
         secret: &str,
@@ -582,11 +543,7 @@ mod tests {
             nodes: vec![GraphNode {
                 node_id: "step".to_string(),
                 kind: NodeKind::Guard {
-                    predicate: Predicate::Truthy {
-                        value: ValueBinding::Literal {
-                            value: json!(secret),
-                        },
-                    },
+                    predicate: Predicate::Truthy { value: ValueBinding::Literal { value: json!(secret) } },
                 },
                 effect_class: EffectClass::Pure,
                 input_bindings: Vec::new(),
@@ -609,7 +566,6 @@ mod tests {
             feature_digest: miumiu_core::FeatureSnapshot::default().digest,
             tool_snapshot_digest: String::new(),
             parent_run_id: None,
-            parent_execution_id: None,
             template: origin_template,
             active_plan_revision: 1,
             status,
@@ -653,74 +609,39 @@ mod tests {
     }
 
     #[test]
-    fn save_from_completed_run_redacts_secrets_and_creates_monotonic_immutable_versions() {
-        let (_tmp, store, manager) = setup();
-        seed_completed_run(
-            &store,
-            "run-1",
-            "sk-live-secret-9999",
-            GraphRunStatus::Completed,
-            None,
-        );
+    fn templates_redact_secrets_version_monotonically_and_verify_hashes() {
+        let (_tmp, store) = store();
+        seed_run(&store, "run-1", "sk-live-secret-9999", GraphRunStatus::Completed, None);
         let mut req1 = SaveTemplateRequest::new("research", "run-1", "Research", "search safely", 10);
         req1.input_schema = json!({
             "type": "object",
             "properties": { "apiKey": { "type": "string", "default": "sk-live-secret-9999" } },
             "required": ["apiKey"]
         });
-        let v1 = manager.save_from_run(req1).unwrap();
-        assert_eq!(v1.value.version, 1);
-        assert_eq!(v1.value.origin_run_ids, vec!["run-1"]);
-        assert_eq!(v1.value.origin_template, None);
-        assert!(v1.value.validation_reports[0].passed);
+        let v1 = save_template_from_run(&store, req1).unwrap();
+        assert_eq!((v1.value.version, v1.value.origin_run_ids.as_slice(), &v1.value.origin_template), (1, &["run-1".to_string()][..], &None));
         let encoded = serde_json::to_string(&v1.value).unwrap();
         assert!(!encoded.contains("sk-live-secret-9999"));
         assert_eq!(v1.value.input_schema["properties"]["apiKey"]["writeOnly"], true);
 
-        let origin = TemplateRef {
-            template_id: "research".into(),
-            version: 1,
-        };
-        seed_completed_run(&store, "run-2", "plain", GraphRunStatus::Completed, Some(origin.clone()));
+        let origin = TemplateRef { template_id: "research".into(), version: 1 };
+        seed_run(&store, "run-2", "plain", GraphRunStatus::Completed, Some(origin.clone()));
         let mut req2 = SaveTemplateRequest::new("research", "run-2", "Research v2", "improved", 20);
         req2.input_schema = json!({ "type": "object" });
-        let v2 = manager.save_from_run(req2).unwrap();
-        assert_eq!(v2.value.version, 2);
-        assert_eq!(v2.value.origin_template, Some(origin));
+        let v2 = save_template_from_run(&store, req2).unwrap();
+        assert_eq!((v2.value.version, v2.value.origin_template.as_ref()), (2, Some(&origin)));
+        assert_eq!(resolve_template(&store, "research", TemplateSelector::Latest).unwrap().value, v2.value);
+        assert_eq!(resolve_template(&store, "research", TemplateSelector::Version(1)).unwrap().value, v1.value);
 
-        assert_eq!(
-            manager.resolve("research", TemplateSelector::Latest).unwrap().value,
-            v2.value
-        );
-        assert_eq!(
-            manager.resolve("research", TemplateSelector::Version(1)).unwrap().value,
-            v1.value
-        );
-    }
+        seed_run(&store, "running", "x", GraphRunStatus::Running, None);
+        assert!(save_template_from_run(&store, SaveTemplateRequest::new("t", "running", "T", "i", 1)).unwrap_err().to_string().contains("not completed"));
+        assert!(resolve_template(&store, "missing", TemplateSelector::Latest).is_err());
+        assert!(resolve_template(&store, "missing", TemplateSelector::Version(0)).is_err());
 
-    #[test]
-    fn rejects_incomplete_runs_missing_versions_and_tampered_hashes() {
-        let (_tmp, store, manager) = setup();
-        seed_completed_run(&store, "running", "x", GraphRunStatus::Running, None);
-        let err = manager
-            .save_from_run(SaveTemplateRequest::new("t", "running", "T", "i", 1))
-            .unwrap_err();
-        assert!(err.to_string().contains("not completed"));
-
-        assert!(manager.resolve("missing", TemplateSelector::Latest).is_err());
-        assert!(manager.resolve("missing", TemplateSelector::Version(0)).is_err());
-
-        seed_completed_run(&store, "ok", "x", GraphRunStatus::Completed, None);
-        let mut req = SaveTemplateRequest::new("tampered", "ok", "T", "i", 1);
-        req.input_schema = json!({ "type": "object" });
-        let mut v1 = manager.save_from_run(req).unwrap().value;
-        v1.template_id = "tampered-copy".into();
-        v1.content_hash = "forged".into();
-        store.create_template_version(v1).unwrap();
-        assert!(manager
-            .resolve("tampered-copy", TemplateSelector::Version(1))
-            .unwrap_err()
-            .to_string()
-            .contains("content hash mismatch"));
+        let mut forged = v1.value;
+        forged.template_id = "tampered-copy".into();
+        forged.content_hash = "forged".into();
+        store.create_template_version(forged).unwrap();
+        assert!(resolve_template(&store, "tampered-copy", TemplateSelector::Version(1)).unwrap_err().to_string().contains("content hash mismatch"));
     }
 }

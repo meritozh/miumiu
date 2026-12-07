@@ -145,13 +145,16 @@ pub fn compute_ready(
     ready
 }
 
-fn edge_decisions_mut(state: &mut Value) -> &mut Map<String, Value> {
+fn graph_meta_mut(state: &mut Value) -> &mut Map<String, Value> {
     let root = ensure_object(state);
     let graph = root
         .entry("_graph".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    let graph = ensure_object(graph);
-    let decisions = graph
+    ensure_object(graph)
+}
+
+fn edge_decisions_mut(state: &mut Value) -> &mut Map<String, Value> {
+    let decisions = graph_meta_mut(state)
         .entry("edgeDecisions".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
     ensure_object(decisions)
@@ -180,17 +183,7 @@ fn skipped_nodes(state: &Value) -> HashSet<String> {
 fn set_skipped_nodes(state: &mut Value, skipped: &HashSet<String>) {
     let mut values = skipped.iter().cloned().collect::<Vec<_>>();
     values.sort();
-    let root = ensure_object(state);
-    let graph = root
-        .entry("_graph".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    ensure_object(graph).insert("skippedNodes".to_string(), json!(values));
-}
-
-pub fn clear_graph_scheduler_state(state: &mut Value) {
-    if let Some(object) = state.as_object_mut() {
-        object.remove("_graph");
-    }
+    graph_meta_mut(state).insert("skippedNodes".to_string(), json!(values));
 }
 
 pub fn ensure_object(value: &mut Value) -> &mut Map<String, Value> {

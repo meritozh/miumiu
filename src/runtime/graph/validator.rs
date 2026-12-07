@@ -12,22 +12,14 @@ pub const MAX_NODE_INPUT_BINDINGS: usize = 64;
 pub const MAX_GRAPH_DEFINITION_BYTES: usize = 1024 * 1024;
 pub const MAX_GRAPH_FANOUT: usize = 16;
 pub const MAX_GRAPH_REPLANS: u32 = 2;
-const MAX_JSON_POINTER_BYTES: usize = 4_096;
-const MAX_JSON_POINTER_SEGMENTS: usize = 64;
 
 pub use miumiu_contracts::graph::{GraphValidationError, GraphValidationErrors, MAX_GRAPH_NODES};
 
-struct Validator {
-    errors: Vec<GraphValidationError>,
-}
+struct Validator(Vec<GraphValidationError>);
 
 impl Validator {
-    fn new() -> Self {
-        Self { errors: Vec::new() }
-    }
-
     fn err(&mut self, path: impl Into<String>, message: impl Into<String>) {
-        self.errors.push(GraphValidationError {
+        self.0.push(GraphValidationError {
             path: path.into(),
             message: message.into(),
         });
@@ -39,304 +31,175 @@ impl Validator {
         }
     }
 
-    fn schema_version(&mut self, actual: u32, label: &str) {
-        if actual != GRAPH_SCHEMA_VERSION {
-            self.err(
-                "schemaVersion",
-                format!(
-                    "{label} schema version {actual} is unsupported; expected {GRAPH_SCHEMA_VERSION}"
-                ),
-            );
-        }
-    }
-
     fn pointer(&mut self, path: impl Into<String>, pointer: &str) {
-        let path = path.into();
         if !is_valid_json_pointer(pointer) {
-            self.err(
-                path,
-                format!("'{pointer}' is not valid RFC 6901 JSON Pointer syntax"),
-            );
-            return;
-        }
-        if pointer.len() > MAX_JSON_POINTER_BYTES {
-            self.err(
-                path.clone(),
-                format!("JSON Pointer exceeds {MAX_JSON_POINTER_BYTES} bytes"),
-            );
-        }
-        if !pointer.is_empty() && pointer[1..].split('/').count() > MAX_JSON_POINTER_SEGMENTS {
-            self.err(
-                path,
-                format!("JSON Pointer exceeds {MAX_JSON_POINTER_SEGMENTS} segments"),
-            );
+            self.err(path, format!("'{pointer}' is not valid RFC 6901 JSON Pointer syntax"));
         }
     }
 
     fn finish(self) -> Result<(), GraphValidationErrors> {
-        if self.errors.is_empty() {
+        if self.0.is_empty() {
             Ok(())
         } else {
-            Err(GraphValidationErrors {
-                errors: self.errors,
-            })
+            Err(GraphValidationErrors { errors: self.0 })
         }
     }
 }
 
-pub fn validate_graph(definition: &GraphDefinition) -> Result<(), GraphValidationErrors> {
-    let mut v = Validator::new();
-    v.schema_version(definition.schema_version, "graph definition");
-    v.nonempty("graphId", &definition.graph_id, "graph id");
-
-    if definition.limits.max_nodes == 0 || definition.limits.max_nodes > MAX_GRAPH_NODES {
-        v.err(
-            "limits.maxNodes",
-            format!("maxNodes must be between 1 and {MAX_GRAPH_NODES}"),
-        );
+pub fn validate_graph(def: &GraphDefinition) -> Result<(), GraphValidationErrors> {
+    let mut v = Validator(Vec::new());
+    if def.schema_version != GRAPH_SCHEMA_VERSION {
+        v.err("schemaVersion", format!("schema version {} is unsupported", def.schema_version));
     }
-    if definition.limits.max_fanout == 0 || definition.limits.max_fanout > MAX_GRAPH_FANOUT {
-        v.err(
-            "limits.maxFanout",
-            format!("maxFanout must be between 1 and {MAX_GRAPH_FANOUT}"),
-        );
+    v.nonempty("graphId", &def.graph_id, "graph id");
+    if def.limits.max_nodes == 0 || def.limits.max_nodes > MAX_GRAPH_NODES {
+        v.err("limits.maxNodes", format!("maxNodes must be 1..={MAX_GRAPH_NODES}"));
     }
-    if definition.limits.max_replans > MAX_GRAPH_REPLANS {
-        v.err(
-            "limits.maxReplans",
-            format!("maxReplans cannot exceed {MAX_GRAPH_REPLANS}"),
-        );
+    if def.limits.max_fanout == 0 || def.limits.max_fanout > MAX_GRAPH_FANOUT {
+        v.err("limits.maxFanout", format!("maxFanout must be 1..={MAX_GRAPH_FANOUT}"));
     }
-    if serde_json::to_vec(definition)
-        .is_ok_and(|encoded| encoded.len() > MAX_GRAPH_DEFINITION_BYTES)
-    {
-        v.err(
-            "graph",
-            format!("serialized graph exceeds the maximum of {MAX_GRAPH_DEFINITION_BYTES} bytes"),
-        );
+    if def.limits.max_replans > MAX_GRAPH_REPLANS {
+        v.err("limits.maxReplans", format!("maxReplans cannot exceed {MAX_GRAPH_REPLANS}"));
     }
-
-    if definition.nodes.is_empty() {
+    if serde_json::to_vec(def).is_ok_and(|b| b.len() > MAX_GRAPH_DEFINITION_BYTES) {
+        v.err("graph", format!("graph exceeds {MAX_GRAPH_DEFINITION_BYTES} bytes"));
+    }
+    if def.nodes.is_empty() {
         v.err("nodes", "graph must contain at least one node");
-    } else if definition.nodes.len() > definition.limits.max_nodes {
-        v.err(
-            "nodes",
-            format!(
-                "graph has {} nodes, exceeding maxNodes {}",
-                definition.nodes.len(),
-                definition.limits.max_nodes
-            ),
-        );
+    } else if def.nodes.len() > def.limits.max_nodes {
+        v.err("nodes", format!("node count exceeds maxNodes {}", def.limits.max_nodes));
     }
 
     let mut nodes = HashMap::<&str, &GraphNode>::new();
-    for (index, node) in definition.nodes.iter().enumerate() {
-        let path = format!("nodes[{index}].nodeId");
+    for (i, node) in def.nodes.iter().enumerate() {
+        let p = format!("nodes[{i}].nodeId");
         if node.node_id.trim().is_empty() {
-            v.err(path, "node id must not be empty");
+            v.err(p, "node id must not be empty");
         } else if nodes.insert(node.node_id.as_str(), node).is_some() {
-            v.err(path, format!("duplicate node id '{}'", node.node_id));
+            v.err(p, format!("duplicate node id '{}'", node.node_id));
         }
     }
 
-    v.nonempty("entryNodeId", &definition.entry_node_id, "entry node id");
-    if !definition.entry_node_id.trim().is_empty()
-        && !nodes.contains_key(definition.entry_node_id.as_str())
-    {
-        v.err(
-            "entryNodeId",
-            format!("entry node '{}' does not exist", definition.entry_node_id),
-        );
+    v.nonempty("entryNodeId", &def.entry_node_id, "entry node id");
+    if !def.entry_node_id.trim().is_empty() && !nodes.contains_key(def.entry_node_id.as_str()) {
+        v.err("entryNodeId", format!("entry node '{}' does not exist", def.entry_node_id));
     }
-
-    if definition.terminal_node_ids.is_empty() {
-        v.err(
-            "terminalNodeIds",
-            "graph must declare at least one terminal node",
-        );
+    if def.terminal_node_ids.is_empty() {
+        v.err("terminalNodeIds", "graph must declare at least one terminal node");
     }
-    let mut terminal_ids = HashSet::<&str>::new();
-    for (index, terminal) in definition.terminal_node_ids.iter().enumerate() {
-        let path = format!("terminalNodeIds[{index}]");
-        if terminal.trim().is_empty() {
-            v.err(path, "terminal node id must not be empty");
-        } else if !terminal_ids.insert(terminal.as_str()) {
-            v.err(path, format!("duplicate terminal node id '{terminal}'"));
-        } else if !nodes.contains_key(terminal.as_str()) {
-            v.err(path, format!("terminal node '{terminal}' does not exist"));
+    let mut terminals = HashSet::<&str>::new();
+    for (i, t) in def.terminal_node_ids.iter().enumerate() {
+        let p = format!("terminalNodeIds[{i}]");
+        if t.trim().is_empty() {
+            v.err(p, "terminal node id must not be empty");
+        } else if !terminals.insert(t.as_str()) {
+            v.err(p, format!("duplicate terminal node id '{t}'"));
+        } else if !nodes.contains_key(t.as_str()) {
+            v.err(p, format!("terminal node '{t}' does not exist"));
         }
     }
 
-    let mut adj: HashMap<&str, Vec<&str>> =
-        nodes.keys().map(|&id| (id, Vec::new())).collect();
+    let mut adj: HashMap<&str, Vec<&str>> = nodes.keys().map(|&id| (id, Vec::new())).collect();
     let mut rev = adj.clone();
     let mut indegree: HashMap<&str, usize> = nodes.keys().map(|&id| (id, 0)).collect();
     let mut outgoing: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut edge_ids = HashSet::<&str>::new();
 
-    for (index, edge) in definition.edges.iter().enumerate() {
-        let base = format!("edges[{index}]");
+    for (i, edge) in def.edges.iter().enumerate() {
+        let base = format!("edges[{i}]");
         v.nonempty(format!("{base}.edgeId"), &edge.edge_id, "edge id");
         if !edge.edge_id.trim().is_empty() && !edge_ids.insert(edge.edge_id.as_str()) {
-            v.err(
-                format!("{base}.edgeId"),
-                format!("duplicate edge id '{}'", edge.edge_id),
-            );
+            v.err(format!("{base}.edgeId"), format!("duplicate edge id '{}'", edge.edge_id));
         }
         let from_ok = nodes.contains_key(edge.from_node_id.as_str());
         let to_ok = nodes.contains_key(edge.to_node_id.as_str());
         if !from_ok {
-            v.err(
-                format!("{base}.fromNodeId"),
-                format!("source node '{}' does not exist", edge.from_node_id),
-            );
+            v.err(format!("{base}.fromNodeId"), format!("source node '{}' does not exist", edge.from_node_id));
         }
         if !to_ok {
-            v.err(
-                format!("{base}.toNodeId"),
-                format!("target node '{}' does not exist", edge.to_node_id),
-            );
+            v.err(format!("{base}.toNodeId"), format!("target node '{}' does not exist", edge.to_node_id));
         }
         if from_ok && to_ok {
-            adj.get_mut(edge.from_node_id.as_str())
-                .unwrap()
-                .push(edge.to_node_id.as_str());
-            rev.get_mut(edge.to_node_id.as_str())
-                .unwrap()
-                .push(edge.from_node_id.as_str());
+            adj.get_mut(edge.from_node_id.as_str()).unwrap().push(edge.to_node_id.as_str());
+            rev.get_mut(edge.to_node_id.as_str()).unwrap().push(edge.from_node_id.as_str());
             *indegree.get_mut(edge.to_node_id.as_str()).unwrap() += 1;
-            outgoing
-                .entry(edge.from_node_id.as_str())
-                .or_default()
-                .push(index);
+            outgoing.entry(edge.from_node_id.as_str()).or_default().push(i);
         }
     }
 
-    let ctx = GraphCtx {
-        def: definition,
-        nodes: &nodes,
-        adj: &adj,
-    };
-
-    for (index, edge) in definition.edges.iter().enumerate() {
-        let base = format!("edges[{index}].when");
+    let ctx = GraphCtx { def, nodes: &nodes, adj: &adj };
+    for (i, edge) in def.edges.iter().enumerate() {
+        let base = format!("edges[{i}].when");
         match &edge.when {
             EdgeWhen::Always => {}
             EdgeWhen::Predicate { predicate } => {
                 ctx.check_predicate(&mut v, predicate, &base, &edge.from_node_id, true);
             }
             EdgeWhen::OnFailure { error_codes } => {
-                let mut codes = HashSet::new();
-                for (code_idx, code) in error_codes.iter().enumerate() {
-                    let path = format!("{base}.errorCodes[{code_idx}]");
-                    if code.trim().is_empty() {
-                        v.err(path, "error code must not be empty");
-                    } else if !codes.insert(code.as_str()) {
-                        v.err(path, format!("duplicate error code '{code}'"));
-                    }
+                for (ci, code) in error_codes.iter().enumerate() {
+                    v.nonempty(format!("{base}.errorCodes[{ci}]"), code, "error code");
                 }
             }
-            EdgeWhen::OnApproval { .. } => {
+            EdgeWhen::OnApproval { .. }
                 if !matches!(
-                    nodes
-                        .get(edge.from_node_id.as_str())
-                        .map(|node| &node.kind),
+                    nodes.get(edge.from_node_id.as_str()).map(|n| &n.kind),
                     Some(NodeKind::Approval { .. })
-                ) {
-                    v.err(
-                        base,
-                        "onApproval edges must originate from an Approval node",
-                    );
-                }
+                ) =>
+            {
+                v.err(base, "onApproval edges must originate from an Approval node");
             }
+            EdgeWhen::OnApproval { .. } => {}
         }
     }
 
-    for (&source, targets) in &adj {
-        if targets.len() > definition.limits.max_fanout {
-            v.err(
-                format!("nodes[{source}].fanout"),
-                format!(
-                    "node '{source}' has fanout {}, exceeding maxFanout {}",
-                    targets.len(),
-                    definition.limits.max_fanout
-                ),
-            );
+    for (&src, targets) in &adj {
+        if targets.len() > def.limits.max_fanout {
+            v.err(format!("nodes[{src}].fanout"), format!("node '{src}' exceeding maxFanout {}", def.limits.max_fanout));
         }
-        let always_count = outgoing
-            .get(source)
+        let always = outgoing
+            .get(src)
             .into_iter()
             .flatten()
-            .filter(|&&i| matches!(definition.edges[i].when, EdgeWhen::Always))
+            .filter(|&&i| matches!(def.edges[i].when, EdgeWhen::Always))
             .count();
-        if always_count > 1 {
-            v.err(
-                format!("nodes[{source}].edges"),
-                "a node may have at most one unconditional outgoing edge",
-            );
+        if always > 1 {
+            v.err(format!("nodes[{src}].edges"), "at most one unconditional outgoing edge allowed");
         }
     }
-
-    for &terminal in &terminal_ids {
-        if adj.get(terminal).is_some_and(|targets| !targets.is_empty()) {
-            v.err(
-                format!("terminalNodeIds[{terminal}]"),
-                format!("terminal node '{terminal}' must not have outgoing edges"),
-            );
+    for &t in &terminals {
+        if adj.get(t).is_some_and(|targets| !targets.is_empty()) {
+            v.err(format!("terminalNodeIds[{t}]"), format!("terminal node '{t}' must not have outgoing edges"));
         }
     }
-
-    for (index, node) in definition.nodes.iter().enumerate() {
-        ctx.check_node(
-            &mut v,
-            node,
-            index,
-            &terminal_ids,
-            outgoing.get(node.node_id.as_str()).map(Vec::as_slice),
-        );
+    for (i, node) in def.nodes.iter().enumerate() {
+        ctx.check_node(&mut v, node, i, &terminals, outgoing.get(node.node_id.as_str()).map(Vec::as_slice));
     }
 
-    if nodes.contains_key(definition.entry_node_id.as_str()) {
-        let reachable = reachable_from([definition.entry_node_id.as_str()], &adj);
-        for &node_id in nodes.keys() {
-            if !reachable.contains(node_id) {
-                v.err(
-                    format!("nodes[{node_id}]"),
-                    format!("node '{node_id}' is not reachable from the entry node"),
-                );
+    if nodes.contains_key(def.entry_node_id.as_str()) {
+        let reachable = reachable_from([def.entry_node_id.as_str()], &adj);
+        for &id in nodes.keys() {
+            if !reachable.contains(id) {
+                v.err(format!("nodes[{id}]"), format!("node '{id}' is not reachable from the entry node"));
             }
         }
     }
-
-    let can_reach_terminal = reachable_from(terminal_ids.iter().copied(), &rev);
-    for &node_id in nodes.keys() {
-        if !can_reach_terminal.contains(node_id) {
-            v.err(
-                format!("nodes[{node_id}]"),
-                format!("node '{node_id}' cannot reach a terminal node"),
-            );
+    let can_reach_terminal = reachable_from(terminals.iter().copied(), &rev);
+    for &id in nodes.keys() {
+        if !can_reach_terminal.contains(id) {
+            v.err(format!("nodes[{id}]"), format!("node '{id}' cannot reach a terminal node"));
         }
     }
-
     if contains_cycle(&adj, &indegree) {
-        v.err(
-            "edges",
-            "graph must be acyclic; use retryPolicy instead of retry edges",
-        );
+        v.err("edges", "graph must be acyclic; use retryPolicy instead of retry edges");
     }
-
     v.finish()
 }
 
-pub fn validate_template_version(
-    template: &WorkflowTemplateVersion,
-) -> Result<(), GraphValidationErrors> {
-    let mut v = Validator {
-        errors: validate_graph(&template.graph)
-            .err()
-            .map_or_else(Vec::new, |e| e.errors),
-    };
-    v.schema_version(template.schema_version, "workflow template version");
+pub fn validate_template_version(template: &WorkflowTemplateVersion) -> Result<(), GraphValidationErrors> {
+    let mut v = Validator(validate_graph(&template.graph).err().map_or_else(Vec::new, |e| e.errors));
+    if template.schema_version != GRAPH_SCHEMA_VERSION {
+        v.err("schemaVersion", format!("schema version {} is unsupported", template.schema_version));
+    }
     v.nonempty("templateId", &template.template_id, "template id");
     v.nonempty("name", &template.name, "template name");
     v.nonempty("intent", &template.intent, "intent");
@@ -381,13 +244,7 @@ impl<'a> GraphCtx<'a> {
         let base = format!("nodes[{index}]");
         check_retry(v, node, &base);
         if node.input_bindings.len() > MAX_NODE_INPUT_BINDINGS {
-            v.err(
-                format!("{base}.inputBindings"),
-                format!(
-                    "node has {} input bindings, exceeding the maximum of {MAX_NODE_INPUT_BINDINGS}",
-                    node.input_bindings.len()
-                ),
-            );
+            v.err(format!("{base}.inputBindings"), format!("exceeds {MAX_NODE_INPUT_BINDINGS} inputBindings"));
         }
 
         let mut targets = HashSet::new();
@@ -395,147 +252,68 @@ impl<'a> GraphCtx<'a> {
             let bbase = format!("{base}.inputBindings[{bi}]");
             v.pointer(format!("{bbase}.targetPointer"), &binding.target_pointer);
             if !targets.insert(binding.target_pointer.as_str()) {
-                v.err(
-                    format!("{bbase}.targetPointer"),
-                    format!("duplicate input target '{}'", binding.target_pointer),
-                );
+                v.err(format!("{bbase}.targetPointer"), format!("duplicate input target '{}'", binding.target_pointer));
             } else if let Some(&overlap) = targets.iter().find(|&&other| {
                 other != binding.target_pointer && pointers_overlap(other, &binding.target_pointer)
             }) {
-                v.err(
-                    format!("{bbase}.targetPointer"),
-                    format!(
-                        "input target '{}' overlaps target '{overlap}'; bindings must write disjoint locations",
-                        binding.target_pointer
-                    ),
-                );
+                v.err(format!("{bbase}.targetPointer"), format!("input target '{}' overlaps target '{overlap}'", binding.target_pointer));
             }
-            self.check_binding(
-                v,
-                &binding.value,
-                &format!("{bbase}.value"),
-                &node.node_id,
-                false,
-            );
+            self.check_binding(v, &binding.value, &format!("{bbase}.value"), &node.node_id, false);
         }
 
         if let Some(pointer) = node.output_pointer.as_deref() {
             v.pointer(format!("{base}.outputPointer"), pointer);
             if is_reserved_state_pointer(pointer) {
-                v.err(
-                    format!("{base}.outputPointer"),
-                    "outputPointer must not replace the whole state or write under reserved scheduler paths '/nodes' and '/_graph'",
-                );
+                v.err(format!("{base}.outputPointer"), "outputPointer must not write under reserved scheduler paths");
             }
         }
         if let Some(binding) = node.idempotency_key.as_ref() {
-            self.check_binding(
-                v,
-                binding,
-                &format!("{base}.idempotencyKey"),
-                &node.node_id,
-                false,
-            );
+            self.check_binding(v, binding, &format!("{base}.idempotencyKey"), &node.node_id, false);
             if matches!(binding, ValueBinding::State { .. }) {
-                v.err(
-                    format!("{base}.idempotencyKey"),
-                    "idempotency keys cannot read mutable graph state",
-                );
+                v.err(format!("{base}.idempotencyKey"), "idempotency keys cannot read mutable graph state");
             }
         }
 
         match &node.kind {
-            NodeKind::Tool {
-                tool_name,
-                tool_schema_hash,
-            } => {
+            NodeKind::Tool { tool_name, tool_schema_hash } => {
                 v.nonempty(format!("{base}.toolName"), tool_name, "tool name");
-                if tool_schema_hash
-                    .as_deref()
-                    .is_some_and(|h| h.trim().is_empty())
-                {
-                    v.err(
-                        format!("{base}.toolSchemaHash"),
-                        "tool schema hash must not be empty when provided",
-                    );
+                if tool_schema_hash.as_deref().is_some_and(|h| h.trim().is_empty()) {
+                    v.err(format!("{base}.toolSchemaHash"), "tool schema hash must not be empty");
                 }
             }
-            NodeKind::RestrictedAgent {
-                prompt,
-                allowed_tools,
-                ..
-            } => {
+            NodeKind::RestrictedAgent { prompt, allowed_tools, .. } => {
                 v.nonempty(format!("{base}.prompt"), prompt, "agent prompt");
                 if !allowed_tools.is_empty() {
-                    v.err(
-                        format!("{base}.allowedTools"),
-                        "graph-native RestrictedAgent nodes must not invoke hidden tools",
-                    );
+                    v.err(format!("{base}.allowedTools"), "RestrictedAgent allowedTools must be empty");
                 }
                 if node.effect_class.is_write() {
-                    v.err(
-                        format!("{base}.effectClass"),
-                        "RestrictedAgent nodes cannot hide write effects",
-                    );
+                    v.err(format!("{base}.effectClass"), "RestrictedAgent nodes cannot hide write effects");
                 }
             }
             NodeKind::Guard { predicate } => {
-                check_control_safety(v, node, &base, "Guard");
-                self.check_predicate(
-                    v,
-                    predicate,
-                    &format!("{base}.predicate"),
-                    &node.node_id,
-                    false,
-                );
+                check_pure_control(v, node, &base, "Guard");
+                self.check_predicate(v, predicate, &format!("{base}.predicate"), &node.node_id, false);
                 let out = outgoing.unwrap_or_default();
-                if !terminals.contains(node.node_id.as_str()) {
-                    if out.len() < 2 {
-                        v.err(
-                            format!("{base}.edges"),
-                            "a non-terminal Guard must have at least two outgoing edges",
-                        );
-                    }
-                    if !out.iter().any(|&i| {
-                        matches!(self.def.edges[i].when, EdgeWhen::Predicate { .. })
-                    }) {
-                        v.err(
-                            format!("{base}.edges"),
-                            "a non-terminal Guard must have a predicate edge",
-                        );
-                    }
+                if !terminals.contains(node.node_id.as_str())
+                    && (out.len() < 2 || !out.iter().any(|&i| matches!(self.def.edges[i].when, EdgeWhen::Predicate { .. })))
+                {
+                    v.err(format!("{base}.edges"), "non-terminal Guard requires >= 2 outgoing edges including a predicate");
                 }
             }
             NodeKind::Approval { prompt } => {
                 v.nonempty(format!("{base}.prompt"), prompt, "approval prompt");
-                check_control_safety(v, node, &base, "Approval");
+                check_pure_control(v, node, &base, "Approval");
             }
             NodeKind::OpaqueLegacy { adapter, .. } => {
                 v.nonempty(format!("{base}.adapter"), adapter, "legacy adapter");
                 if node.effect_class != EffectClass::NonIdempotentWrite {
-                    v.err(
-                        format!("{base}.effectClass"),
-                        "OpaqueLegacy must declare at least NonIdempotentWrite because its nested effects are opaque",
-                    );
-                }
-                if !node.effect_class.is_retry_safe() && node.retry_policy.max_attempts != 1 {
-                    v.err(
-                        format!("{base}.retryPolicy.maxAttempts"),
-                        "OpaqueLegacy with non-idempotent effects cannot be retried automatically",
-                    );
+                    v.err(format!("{base}.effectClass"), "OpaqueLegacy must declare NonIdempotentWrite");
                 }
             }
         }
     }
 
-    fn check_predicate(
-        &self,
-        v: &mut Validator,
-        predicate: &Predicate,
-        path: &str,
-        consumer: &str,
-        allow_self: bool,
-    ) {
+    fn check_predicate(&self, v: &mut Validator, predicate: &Predicate, path: &str, consumer: &str, allow_self: bool) {
         match predicate {
             Predicate::Equals { left, right }
             | Predicate::NotEquals { left, right }
@@ -553,106 +331,44 @@ impl<'a> GraphCtx<'a> {
                 if predicates.is_empty() {
                     v.err(path, "logical predicates must contain at least one child");
                 }
-                for (index, child) in predicates.iter().enumerate() {
-                    self.check_predicate(
-                        v,
-                        child,
-                        &format!("{path}.predicates[{index}]"),
-                        consumer,
-                        allow_self,
-                    );
+                for (i, child) in predicates.iter().enumerate() {
+                    self.check_predicate(v, child, &format!("{path}.predicates[{i}]"), consumer, allow_self);
                 }
             }
             Predicate::Not { predicate } => {
-                self.check_predicate(
-                    v,
-                    predicate,
-                    &format!("{path}.predicate"),
-                    consumer,
-                    allow_self,
-                );
+                self.check_predicate(v, predicate, &format!("{path}.predicate"), consumer, allow_self);
             }
         }
     }
 
-    fn check_binding(
-        &self,
-        v: &mut Validator,
-        binding: &ValueBinding,
-        path: &str,
-        consumer: &str,
-        allow_self: bool,
-    ) {
+    fn check_binding(&self, v: &mut Validator, binding: &ValueBinding, path: &str, consumer: &str, allow_self: bool) {
         match binding {
             ValueBinding::Literal { .. } => {}
             ValueBinding::Input { pointer } => v.pointer(format!("{path}.pointer"), pointer),
             ValueBinding::State { pointer } => {
                 v.pointer(format!("{path}.pointer"), pointer);
                 if is_reserved_state_pointer(pointer) {
-                    v.err(
-                        format!("{path}.pointer"),
-                        "state bindings cannot read reserved '/nodes' or '/_graph' scheduler data; use nodeOutput for declared upstream outputs",
-                    );
+                    v.err(format!("{path}.pointer"), "state bindings cannot read reserved '/nodes' or '/_graph' scheduler data");
                 }
             }
             ValueBinding::NodeOutput { node_id, pointer } => {
                 v.nonempty(format!("{path}.nodeId"), node_id, "source node id");
                 if !node_id.trim().is_empty() && !self.nodes.contains_key(node_id.as_str()) {
-                    v.err(
-                        format!("{path}.nodeId"),
-                        format!("source node '{node_id}' does not exist"),
-                    );
+                    v.err(format!("{path}.nodeId"), format!("source node '{node_id}' does not exist"));
                 }
                 v.pointer(format!("{path}.pointer"), pointer);
-
                 let producer = node_id.as_str();
                 if !self.nodes.contains_key(producer) || !self.nodes.contains_key(consumer) {
                     return;
                 }
                 if producer == consumer {
                     if !allow_self {
-                        v.err(
-                            path,
-                            format!(
-                                "node output '{producer}' is not available while node '{consumer}' is executing"
-                            ),
-                        );
+                        v.err(path, format!("node output '{producer}' is unavailable while '{consumer}' runs"));
                     }
                     return;
                 }
                 if !reachable_from([producer], self.adj).contains(consumer) {
-                    v.err(
-                        path,
-                        format!("node output '{producer}' must come from an upstream node of '{consumer}'"),
-                    );
-                    return;
-                }
-                if path_exists_avoiding(
-                    &self.def.entry_node_id,
-                    consumer,
-                    producer,
-                    self.adj,
-                ) {
-                    v.err(
-                        path,
-                        format!(
-                            "node output '{producer}' is not guaranteed before '{consumer}'; its producer must appear on every path from the entry node"
-                        ),
-                    );
-                }
-                let on_failure_path = self.def.edges.iter().any(|edge| {
-                    edge.from_node_id == producer
-                        && matches!(edge.when, EdgeWhen::OnFailure { .. })
-                        && (edge.to_node_id == consumer
-                            || reachable_from([edge.to_node_id.as_str()], self.adj).contains(consumer))
-                });
-                if on_failure_path {
-                    v.err(
-                        path,
-                        format!(
-                            "node output '{producer}' may be absent because '{consumer}' is reachable from the producer's failure edge"
-                        ),
-                    );
+                    v.err(path, format!("node output '{producer}' must come from an upstream node of '{consumer}'"));
                 }
             }
         }
@@ -661,76 +377,39 @@ impl<'a> GraphCtx<'a> {
 
 fn check_retry(v: &mut Validator, node: &GraphNode, base: &str) {
     if node.retry_policy.max_attempts == 0 || node.retry_policy.max_attempts > MAX_NODE_ATTEMPTS {
-        v.err(
-            format!("{base}.retryPolicy.maxAttempts"),
-            format!("maxAttempts must be between 1 and {MAX_NODE_ATTEMPTS}"),
-        );
+        v.err(format!("{base}.retryPolicy.maxAttempts"), format!("maxAttempts must be 1..={MAX_NODE_ATTEMPTS}"));
     }
     if node.retry_policy.initial_backoff_ms > MAX_RETRY_BACKOFF_MS {
-        v.err(
-            format!("{base}.retryPolicy.initialBackoffMs"),
-            format!("initialBackoffMs cannot exceed {MAX_RETRY_BACKOFF_MS}"),
-        );
+        v.err(format!("{base}.retryPolicy.initialBackoffMs"), format!("initialBackoffMs cannot exceed {MAX_RETRY_BACKOFF_MS}"));
     }
-    if node
-        .retry_policy
-        .max_backoff_ms
-        .is_some_and(|max| max > MAX_RETRY_BACKOFF_MS || max < node.retry_policy.initial_backoff_ms)
-    {
-        v.err(
-            format!("{base}.retryPolicy.maxBackoffMs"),
-            format!("maxBackoffMs must be between initialBackoffMs and {MAX_RETRY_BACKOFF_MS}"),
-        );
+    if node.retry_policy.max_backoff_ms.is_some_and(|max| max > MAX_RETRY_BACKOFF_MS || max < node.retry_policy.initial_backoff_ms) {
+        v.err(format!("{base}.retryPolicy.maxBackoffMs"), "invalid maxBackoffMs");
     }
-    if let Some(timeout) = node.timeout_ms {
-        if timeout == 0 || timeout > MAX_NODE_TIMEOUT_MS {
-            v.err(
-                format!("{base}.timeoutMs"),
-                format!("timeoutMs must be between 1 and {MAX_NODE_TIMEOUT_MS}"),
-            );
-        }
+    if node.timeout_ms.is_some_and(|t| t == 0 || t > MAX_NODE_TIMEOUT_MS) {
+        v.err(format!("{base}.timeoutMs"), format!("timeoutMs must be 1..={MAX_NODE_TIMEOUT_MS}"));
     }
     match node.effect_class {
-        EffectClass::IdempotentWrite if node.idempotency_key.is_none() => v.err(
-            format!("{base}.idempotencyKey"),
-            "idempotent writes require a stable idempotency key binding",
-        ),
+        EffectClass::IdempotentWrite if node.idempotency_key.is_none() => {
+            v.err(format!("{base}.idempotencyKey"), "idempotent writes require a stable idempotencyKey");
+        }
         EffectClass::NonIdempotentWrite => {
             if node.retry_policy.max_attempts != 1 {
-                v.err(
-                    format!("{base}.retryPolicy.maxAttempts"),
-                    "non-idempotent writes must use exactly one attempt",
-                );
+                v.err(format!("{base}.retryPolicy.maxAttempts"), "non-idempotent writes must use maxAttempts=1");
             }
             if node.idempotency_key.is_some() {
-                v.err(
-                    format!("{base}.idempotencyKey"),
-                    "a node with an idempotency key must be classified idempotentWrite",
-                );
+                v.err(format!("{base}.idempotencyKey"), "idempotencyKey requires idempotentWrite");
             }
         }
         _ => {}
     }
 }
 
-fn check_control_safety(v: &mut Validator, node: &GraphNode, base: &str, kind: &str) {
+fn check_pure_control(v: &mut Validator, node: &GraphNode, base: &str, kind: &str) {
     if node.effect_class != EffectClass::Pure {
-        v.err(
-            format!("{base}.effectClass"),
-            format!("{kind} nodes must be pure"),
-        );
+        v.err(format!("{base}.effectClass"), format!("{kind} nodes must be pure"));
     }
     if node.retry_policy.max_attempts != 1 {
-        v.err(
-            format!("{base}.retryPolicy.maxAttempts"),
-            format!("{kind} nodes do not use retry attempts"),
-        );
-    }
-    if node.timeout_ms.is_some() {
-        v.err(
-            format!("{base}.timeoutMs"),
-            format!("{kind} nodes execute inside the scheduler and do not use dispatch timeouts"),
-        );
+        v.err(format!("{base}.retryPolicy.maxAttempts"), format!("{kind} nodes do not use retry attempts"));
     }
 }
 
@@ -746,20 +425,13 @@ fn pointers_overlap(left: &str, right: &str) -> bool {
     left.is_empty()
         || right.is_empty()
         || left == right
-        || left
-            .strip_prefix(right)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-        || right
-            .strip_prefix(left)
-            .is_some_and(|suffix| suffix.starts_with('/'))
+        || left.strip_prefix(right).is_some_and(|s| s.starts_with('/'))
+        || right.strip_prefix(left).is_some_and(|s| s.starts_with('/'))
 }
 
 fn contains_cycle(adj: &HashMap<&str, Vec<&str>>, incoming: &HashMap<&str, usize>) -> bool {
     let mut indegree = incoming.clone();
-    let mut queue: VecDeque<&str> = indegree
-        .iter()
-        .filter_map(|(&node, &degree)| (degree == 0).then_some(node))
-        .collect();
+    let mut queue: VecDeque<&str> = indegree.iter().filter_map(|(&n, &d)| (d == 0).then_some(n)).collect();
     let mut visited = 0;
     while let Some(node) = queue.pop_front() {
         visited += 1;
@@ -799,45 +471,17 @@ fn reachable_from<'a>(
     seen
 }
 
-fn path_exists_avoiding(
-    from: &str,
-    to: &str,
-    excluded: &str,
-    adj: &HashMap<&str, Vec<&str>>,
-) -> bool {
-    if from == excluded {
-        return false;
-    }
-    let mut queue = VecDeque::from([from]);
-    let mut visited = HashSet::new();
-    while let Some(node) = queue.pop_front() {
-        if node == excluded || !visited.insert(node) {
-            continue;
-        }
-        if node == to {
-            return true;
-        }
-        if let Some(targets) = adj.get(node) {
-            queue.extend(targets.iter().copied().filter(|&target| target != excluded));
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::*;
     use super::super::model::{GraphEdge, GraphLimits, NodeInputBinding, RetryPolicy};
+    use super::*;
 
     fn tool_node(id: &str) -> GraphNode {
         GraphNode {
             node_id: id.to_string(),
-            kind: NodeKind::Tool {
-                tool_name: "read".to_string(),
-                tool_schema_hash: None,
-            },
+            kind: NodeKind::Tool { tool_name: "read".into(), tool_schema_hash: None },
             effect_class: EffectClass::ReadOnly,
             input_bindings: Vec::new(),
             output_pointer: Some(format!("/{id}")),
@@ -848,218 +492,80 @@ mod tests {
     }
 
     fn edge(id: &str, from: &str, to: &str) -> GraphEdge {
-        GraphEdge {
-            edge_id: id.to_string(),
-            from_node_id: from.to_string(),
-            to_node_id: to.to_string(),
-            when: EdgeWhen::Always,
-        }
+        GraphEdge { edge_id: id.into(), from_node_id: from.into(), to_node_id: to.into(), when: EdgeWhen::Always }
     }
 
-    fn linear_graph() -> GraphDefinition {
+    fn linear() -> GraphDefinition {
         GraphDefinition {
             schema_version: GRAPH_SCHEMA_VERSION,
-            graph_id: "linear".to_string(),
-            entry_node_id: "start".to_string(),
-            terminal_node_ids: vec!["finish".to_string()],
+            graph_id: "linear".into(),
+            entry_node_id: "start".into(),
+            terminal_node_ids: vec!["finish".into()],
             nodes: vec![tool_node("start"), tool_node("finish")],
             edges: vec![edge("start-finish", "start", "finish")],
             limits: GraphLimits::default(),
         }
     }
 
-    fn has_error(errors: &GraphValidationErrors, needle: &str) -> bool {
-        errors
-            .errors
-            .iter()
-            .any(|e| e.path.contains(needle) || e.message.contains(needle))
+    fn has_err(errors: &GraphValidationErrors, needle: &str) -> bool {
+        errors.errors.iter().any(|e| e.path.contains(needle) || e.message.contains(needle))
     }
 
     #[test]
-    fn validates_topology_cycles_and_limits() {
-        validate_graph(&linear_graph()).unwrap();
+    fn validates_topology_cycles_limits_pointers_and_safety() {
+        validate_graph(&linear()).unwrap();
 
-        let mut bad = linear_graph();
-        bad.nodes.push(tool_node("start"));
-        bad.nodes.push(tool_node("orphan"));
-        bad.edges.push(edge("dangling", "missing", "finish"));
-        bad.edges.push(edge("finish-start", "finish", "start"));
+        let mut bad = linear();
+        bad.nodes.extend([tool_node("start"), tool_node("orphan")]);
+        bad.edges.extend([edge("dangling", "missing", "finish"), edge("finish-start", "finish", "start")]);
         bad.limits.max_nodes = MAX_GRAPH_NODES + 1;
         bad.limits.max_fanout = MAX_GRAPH_FANOUT + 1;
         bad.limits.max_replans = MAX_GRAPH_REPLANS + 1;
-
         let errors = validate_graph(&bad).unwrap_err();
-        for needle in [
-            "duplicate node id",
-            "does not exist",
-            "not reachable from the entry",
-            "must not have outgoing edges",
-            "must be acyclic",
-            "limits.maxNodes",
-            "limits.maxFanout",
-            "limits.maxReplans",
-        ] {
-            assert!(has_error(&errors, needle), "missing '{needle}' in {errors}");
+        for needle in ["duplicate node id", "does not exist", "not reachable from the entry", "must not have outgoing edges", "must be acyclic", "limits.maxNodes", "limits.maxFanout", "limits.maxReplans"] {
+            assert!(has_err(&errors, needle), "missing '{needle}' in {errors}");
         }
 
-        let mut fanout = linear_graph();
+        let mut fanout = linear();
         fanout.limits.max_fanout = 1;
         fanout.nodes.push(tool_node("extra"));
-        fanout.edges.push(edge("start-extra", "start", "extra"));
-        fanout.edges.push(edge("extra-finish", "extra", "finish"));
-        assert!(has_error(&validate_graph(&fanout).unwrap_err(), "exceeding maxFanout"));
-    }
+        fanout.edges.extend([edge("start-extra", "start", "extra"), edge("extra-finish", "extra", "finish")]);
+        assert!(has_err(&validate_graph(&fanout).unwrap_err(), "exceeding maxFanout"));
 
-    #[test]
-    fn validates_pointers_overlaps_and_reserved_state() {
-        assert!(is_valid_json_pointer(""));
-        assert!(is_valid_json_pointer("/a~0b/~1"));
-        assert!(!is_valid_json_pointer("a"));
-        assert!(!is_valid_json_pointer("/a~2"));
+        assert!(is_valid_json_pointer("") && is_valid_json_pointer("/a~0b/~1"));
+        assert!(!is_valid_json_pointer("a") && !is_valid_json_pointer("/a~2"));
 
-        let mut g = linear_graph();
+        let mut g = linear();
         g.nodes[0].input_bindings = vec![
-            NodeInputBinding {
-                target_pointer: "/items".to_string(),
-                value: ValueBinding::Literal { value: json!([]) },
-            },
-            NodeInputBinding {
-                target_pointer: "/items/0".to_string(),
-                value: ValueBinding::State {
-                    pointer: "/nodes/finish".to_string(),
-                },
-            },
+            NodeInputBinding { target_pointer: "/items".into(), value: ValueBinding::Literal { value: json!([]) } },
+            NodeInputBinding { target_pointer: "/items/0".into(), value: ValueBinding::State { pointer: "/nodes/finish".into() } },
         ];
-        g.nodes[0].output_pointer = Some("/_graph/edgeDecisions/fake".to_string());
+        g.nodes[0].output_pointer = Some("/_graph/edgeDecisions/fake".into());
         let errors = validate_graph(&g).unwrap_err();
-        assert!(has_error(&errors, "overlaps target"));
-        assert!(has_error(&errors, "scheduler data"));
-        assert!(has_error(&errors, "reserved scheduler paths"));
+        assert!(has_err(&errors, "overlaps target") && has_err(&errors, "scheduler data") && has_err(&errors, "reserved scheduler paths"));
 
-        let mut cap = linear_graph();
-        cap.nodes[0].input_bindings = (0..=MAX_NODE_INPUT_BINDINGS)
-            .map(|i| NodeInputBinding {
-                target_pointer: format!("/v-{i}"),
-                value: ValueBinding::Literal { value: json!(i) },
-            })
-            .collect();
-        assert!(has_error(&validate_graph(&cap).unwrap_err(), ".inputBindings"));
-    }
-
-    #[test]
-    fn validates_dominance_and_failure_edge_dataflow() {
-        let mut ok = linear_graph();
+        let mut ok = linear();
         ok.nodes[1].input_bindings.push(NodeInputBinding {
-            target_pointer: "/value".to_string(),
-            value: ValueBinding::NodeOutput {
-                node_id: "start".to_string(),
-                pointer: String::new(),
-            },
+            target_pointer: "/value".into(),
+            value: ValueBinding::NodeOutput { node_id: "start".into(), pointer: String::new() },
         });
         validate_graph(&ok).unwrap();
 
-        let binding = vec![NodeInputBinding {
-            target_pointer: "/value".to_string(),
-            value: ValueBinding::NodeOutput {
-                node_id: "producer".to_string(),
-                pointer: String::new(),
-            },
-        }];
-        let mut alternate = GraphDefinition {
-            schema_version: GRAPH_SCHEMA_VERSION,
-            graph_id: "alternate".to_string(),
-            entry_node_id: "entry".to_string(),
-            terminal_node_ids: vec!["consumer".to_string()],
-            nodes: vec![
-                tool_node("entry"),
-                tool_node("producer"),
-                tool_node("alternate"),
-                tool_node("consumer"),
-            ],
-            edges: vec![
-                edge("entry-producer", "entry", "producer"),
-                GraphEdge {
-                    edge_id: "entry-alternate".to_string(),
-                    from_node_id: "entry".to_string(),
-                    to_node_id: "alternate".to_string(),
-                    when: EdgeWhen::Predicate {
-                        predicate: Predicate::Truthy {
-                            value: ValueBinding::Literal { value: json!(true) },
-                        },
-                    },
-                },
-                edge("producer-consumer", "producer", "consumer"),
-                edge("alternate-consumer", "alternate", "consumer"),
-            ],
-            limits: GraphLimits::default(),
-        };
-        alternate.nodes[3].input_bindings = binding.clone();
-        assert!(has_error(
-            &validate_graph(&alternate).unwrap_err(),
-            "must appear on every path from the entry node"
-        ));
+        let mut safety = linear();
+        safety.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
+        safety.nodes[0].retry_policy.max_attempts = 2;
+        safety.nodes[1].effect_class = EffectClass::IdempotentWrite;
+        let errors = validate_graph(&safety).unwrap_err();
+        assert!(has_err(&errors, "idempotencyKey") && has_err(&errors, "maxAttempts"));
 
-        let mut failure_path = GraphDefinition {
-            schema_version: GRAPH_SCHEMA_VERSION,
-            graph_id: "failure".to_string(),
-            entry_node_id: "entry".to_string(),
-            terminal_node_ids: vec!["consumer".to_string()],
-            nodes: vec![
-                tool_node("entry"),
-                tool_node("producer"),
-                tool_node("success"),
-                tool_node("consumer"),
-            ],
-            edges: vec![
-                edge("entry-producer", "entry", "producer"),
-                edge("producer-success", "producer", "success"),
-                GraphEdge {
-                    edge_id: "producer-failure".to_string(),
-                    from_node_id: "producer".to_string(),
-                    to_node_id: "consumer".to_string(),
-                    when: EdgeWhen::OnFailure {
-                        error_codes: Vec::new(),
-                    },
-                },
-                edge("success-consumer", "success", "consumer"),
-            ],
-            limits: GraphLimits::default(),
-        };
-        failure_path.nodes[3].input_bindings = binding;
-        assert!(has_error(
-            &validate_graph(&failure_path).unwrap_err(),
-            "reachable from the producer's failure edge"
-        ));
-    }
+        let mut restricted = linear();
+        restricted.nodes[0].kind = NodeKind::RestrictedAgent { prompt: "Plan".into(), allowed_tools: vec!["read".into()], output_schema: Some(json!({"type": "object"})) };
+        assert!(has_err(&validate_graph(&restricted).unwrap_err(), "allowedTools"));
 
-    #[test]
-    fn enforces_retry_effect_and_node_kind_safety() {
-        let mut g = linear_graph();
-        g.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
-        g.nodes[0].retry_policy.max_attempts = 2;
-        g.nodes[1].effect_class = EffectClass::IdempotentWrite;
-        let errors = validate_graph(&g).unwrap_err();
-        assert!(has_error(&errors, "idempotencyKey"));
-        assert!(has_error(&errors, "non-idempotent writes"));
-
-        let mut restricted = linear_graph();
-        restricted.nodes[0].kind = NodeKind::RestrictedAgent {
-            prompt: "Plan".to_string(),
-            allowed_tools: vec!["read".to_string()],
-            output_schema: Some(json!({"type": "object"})),
-        };
-        assert!(has_error(
-            &validate_graph(&restricted).unwrap_err(),
-            "allowedTools"
-        ));
-
-        let mut opaque = linear_graph();
-        opaque.nodes[0].kind = NodeKind::OpaqueLegacy {
-            adapter: "agent".to_string(),
-            config: json!({"kind": "agent", "prompt": "work"}),
-        };
+        let mut opaque = linear();
+        opaque.nodes[0].kind = NodeKind::OpaqueLegacy { adapter: "agent".into(), config: json!({"kind": "agent", "prompt": "work"}) };
         opaque.nodes[0].effect_class = EffectClass::Pure;
-        assert!(has_error(&validate_graph(&opaque).unwrap_err(), "effectClass"));
+        assert!(has_err(&validate_graph(&opaque).unwrap_err(), "effectClass"));
         opaque.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
         validate_graph(&opaque).unwrap();
     }

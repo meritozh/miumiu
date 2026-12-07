@@ -15,10 +15,11 @@ pub(crate) struct WorkNodeExecutor {
 
 #[async_trait]
 impl GraphNodeExecutor for WorkNodeExecutor {
-    async fn current_tool_contracts(&self) -> anyhow::Result<Option<Vec<ToolContract>>> {
+    async fn current_tool_contracts(&self) -> anyhow::Result<Vec<ToolContract>> {
         self.lease.validate_run(self.lease.run())?;
-        Ok(Some(tool_set_contracts(&self.tools)?))
+        tool_set_contracts(&self.tools)
     }
+
     fn effect_identity(&self, node: &GraphNode, input: &Value) -> anyhow::Result<String> {
         match &node.kind {
             NodeKind::Tool { tool_name, .. } => {
@@ -26,29 +27,24 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                     .tools
                     .get(tool_name)
                     .ok_or_else(|| anyhow::anyhow!("tool outside work graph grant"))?;
-                stable_hash(&json!({"tool":tool_name,"input":tool.handler.effect_input(input)?}))
+                stable_hash(&json!({"tool": tool_name, "input": tool.handler.effect_input(input)?}))
             }
-            _ => stable_hash(&json!({"kind":node.kind,"input":input})),
+            _ => stable_hash(&json!({"kind": node.kind, "input": input})),
         }
     }
+
     async fn execute(
         &self,
         req: NodeExecutionRequest,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let reject =
-            |e: anyhow::Error| NodeExecutionFailure::permanent("work_admission", e.to_string());
+        let reject = |e: anyhow::Error| NodeExecutionFailure::permanent("work_admission", e.to_string());
         self.lease.validate_run(self.lease.run()).map_err(reject)?;
         if req.run_id != self.lease.run().run_id {
-            return Err(reject(anyhow::anyhow!(
-                "graph lease belongs to another run"
-            )));
+            return Err(reject(anyhow::anyhow!("graph lease belongs to another run")));
         }
         match &req.node.kind {
-            NodeKind::Tool {
-                tool_name,
-                tool_schema_hash,
-            } => {
-                let result = RuntimeGraphExecutor::execute_tool(
+            NodeKind::Tool { tool_name, tool_schema_hash } => {
+                let output = RuntimeGraphExecutor::execute_tool(
                     self.lease.scope(),
                     self.lease.features(),
                     &req,
@@ -57,39 +53,26 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                     tool_schema_hash.as_deref(),
                 )
                 .await?;
-                let tool = self
-                    .tools
-                    .get(tool_name)
-                    .ok_or_else(|| reject(anyhow::anyhow!("missing work tool")))?;
-                validate_tool_output_schema(
-                    tool_name,
-                    &tool.output_schema,
-                    &result.output,
-                    req.node.effect_class,
-                )?;
-                let mut out = bounded_output(result.output, req.node.effect_class)?;
-                out.context_sources = result.context_sources;
-                Ok(out)
+                finalize_tool_output(&self.tools, tool_name, output, req.node.effect_class)
             }
-            NodeKind::RestrictedAgent {
-                prompt,
-                allowed_tools,
-                output_schema,
-            } if allowed_tools.is_empty() => {
-                let request=ChatRequest {
-                    messages: vec![ChatMessage::User(format!("{prompt}\nInput: {}",req.input))],
+            NodeKind::RestrictedAgent { prompt, allowed_tools, output_schema }
+                if allowed_tools.is_empty() =>
+            {
+                let request = ChatRequest {
+                    messages: vec![ChatMessage::User(format!("{prompt}\nInput: {}", req.input))],
                     task_type: TaskType::General,
-                    system_prompt: Some(format!("Answer this bounded node. Output must conform to the following JSON schema when supplied: {}",json!(output_schema))),
-                    max_tokens:Some(2048),temperature:Some(0.0),tools:Vec::new(),reasoning_effort:None,
+                    system_prompt: Some(format!(
+                        "Answer this bounded node. Output must conform to the following JSON schema when supplied: {}",
+                        json!(output_schema)
+                    )),
+                    max_tokens: Some(2048),
+                    temperature: Some(0.0),
+                    tools: Vec::new(),
+                    reasoning_effort: None,
                 };
                 let response = self
                     .router
-                    .work_chat(
-                        &self.lease,
-                        ModelCallKind::GraphNode,
-                        format!("{}:model", req.execution_id),
-                        request,
-                    )
+                    .work_chat(&self.lease, ModelCallKind::GraphNode, format!("{}:model", req.execution_id), request)
                     .await
                     .map_err(reject)?;
                 let value = finish_restricted_agent_response(response, output_schema.as_ref(), true)?;
@@ -125,41 +108,22 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                 )
                 .await
                 .map_err(|error| match error {
-                    DurableTurnError::ContextWrite(e)
-                    | DurableTurnError::ContextRead(e)
-                    | DurableTurnError::ContextBudget(e) => reject(e),
-                    DurableTurnError::Projection(e) => {
-                        NodeExecutionFailure::effect_unknown("child_projection", e.to_string())
+                    DurableTurnError::Preflight(e) => reject(e),
+                    DurableTurnError::PostDispatch { error, projection: true, .. } => {
+                        NodeExecutionFailure::effect_unknown("child_projection", error.to_string())
                     }
-                    DurableTurnError::Prompt {
-                        error,
-                        dispatched_tools,
+                    DurableTurnError::PostDispatch { error, dispatched_tools: true, .. } => {
+                        NodeExecutionFailure::effect_unknown("delegate_interrupted", error.to_string())
                     }
-                    | DurableTurnError::EmptyAnswer {
-                        error,
-                        dispatched_tools,
-                    } => delegate_failure(dispatched_tools, error.to_string()),
+                    DurableTurnError::PostDispatch { error, .. } => {
+                        NodeExecutionFailure::permanent("delegate_before_tools", error.to_string())
+                    }
                 })?;
-                let mut result = bounded_output(
-                    json!({ "text": turn.text.unwrap_or_default() }),
-                    req.node.effect_class,
-                )?;
+                let mut result = bounded_output(json!({ "text": turn.text.unwrap_or_default() }), req.node.effect_class)?;
                 result.context_sources = turn.context_sources;
                 Ok(result)
             }
-            _ => Err(reject(anyhow::anyhow!(
-                "node has no work-scoped execution adapter"
-            ))),
+            _ => Err(reject(anyhow::anyhow!("node has no work-scoped execution adapter"))),
         }
-    }
-}
-
-fn delegate_failure(dispatched_tools: bool, message: String) -> NodeExecutionFailure {
-    if dispatched_tools {
-        NodeExecutionFailure::effect_unknown("delegate_interrupted", message)
-    } else {
-        // Model usage is accounted independently. A denied first model call
-        // cannot have written to the worktree before the first tool dispatch.
-        NodeExecutionFailure::permanent("delegate_before_tools", message)
     }
 }

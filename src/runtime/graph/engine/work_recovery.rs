@@ -113,11 +113,8 @@ pub(crate) fn reconcile_work_child(
         .get_node_execution(&run.run_id, &decision.execution_id)?
         .ok_or_else(|| anyhow::anyhow!("missing attempt"))?;
     anyhow::ensure!(
-        node.value.status == NodeExecutionStatus::EffectUnknown
-            && store
-                .list_child_run_ids_for_execution(&run.run_id, &decision.execution_id, 1)?
-                .is_empty(),
-        "unresolved descendant or invalid status"
+        node.value.status == NodeExecutionStatus::EffectUnknown,
+        "invalid attempt status"
     );
     let now = now_u64();
     let key = node

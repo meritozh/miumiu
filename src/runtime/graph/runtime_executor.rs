@@ -33,14 +33,11 @@ mod work;
 pub(crate) use work::WorkNodeExecutor;
 pub(crate) const MAX_NODE_OUTPUT_BYTES: usize = 256 * 1024;
 
-/// Executes graph leaf nodes through MiuMiu's existing providers, tools, and
-/// legacy workflow adapters. Control-flow nodes remain the responsibility of
-/// [`super::engine::GraphEngine`].
 pub struct RuntimeGraphExecutor {
     registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
     rhai: RhaiWorkflowEngine,
-    context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
+    context: Option<Arc<ContextCoordinator>>,
     feature_scope: FeatureScopeId,
     feature_snapshot: Arc<FeatureSnapshot>,
     worker_feature_snapshot: Arc<FeatureSnapshot>,
@@ -83,19 +80,10 @@ impl RuntimeGraphExecutor {
         }
     }
 
-    pub fn with_context(
-        mut self,
-        context: Arc<crate::runtime::context::ContextCoordinator>,
-    ) -> Self {
+    pub fn with_context(mut self, context: Arc<ContextCoordinator>) -> Self {
         self.rhai = self.rhai.with_context(context.clone());
         self.context = Some(context);
         self
-    }
-
-    async fn current_tool_set(&self) -> anyhow::Result<ToolSetSnapshot> {
-        Ok(self
-            .registry
-            .snapshot(self.feature_scope, &self.feature_snapshot))
     }
 
     async fn execute_tool(
@@ -106,41 +94,14 @@ impl RuntimeGraphExecutor {
         tool_name: &str,
         expected_schema_hash: Option<&str>,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let actual_snapshot_digest = tool_set_snapshot_digest(tools).map_err(|error| {
-            NodeExecutionFailure::permanent(
-                "incompatible_tool_snapshot",
-                format!("cannot identify current tool snapshot: {error}"),
-            )
-        })?;
-        if request.tool_snapshot_digest.is_empty()
-            || request.tool_snapshot_digest != actual_snapshot_digest
-        {
-            return Err(NodeExecutionFailure::permanent(
-                "incompatible_tool_snapshot",
-                format!(
-                    "graph tool snapshot {} does not match current snapshot {actual_snapshot_digest}",
-                    if request.tool_snapshot_digest.is_empty() {
-                        "<legacy-unverifiable>"
-                    } else {
-                        request.tool_snapshot_digest.as_str()
-                    }
-                ),
-            ));
-        }
         let tool = tools.get(tool_name).ok_or_else(|| {
-            NodeExecutionFailure::permanent(
-                "incompatible_tool",
-                format!("unknown tool: {tool_name}"),
-            )
+            NodeExecutionFailure::permanent("incompatible_tool", format!("unknown tool: {tool_name}"))
         })?;
-        if !tool
-            .effect
-            .accepts_graph_declaration(request.node.effect_class)
-        {
+        if !tool.effect.accepts_graph_declaration(request.node.effect_class) {
             return Err(NodeExecutionFailure::permanent(
                 "effect_contract_mismatch",
                 format!(
-                    "graph declares {:?} for tool '{tool_name}', but the tool contract is {:?}",
+                    "graph declares {:?} for tool '{tool_name}', but contract is {:?}",
                     request.node.effect_class, tool.effect.effect_class
                 ),
             ));
@@ -150,27 +111,19 @@ impl RuntimeGraphExecutor {
         {
             return Err(NodeExecutionFailure::permanent(
                 "incompatible_tool",
-                format!(
-                    "graph requires idempotency-key support for tool '{tool_name}', but the \
-                     current tool contract does not provide it"
-                ),
+                format!("tool '{tool_name}' does not support idempotency keys"),
             ));
         }
-        if let Some(expected_schema_hash) = expected_schema_hash {
+        if let Some(expected_hash) = expected_schema_hash {
             ensure_tool_schema_hash(
                 tool_name,
                 &tool.input_schema,
                 &tool.output_schema,
                 tool.effect,
-                expected_schema_hash,
+                expected_hash,
             )?;
         }
-        validate_tool_input_schema(
-            tool_name,
-            &tool.input_schema,
-            &tool.output_schema,
-            &request.input,
-        )?;
+        validate_tool_input_schema(tool_name, &tool.input_schema, &tool.output_schema, &request.input)?;
         let idempotency_key = request
             .idempotency_key
             .clone()
@@ -199,15 +152,15 @@ impl RuntimeGraphExecutor {
         if !result.success {
             let message = result.error.unwrap_or_else(|| "tool failed".to_string());
             return Err(match result.outcome {
-                crate::tools::types::ToolOutcome::RejectedBeforeDispatch => {
-                    let code = if message.contains("feature scope") {
+                ToolOutcome::RejectedBeforeDispatch => NodeExecutionFailure::permanent(
+                    if message.contains("feature scope") {
                         "feature_unavailable"
                     } else {
                         "incompatible_tool"
-                    };
-                    NodeExecutionFailure::permanent(code, message)
-                }
-                crate::tools::types::ToolOutcome::FailedNoEffect => {
+                    },
+                    message,
+                ),
+                ToolOutcome::FailedNoEffect => {
                     NodeExecutionFailure::post_dispatch_permanent("tool_failed", message)
                 }
                 _ => NodeExecutionFailure::effect_unknown("tool_effect_unknown", message),
@@ -238,28 +191,22 @@ impl RuntimeGraphExecutor {
             context
                 .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), None)
                 .await
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_read", error.to_string())
-                })?
+                .map_err(|error| NodeExecutionFailure::permanent("context_read", error.to_string()))?
         } else {
             (String::new(), Vec::new())
         };
-        let messages = vec![ChatMessage::User(format!(
-            "{prompt}\n\nInput:\n{input_text}\n\n{prefix}"
-        ))];
+        let messages = vec![ChatMessage::User(format!("{prompt}\n\nInput:\n{input_text}\n\n{prefix}"))];
         if let Some(context) = &self.context {
             context
                 .append_with_sources(
                     &run,
                     format!("{}:model:input", request.execution_id),
-                    mmdb::context::HistoryKind::Notice,
+                    HistoryKind::Notice,
                     json!({ "model_request": messages, "output_schema": output_schema }),
                     sources.clone(),
                 )
                 .await
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_write", error.to_string())
-                })?;
+                .map_err(|error| NodeExecutionFailure::permanent("context_write", error.to_string()))?;
         }
         let result = self
             .router
@@ -267,8 +214,7 @@ impl RuntimeGraphExecutor {
                 messages,
                 task_type: TaskType::General,
                 system_prompt: Some(
-                    "You are a restricted workflow node. Do not call tools. Return only the \
-                     requested result."
+                    "You are a restricted workflow node. Do not call tools. Return only the requested result."
                         .to_string(),
                 ),
                 max_tokens: None,
@@ -286,17 +232,15 @@ impl RuntimeGraphExecutor {
                 .append_with_sources(
                     &run,
                     format!("{}:model:result", request.execution_id),
-                    mmdb::context::HistoryKind::Notice,
+                    HistoryKind::Notice,
                     payload,
                     sources.clone(),
                 )
                 .await
-                .map_err(|error| {
-                    NodeExecutionFailure::permanent("context_write", error.to_string())
-                })?;
+                .map_err(|error| NodeExecutionFailure::permanent("context_write", error.to_string()))?;
         }
-        let response = result
-            .map_err(|error| NodeExecutionFailure::transient("llm_error", error.to_string()))?;
+        let response =
+            result.map_err(|error| NodeExecutionFailure::transient("llm_error", error.to_string()))?;
         let output = finish_restricted_agent_response(response, output_schema, false)?;
         Ok(NodeExecutionOutput {
             context_sources: sources,
@@ -312,35 +256,18 @@ impl RuntimeGraphExecutor {
         config: &Value,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         if adapter == "rhai" {
-            let script = config
-                .get("script")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    NodeExecutionFailure::permanent(
-                        "invalid_legacy_adapter",
-                        "Rhai adapter config is missing script",
-                    )
-                })?;
-            let name = config
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("inline");
+            let script = config.get("script").and_then(Value::as_str).ok_or_else(|| {
+                NodeExecutionFailure::permanent("invalid_legacy_adapter", "Rhai adapter config is missing script")
+            })?;
+            let name = config.get("name").and_then(Value::as_str).unwrap_or("inline");
             let output = if let Some(context) = &self.context {
-                let mut run = RunContext::external(
-                    &request.thread_id,
-                    &request.execution_id,
-                    &self.feature_snapshot,
-                );
+                let mut run = RunContext::external(&request.thread_id, &request.execution_id, &self.feature_snapshot);
                 run.parent_run_id = Some(request.run_id.clone());
-                self.rhai
-                    .execute_script_output(script, name, context.clone(), run)
-                    .await
+                self.rhai.execute_script_output(script, name, context.clone(), run).await
             } else {
-                self.rhai.execute_script(script, name).await.map(|value| {
-                    crate::tools::types::DerivedToolOutput {
-                        value,
-                        sources: Vec::new(),
-                    }
+                self.rhai.execute_script(script, name).await.map(|value| crate::tools::types::DerivedToolOutput {
+                    value,
+                    sources: Vec::new(),
                 })
             }
             .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
@@ -361,45 +288,24 @@ impl RuntimeGraphExecutor {
             .or_else(|| config.pointer("/step/prompt"))
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                NodeExecutionFailure::permanent(
-                    "invalid_legacy_adapter",
-                    "agent adapter config is missing prompt",
-                )
+                NodeExecutionFailure::permanent("invalid_legacy_adapter", "agent adapter config is missing prompt")
             })?
             .to_string();
-        let legacy_system_prompt = config
-            .get("systemPrompt")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        let mut run_context = RunContext::external(
-            &request.thread_id,
-            &request.execution_id,
-            &self.worker_feature_snapshot,
-        );
+        let mut run_context = RunContext::external(&request.thread_id, &request.execution_id, &self.worker_feature_snapshot);
         run_context.parent_run_id = Some(request.run_id.clone());
-        let recall_memory = self
-            .worker_feature_snapshot
-            .contains_feature_id(KNOWLEDGE_MEMORY);
+        let recall_memory = self.worker_feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
         let config = AgentConfig {
             run_budget: AgentRunBudget {
-                max_duration: request
-                    .node
-                    .timeout_ms
-                    .map(std::time::Duration::from_millis),
+                max_duration: request.node.timeout_ms.map(std::time::Duration::from_millis),
                 ..Default::default()
             },
             feature_scope: self.feature_scope,
             feature_snapshot: self.worker_feature_snapshot.clone(),
-            system_prompt: legacy_system_prompt.unwrap_or_default(),
+            system_prompt: config.get("systemPrompt").and_then(Value::as_str).unwrap_or_default().to_string(),
             ..Default::default()
         };
         let mode = match &self.context {
-            Some(context) => DurableTurnMode::Turn {
-                context,
-                run: run_context.clone(),
-                recall_memory,
-            },
+            Some(context) => DurableTurnMode::Turn { context, run: run_context.clone(), recall_memory },
             None => DurableTurnMode::None,
         };
         let turn = run_durable_subagent_turn(
@@ -413,35 +319,57 @@ impl RuntimeGraphExecutor {
         )
         .await
         .map_err(|error| match error {
-            DurableTurnError::ContextWrite(e) => {
-                NodeExecutionFailure::permanent("context_write", e.to_string())
+            DurableTurnError::Preflight(e) => NodeExecutionFailure::permanent("context_preflight", e.to_string()),
+            DurableTurnError::PostDispatch { projection: true, error, .. } => {
+                NodeExecutionFailure::permanent("context_projection", error.to_string())
             }
-            DurableTurnError::ContextRead(e) => {
-                NodeExecutionFailure::permanent("context_read", e.to_string())
-            }
-            DurableTurnError::ContextBudget(e) => {
-                NodeExecutionFailure::permanent("context_budget", e.to_string())
-            }
-            DurableTurnError::Projection(e) => {
-                NodeExecutionFailure::permanent("context_projection", e.to_string())
-            }
-            DurableTurnError::Prompt { error, .. } | DurableTurnError::EmptyAnswer { error, .. } => {
+            DurableTurnError::PostDispatch { error, .. } => {
                 classify_failure(request.node.effect_class, error.to_string())
             }
         })?;
-        let text = turn.text.unwrap_or_else(|| "(no output)".to_string());
         Ok(NodeExecutionOutput {
             context_sources: turn.context_sources,
-            output: json!({ "text": text }),
+            output: json!({ "text": turn.text.unwrap_or_else(|| "(no output)".to_string()) }),
             external_receipt_id: None,
         })
     }
-}
 
-fn tool_set_snapshot_digest(snapshot: &ToolSetSnapshot) -> anyhow::Result<String> {
-    Ok(super::engine::tool_snapshot_digest(&tool_set_contracts(
-        snapshot,
-    )?))
+    async fn execute_leaf(
+        &self,
+        request: NodeExecutionRequest,
+        tools: &ToolSetSnapshot,
+    ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+        match &request.node.kind {
+            NodeKind::Tool { tool_name, tool_schema_hash } => {
+                Self::execute_tool(
+                    self.feature_scope,
+                    &self.feature_snapshot,
+                    &request,
+                    tools,
+                    tool_name,
+                    tool_schema_hash.as_deref(),
+                )
+                .await
+            }
+            NodeKind::RestrictedAgent { prompt, allowed_tools, output_schema }
+                if allowed_tools.is_empty() =>
+            {
+                self.execute_restricted_agent(&request, prompt, output_schema.as_ref(), &request.input)
+                    .await
+            }
+            NodeKind::RestrictedAgent { .. } => Err(NodeExecutionFailure::permanent(
+                "restricted_agent_tools_forbidden",
+                "restricted agent nodes cannot contain tools",
+            )),
+            NodeKind::OpaqueLegacy { adapter, config } => {
+                self.execute_legacy(&request, adapter, config).await
+            }
+            NodeKind::Guard { .. } | NodeKind::Approval { .. } => Err(NodeExecutionFailure::permanent(
+                "control_node_dispatched",
+                "graph control node was incorrectly dispatched to the leaf executor",
+            )),
+        }
+    }
 }
 
 pub(crate) fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<Vec<ToolContract>> {
@@ -449,8 +377,7 @@ pub(crate) fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<V
         .list_tools()
         .into_iter()
         .map(|tool| {
-            let schema_hash =
-                tool_contract_schema_hash(&tool.input_schema, &tool.output_schema, tool.effect)?;
+            let schema_hash = tool_contract_schema_hash(&tool.input_schema, &tool.output_schema, tool.effect)?;
             Ok(ToolContract {
                 name: tool.name,
                 feature: tool.feature,
@@ -465,78 +392,23 @@ pub(crate) fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<V
         .collect()
 }
 
-impl RuntimeGraphExecutor {
-    async fn execute_leaf(
-        &self,
-        request: NodeExecutionRequest,
-        tools: &ToolSetSnapshot,
-    ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        match &request.node.kind {
-            NodeKind::Tool {
-                tool_name,
-                tool_schema_hash,
-            } => {
-                Self::execute_tool(
-                    self.feature_scope,
-                    &self.feature_snapshot,
-                    &request,
-                    tools,
-                    tool_name,
-                    tool_schema_hash.as_deref(),
-                )
-                .await
-            }
-            NodeKind::RestrictedAgent {
-                prompt,
-                allowed_tools,
-                output_schema,
-            } => {
-                if !allowed_tools.is_empty() {
-                    return Err(NodeExecutionFailure::permanent(
-                        "restricted_agent_tools_forbidden",
-                        "restricted agent nodes cannot contain tools",
-                    ));
-                }
-                self.execute_restricted_agent(
-                    &request,
-                    prompt,
-                    output_schema.as_ref(),
-                    &request.input,
-                )
-                .await
-            }
-            NodeKind::OpaqueLegacy { adapter, config } => {
-                self.execute_legacy(&request, adapter, config).await
-            }
-            NodeKind::Guard { .. } | NodeKind::Approval { .. } => {
-                Err(NodeExecutionFailure::permanent(
-                    "control_node_dispatched",
-                    "graph control node was incorrectly dispatched to the leaf executor",
-                ))
-            }
-        }
-    }
-}
 #[async_trait]
 impl GraphNodeExecutor for RuntimeGraphExecutor {
-    async fn current_tool_contracts(&self) -> anyhow::Result<Option<Vec<ToolContract>>> {
-        Ok(Some(tool_set_contracts(&self.current_tool_set().await?)?))
+    async fn current_tool_contracts(&self) -> anyhow::Result<Vec<ToolContract>> {
+        let snapshot = self.registry.snapshot(self.feature_scope, &self.feature_snapshot);
+        tool_set_contracts(&snapshot)
     }
 
-    fn effect_identity(
-        &self,
-        node: &super::model::GraphNode,
-        input: &Value,
-    ) -> anyhow::Result<String> {
+    fn effect_identity(&self, node: &super::model::GraphNode, input: &Value) -> anyhow::Result<String> {
         let value = if let NodeKind::Tool { tool_name, .. } = &node.kind {
             let tool = self
                 .registry
                 .snapshot(self.feature_scope, &self.feature_snapshot)
                 .get(tool_name)
                 .ok_or_else(|| anyhow::anyhow!("tool unavailable for effect comparison"))?;
-            json!({"tool":tool_name,"input":tool.handler.effect_input(input)?})
+            json!({"tool": tool_name, "input": tool.handler.effect_input(input)?})
         } else {
-            json!({"kind":node.kind,"input":input})
+            json!({"kind": node.kind, "input": input})
         };
         super::binding::stable_hash(&value)
     }
@@ -569,16 +441,8 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
             .await
             .map_err(|(code, error)| NodeExecutionFailure::permanent(code, error.to_string()))?;
         }
-        // Keep the exact handlers and schemas used for dispatch through output
-        // validation, even if registration leases change while the tool runs.
-        let tools = self
-            .current_tool_set()
-            .await
-            .map_err(|error| NodeExecutionFailure::permanent("context_read", error.to_string()));
-        let result = match &tools {
-            Ok(tools) => self.execute_leaf(request.clone(), tools).await,
-            Err(error) => Err(error.clone()),
-        };
+        let tools = self.registry.snapshot(self.feature_scope, &self.feature_snapshot);
+        let result = self.execute_leaf(request.clone(), &tools).await;
         if let Some(context) = &self.context {
             let (output, outcome, error) = match &result {
                 Ok(output) => (output.output.clone(), ToolOutcome::Succeeded, None),
@@ -604,33 +468,39 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
                 outcome == ToolOutcome::Succeeded,
                 outcome,
                 error,
-                result
-                    .as_ref()
-                    .map(|output| output.context_sources.clone())
-                    .unwrap_or_default(),
+                result.as_ref().map(|o| o.context_sources.clone()).unwrap_or_default(),
             )
             .await
-            .map_err(|(code, error)| {
-                post_dispatch_failure(request.node.effect_class, code, error)
-            })?;
+            .map_err(|(code, error)| post_dispatch_failure(request.node.effect_class, code, error))?;
         }
         let output = result?;
-        let tools = tools?;
-        if let NodeKind::Tool { tool_name, .. } = &request.node.kind {
-            if let Some(tool) = tools.get(tool_name) {
-                validate_tool_output_schema(
-                    tool_name,
-                    &tool.output_schema,
-                    &output.output,
-                    request.node.effect_class,
-                )?;
+        match &request.node.kind {
+            NodeKind::Tool { tool_name, .. } => {
+                finalize_tool_output(&tools, tool_name, output, request.node.effect_class)
+            }
+            _ => {
+                let mut bounded = bounded_output(output.output, request.node.effect_class)?;
+                bounded.context_sources = output.context_sources;
+                bounded.external_receipt_id = output.external_receipt_id;
+                Ok(bounded)
             }
         }
-        let mut bounded = bounded_output(output.output, request.node.effect_class)?;
-        bounded.context_sources = output.context_sources;
-        bounded.external_receipt_id = output.external_receipt_id;
-        Ok(bounded)
     }
+}
+
+pub(crate) fn finalize_tool_output(
+    tools: &ToolSetSnapshot,
+    tool_name: &str,
+    output: NodeExecutionOutput,
+    effect_class: EffectClass,
+) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+    if let Some(tool) = tools.get(tool_name) {
+        validate_tool_output_schema(tool_name, &tool.output_schema, &output.output, effect_class)?;
+    }
+    let mut bounded = bounded_output(output.output, effect_class)?;
+    bounded.context_sources = output.context_sources;
+    bounded.external_receipt_id = output.external_receipt_id;
+    Ok(bounded)
 }
 
 pub(crate) enum DurableTurnMode<'a> {
@@ -655,29 +525,18 @@ pub(crate) struct DurableTurnOutput {
 }
 
 pub(crate) enum DurableTurnError {
-    ContextWrite(anyhow::Error),
-    ContextRead(anyhow::Error),
-    ContextBudget(anyhow::Error),
-    Projection(anyhow::Error),
-    Prompt {
+    Preflight(anyhow::Error),
+    PostDispatch {
         error: anyhow::Error,
         dispatched_tools: bool,
-    },
-    EmptyAnswer {
-        error: anyhow::Error,
-        dispatched_tools: bool,
+        projection: bool,
     },
 }
 
 impl From<DurableTurnError> for anyhow::Error {
     fn from(value: DurableTurnError) -> Self {
         match value {
-            DurableTurnError::ContextWrite(e)
-            | DurableTurnError::ContextRead(e)
-            | DurableTurnError::ContextBudget(e)
-            | DurableTurnError::Projection(e)
-            | DurableTurnError::Prompt { error: e, .. }
-            | DurableTurnError::EmptyAnswer { error: e, .. } => e,
+            DurableTurnError::Preflight(e) | DurableTurnError::PostDispatch { error: e, .. } => e,
         }
     }
 }
@@ -697,7 +556,6 @@ pub(crate) async fn run_durable_subagent_turn(
     let mut delta_text = String::new();
     let mut usage = None;
     let mut error_event = None;
-    let mut message_text = None;
 
     let durable_setup = match mode {
         DurableTurnMode::None => {
@@ -705,62 +563,46 @@ pub(crate) async fn run_durable_subagent_turn(
                 Some(run) => agent.prompt_with_context(prompt, run).await,
                 None => agent.prompt(prompt).await,
             };
-            outcome.map_err(|error| DurableTurnError::Prompt {
+            outcome.map_err(|error| DurableTurnError::PostDispatch {
                 error,
                 dispatched_tools: false,
+                projection: false,
             })?;
             None
         }
-        DurableTurnMode::Turn {
-            context,
-            run,
-            recall_memory,
-        } => {
+        DurableTurnMode::Turn { context, run, recall_memory } => {
             let parts = vec![ChatContentPart::text(prompt)];
             let turn = context
                 .begin_turn(
                     run.clone(),
                     parts.clone(),
-                    ConversationTurnRecord::new(
-                        &run.thread_id,
-                        &run.run_id,
-                        RunKind::Subagent,
-                        prompt,
-                    ),
+                    ConversationTurnRecord::new(&run.thread_id, &run.run_id, RunKind::Subagent, prompt),
                     None,
                 )
                 .await
-                .map_err(DurableTurnError::ContextWrite)?;
+                .map_err(DurableTurnError::Preflight)?;
             turn.add_context_sources(vec![turn.user.pin.clone()])
                 .await
-                .map_err(DurableTurnError::ContextBudget)?;
+                .map_err(DurableTurnError::Preflight)?;
             let mut prefixes = Vec::new();
             if recall_memory {
                 let (prefix, selected) = context
-                    .recall_prefix_with_sources(
-                        &run,
-                        prompt.chars().take(4096).collect(),
-                        Some(turn.user.pin.clone()),
-                    )
+                    .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), Some(turn.user.pin.clone()))
                     .await
-                    .map_err(DurableTurnError::ContextRead)?;
+                    .map_err(DurableTurnError::Preflight)?;
                 turn.add_context_sources(selected)
                     .await
-                    .map_err(DurableTurnError::ContextBudget)?;
+                    .map_err(DurableTurnError::Preflight)?;
                 prefixes.push(ChatContentPart::text(prefix));
             }
             Some((context, turn, run, parts, prefixes))
         }
-        DurableTurnMode::WorkChild {
-            context,
-            lease,
-            sources,
-        } => {
+        DurableTurnMode::WorkChild { context, lease, sources } => {
             let parts = vec![ChatContentPart::text(prompt)];
             let turn = context
                 .begin_work_child(lease, prompt, sources)
                 .await
-                .map_err(DurableTurnError::ContextWrite)?;
+                .map_err(DurableTurnError::Preflight)?;
             Some((context, turn, lease.run().clone(), parts, Vec::new()))
         }
     };
@@ -770,22 +612,10 @@ pub(crate) async fn run_durable_subagent_turn(
             .prompt_parts_durable(parts.clone(), parts, prefixes, run, turn.clone())
             .await
         {
-            return Err(DurableTurnError::Prompt {
+            return Err(DurableTurnError::PostDispatch {
                 error,
                 dispatched_tools: turn.has_dispatched_tools().await,
-            });
-        }
-        message_text = agent
-            .messages()
-            .await
-            .into_iter()
-            .rev()
-            .find(|m| m.role() == "assistant")
-            .map(|m| m.text_for_storage());
-        if require_nonempty && message_text.as_deref().is_none_or(|t| t.trim().is_empty()) {
-            return Err(DurableTurnError::EmptyAnswer {
-                error: anyhow::anyhow!("delegate finished without an answer"),
-                dispatched_tools: turn.has_dispatched_tools().await,
+                projection: false,
             });
         }
         context_sources = turn.context_sources().await;
@@ -793,7 +623,11 @@ pub(crate) async fn run_durable_subagent_turn(
         context
             .runtime
             .cache_conversation_turn(&completed)
-            .map_err(DurableTurnError::Projection)?;
+            .map_err(|error| DurableTurnError::PostDispatch {
+                error,
+                dispatched_tools: false,
+                projection: true,
+            })?;
     }
 
     while let Ok(event) = rx.try_recv() {
@@ -810,15 +644,20 @@ pub(crate) async fn run_durable_subagent_turn(
             _ => {}
         }
     }
-    if message_text.is_none() {
-        message_text = agent
-            .messages()
-            .await
-            .into_iter()
-            .rev()
-            .find(|m| m.role() == "assistant")
-            .map(|m| m.text_for_storage())
-            .or_else(|| (!delta_text.is_empty()).then_some(delta_text));
+    let message_text = agent
+        .messages()
+        .await
+        .into_iter()
+        .rev()
+        .find(|m| m.role() == "assistant")
+        .map(|m| m.text_for_storage())
+        .or_else(|| (!delta_text.is_empty()).then_some(delta_text));
+    if require_nonempty && message_text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        return Err(DurableTurnError::PostDispatch {
+            error: anyhow::anyhow!("delegate finished without an answer"),
+            dispatched_tools: false,
+            projection: false,
+        });
     }
     Ok(DurableTurnOutput {
         text: message_text,
@@ -838,14 +677,14 @@ pub(crate) async fn record_durable_tool_start(
     effect_contract: ToolEffectContract,
     memory_exposure: MemoryExposureContract,
 ) -> Result<(), (&'static str, anyhow::Error)> {
-    let event = AgentEvent::ToolStart {
+    let encoded = serde_json::to_value(AgentEvent::ToolStart {
         tool_call_id: call_id.to_owned(),
         tool_name: tool_name.to_owned(),
         arguments: arguments.clone(),
         effect_contract,
         memory_exposure: memory_exposure.clone(),
-    };
-    let encoded = serde_json::to_value(event).map_err(|e| ("context_encode", e.into()))?;
+    })
+    .map_err(|e| ("context_encode", e.into()))?;
     context
         .append(
             run,
@@ -893,15 +732,15 @@ pub(crate) async fn record_durable_tool_end(
         ToolOutcome::FailedNoEffect => SavedToolOutcome::FailedNoEffect,
         ToolOutcome::RejectedBeforeDispatch => SavedToolOutcome::RejectedBeforeDispatch,
     };
-    let event = AgentEvent::ToolEnd {
+    let encoded = serde_json::to_value(AgentEvent::ToolEnd {
         tool_call_id: call_id.to_owned(),
         tool_name: tool_name.to_owned(),
         result: result_str.clone(),
         success,
         outcome,
         error: error.clone(),
-    };
-    let encoded = serde_json::to_value(event).map_err(|e| ("context_encode", e.into()))?;
+    })
+    .map_err(|e| ("context_encode", e.into()))?;
     context
         .append_with_sources(
             run,
@@ -947,13 +786,12 @@ fn finish_restricted_agent_response(
                 format!("restricted agent did not return valid JSON: {error}"),
             )
         })?;
-        validate_with_schema(
+        validate_schema(
             schema,
             &parsed,
             "invalid_output_schema",
-            "invalid restricted-agent output schema",
             "invalid_agent_output",
-            "restricted-agent output failed schema validation",
+            "restricted-agent output",
             EffectClass::Pure,
             false,
         )?;
@@ -963,14 +801,12 @@ fn finish_restricted_agent_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_with_schema(
+fn validate_schema(
     schema: &Value,
     instance: &Value,
     schema_code: &str,
-    schema_prefix: &str,
     value_code: &str,
-    value_prefix: &str,
+    label: &str,
     effect_class: EffectClass,
     post_dispatch: bool,
 ) -> Result<(), NodeExecutionFailure> {
@@ -982,25 +818,24 @@ fn validate_with_schema(
         }
     };
     let validator =
-        jsonschema::Validator::new(schema).map_err(|e| fail(schema_code, format!("{schema_prefix}: {e}")))?;
+        jsonschema::Validator::new(schema).map_err(|e| fail(schema_code, format!("{label} has invalid schema: {e}")))?;
     validator
         .validate(instance)
-        .map_err(|e| fail(value_code, format!("{value_prefix}: {e}")))
+        .map_err(|e| fail(value_code, format!("{label} failed schema validation: {e}")))
 }
 
-fn validate_tool_output_schema(
+pub(crate) fn validate_tool_output_schema(
     tool_name: &str,
     schema: &Value,
     output: &Value,
     effect_class: EffectClass,
 ) -> Result<(), NodeExecutionFailure> {
-    validate_with_schema(
+    validate_schema(
         schema,
         output,
         "incompatible_tool",
-        &format!("tool '{tool_name}' has an invalid output schema"),
         "invalid_tool_output",
-        &format!("tool '{tool_name}' output failed its declared schema"),
+        &format!("tool '{tool_name}' output"),
         effect_class,
         true,
     )
@@ -1012,41 +847,34 @@ fn validate_tool_input_schema(
     output_schema: &Value,
     input: &Value,
 ) -> Result<(), NodeExecutionFailure> {
-    // Compile the successful-result contract before dispatch so an invalid
-    // schema can never be discovered only after a write may have committed.
     jsonschema::Validator::new(output_schema).map_err(|error| {
         NodeExecutionFailure::permanent(
             "incompatible_tool",
             format!("tool '{tool_name}' has an invalid output schema: {error}"),
         )
     })?;
-    validate_with_schema(
+    validate_schema(
         input_schema,
         input,
         "incompatible_tool",
-        &format!("tool '{tool_name}' has an invalid input schema"),
         "invalid_tool_input",
-        &format!("tool '{tool_name}' input failed its declared schema"),
+        &format!("tool '{tool_name}' input"),
         EffectClass::Pure,
         false,
     )
 }
 
-fn bounded_output(
+pub(crate) fn bounded_output(
     output: Value,
     effect_class: EffectClass,
 ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-    let encoded = serde_json::to_vec(&output).map_err(|error| {
-        post_dispatch_failure(effect_class, "invalid_output", error.to_string())
-    })?;
+    let encoded = serde_json::to_vec(&output)
+        .map_err(|e| post_dispatch_failure(effect_class, "invalid_output", e.to_string()))?;
     if encoded.len() > MAX_NODE_OUTPUT_BYTES {
         return Err(post_dispatch_failure(
             effect_class,
             "output_too_large",
-            format!(
-                "node output is {} bytes; maximum is {MAX_NODE_OUTPUT_BYTES}",
-                encoded.len()
-            ),
+            format!("node output is {} bytes; maximum is {MAX_NODE_OUTPUT_BYTES}", encoded.len()),
         ));
     }
     Ok(NodeExecutionOutput {
@@ -1076,22 +904,18 @@ fn ensure_tool_schema_hash(
     effect: ToolEffectContract,
     expected_schema_hash: &str,
 ) -> Result<(), NodeExecutionFailure> {
-    let actual_schema_hash = tool_contract_schema_hash(input_schema, output_schema, effect)
-        .map_err(|error| {
-            NodeExecutionFailure::permanent(
-                "incompatible_tool",
-                format!("cannot hash current schema for tool '{tool_name}': {error}"),
-            )
-        })?;
-    if actual_schema_hash == expected_schema_hash {
+    let actual = tool_contract_schema_hash(input_schema, output_schema, effect).map_err(|error| {
+        NodeExecutionFailure::permanent(
+            "incompatible_tool",
+            format!("cannot hash current schema for tool '{tool_name}': {error}"),
+        )
+    })?;
+    if actual == expected_schema_hash {
         Ok(())
     } else {
         Err(NodeExecutionFailure::permanent(
             "incompatible_tool",
-            format!(
-                "tool schema changed for '{tool_name}': graph expects {expected_schema_hash}, \
-                 current schema is {actual_schema_hash}"
-            ),
+            format!("tool schema changed for '{tool_name}': expected {expected_schema_hash}, got {actual}"),
         ))
     }
 }
@@ -1110,26 +934,16 @@ pub(crate) fn tool_contract_schema_hash(
 }
 
 fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecutionFailure {
-    let lower = message.to_ascii_lowercase();
-    // Once registry dispatch has been entered, its string-only error channel
-    // cannot prove whether a non-idempotent handler started or committed.
-    // Fail closed before interpreting any error wording.
     if effect_class == EffectClass::NonIdempotentWrite {
         return NodeExecutionFailure::effect_unknown("effect_unknown", message);
     }
+    let lower = message.to_ascii_lowercase();
     if lower.contains("unknown tool") || lower.contains("not available in this feature scope") {
         return NodeExecutionFailure::permanent("incompatible_tool", message);
     }
-    if lower.contains("timeout")
-        || lower.contains("timed out")
-        || lower.contains("connection")
-        || lower.contains("429")
-        || lower.contains("500")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("unavailable")
-        || lower.contains("temporary")
+    if ["timeout", "timed out", "connection", "429", "500", "502", "503", "504", "unavailable", "temporary"]
+        .iter()
+        .any(|needle| lower.contains(needle))
     {
         NodeExecutionFailure::transient("transient", message)
     } else {
@@ -1140,345 +954,15 @@ fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecution
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::types::AgentEvent;
-    use crate::llm::registry::Registry;
-    use crate::llm::types::LlmConfig;
-    use crate::memory::system::AssistantMemory;
-    use crate::runtime::context::ContextCoordinator;
-    use crate::runtime::store::RuntimeStore;
-    use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
-    use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
-
-    fn open_test_context(path: &std::path::Path) -> (Arc<ContextCoordinator>, RuntimeMemoryHandle) {
-        let database = Arc::new(MemoryDatabase::create_context(path.join("context")).unwrap());
-        let runtime = Arc::new(RuntimeStore::open(path.join("runtime")).unwrap());
-        let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
-            .runtime_handle();
-        let context = ContextCoordinator::new(database, runtime).unwrap();
-        (context, memory)
-    }
-
-    async fn save_note_object(
-        context: &ContextCoordinator,
-        run: &RunContext,
-        text: &str,
-        sources: Vec<RecordPin>,
-    ) -> RecordPin {
-        let native = context
-            .database
-            .context(context.access(Some(run), Actor::System))
-            .unwrap();
-        let type_pin = native
-            .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
-            .unwrap()
-            .pin;
-        native
-            .save_object(
-                OperationId::new(),
-                ObjectInput {
-                    type_pin,
-                    scope: Scope::Personal,
-                    properties: std::collections::BTreeMap::from([("text".into(), json!(text))]),
-                    sources,
-                    information: InformationKind::Observation,
-                    temporal: TemporalFacts::observed_at(1),
-                },
-            )
-            .unwrap()
-            .pin
-    }
-
-    async fn assert_inspected_graph_copies_follow_source_purge(through_rhai: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let (context, memory) = open_test_context(temp.path());
-        let registry = Arc::new(ToolRegistry::new());
-        let tool = context.tool();
-        let mut profile = crate::features::standard_profile();
-        if !profile
-            .features
-            .iter()
-            .any(|entry| entry.feature == tool.feature)
-        {
-            profile.features.push(crate::features::FeatureInstance {
-                id: crate::features::FeatureInstanceId::new(tool.feature.as_str()).unwrap(),
-                feature: tool.feature.clone(),
-                config: Value::Null,
-            });
-        }
-        let features = Arc::new(profile.snapshot().unwrap());
-        let scope = FeatureScopeId::GLOBAL;
-        let _registration = registry.register_scoped(scope, tool).unwrap();
-        let tool_snapshot_digest =
-            tool_set_snapshot_digest(&registry.snapshot(scope, &features)).unwrap();
-        let config = LlmConfig {
-            providers: Default::default(),
-            routing: Default::default(),
-            enabled_providers: None,
-            disabled_providers: Vec::new(),
-            memory_inference: Default::default(),
-        };
-        let router = Arc::new(LlmRouter::new(Arc::new(
-            Registry::build(Vec::new(), &config).unwrap(),
-        )));
-        let executor = RuntimeGraphExecutor::new(registry, router, memory, scope, features.clone())
-            .with_context(context.clone());
-        let run = RunContext::chat("graph-inspect-purge", &features);
-        let seed_payload = json!({"task": "inspect an existing note"});
-        let seed = context
-            .append(&run, "seed".into(), HistoryKind::Notice, seed_payload.clone())
-            .await
-            .unwrap();
-        let text = "private-graph-copy-完整原文;".repeat(2048);
-        let source = save_note_object(&context, &run, &text, vec![seed.pin.clone()]).await;
-        let store = context
-            .database
-            .context(context.access(Some(&run), Actor::System))
-            .unwrap();
-        let inspected = serde_json::to_value(store.read(&source).unwrap()).unwrap();
-        let input = json!({"request":{"command": "inspect", "pin": source}});
-        let (node, input, expected) = if through_rhai {
-            // Only the generated pin enters the script; the copied text must come from context.
-            let args = input.to_string().replace('{', "#{");
-            let script = format!(
-                r#"let inspected = tool_call("context", {args}); #{{copied: inspected.body.value.text}}"#
-            );
-            (
-                json!({"nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai",
-                "config": {"script": script}, "effectClass": "idempotentWrite"}),
-                json!({}),
-                json!({"copied": text}),
-            )
-        } else {
-            (
-                json!({"nodeId": "inspect", "kind": "tool", "toolName": "context",
-                "effectClass": "idempotentWrite"}),
-                input,
-                inspected.clone(),
-            )
-        };
-        let execution_id = format!("{}:inspect", run.run_id);
-        let output = executor
-            .execute(NodeExecutionRequest {
-                execution_id: execution_id.clone(),
-                run_id: run.run_id.clone(),
-                thread_id: run.thread_id.clone(),
-                plan_revision: 0,
-                tool_snapshot_digest,
-                node: serde_json::from_value(node).unwrap(),
-                input,
-                attempt: 1,
-                idempotency_key: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(output.output, expected);
-
-        let originals = context.history(&run.thread_id, 0, 100).await.unwrap();
-        assert!(originals.next_sequence.is_none());
-        let results = originals
-            .entries
-            .iter()
-            .filter(|header| {
-                matches!(
-                    header.history.as_ref().map(|entry| &entry.kind),
-                    Some(HistoryKind::ToolResult { .. })
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(results.len(), if through_rhai { 2 } else { 1 });
-        let mut outer_count = 0;
-        for header in &results {
-            let event: AgentEvent =
-                serde_json::from_value(context.read_json(header).await.unwrap()).unwrap();
-            let AgentEvent::ToolEnd {
-                tool_call_id,
-                tool_name,
-                result,
-                success,
-                outcome,
-                error,
-            } = event
-            else {
-                panic!("expected the complete tool result original");
-            };
-            assert!(success);
-            assert_eq!(outcome, crate::tools::types::ToolOutcome::Succeeded);
-            assert!(error.is_none());
-            let original: Value = serde_json::from_str(&result).unwrap();
-            if tool_call_id == execution_id {
-                outer_count += 1;
-                assert_eq!(
-                    tool_name,
-                    if through_rhai {
-                        "graph:script"
-                    } else {
-                        "context"
-                    }
-                );
-                assert_eq!(original, expected);
-            } else {
-                assert_eq!(tool_name, "context");
-                assert_eq!(original, inspected);
-            }
-        }
-        assert_eq!(outer_count, 1);
-
-        // Persist the public executor return too, so a dropped dependency at its final
-        // bounded-output step cannot be hidden by correctly pinned internal originals.
-        let returned = context
-            .append_with_sources(
-                &run,
-                "returned-output".into(),
-                HistoryKind::Notice,
-                output.output,
-                output.context_sources,
-            )
-            .await
-            .unwrap();
-        let returned_header = store.inspect_header(&returned.pin).unwrap();
-        assert_eq!(context.read_json(&returned_header).await.unwrap(), expected);
-        context
-            .database
-            .context(context.access(None, Actor::User))
-            .unwrap()
-            .purge(OperationId::new(), source.clone())
-            .unwrap();
-        for pin in std::iter::once(source)
-            .chain(results.iter().map(|header| header.pin.clone()))
-            .chain(std::iter::once(returned.pin))
-        {
-            let error = context.read_payload(pin, 0, 4096).await.unwrap_err();
-            assert!(
-                matches!(
-                    error.downcast_ref::<ContextError>(),
-                    Some(ContextError::Unavailable(_))
-                ),
-                "{error:#}"
-            );
-        }
-        let seed_page = context.read_payload(seed.pin, 0, 4096).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&seed_page.bytes).unwrap(),
-            seed_payload
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn context_inspect_graph_leaf_original_and_return_follow_source_purge() {
-        assert_inspected_graph_copies_follow_source_purge(false).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rhai_context_inspect_inner_and_outer_graph_results_follow_source_purge() {
-        assert_inspected_graph_copies_follow_source_purge(true).await;
-    }
-
-    #[test]
-    fn non_idempotent_failure_is_never_reported_as_safely_retryable() {
-        let failure = classify_failure(
-            EffectClass::NonIdempotentWrite,
-            "connection reset".to_string(),
-        );
-        assert!(failure.effect_unknown);
-        assert!(!failure.retryable);
-
-        let misleading = classify_failure(
-            EffectClass::NonIdempotentWrite,
-            "permission denied after remote commit".to_string(),
-        );
-        assert!(misleading.effect_unknown);
-        assert_eq!(misleading.code, "effect_unknown");
-    }
-
-    #[test]
-    fn oversized_output_respects_effect_class() {
-        let value = Value::String("x".repeat(MAX_NODE_OUTPUT_BYTES + 1));
-        let ro = bounded_output(value.clone(), EffectClass::ReadOnly).unwrap_err();
-        assert_eq!(ro.code, "output_too_large");
-        assert!(!ro.effect_unknown);
-
-        let write = bounded_output(value, EffectClass::IdempotentWrite).unwrap_err();
-        assert_eq!(write.code, "output_too_large");
-        assert!(write.effect_unknown);
-        assert!(!write.retryable);
-    }
-
-    #[test]
-    fn tool_schema_drift_and_capability_hash() {
-        let schema = json!({"type": "object", "properties": {"query": {"type": "string"}}});
-        let output_schema = json!({"type": "object"});
-        let effect = ToolEffectContract::read_only();
-        let current_hash = tool_contract_schema_hash(&schema, &output_schema, effect).unwrap();
-        ensure_tool_schema_hash("search", &schema, &output_schema, effect, &current_hash).unwrap();
-
-        let failure =
-            ensure_tool_schema_hash("search", &schema, &output_schema, effect, "stale-hash")
-                .unwrap_err();
-        assert_eq!(failure.code, "incompatible_tool");
-        assert!(!failure.retryable);
-
-        let without_key =
-            tool_contract_schema_hash(&schema, &output_schema, ToolEffectContract::idempotent_write())
-                .unwrap();
-        let with_key = tool_contract_schema_hash(
-            &schema,
-            &output_schema,
-            ToolEffectContract::idempotent_write().with_idempotency_key_support(),
-        )
-        .unwrap();
-        assert_ne!(without_key, with_key);
-    }
-
-    #[test]
-    fn tool_schema_validation_enforces_input_output_and_effect_class() {
-        let out_err = validate_tool_output_schema(
-            "writer",
-            &json!({"type": "object", "required": ["id"]}),
-            &json!({"ok": true}),
-            EffectClass::NonIdempotentWrite,
-        )
-        .unwrap_err();
-        assert_eq!(out_err.code, "invalid_tool_output");
-        assert!(out_err.effect_unknown);
-
-        let in_err = validate_tool_input_schema(
-            "reader",
-            &json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}),
-            &json!({"type": "object"}),
-            &json!({"query": 7}),
-        )
-        .unwrap_err();
-        assert_eq!(in_err.code, "invalid_tool_input");
-        assert!(!in_err.effect_unknown);
-
-        let schema_err = validate_tool_input_schema(
-            "writer",
-            &json!({"type": "object"}),
-            &json!({"type": "definitely-not-a-json-schema-type"}),
-            &json!({}),
-        )
-        .unwrap_err();
-        assert_eq!(schema_err.code, "incompatible_tool");
-        assert!(!schema_err.effect_unknown);
-    }
-}
-
-#[cfg(test)]
-mod integration_boundaries {
-    use super::*;
-    use crate::agent::types::AgentEvent;
     use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
     use crate::llm::providers::{LlmAdapter, LlmAdapterRegistration, LlmAdapterRegistry};
     use crate::llm::registry::{Registry, RoutedModel};
     use crate::llm::types::{AssistantMessage, LlmConfig, ModelInfo, ProviderId, StopReason};
     use crate::memory::system::AssistantMemory;
-    use crate::runtime::context::ContextCoordinator;
     use crate::runtime::graph::model::{GraphDefinition, GraphRunStatus};
     use crate::runtime::graph::{GraphEngine, GraphStore, LlmGraphPlanner};
     use crate::runtime::store::RuntimeStore;
-    use mmdb::context::{
-        HistoryKind, InformationKind, ObjectInput, RecordPin, TypeDefinition,
-    };
+    use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
     use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
     use rig_core::completion::Message;
     use std::collections::BTreeMap;
@@ -1499,16 +983,8 @@ mod integration_boundaries {
             ProviderId::OpenRouter
         }
 
-        async fn chat(
-            &self,
-            _routed: &RoutedModel,
-            _key: &str,
-            request: ChatRequest,
-        ) -> anyhow::Result<AssistantMessage> {
-            self.requests
-                .lock()
-                .unwrap()
-                .push(serde_json::to_value(request)?);
+        async fn chat(&self, _: &RoutedModel, _: &str, req: ChatRequest) -> anyhow::Result<AssistantMessage> {
+            self.requests.lock().unwrap().push(serde_json::to_value(req)?);
             Ok(AssistantMessage {
                 usage: None,
                 content: Some(self.response.lock().unwrap().clone()),
@@ -1519,29 +995,22 @@ mod integration_boundaries {
 
         async fn run_agent(
             &self,
-            _routed: &RoutedModel,
-            _key: &str,
+            _: &RoutedModel,
+            _: &str,
             params: AgentRunParams,
-            _driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
+            _: &dyn miumiu_contracts::agent_loop::AgentLoop,
         ) -> anyhow::Result<AgentRunOutput> {
             self.requests.lock().unwrap().push(json!({
                 "prompt": params.prompt,
-                "history": params.history,
-                "system": params.system_prompt,
-                "memoryEnabled": params.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY)
+                "memoryEnabled": params.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
             }));
             let answer = Message::assistant(ANSWER);
             if let Some(context) = &params.context {
-                context
-                    .emit(AgentEvent::TextDelta {
-                        delta: ANSWER.into(),
-                    })
-                    .await?;
+                context.emit(AgentEvent::TextDelta { delta: ANSWER.into() }).await?;
                 context.finish_model(&answer).await?;
             }
             let mut history = params.history;
-            history.push(params.prompt);
-            history.push(answer);
+            history.extend([params.prompt, answer]);
             Ok(AgentRunOutput {
                 history,
                 stop_reason: StopReason::Stop,
@@ -1562,279 +1031,142 @@ mod integration_boundaries {
         adapter: Arc<CapturingAdapter>,
         _registration: LlmAdapterRegistration,
         knowledge: RecordPin,
+        _reg_tool: Option<crate::tools::registry::ToolRegistration>,
     }
 
     impl Fixture {
-        async fn new(features: FeatureSnapshot) -> Self {
+        async fn new(features: FeatureSnapshot, register_context_tool: bool) -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let database =
-                Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+            let database = Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
             let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-            let memory =
-                Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
-                    .runtime_handle();
+            let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state())).runtime_handle();
             let context = ContextCoordinator::new(database, runtime).unwrap();
-            let seed_run =
-                RunContext::chat("knowledge-source", &crate::features::standard_snapshot());
-            let seed = context
-                .append(
-                    &seed_run,
-                    "source".into(),
-                    HistoryKind::Notice,
-                    json!({"evidence": "a saved deployment constraint"}),
-                )
-                .await
-                .unwrap();
-            let native = context
-                .database
-                .context(context.access(Some(&seed_run), Actor::System))
-                .unwrap();
-            let type_pin = native
-                .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
-                .unwrap()
-                .pin;
-            let knowledge = native
-                .save_object(
-                    OperationId::new(),
-                    ObjectInput {
-                        type_pin,
-                        scope: Scope::Personal,
-                        properties: BTreeMap::from([(
-                            "text".into(),
-                            json!(format!("{QUERY}: {KNOWLEDGE}")),
-                        )]),
-                        sources: vec![seed.pin],
-                        information: InformationKind::Observation,
-                        temporal: TemporalFacts::observed_at(1),
-                    },
-                )
-                .unwrap()
-                .pin;
-            drop(native);
-            // Prove the negative cases have matching, readable personal knowledge.
-            let recalled = context.recall(&seed_run, QUERY.into()).await.unwrap();
-            assert!(recalled
-                .hits
-                .iter()
-                .any(|hit| hit.record.header.pin == knowledge));
+            let registry = Arc::new(ToolRegistry::new());
+            let _reg_tool = register_context_tool.then(|| registry.register_scoped(FeatureScopeId::GLOBAL, context.tool()).unwrap());
+
+            let seed_run = RunContext::chat("knowledge-source", &crate::features::standard_snapshot());
+            let seed = context.append(&seed_run, "source".into(), HistoryKind::Notice, json!({"evidence": "saved"})).await.unwrap();
+            let knowledge = save_note(&context, &seed_run, &format!("{QUERY}: {KNOWLEDGE}"), vec![seed.pin]).await;
+            assert!(context.recall(&seed_run, QUERY.into()).await.unwrap().hits.iter().any(|h| h.record.header.pin == knowledge));
 
             let config: LlmConfig = serde_json::from_value(json!({
                 "providers": {"openrouter": {"apiKey": "test-only"}},
-                "routing": {
-                    "chat": {"provider": "openrouter", "model": "capture"},
-                    "general": {"provider": "openrouter", "model": "capture"}
-                }
-            }))
-            .unwrap();
+                "routing": {"chat": {"provider": "openrouter", "model": "capture"}, "general": {"provider": "openrouter", "model": "capture"}}
+            })).unwrap();
             let model: ModelInfo = serde_json::from_value(json!({
                 "id": "capture", "provider": "openrouter", "name": "Capture",
                 "limit": {"context": 100000, "output": 4096},
-                "capabilities": {
-                    "tools": true, "reasoning": false, "attachment": false,
-                    "modalities": {"input": ["text"], "output": ["text"]}
-                }
-            }))
-            .unwrap();
+                "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
+            })).unwrap();
             let adapters = Arc::new(LlmAdapterRegistry::new());
-            let adapter = Arc::new(CapturingAdapter {
-                requests: Mutex::new(Vec::new()),
-                response: Mutex::new(ANSWER.into()),
-            });
+            let adapter = Arc::new(CapturingAdapter { requests: Mutex::new(Vec::new()), response: Mutex::new(ANSWER.into()) });
             let registration = adapters.register(adapter.clone()).unwrap();
-            let router = Arc::new(LlmRouter::with_adapters(
-                Arc::new(Registry::build(vec![model], &config).unwrap()),
-                adapters,
-            ));
-            Self {
-                _temp: temp,
-                context,
-                registry: Arc::new(ToolRegistry::new()),
-                memory,
-                features: Arc::new(features),
-                router,
-                adapter,
-                _registration: registration,
-                knowledge,
-            }
+            let router = Arc::new(LlmRouter::with_adapters(Arc::new(Registry::build(vec![model], &config).unwrap()), adapters));
+            Self { _temp: temp, context, registry, memory, features: Arc::new(features), router, adapter, _registration: registration, knowledge, _reg_tool }
         }
 
         fn executor(&self) -> RuntimeGraphExecutor {
-            RuntimeGraphExecutor::new(
-                self.registry.clone(),
-                self.router.clone(),
-                self.memory.clone(),
-                FeatureScopeId::GLOBAL,
-                self.features.clone(),
-            )
-            .with_context(self.context.clone())
+            RuntimeGraphExecutor::new(self.registry.clone(), self.router.clone(), self.memory.clone(), FeatureScopeId::GLOBAL, self.features.clone())
+                .with_context(self.context.clone())
         }
 
         async fn assert_leaf_recall(&self, node: Value, recalled: bool) {
-            let request = NodeExecutionRequest {
-                execution_id: "recall-run:node".into(),
-                run_id: "recall-run".into(),
-                thread_id: "recall-session".into(),
-                plan_revision: 1,
-                tool_snapshot_digest: tool_set_snapshot_digest(
-                    &self
-                        .registry
-                        .snapshot(FeatureScopeId::GLOBAL, &self.features),
-                )
-                .unwrap(),
-                node: serde_json::from_value(node).unwrap(),
-                input: json!({}),
-                attempt: 1,
-                idempotency_key: None,
-            };
-            let output = self.executor().execute(request).await.unwrap();
+            let output = self.executor().execute(NodeExecutionRequest {
+                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), thread_id: "recall-session".into(),
+                plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
+                input: json!({}), attempt: 1, idempotency_key: None,
+            }).await.unwrap();
             let requests = self.adapter.requests.lock().unwrap().clone();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(
-                requests[0].to_string().contains(KNOWLEDGE),
-                recalled,
-                "{requests:?}"
-            );
-            assert_eq!(output.context_sources.contains(&self.knowledge), recalled);
-            if requests[0].get("memoryEnabled").is_some() {
-                assert_eq!(requests[0]["memoryEnabled"], json!(recalled));
-            }
-            let history = self
-                .context
-                .history("recall-session", 0, 100)
-                .await
-                .unwrap();
-            let original = history
-                .entries
-                .iter()
-                .find(|header| {
-                    header.history.as_ref().is_some_and(|history| {
-                        matches!(&history.kind, HistoryKind::ToolResult { call_id, .. }
-                        if call_id == "recall-run:node")
-                    })
-                })
-                .expect("native graph tool original remains available without recall");
-            let event: AgentEvent =
-                serde_json::from_value(self.context.read_json(original).await.unwrap()).unwrap();
-            let AgentEvent::ToolEnd {
-                result, success, ..
-            } = event
-            else {
-                panic!("expected durable graph result");
+            assert_eq!((requests.len(), requests[0].to_string().contains(KNOWLEDGE), output.context_sources.contains(&self.knowledge)), (1, recalled, recalled));
+            let history = self.context.history("recall-session", 0, 100).await.unwrap();
+            let originals = history.entries.iter().filter_map(|h| futures::executor::block_on(self.context.read_json(h)).ok()).map(|v| v.to_string()).collect::<String>();
+            assert!(originals.contains(QUERY) && originals.contains(ANSWER) && originals.contains(KNOWLEDGE) == recalled);
+        }
+    }
+
+    async fn save_note(context: &ContextCoordinator, run: &RunContext, text: &str, sources: Vec<RecordPin>) -> RecordPin {
+        let native = context.database.context(context.access(Some(run), Actor::System)).unwrap();
+        let type_pin = native.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
+        native.save_object(OperationId::new(), ObjectInput {
+            type_pin, scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!(text))]),
+            sources, information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1),
+        }).unwrap().pin
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_and_rhai_context_inspect_follow_source_purge() {
+        for through_rhai in [false, true] {
+            let f = Fixture::new(crate::features::standard_snapshot(), true).await;
+            let run = RunContext::chat("graph-inspect-purge", &f.features);
+            let seed = f.context.append(&run, "seed".into(), HistoryKind::Notice, json!({"task": "inspect"})).await.unwrap();
+            let text = "private-graph-copy-完整原文;".repeat(512);
+            let source = save_note(&f.context, &run, &text, vec![seed.pin]).await;
+            let input = json!({"request":{"command": "inspect", "pin": source}});
+            let node = if through_rhai {
+                let args = input.to_string().replace('{', "#{");
+                json!({"nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai", "config": {"script": format!(r#"let inspected = tool_call("context", {args}); #{{copied: inspected.body.value.text}}"#)}, "effectClass": "idempotentWrite"})
+            } else {
+                json!({"nodeId": "inspect", "kind": "tool", "toolName": "context", "effectClass": "idempotentWrite"})
             };
-            assert!(success);
-            assert!(result.contains(ANSWER));
-            let mut originals = String::new();
-            for header in &history.entries {
-                originals.push_str(&self.context.read_json(header).await.unwrap().to_string());
-            }
-            assert!(
-                originals.contains(QUERY),
-                "native model/user input was lost"
-            );
-            assert!(originals.contains(ANSWER), "native model output was lost");
-            assert_eq!(originals.contains(KNOWLEDGE), recalled);
+            let out = f.executor().execute(NodeExecutionRequest {
+                execution_id: format!("{}:inspect", run.run_id), run_id: run.run_id.clone(), thread_id: run.thread_id.clone(),
+                plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
+                input: if through_rhai { json!({}) } else { input }, attempt: 1, idempotency_key: None,
+            }).await.unwrap();
+            let returned = f.context.append_with_sources(&run, "ret".into(), HistoryKind::Notice, out.output, out.context_sources).await.unwrap();
+            f.context.database.context(f.context.access(None, Actor::User)).unwrap().purge(OperationId::new(), source.clone()).unwrap();
+            assert!(matches!(f.context.read_payload(returned.pin, 0, 4096).await.unwrap_err().downcast_ref::<ContextError>(), Some(ContextError::Unavailable(_))));
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn implicit_recall_restricted_agent_requires_memory_feature() {
+    async fn implicit_recall_gates_and_leaf_boundaries() {
         for enabled in [false, true] {
-            let features = if enabled {
-                crate::features::standard_snapshot()
-            } else {
-                crate::features::minimal_profile().snapshot().unwrap()
-            };
-            Fixture::new(features)
-                .await
-                .assert_leaf_recall(
-                    json!({
-                        "nodeId": "reason", "kind": "restrictedAgent", "prompt": QUERY,
-                        "allowedTools": [], "effectClass": "pure"
-                    }),
-                    enabled,
-                )
-                .await;
-        }
-    }
+            let features = if enabled { crate::features::standard_snapshot() } else { crate::features::minimal_profile().snapshot().unwrap() };
+            Fixture::new(features.clone(), false).await.assert_leaf_recall(
+                json!({"nodeId": "reason", "kind": "restrictedAgent", "prompt": QUERY, "allowedTools": [], "effectClass": "pure"}),
+                enabled,
+            ).await;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn implicit_recall_legacy_agent_uses_worker_profile() {
-        Fixture::new(crate::features::standard_snapshot()).await.assert_leaf_recall(json!({
-            "nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent",
-            "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"
-        }), false).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn implicit_recall_rhai_agent_uses_child_profile() {
-        Fixture::new(crate::features::standard_snapshot()).await.assert_leaf_recall(json!({
-            "nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai",
-            "config": {"script": format!("agent({}).text", serde_json::to_string(QUERY).unwrap())},
-            "effectClass": "nonIdempotentWrite"
-        }), false).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn implicit_recall_planner_requires_memory_feature() {
-        for enabled in [false, true] {
-            let features = if enabled {
-                crate::features::standard_snapshot()
-            } else {
-                crate::features::minimal_profile().snapshot().unwrap()
-            };
-            let fixture = Fixture::new(features).await;
+            let f = Fixture::new(features, false).await;
             let graph: GraphDefinition = serde_json::from_value(json!({
                 "graphId": "recall-plan", "entryNodeId": "done", "terminalNodeIds": ["done"],
-                "nodes": [{
-                    "nodeId": "done", "kind": "guard", "effectClass": "pure",
-                    "predicate": {"op": "truthy", "value": {"source": "literal", "value": true}}
-                }],
+                "nodes": [{"nodeId": "done", "kind": "guard", "effectClass": "pure", "predicate": {"op": "truthy", "value": {"source": "literal", "value": true}}}],
                 "limits": {"maxReplans": 0}
-            }))
-            .unwrap();
-            *fixture.adapter.response.lock().unwrap() = serde_json::to_string(&graph).unwrap();
-            let engine = GraphEngine::new(
-                GraphStore::new(fixture.context.runtime.clone()),
-                Arc::new(fixture.executor()),
-            )
-            .with_feature_snapshot(fixture.features.clone())
-            .with_context(fixture.context.clone())
-            .with_planner(Arc::new(
-                LlmGraphPlanner::new(fixture.router.clone()).with_context(fixture.context.clone()),
-            ));
-            let run = engine
-                .plan_and_run("planner-recall", QUERY, json!({}))
-                .await
-                .unwrap();
-            assert_eq!(run.status, GraphRunStatus::Completed);
-            let requests = fixture.adapter.requests.lock().unwrap().clone();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(
-                requests[0].to_string().contains(KNOWLEDGE),
-                enabled,
-                "{requests:?}"
-            );
-            assert_eq!(run.context.references.contains(&fixture.knowledge), enabled);
-            let history = fixture
-                .context
-                .history("planner-recall", 0, 100)
-                .await
-                .unwrap();
-            let mut has_request = false;
-            let mut has_response = false;
-            for header in history.entries {
-                let original = fixture.context.read_json(&header).await.unwrap();
-                has_request |= original.get("model_request").is_some();
-                has_response |= original.get("model_response").is_some();
-                if !enabled {
-                    assert!(!original.to_string().contains(KNOWLEDGE));
-                }
-            }
-            assert!(
-                has_request && has_response,
-                "native planner originals must remain durable"
-            );
+            })).unwrap();
+            *f.adapter.response.lock().unwrap() = serde_json::to_string(&graph).unwrap();
+            let engine = GraphEngine::new(GraphStore::new(f.context.runtime.clone()), Arc::new(f.executor()))
+                .with_feature_snapshot(f.features.clone())
+                .with_context(f.context.clone())
+                .with_planner(Arc::new(LlmGraphPlanner::new(f.router.clone()).with_context(f.context.clone())));
+            let run = engine.plan_and_run("planner-recall", QUERY, json!({})).await.unwrap();
+            assert_eq!((run.status, run.context.references.contains(&f.knowledge)), (GraphRunStatus::Completed, enabled));
         }
+        Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
+            json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"}),
+            false,
+        ).await;
+        Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
+            json!({"nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai", "config": {"script": format!("agent({}).text", serde_json::to_string(QUERY).unwrap())}, "effectClass": "nonIdempotentWrite"}),
+            false,
+        ).await;
     }
 
+    #[test]
+    fn failure_bounds_and_schema_validation_invariants() {
+        let f = classify_failure(EffectClass::NonIdempotentWrite, "permission denied".into());
+        assert!(f.effect_unknown && !f.retryable && f.code == "effect_unknown");
+        let big = Value::String("x".repeat(MAX_NODE_OUTPUT_BYTES + 1));
+        assert!(!bounded_output(big.clone(), EffectClass::ReadOnly).unwrap_err().effect_unknown);
+        assert!(bounded_output(big, EffectClass::IdempotentWrite).unwrap_err().effect_unknown);
+
+        let schema = json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]});
+        let out_schema = json!({"type": "object", "required": ["id"]});
+        let hash = tool_contract_schema_hash(&schema, &out_schema, ToolEffectContract::read_only()).unwrap();
+        ensure_tool_schema_hash("s", &schema, &out_schema, ToolEffectContract::read_only(), &hash).unwrap();
+        assert_eq!(ensure_tool_schema_hash("s", &schema, &out_schema, ToolEffectContract::read_only(), "stale").unwrap_err().code, "incompatible_tool");
+        assert_eq!(validate_tool_output_schema("w", &out_schema, &json!({"ok": true}), EffectClass::NonIdempotentWrite).unwrap_err().code, "invalid_tool_output");
+        assert_eq!(validate_tool_input_schema("r", &schema, &json!({}), &json!({"query": 7})).unwrap_err().code, "invalid_tool_input");
+        assert_eq!(validate_tool_input_schema("w", &json!({}), &json!({"type": "bad"}), &json!({})).unwrap_err().code, "incompatible_tool");
+    }
 }

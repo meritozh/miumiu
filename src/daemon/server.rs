@@ -21,10 +21,10 @@ use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::graph::model::{GraphRun, TemplateRef, WorkflowTemplateVersion};
 use crate::runtime::graph::journal::Stored;
-use crate::runtime::graph::templates::redact_public_json;
-use crate::runtime::graph::{
-    EffectResolution, GraphRunRequest, SaveTemplateRequest, TemplateManager, TemplateSelector,
+use crate::runtime::graph::templates::{
+    redact_public_json, resolve_template, save_template_from_run,
 };
+use crate::runtime::graph::{EffectResolution, GraphRunRequest, SaveTemplateRequest, TemplateSelector};
 use crate::runtime::memory_record::parse_record_ref;
 use crate::tools::types::ToolInvocationContext;
 use anyhow::Context;
@@ -388,7 +388,6 @@ fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
         "runId": stored.value.run_id,
         "threadId": stored.value.thread_id,
         "parentRunId": stored.value.parent_run_id,
-        "parentExecutionId": stored.value.parent_execution_id,
         "template": stored.value.template,
         "activePlanRevision": stored.value.active_plan_revision,
         "status": stored.value.status,
@@ -3448,8 +3447,7 @@ async fn graph_template_save_handler(
     request.tool_schema_hashes = body.tool_schema_hashes;
 
     let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.save_from_run(request) {
+    match save_template_from_run(graph.store(), request) {
         Ok(version) => (
             StatusCode::CREATED,
             Json(json!({ "ok": true, "templateVersion": stored_public_json(&version) })),
@@ -3572,8 +3570,7 @@ async fn graph_template_run_handler(
         TemplateInvocationSelector::Version { version } => TemplateSelector::Version(version),
     };
     let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    let template = match manager.resolve(&template_id, selector) {
+    let template = match resolve_template(graph.store(), &template_id, selector) {
         Ok(template) => template,
         Err(error) => return graph_operation_error("resolveTemplateForRun", &error),
     };
