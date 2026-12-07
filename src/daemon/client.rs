@@ -74,14 +74,16 @@ pub enum ChatResponse {
     },
     Existing(crate::daemon::protocol::ChatReplayReceipt),
 }
-pub struct OwnedAgentEvents {
-    receiver: Option<tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>>,
+pub struct OwnedEvents<T> {
+    receiver: Option<tokio::sync::mpsc::Receiver<Result<T, String>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
-impl OwnedAgentEvents {
-    pub async fn recv(&mut self) -> Option<Result<AgentEvent, String>> {
+
+impl<T> OwnedEvents<T> {
+    pub async fn recv(&mut self) -> Option<Result<T, String>> {
         self.receiver.as_mut()?.recv().await
     }
+
     pub async fn shutdown(mut self) {
         self.receiver.take();
         if let Some(mut task) = self.task.take() {
@@ -94,13 +96,15 @@ impl OwnedAgentEvents {
             }
         }
     }
-    fn into_receiver(mut self) -> tokio::sync::mpsc::Receiver<Result<AgentEvent, String>> {
+
+    fn into_receiver(mut self) -> tokio::sync::mpsc::Receiver<Result<T, String>> {
         // Legacy terminal callers retain their receiver-owned cancellation.
         self.task.take();
         self.receiver.take().expect("live event receiver")
     }
 }
-impl Drop for OwnedAgentEvents {
+
+impl<T> Drop for OwnedEvents<T> {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -108,32 +112,81 @@ impl Drop for OwnedAgentEvents {
     }
 }
 
-pub struct OwnedRuntimeEvents {
-    receiver: Option<tokio::sync::mpsc::Receiver<Result<DaemonEvent, String>>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+pub type OwnedAgentEvents = OwnedEvents<AgentEvent>;
+pub type OwnedRuntimeEvents = OwnedEvents<DaemonEvent>;
+
+enum SseAction<T> {
+    Skip,
+    Emit(T, bool),
+    Error { message: String, stop: bool },
 }
-impl OwnedRuntimeEvents {
-    pub async fn recv(&mut self) -> Option<Result<DaemonEvent, String>> {
-        self.receiver.as_mut()?.recv().await
-    }
-    pub async fn shutdown(mut self) {
-        self.receiver.take();
-        if let Some(mut task) = self.task.take() {
-            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
+
+fn spawn_sse_connection<T: Send + 'static>(
+    response: reqwest::Response,
+    mut handle_frame: impl FnMut(&str, Option<&str>) -> SseAction<T> + Send + 'static,
+    eof_error: Option<&'static str>,
+    on_close: impl FnOnce() + Send + 'static,
+) -> OwnedEvents<T> {
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    let task = tokio::spawn(async move {
+        let mut stream = response.bytes_stream();
+        let mut decoder = SseDecoder::default();
+        let mut terminal = false;
+        let mut failure_reported = false;
+        'stream: while let Some(chunk) = tokio::select! {
+            _ = tx.closed() => None,
+            chunk = stream.next() => chunk,
+        } {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let _ = tx.send(Err(error.to_string())).await;
+                    failure_reported = true;
+                    break;
+                }
+            };
+            for byte in chunk {
+                let frame = match decoder.push(byte) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        let _ = tx.send(Err(error.to_string())).await;
+                        failure_reported = true;
+                        break 'stream;
+                    }
+                };
+                let (event_type, data) = sse_fields(&frame);
+                match handle_frame(event_type, data.as_deref()) {
+                    SseAction::Skip => {}
+                    SseAction::Emit(event, is_terminal) => {
+                        terminal |= is_terminal;
+                        if tx.send(Ok(event)).await.is_err() {
+                            break 'stream;
+                        }
+                    }
+                    SseAction::Error { message, stop } => {
+                        let _ = tx.send(Err(message)).await;
+                        if stop {
+                            failure_reported = true;
+                            break 'stream;
+                        }
+                    }
+                }
+            }
+            if tx.is_closed() {
+                break;
             }
         }
-    }
-}
-impl Drop for OwnedRuntimeEvents {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
+        if let Some(message) = eof_error {
+            if !terminal && !failure_reported && !tx.is_closed() {
+                let _ = tx.send(Err(message.to_string())).await;
+            }
         }
+        on_close();
+    });
+    OwnedEvents {
+        receiver: Some(rx),
+        task: Some(task),
     }
 }
 
@@ -379,11 +432,7 @@ impl DaemonClient {
     }
 
     pub async fn bootstrap(&self) -> anyhow::Result<DaemonBootstrap> {
-        let response = self
-            .request(self.client.get(format!("{}/v1/bootstrap", self.base_url)))
-            .send()
-            .await?;
-        self.decode_json(response).await
+        self.get_json("/v1/bootstrap", &[]).await
     }
 
     pub async fn session(&self, session_id: &str) -> anyhow::Result<SessionSnapshot> {
@@ -555,23 +604,8 @@ impl DaemonClient {
     }
 
     pub async fn workspace_files(&self) -> anyhow::Result<Vec<String>> {
-        self.workspace_files_for(None, None).await
-    }
-
-    pub async fn workspace_files_for(
-        &self,
-        project_id: Option<&str>,
-        session_id: Option<&str>,
-    ) -> anyhow::Result<Vec<String>> {
-        let mut query = Vec::new();
-        if let Some(pid) = project_id {
-            query.push(("projectId", pid.to_string()));
-        }
-        if let Some(sid) = session_id {
-            query.push(("sessionId", sid.to_string()));
-        }
         let response: crate::daemon::protocol::WorkspaceFiles =
-            self.get_json("/v1/workspace/files", &query).await?;
+            self.get_json("/v1/workspace/files", &[]).await?;
         Ok(response.files)
     }
 
@@ -648,20 +682,6 @@ impl DaemonClient {
         Ok(())
     }
 
-    pub async fn truncate_session_from(
-        &self,
-        session_id: &str,
-        run_id: &str,
-    ) -> anyhow::Result<SessionHistoryResponse> {
-        self.post_json(
-            &format!("/v1/sessions/{session_id}/history"),
-            &SessionHistoryRequest::TruncateFrom {
-                run_id: run_id.to_string(),
-            },
-        )
-        .await
-    }
-
     pub async fn fork_session(
         &self,
         session_id: &str,
@@ -679,11 +699,9 @@ impl DaemonClient {
     }
 
     pub async fn create_session(&self) -> anyhow::Result<String> {
-        let response = self
-            .request(self.client.post(format!("{}/chat/new", self.base_url)))
-            .send()
+        let body: serde_json::Value = self
+            .post_json("/chat/new", &ChatNewRequest::default())
             .await?;
-        let body: serde_json::Value = self.decode_json(response).await?;
         body.get("sessionId")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
@@ -691,19 +709,9 @@ impl DaemonClient {
     }
 
     pub async fn chat(&self, session_id: &str, message: &str) -> anyhow::Result<reqwest::Response> {
-        self.chat_with_model_input(session_id, message, message)
-            .await
-    }
-
-    pub async fn chat_with_model_input(
-        &self,
-        session_id: &str,
-        canonical_message: &str,
-        model_message: &str,
-    ) -> anyhow::Result<reqwest::Response> {
         self.send_chat_submission(
             session_id,
-            &ChatSubmission::new(canonical_message.into(), model_message.into()),
+            &ChatSubmission::new(message.into(), message.into()),
         )
         .await
     }
@@ -835,18 +843,6 @@ impl DaemonClient {
         self.agent_event_receiver(response, session_id.to_string())
     }
 
-    pub async fn chat_events_with_model_input(
-        &self,
-        session_id: &str,
-        canonical_message: &str,
-        model_message: &str,
-    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<Result<AgentEvent, String>>> {
-        let response = self
-            .chat_with_model_input(session_id, canonical_message, model_message)
-            .await?;
-        self.agent_event_receiver(response, session_id.to_string())
-    }
-
     fn agent_event_receiver(
         &self,
         response: reqwest::Response,
@@ -869,82 +865,25 @@ impl DaemonClient {
             .to_str()
             .context("daemon chat response request id is invalid")?
             .to_string();
-        let (tx, rx) = tokio::sync::mpsc::channel(256);
         let client = self.clone();
-        let task = tokio::spawn(async move {
-            let mut stream = response.bytes_stream();
-            let mut decoder = SseDecoder::default();
-            let mut terminal = false;
-            let mut failure_reported = false;
-            'stream: loop {
-                let chunk = tokio::select! {
-                    _ = tx.closed() => {
-                        break;
-                    }
-                    chunk = stream.next() => chunk,
+        Ok(spawn_sse_connection(
+            response,
+            |event_type, data| {
+                let Some(data) = data.filter(|_| !event_type.is_empty()) else {
+                    return SseAction::Skip;
                 };
-                let Some(chunk) = chunk else {
-                    break;
-                };
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        let _ = tx.send(Err(error.to_string())).await;
-                        failure_reported = true;
-                        break;
-                    }
-                };
-                for byte in chunk {
-                    let frame = match decoder.push(byte) {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => continue,
-                        Err(error) => {
-                            let _ = tx.send(Err(error.to_string())).await;
-                            failure_reported = true;
-                            break 'stream;
-                        }
-                    };
-                    let (event_type, data) = sse_fields(&frame);
-                    let Some(data) = data else {
-                        continue;
-                    };
-                    if event_type.is_empty() {
-                        continue;
-                    }
-                    terminal |= matches!(event_type, "done" | "error");
-                    match parse_agent_event(event_type, &data) {
-                        Ok(event) => {
-                            if tx.send(Ok(event)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            let _ = tx.send(Err(error.to_string())).await;
-                            failure_reported = true;
-                            break 'stream;
-                        }
-                    }
+                let terminal = matches!(event_type, "done" | "error");
+                match parse_agent_event(event_type, data) {
+                    Ok(event) => SseAction::Emit(event, terminal),
+                    Err(error) => SseAction::Error {
+                        message: error.to_string(),
+                        stop: true,
+                    },
                 }
-                if tx.is_closed() {
-                    break;
-                }
-            }
-            if !terminal {
-                if !failure_reported && !tx.is_closed() {
-                    let _ = tx
-                        .send(Err(
-                            "daemon chat stream ended before a terminal event".to_string()
-                        ))
-                        .await;
-                }
-                // Closing a subscriber leaves execution with its daemon owner.
-            }
-            client.clear_chat_request(&session_id, &request_id);
-        });
-        Ok(OwnedAgentEvents {
-            receiver: Some(rx),
-            task: Some(task),
-        })
+            },
+            Some("daemon chat stream ended before a terminal event"),
+            move || client.clear_chat_request(&session_id, &request_id),
+        ))
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> anyhow::Result<()> {
@@ -996,14 +935,8 @@ impl DaemonClient {
     }
 
     pub async fn recent_logs(&self, limit: usize) -> anyhow::Result<RecentLogs> {
-        let response = self
-            .request(
-                self.client
-                    .get(format!("{}/v1/logs?limit={limit}", self.base_url)),
-            )
-            .send()
-            .await?;
-        self.decode_json(response).await
+        self.get_json("/v1/logs", &[("limit", limit.to_string())])
+            .await
     }
 
     pub async fn set_chat_route(
@@ -1012,19 +945,16 @@ impl DaemonClient {
         model: &str,
         reasoning_effort: Option<crate::llm::types::ReasoningEffort>,
     ) -> anyhow::Result<()> {
-        let response = self
-            .request(
-                self.client
-                    .post(format!("{}/v1/models/chat-route", self.base_url))
-                    .json(&ModelRouteRequest {
-                        provider: provider.to_string(),
-                        model: model.to_string(),
-                        reasoning_effort,
-                    }),
+        let _: serde_json::Value = self
+            .post_json(
+                "/v1/models/chat-route",
+                &ModelRouteRequest {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    reasoning_effort,
+                },
             )
-            .send()
             .await?;
-        let _: serde_json::Value = self.decode_json(response).await?;
         Ok(())
     }
 
@@ -1099,52 +1029,23 @@ impl DaemonClient {
         &self,
         response: reqwest::Response,
     ) -> anyhow::Result<OwnedRuntimeEvents> {
-        let (tx, rx) = tokio::sync::mpsc::channel(256);
-        let task = tokio::spawn(async move {
-            let mut stream = response.bytes_stream();
-            let mut decoder = SseDecoder::default();
-            loop {
-                let chunk = tokio::select! {
-                    _ = tx.closed() => return,
-                    chunk = stream.next() => chunk,
+        Ok(spawn_sse_connection(
+            response,
+            |event_type, data| {
+                let Some(data) = data.filter(|_| event_type == "runtime") else {
+                    return SseAction::Skip;
                 };
-                let Some(chunk) = chunk else {
-                    return;
-                };
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        let _ = tx.send(Err(error.to_string())).await;
-                        return;
-                    }
-                };
-                for byte in chunk {
-                    let frame = match decoder.push(byte) {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => continue,
-                        Err(error) => {
-                            let _ = tx.send(Err(error.to_string())).await;
-                            return;
-                        }
-                    };
-                    let (event_type, data) = sse_fields(&frame);
-                    if event_type != "runtime" {
-                        continue;
-                    }
-                    let Some(data) = data else {
-                        continue;
-                    };
-                    let event = Self::parse_runtime_event(&data).map_err(|error| error.to_string());
-                    if tx.send(event).await.is_err() {
-                        return;
-                    }
+                match Self::parse_runtime_event(data) {
+                    Ok(event) => SseAction::Emit(event, false),
+                    Err(error) => SseAction::Error {
+                        message: error.to_string(),
+                        stop: false,
+                    },
                 }
-            }
-        });
-        Ok(OwnedRuntimeEvents {
-            receiver: Some(rx),
-            task: Some(task),
-        })
+            },
+            None,
+            || {},
+        ))
     }
 
     pub async fn work_create(
@@ -1468,44 +1369,6 @@ pub async fn poll_health(port: u16, timeout_ms: u64) -> bool {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-}
-
-pub async fn post_new_session(port: u16, local_capability: &str) -> anyhow::Result<String> {
-    let client = build_daemon_http_client();
-    let url = format!("http://127.0.0.1:{port}/chat/new");
-    let resp = client
-        .post(&url)
-        .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-        .header(MEMORY_OPERATOR_CAPABILITY_HEADER, local_capability)
-        .send()
-        .await?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await?;
-    if !status.is_success() {
-        anyhow::bail!("failed to create session: {body}");
-    }
-    body["sessionId"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow::anyhow!("session response missing sessionId"))
-}
-
-pub async fn post_chat_turn(
-    port: u16,
-    local_capability: &str,
-    session_id: &str,
-    message: &str,
-) -> anyhow::Result<reqwest::Response> {
-    let client = build_daemon_http_client();
-    let url = format!("http://127.0.0.1:{port}/chat");
-    let resp = client
-        .post(&url)
-        .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-        .header(MEMORY_OPERATOR_CAPABILITY_HEADER, local_capability)
-        .json(&serde_json::json!({ "sessionId": session_id, "message": message }))
-        .send()
-        .await?;
-    Ok(resp)
 }
 
 pub async fn post_memory_operator(
@@ -1837,66 +1700,6 @@ fn optional_header(
                 .with_context(|| format!("memory download header `{name}` is invalid"))
         })
         .transpose()
-}
-
-pub async fn post_context_read(
-    port: u16,
-    auth_token: Option<&str>,
-    capability: &str,
-    command: &crate::runtime::context::ContextReadRequest,
-) -> anyhow::Result<serde_json::Value> {
-    let request = build_daemon_http_client()
-        .post(format!("http://127.0.0.1:{port}/context/read"))
-        .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-        .json(command);
-    let response = authenticated(request, auth_token, capability)
-        .send()
-        .await?;
-    let status = response.status();
-    let value: serde_json::Value = collect_json_response(response, 8 * 1024 * 1024).await?;
-    anyhow::ensure!(
-        status.is_success() && value.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-        "context read failed: HTTP {status}"
-    );
-    value
-        .get("value")
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("context response has no value"))
-}
-
-pub async fn post_graph_constraints(
-    port: u16,
-    auth_token: Option<&str>,
-    capability: &str,
-    run_id: &str,
-    expected_revision: u64,
-    constraints: &[String],
-) -> anyhow::Result<crate::runtime::graph::model::GraphRun> {
-    let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/graph/runs/"))?;
-    url.path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("invalid local graph URL"))?
-        .pop_if_empty()
-        .push(run_id)
-        .push("constraints");
-    let request = build_daemon_http_client()
-        .post(url)
-        .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-        .json(&serde_json::json!({"expectedRevision":expected_revision,"constraints":constraints}));
-    let response = authenticated(request, auth_token, capability)
-        .send()
-        .await?;
-    let status = response.status();
-    let value: serde_json::Value = collect_json_response(response, 8 * 1024 * 1024).await?;
-    anyhow::ensure!(
-        status.is_success() && value.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-        "constraint update failed: HTTP {status}"
-    );
-    Ok(serde_json::from_value(
-        value
-            .get("run")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("constraint response has no run"))?,
-    )?)
 }
 
 #[cfg(test)]

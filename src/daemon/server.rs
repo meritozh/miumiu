@@ -726,12 +726,6 @@ struct IncomingChatMessage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GraphRunsQuery {
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct GraphRunDetailQuery {
     after_event: Option<u64>,
     events_limit: Option<usize>,
@@ -773,12 +767,6 @@ struct EffectResolutionRequest {
     external_receipt_id: Option<String>,
     #[serde(default)]
     retry: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CandidateListQuery {
-    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -836,18 +824,6 @@ struct CandidatePromotionBody {
     name: String,
     #[serde(default)]
     description: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateListQuery {
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateVersionListQuery {
-    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -969,7 +945,7 @@ async fn setup_skip_handler(State(runtime): State<Arc<Runtime>>) -> Response {
     .into_response()
 }
 
-async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonBootstrap> {
     let providers = runtime
         .llm_registry
         .list_providers()
@@ -997,14 +973,16 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
             }
         })
         .collect();
-    let projects = match runtime.store.list_projects().await {
-        Ok(projects) => projects,
-        Err(error) => return internal_error("bootstrapProjects", &error),
-    };
-    let sessions = match runtime.store.list_chat_sessions(100).await {
-        Ok(sessions) => sessions,
-        Err(error) => return internal_error("bootstrapSessions", &error),
-    };
+    let projects = runtime
+        .store
+        .list_projects()
+        .await
+        .context("list bootstrap projects")?;
+    let sessions = runtime
+        .store
+        .list_chat_sessions(100)
+        .await
+        .context("list bootstrap sessions")?;
     let mcp = match runtime.mcp_manager() {
         Ok(manager) => manager.get_statuses().await,
         Err(_) => Vec::new(),
@@ -1022,7 +1000,7 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
                 .collect()
         })
         .unwrap_or_default();
-    let mut response = Json(DaemonBootstrap {
+    Ok(DaemonBootstrap {
         api_version: DAEMON_API_VERSION,
         process_id: std::process::id(),
         bundle_name: runtime.bundle_name().to_string(),
@@ -1050,7 +1028,14 @@ async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
         skills: runtime.skills().to_vec(),
         rhai_workflows,
     })
-    .into_response();
+}
+
+async fn bootstrap_handler(State(runtime): State<Arc<Runtime>>) -> Response {
+    let bootstrap = match build_bootstrap(&runtime).await {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => return internal_error("bootstrap", &error),
+    };
+    let mut response = Json(bootstrap).into_response();
     response.headers_mut().insert(
         HeaderName::from_static(DAEMON_API_VERSION_HEADER),
         HeaderValue::from(DAEMON_API_VERSION),
@@ -3462,7 +3447,7 @@ async fn graph_dynamic_run_handler(
 
 async fn graph_runs_handler(
     State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<GraphRunsQuery>,
+    Query(query): Query<LimitQuery>,
 ) -> Response {
     let limit = match bounded_limit(
         "limit",
@@ -3710,7 +3695,7 @@ async fn graph_effect_handler(
 
 async fn graph_candidates_handler(
     State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<CandidateListQuery>,
+    Query(query): Query<LimitQuery>,
 ) -> Response {
     let limit = match bounded_limit(
         "limit",
@@ -3993,7 +3978,7 @@ async fn graph_candidate_promote_handler(
 
 async fn graph_templates_handler(
     State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<TemplateListQuery>,
+    Query(query): Query<LimitQuery>,
 ) -> Response {
     let limit = match bounded_limit(
         "limit",
@@ -4069,7 +4054,7 @@ async fn graph_templates_handler(
 async fn graph_template_versions_handler(
     Path(template_id): Path<String>,
     State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<TemplateVersionListQuery>,
+    Query(query): Query<LimitQuery>,
 ) -> Response {
     if let Err(error) = validate_identifier("templateId", &template_id) {
         return bad_graph_request(error);
@@ -6518,22 +6503,20 @@ mod tests {
             .await
             .unwrap();
         let expected = serde_json::to_vec(&payload).unwrap();
+        let test_client =
+            crate::daemon::client::DaemonClient::connected_for_test(server.port, capability.clone());
         let mut bytes = Vec::new();
         let mut offset = 0;
         loop {
-            let page = crate::daemon::client::post_context_read(
-                server.port,
-                None,
-                &capability,
-                &crate::runtime::context::ContextReadRequest::Source {
+            let page = test_client
+                .read_context(&crate::runtime::context::ContextReadRequest::Source {
                     session: "http-history".into(),
                     sequence: original.history_sequence.unwrap(),
                     offset,
                     limit: 8192,
-                },
-            )
-            .await
-            .unwrap();
+                })
+                .await
+                .unwrap();
             let page: crate::runtime::context::ContextSourcePage =
                 serde_json::from_value(page).unwrap();
             assert_eq!(page.pin, original.pin);
@@ -6560,28 +6543,28 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            let updated = crate::daemon::client::post_graph_constraints(
-                server.port,
-                None,
-                &capability,
-                &run.run_id,
-                0,
-                &["read only".into()],
-            )
-            .await
-            .unwrap();
+            let updated = test_client
+                .update_graph_constraints(
+                    &run.run_id,
+                    &crate::daemon::protocol::GraphConstraintsRequest {
+                        expected_revision: 0,
+                        constraints: vec!["read only".into()],
+                    },
+                )
+                .await
+                .unwrap();
             assert_eq!(updated.context.constraint_revision, 1);
             assert_eq!(updated.context.constraints, vec!["read only"]);
-            assert!(crate::daemon::client::post_graph_constraints(
-                server.port,
-                None,
-                &capability,
-                &run.run_id,
-                0,
-                &["stale replacement".into()]
-            )
-            .await
-            .is_err());
+            assert!(test_client
+                .update_graph_constraints(
+                    &run.run_id,
+                    &crate::daemon::protocol::GraphConstraintsRequest {
+                        expected_revision: 0,
+                        constraints: vec!["stale replacement".into()],
+                    },
+                )
+                .await
+                .is_err());
             let retained = runtime
                 .graph_engine()
                 .unwrap()
