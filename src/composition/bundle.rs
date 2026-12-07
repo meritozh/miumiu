@@ -70,7 +70,7 @@ pub trait Bundle {
     fn default_profile() -> crate::features::FeatureProfile;
 
     fn agent_loop() -> Arc<dyn miumiu_contracts::agent_loop::AgentLoop> {
-        Arc::new(plugin_loop::BuiltinLoop)
+        Arc::new(crate::llm::providers::agent_loop::BuiltinLoop)
     }
 
     fn compiled_features() -> &'static [&'static str];
@@ -300,13 +300,13 @@ pub struct CoreComposition {
     pub(crate) context: Arc<ContextCoordinator>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
     pub(crate) llm_router: Arc<LlmRouter>,
-    pub(crate) sandbox: Arc<plugin_sandbox::Sandbox>,
+    pub(crate) sandbox: Arc<crate::tools::sandbox::Sandbox>,
     pub(crate) tools: Arc<ToolRegistry>,
-    pub(crate) metrics: Arc<plugin_metrics::Metrics>,
+    pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
     #[cfg(test)]
     pub(crate) runs: Arc<RunEngine>,
-    pub(crate) subagents: Arc<plugin_agents::SubAgentRegistry>,
-    pub(crate) tasks: Arc<plugin_tasks::TaskBroker>,
+    pub(crate) subagents: Arc<crate::agent::subagent::SubAgentRegistry>,
+    pub(crate) tasks: Arc<crate::runtime::task_broker::TaskBroker>,
     #[cfg(test)]
     pub(crate) extensions: Arc<ExtensionCatalog>,
     pub(crate) sessions: Arc<SessionRuntime>,
@@ -329,7 +329,7 @@ impl CoreComposition {
         };
         validate_bundle_config::<B>(&config)?;
 
-        let state = Arc::new(plugin_store::open(&paths.runtime_store_dir)?);
+        let state = Arc::new(crate::runtime::store::open_state_store(&paths.runtime_store_dir)?);
         crate::work::validate_existing_storage(&state)?;
         let store = Arc::new(RuntimeStore::new(state));
 
@@ -363,7 +363,8 @@ async fn start_services<B: Bundle>(
     let context = ContextCoordinator::new(database, store.clone())?;
     context.recover_pending().await?;
 
-    let trace: Arc<dyn miumiu_contracts::log::DispatchTrace> = Arc::new(plugin_trace::TracingSink);
+    let trace: Arc<dyn miumiu_contracts::log::DispatchTrace> =
+        Arc::new(miumiu_contracts::log::TracingSink);
     let wc = crate::runtime::context::attach_working_context(
         &context,
         config.shadow_planner_enabled,
@@ -394,10 +395,12 @@ async fn start_services<B: Bundle>(
         Some(path) => PathBuf::from(path),
         None => std::env::current_dir()?,
     };
-    let sandbox =
-        plugin_sandbox::Sandbox::new(sandbox_root, plugin_sandbox::SandboxLimits::default())?;
+    let sandbox = crate::tools::sandbox::Sandbox::new(
+        sandbox_root,
+        crate::tools::sandbox::SandboxLimits::default(),
+    )?;
     let tools = Arc::new(ToolRegistry::new());
-    let metrics = Arc::new(plugin_metrics::Metrics::new());
+    let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
 
     #[cfg(feature = "feature-work")]
     crate::work::WorkContext::prepare_session_ownership(&store, &context.database, "local-user")?;
@@ -423,8 +426,8 @@ async fn start_services<B: Bundle>(
         );
     }
 
-    let subagents = Arc::new(plugin_agents::SubAgentRegistry::new());
-    let tasks = Arc::new(plugin_tasks::TaskBroker::new());
+    let subagents = Arc::new(crate::agent::subagent::SubAgentRegistry::new());
+    let tasks = Arc::new(crate::runtime::task_broker::TaskBroker::new());
     let prompts = Arc::new(PromptRuntime::new());
     register_core_prompts(&prompts, &config, &sandbox, &store, cleanup)?;
 
@@ -722,7 +725,7 @@ async fn start_services<B: Bundle>(
 fn register_core_prompts(
     prompts: &PromptRuntime,
     config: &AppConfig,
-    sandbox: &plugin_sandbox::Sandbox,
+    sandbox: &crate::tools::sandbox::Sandbox,
     store: &Arc<RuntimeStore>,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<()> {
@@ -821,42 +824,44 @@ fn register_core_prompts(
 
 fn register_native_feature_tools(
     compiled: &[&str],
-    sandbox: &Arc<plugin_sandbox::Sandbox>,
+    sandbox: &Arc<crate::tools::sandbox::Sandbox>,
     tools: &ToolRegistry,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<()> {
     #[cfg(feature = "feature-workspace-read")]
     if compiled.contains(&WORKSPACE_READ) {
-        let read_tools = plugin_workspace::file_tools(sandbox.clone())
-            .into_iter()
-            .filter(|t| t.feature.as_str() == WORKSPACE_READ)
-            .collect();
-        cleanup
-            .tool_registrations
-            .extend(tools.register_native_tools(FeatureScopeId::GLOBAL, read_tools)?);
+        for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
+            if tool.feature.as_str() == WORKSPACE_READ {
+                cleanup
+                    .tool_registrations
+                    .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
+            }
+        }
     }
     #[cfg(feature = "feature-workspace-write")]
     if compiled.contains(&WORKSPACE_WRITE) {
-        let write_tools = plugin_workspace::file_tools(sandbox.clone())
-            .into_iter()
-            .filter(|t| t.feature.as_str() == WORKSPACE_WRITE)
-            .collect();
-        cleanup
-            .tool_registrations
-            .extend(tools.register_native_tools(FeatureScopeId::GLOBAL, write_tools)?);
+        for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
+            if tool.feature.as_str() == WORKSPACE_WRITE {
+                cleanup
+                    .tool_registrations
+                    .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
+            }
+        }
     }
     #[cfg(feature = "feature-shell")]
     if compiled.contains(&crate::features::PROCESS_SHELL) {
-        let shell_tools = vec![plugin_shell::shell_tool(sandbox.clone())];
-        cleanup
-            .tool_registrations
-            .extend(tools.register_native_tools(FeatureScopeId::GLOBAL, shell_tools)?);
+        cleanup.tool_registrations.push(tools.register_scoped(
+            FeatureScopeId::GLOBAL,
+            crate::tools::implementations::shell_tools::shell_tool(sandbox.clone()),
+        )?);
     }
     #[cfg(feature = "feature-web")]
     if compiled.contains(&NETWORK_WEB) {
-        cleanup.tool_registrations.extend(
-            tools.register_native_tools(FeatureScopeId::GLOBAL, plugin_web::search_tools())?,
-        );
+        for tool in crate::tools::implementations::search_tools::search_tools() {
+            cleanup
+                .tool_registrations
+                .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
+        }
     }
     #[cfg(not(any(
         feature = "feature-workspace-read",
@@ -1089,7 +1094,7 @@ async fn start_work(
     tools: &Arc<ToolRegistry>,
     router: &Arc<LlmRouter>,
     prompts: &PromptRuntime,
-    sandbox: &Arc<plugin_sandbox::Sandbox>,
+    sandbox: &Arc<crate::tools::sandbox::Sandbox>,
     features: &Arc<crate::features::FeatureSnapshot>,
     graph_recovery: bool,
     cleanup: &mut CompositionCleanup,

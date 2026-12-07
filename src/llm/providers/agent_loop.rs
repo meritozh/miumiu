@@ -563,13 +563,31 @@ pub struct AgentRunOutput {
     pub canonical_prompt_applied: bool,
 }
 
+pub struct BuiltinLoop;
+
+#[async_trait::async_trait]
+impl AgentLoop for BuiltinLoop {
+    async fn run(&self, turn: &mut dyn LoopTurn) -> Result<()> {
+        loop {
+            match turn.phase() {
+                TurnPhase::Model { steps_in_window } => {
+                    turn.request_model(steps_in_window >= 32).await?
+                }
+                TurnPhase::Tools { .. } => turn.execute_tools().await?,
+                TurnPhase::Finished => return Ok(()),
+                TurnPhase::Failed => anyhow::bail!("cannot resume a failed turn"),
+            }
+        }
+    }
+}
+
 pub async fn run_agent_with_model<M>(model: M, params: AgentRunParams) -> Result<AgentRunOutput>
 where
     M: CompletionModel + 'static,
     M::StreamingResponse:
         Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
 {
-    run_with_driver(model, params, &plugin_loop::BuiltinLoop).await
+    run_with_driver(model, params, &BuiltinLoop).await
 }
 
 pub(crate) async fn run_with_driver<M>(

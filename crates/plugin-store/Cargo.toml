@@ -1,9 +1,0 @@
-[package]
-name = "plugin-store"
-version = "0.1.0"
-edition = "2021"
-description = "Operational database ownership and startup compatibility checks"
-
-[dependencies]
-mmdb = { workspace = true }
-anyhow = "1"

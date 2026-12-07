@@ -1,5 +1,8 @@
 pub mod agent_loop;
+mod builtin;
 pub mod convert;
+#[cfg(feature = "provider-custom")]
+mod custom;
 pub mod helpers;
 use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
 use crate::llm::registry::RoutedModel;
@@ -78,7 +81,7 @@ where
                 routed.route.reasoning_effort,
             );
         }
-        let span = plugin_trace::model_run_span(
+        let span = model_run_span(
             P::ID.as_route_name(),
             &routed.route.model,
             params.run_context.as_ref().map(|r| r.run_id.as_str()),
@@ -88,6 +91,15 @@ where
             .instrument(span)
             .await
     }
+}
+
+fn model_run_span(
+    provider_id: &str,
+    model_id: &str,
+    run_id: Option<&str>,
+    session_id: Option<&str>,
+) -> tracing::Span {
+    tracing::info_span!("model.run", provider_id, model_id, run_id, session_id)
 }
 /// One compiled provider registration. The same table feeds the Nucleus
 /// source, the bundle's mount list, and standalone router construction.
@@ -123,49 +135,29 @@ macro_rules! provider_table {
 }
 
 provider_table!(
-    (
-        "provider-codex",
-        "codex",
-        plugin_provider_codex,
-        CodexAdapter
-    ),
+    ("provider-codex", "codex", builtin, CodexAdapter),
     (
         "provider-anthropic",
         "anthropic",
-        plugin_provider_anthropic,
+        builtin,
         AnthropicAdapter
     ),
-    (
-        "provider-openai",
-        "openai",
-        plugin_provider_openai,
-        OpenAiAdapter
-    ),
+    ("provider-openai", "openai", builtin, OpenAiAdapter),
     (
         "provider-openrouter",
         "openrouter",
-        plugin_provider_openrouter,
+        builtin,
         OpenRouterAdapter
     ),
-    (
-        "provider-deepseek",
-        "deepseek",
-        plugin_provider_deepseek,
-        DeepSeekAdapter
-    ),
-    ("provider-zai", "zai", plugin_provider_zai, ZAiAdapter),
+    ("provider-deepseek", "deepseek", builtin, DeepSeekAdapter),
+    ("provider-zai", "zai", builtin, ZAiAdapter),
     (
         "provider-zai-anthropic",
         "zai-anthropic",
-        plugin_provider_zai_anthropic,
+        builtin,
         ZAiAnthropicAdapter
     ),
-    (
-        "provider-custom",
-        "custom",
-        plugin_provider_custom,
-        CustomAdapter
-    ),
+    ("provider-custom", "custom", custom, CustomAdapter),
 );
 
 pub fn builtin_adapters() -> Vec<Arc<dyn LlmAdapter>> {

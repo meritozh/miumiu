@@ -194,15 +194,12 @@ impl Agent {
         }
         let root = workspace
             .ok_or_else(|| anyhow::anyhow!("read-only review has no authorized workspace"))?;
-        let sandbox = plugin_sandbox::Sandbox::new(root.into(), Default::default())?;
+        let sandbox = crate::tools::sandbox::Sandbox::new(root.into(), Default::default())?;
         let registry = ToolRegistry::new();
         let mut registrations = Vec::new();
-        for tool in plugin_workspace::file_tools(sandbox) {
+        for tool in crate::tools::implementations::file_tools::file_tools(sandbox) {
             if !read_only || tool.feature.as_str() == crate::features::WORKSPACE_READ {
-                registrations.push(registry.register_scoped(
-                    self.config.feature_scope,
-                    crate::tools::native::bind(tool),
-                )?);
+                registrations.push(registry.register_scoped(self.config.feature_scope, tool)?);
             }
         }
         let snapshot = registry.snapshot(self.config.feature_scope, &self.config.feature_snapshot);

@@ -2,7 +2,17 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use mmdb::{NamespacedStateMutation, StateEntry, StateMutation, StateStore};
+use mmdb::{NamespacedStateMutation, StateEntry, StateMutation, StateStore, StoreFormatDescriptor};
+const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-v2";
+
+pub fn runtime_store_format() -> StoreFormatDescriptor {
+    StoreFormatDescriptor::new(RUNTIME_STORE_FORMAT_ID)
+        .expect("the MiuMiu runtime store format identifier is static and valid")
+}
+
+pub(crate) fn open_state_store(path: impl AsRef<Path>) -> anyhow::Result<StateStore> {
+    Ok(StateStore::open_path(path, 0, &runtime_store_format())?)
+}
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +36,6 @@ const NS_RUNS: &str = "runtime.runs";
 const NS_MCP_SERVERS: &str = "runtime.mcp_servers";
 const NS_MCP_TOOLS: &str = "runtime.mcp_tools";
 const NS_SKILLS: &str = "runtime.skills";
-pub use plugin_store::runtime_store_format;
 
 pub use miumiu_contracts::log::ChatTurnEntry;
 
@@ -188,7 +197,7 @@ enum SessionOwner {
 
 impl RuntimeStore {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        Ok(Self::new(Arc::new(plugin_store::open(path)?)))
+        Ok(Self::new(Arc::new(open_state_store(path)?)))
     }
 
     pub fn new(state: Arc<StateStore>) -> Self {

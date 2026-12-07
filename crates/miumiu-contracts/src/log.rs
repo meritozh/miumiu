@@ -34,6 +34,34 @@ pub trait DispatchTrace: Send + Sync {
     fn model_iteration(&self, outcome: DispatchOutcome<'_>);
 }
 
+pub fn model_iteration(outcome: DispatchOutcome<'_>) {
+    let cache_status = match outcome.cached_input_tokens {
+        Some(0) => "miss",
+        Some(_) => "hit",
+        None => "not_reported",
+    };
+    tracing::info!(
+        target: "miumiu::model",
+        iteration = outcome.iteration,
+        status = outcome.status,
+        ttft_ms = outcome.ttft_ms,
+        latency_ms = outcome.latency_ms,
+        input_tokens = outcome.input_tokens,
+        output_tokens = outcome.output_tokens,
+        cached_input_tokens = outcome.cached_input_tokens,
+        cache_status,
+        shadow_delta_tokens = outcome.shadow_delta_tokens,
+        "model dispatch settled"
+    );
+}
+
+pub struct TracingSink;
+impl DispatchTrace for TracingSink {
+    fn model_iteration(&self, outcome: DispatchOutcome<'_>) {
+        model_iteration(outcome);
+    }
+}
+
 /// Bounded views of persisted turns and tool receipts, in newest-first order.
 #[async_trait::async_trait]
 pub trait RunLog: Send + Sync {

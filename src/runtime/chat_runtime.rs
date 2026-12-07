@@ -440,30 +440,28 @@ impl SessionAgent {
         guard.1.clear();
         guard.0 = None;
         if let Some(ref root) = desired_root {
-            let sandbox = plugin_sandbox::Sandbox::new(
+            let sandbox = crate::tools::sandbox::Sandbox::new(
                 PathBuf::from(root),
-                plugin_sandbox::SandboxLimits::default(),
+                crate::tools::sandbox::SandboxLimits::default(),
             )?;
             let mut registrations = Vec::new();
             let registry = self.agent.registry();
             let scope = self.feature_scope();
-            for tool in plugin_workspace::file_tools(sandbox.clone()) {
+            for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
                 let feature = tool.feature.as_str();
                 let include = (feature == crate::features::WORKSPACE_READ
                     && cfg!(feature = "feature-workspace-read"))
                     || (feature == crate::features::WORKSPACE_WRITE
                         && cfg!(feature = "feature-workspace-write"));
                 if include {
-                    registrations.push(
-                        registry.replace_scoped(scope, crate::tools::native::bind(tool)),
-                    );
+                    registrations.push(registry.replace_scoped(scope, tool));
                 }
             }
             #[cfg(feature = "feature-shell")]
             {
                 registrations.push(registry.replace_scoped(
                     scope,
-                    crate::tools::native::bind(plugin_shell::shell_tool(sandbox)),
+                    crate::tools::implementations::shell_tools::shell_tool(sandbox),
                 ));
             }
             guard.0 = desired_root;
@@ -1674,7 +1672,7 @@ pub struct Runtime {
     /// Registry for child agents spawned by tool surface. The TUI right panel
     /// subscribes for live updates; today empty until agents-as-tools is wired.
     pub(crate) sub_agents: Arc<dyn SubagentProgress>,
-    subagent_registry: Arc<plugin_agents::SubAgentRegistry>,
+    subagent_registry: Arc<crate::agent::subagent::SubAgentRegistry>,
     /// Model catalog + per-task routing resolution. The router uses it to
     /// pick providers; the TUI right panel reads it to render the Providers
     /// section.

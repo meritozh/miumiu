@@ -367,17 +367,6 @@ impl ToolRegistry {
         FeatureScopeId::new(state.next_scope)
     }
 
-    pub(crate) fn register_native_tools(
-        &self,
-        scope: FeatureScopeId,
-        tools: Vec<miumiu_contracts::tool::NativeTool>,
-    ) -> anyhow::Result<Vec<ToolRegistration>> {
-        tools
-            .into_iter()
-            .map(|tool| self.register_scoped(scope, super::native::bind(tool)))
-            .collect()
-    }
-
     pub(crate) fn execution_snapshot(
         &self,
         execution: &crate::runtime::execution::ExecutionHandle,

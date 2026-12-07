@@ -70,7 +70,12 @@ pub struct WorkingContext {
 
 impl WorkingContext {
     pub fn new(db: Arc<MemoryDatabase>, state: Arc<StateStore>, shadow: bool) -> Result<Self> {
-        Self::with_trace(db, state, shadow, Arc::new(plugin_trace::TracingSink))
+        Self::with_trace(
+            db,
+            state,
+            shadow,
+            Arc::new(miumiu_contracts::log::TracingSink),
+        )
     }
     pub fn with_trace(
         db: Arc<MemoryDatabase>,

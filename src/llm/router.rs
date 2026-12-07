@@ -170,12 +170,16 @@ impl LlmRouter {
             registry,
             adapters,
             registrations,
-            Arc::new(plugin_loop::BuiltinLoop),
+            Arc::new(crate::llm::providers::agent_loop::BuiltinLoop),
         )
     }
 
     pub fn with_adapters(registry: Arc<Registry>, adapters: Arc<LlmAdapterRegistry>) -> Self {
-        Self::with_agent_loop(registry, adapters, Arc::new(plugin_loop::BuiltinLoop))
+        Self::with_agent_loop(
+            registry,
+            adapters,
+            Arc::new(crate::llm::providers::agent_loop::BuiltinLoop),
+        )
     }
 
     pub fn with_agent_loop(
