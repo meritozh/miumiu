@@ -6,10 +6,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use miumiu_contracts::daemon::{
-    identify_owned_unverified_daemon_with, inspect_local_process, is_pid_alive, read_capability,
-    read_pid_file, reap_spawned_children, stop_daemon_pid, try_remove_pid_file_if_matches,
-    verify_daemon_identity_proof, LocalProcessInfo, SetupProviderOption, SpawnedDaemonChild,
-    DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_HEALTH_NONCE_HEADER,
+    is_pid_alive, read_capability, read_pid_file, reap_spawned_children, stop_daemon_pid,
+    try_remove_pid_file_if_matches, verify_daemon_identity_proof, SetupProviderOption,
+    SpawnedDaemonChild, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES, DAEMON_STOP_TIMEOUT,
     MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
@@ -87,20 +86,18 @@ impl LocalDaemonHost {
     fn ensure_control_connection(
         &self,
     ) -> anyhow::Result<(DaemonConnection, String, ControlStatusPayload)> {
-        self.ensure_control_connection_with(inspect_local_process, || {
+        self.ensure_control_connection_with(|| {
             let exe = resolve_daemon_binary()?;
             let child = spawn_daemon_process(&exe, &self.paths)?;
             Ok((exe, child))
         })
     }
 
-    fn ensure_control_connection_with<I, S>(
+    fn ensure_control_connection_with<S>(
         &self,
-        inspect_process: I,
         spawn_daemon: S,
     ) -> anyhow::Result<(DaemonConnection, String, ControlStatusPayload)>
     where
-        I: Fn(u32) -> Option<LocalProcessInfo>,
         S: FnOnce() -> anyhow::Result<(PathBuf, std::process::Child)>,
     {
         self.paths.bootstrap_directories()?;
@@ -108,14 +105,8 @@ impl LocalDaemonHost {
         let http = build_control_http_client()?;
 
         run_sync_future(async {
-            if let Some(found) = wait_or_replace_existing_daemon(
-                &http,
-                port,
-                auth_token.as_deref(),
-                &self.paths,
-                &inspect_process,
-            )
-            .await?
+            if let Some(found) =
+                wait_for_existing_daemon(&http, port, auth_token.as_deref(), &self.paths).await?
             {
                 return Ok(found);
             }
@@ -126,20 +117,10 @@ impl LocalDaemonHost {
             let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
             while Instant::now() < deadline {
                 let exited_status = child.try_wait()?;
-                match probe_existing_daemon(
-                    &http,
-                    port,
-                    auth_token.as_deref(),
-                    &self.paths,
-                    false,
-                    &inspect_process,
-                )
-                .await
-                {
+                match probe_existing_daemon(&http, port, auth_token.as_deref(), &self.paths).await {
                     Ok(ExistingDaemonProbe::Ready(conn, health_status, status)) => {
                         return Ok((conn, health_status, status));
                     }
-                    Ok(ExistingDaemonProbe::OwnedUnverifiedDaemon { .. }) => unreachable!(),
                     Ok(ExistingDaemonProbe::NotRunning) => {
                         if let Some(status) = exited_status {
                             let tail = read_log_tail(Path::new(&self.paths.daemon_log));
@@ -471,40 +452,18 @@ fn build_control_http_client() -> anyhow::Result<reqwest::Client> {
 enum ExistingDaemonProbe {
     NotRunning,
     Ready(DaemonConnection, String, ControlStatusPayload),
-    OwnedUnverifiedDaemon { pid: u32 },
 }
 
-async fn stop_owned_legacy_daemon(pid_file: &str, pid: u32, port: u16) -> anyhow::Result<()> {
-    tracing::warn!(
-        pid,
-        port,
-        "replacing outdated miumiu daemon that lacks valid identity proof"
-    );
-    let pid_file = PathBuf::from(pid_file);
-    tokio::task::spawn_blocking(move || stop_daemon_pid(&pid_file, pid, DAEMON_STOP_TIMEOUT))
-        .await
-        .map_err(|e| anyhow::anyhow!("join error: {e}"))?
-}
-
-async fn wait_or_replace_existing_daemon<I>(
+async fn wait_for_existing_daemon(
     http: &reqwest::Client,
     port: u16,
     auth_token: Option<&str>,
     paths: &RuntimePaths,
-    inspect_process: &I,
-) -> anyhow::Result<Option<(DaemonConnection, String, ControlStatusPayload)>>
-where
-    I: Fn(u32) -> Option<LocalProcessInfo>,
-{
-    match probe_existing_daemon(http, port, auth_token, paths, true, inspect_process).await? {
-        ExistingDaemonProbe::Ready(conn, health_status, status) => {
-            return Ok(Some((conn, health_status, status)));
-        }
-        ExistingDaemonProbe::OwnedUnverifiedDaemon { pid } => {
-            stop_owned_legacy_daemon(&paths.pid_file, pid, port).await?;
-            return Ok(None);
-        }
-        ExistingDaemonProbe::NotRunning => {}
+) -> anyhow::Result<Option<(DaemonConnection, String, ControlStatusPayload)>> {
+    if let ExistingDaemonProbe::Ready(conn, health_status, status) =
+        probe_existing_daemon(http, port, auth_token, paths).await?
+    {
+        return Ok(Some((conn, health_status, status)));
     }
 
     reap_spawned_children();
@@ -512,17 +471,10 @@ where
         if is_pid_alive(pid) {
             let wait_deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < wait_deadline && is_pid_alive(pid) {
-                match probe_existing_daemon(http, port, auth_token, paths, true, inspect_process)
-                    .await?
+                if let ExistingDaemonProbe::Ready(conn, health_status, status) =
+                    probe_existing_daemon(http, port, auth_token, paths).await?
                 {
-                    ExistingDaemonProbe::Ready(conn, health_status, status) => {
-                        return Ok(Some((conn, health_status, status)));
-                    }
-                    ExistingDaemonProbe::OwnedUnverifiedDaemon { pid: legacy_pid } => {
-                        stop_owned_legacy_daemon(&paths.pid_file, legacy_pid, port).await?;
-                        return Ok(None);
-                    }
-                    ExistingDaemonProbe::NotRunning => {}
+                    return Ok(Some((conn, health_status, status)));
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 reap_spawned_children();
@@ -546,17 +498,12 @@ async fn read_bounded_bytes(
     Ok(bytes)
 }
 
-async fn probe_existing_daemon<F>(
+async fn probe_existing_daemon(
     http: &reqwest::Client,
     port: u16,
     auth_token: Option<&str>,
     paths: &RuntimePaths,
-    allow_owned_replacement: bool,
-    inspect_process: F,
-) -> anyhow::Result<ExistingDaemonProbe>
-where
-    F: FnOnce(u32) -> Option<LocalProcessInfo>,
-{
+) -> anyhow::Result<ExistingDaemonProbe> {
     let base_url = format!("http://127.0.0.1:{port}");
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let Ok(health_resp) = http
@@ -586,24 +533,10 @@ where
     let proof_valid = capability.as_deref().is_some_and(|cap| {
         verify_daemon_identity_proof(cap, DAEMON_API_VERSION, &paths.root, &nonce, &proof)
     });
-    if !proof_valid {
-        if allow_owned_replacement {
-            if let Ok(health_json) = serde_json::from_slice::<Value>(&health_body) {
-                if let Some(pid) = identify_owned_unverified_daemon_with(
-                    Path::new(&paths.pid_file),
-                    &paths.root,
-                    Some(&RuntimePaths::default_root()),
-                    &health_json,
-                    inspect_process,
-                ) {
-                    return Ok(ExistingDaemonProbe::OwnedUnverifiedDaemon { pid });
-                }
-            }
-        }
-        anyhow::bail!(
-            "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
-        );
-    }
+    anyhow::ensure!(
+        proof_valid,
+        "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
+    );
     let capability = capability.expect("proof_valid implies capability");
     let health_json: Value =
         serde_json::from_slice(&health_body).context("invalid daemon /health payload")?;
@@ -937,7 +870,6 @@ fn newest_executable(candidates: &[PathBuf]) -> Option<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use miumiu_contracts::daemon::daemon_identity_proof;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1010,175 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn replaces_owned_unverified_daemon_without_sending_secrets() {
-        let dir = std::env::temp_dir().join(format!(
-            "miumiu-host-replace-owned-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-
-        let old_child = Command::new("/bin/sleep")
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn old sleep");
-        let old_pid = old_child.id();
-        drop(SpawnedDaemonChild::new(old_child));
-        std::fs::write(&paths.pid_file, format!("{old_pid}\n")).unwrap();
-
-        let (port_tx, port_rx) = std::sync::mpsc::channel();
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let replaced = Arc::new(AtomicBool::new(false));
-        let replaced_srv = Arc::clone(&replaced);
-        let leaked_secret = Arc::new(AtomicBool::new(false));
-        let leaked_secret_srv = Arc::clone(&leaked_secret);
-        let rep_pid = Arc::new(AtomicU32::new(0));
-        let rep_pid_srv = Arc::clone(&rep_pid);
-        let expected_root = paths.root.clone();
-
-        let server_task = crate::tokio_rt().spawn(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            port_tx.send(listener.local_addr().unwrap().port()).unwrap();
-            loop {
-                let mut socket = tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    accepted = listener.accept() => accepted.unwrap().0,
-                };
-                let (method, path, headers) = read_request_head(&mut socket).await;
-                let has_secret_header = headers.iter().any(|(name, _)| {
-                    name == MEMORY_OPERATOR_CAPABILITY_HEADER || name == "authorization"
-                });
-                let response = if !replaced_srv.load(Ordering::SeqCst) {
-                    if has_secret_header || path != "/health" {
-                        leaked_secret_srv.store(true, Ordering::SeqCst);
-                    }
-                    http_json_response(
-                        &json!({ "status": "setup", "version": "0.1.0", "pid": old_pid }),
-                        "",
-                    )
-                } else if method == "GET" && path == "/health" {
-                    let nonce = headers
-                        .iter()
-                        .find(|(k, _)| k == DAEMON_HEALTH_NONCE_HEADER)
-                        .map(|(_, v)| v.as_str())
-                        .unwrap();
-                    let proof = daemon_identity_proof(
-                        cap,
-                        DAEMON_API_VERSION,
-                        &expected_root,
-                        nonce,
-                    );
-                    let pid_val = rep_pid_srv.load(Ordering::SeqCst);
-                    http_json_response(
-                        &json!({ "status": "setup", "version": "0.1.0", "pid": pid_val }),
-                        &format!("{DAEMON_IDENTITY_PROOF_HEADER}: {proof}\r\n"),
-                    )
-                } else if method == "GET" && path == "/v1/setup/status" {
-                    assert!(headers
-                        .iter()
-                        .any(|(k, v)| k == MEMORY_OPERATOR_CAPABILITY_HEADER && v == cap));
-                    assert!(headers
-                        .iter()
-                        .any(|(k, v)| k == "authorization" && v == "Bearer bearer-secret-token"));
-                    http_json_response(
-                        &json!({
-                            "apiVersion": DAEMON_API_VERSION,
-                            "dataRoot": expected_root,
-                            "needsSetup": true,
-                            "appearance": "system",
-                            "setupProviders": []
-                        }),
-                        "",
-                    )
-                } else {
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                        .to_string()
-                };
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-
-        let port = port_rx.recv().unwrap();
-        std::fs::write(
-            &paths.config,
-            json!({
-                "daemon": { "port": port, "authToken": "bearer-secret-token" }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let host = LocalDaemonHost::with_paths(paths.clone());
-        let expected_uid = unsafe { libc::geteuid() };
-        let inspect_root = paths.root.clone();
-        let pid_file_for_spawn = paths.pid_file.clone();
-        let spawn_count = Arc::new(AtomicUsize::new(0));
-        let spawn_count_cb = Arc::clone(&spawn_count);
-
-        let (conn, health_status, status) = host
-            .ensure_control_connection_with(
-                move |pid| {
-                    (pid == old_pid).then(|| LocalProcessInfo {
-                        pid: old_pid,
-                        uid: expected_uid,
-                        exec_path: Some("/tmp/old/miumiu-desktop".to_string()),
-                        args: vec![
-                            "/tmp/old/miumiu-desktop".to_string(),
-                            "service".to_string(),
-                            "start".to_string(),
-                            "--foreground".to_string(),
-                        ],
-                        daemon_data_root: Some(inspect_root.clone()),
-                    })
-                },
-                || {
-                    spawn_count_cb.fetch_add(1, Ordering::SeqCst);
-                    assert!(
-                        !is_pid_alive(old_pid),
-                        "legacy daemon must be stopped before spawning replacement"
-                    );
-                    let rep_child = Command::new("/bin/sleep")
-                        .arg("60")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .expect("spawn replacement sleep");
-                    let new_pid = rep_child.id();
-                    rep_pid.store(new_pid, Ordering::SeqCst);
-                    std::fs::write(&pid_file_for_spawn, format!("{new_pid}\n")).unwrap();
-                    replaced.store(true, Ordering::SeqCst);
-                    Ok((PathBuf::from("/tmp/new/miumiu-desktop"), rep_child))
-                },
-            )
-            .unwrap();
-
-        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
-        assert!(!is_pid_alive(old_pid));
-        assert!(!leaked_secret.load(Ordering::SeqCst));
-        assert_eq!(health_status, "setup");
-        assert_eq!(conn.memory_operator_capability, cap);
-        assert_eq!(status.data_root, paths.root);
-
-        host.stop_running_daemon().unwrap();
-        let _ = shutdown_tx.send(());
-        crate::tokio_rt().block_on(server_task).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn spawned_unverified_daemon_is_terminated_without_looping() {
         let dir = std::env::temp_dir().join(format!(
             "miumiu-host-spawn-unverified-{}",
@@ -1224,9 +987,7 @@ mod tests {
 
         let host = LocalDaemonHost::with_paths(paths.clone());
         let err = host
-            .ensure_control_connection_with(
-                |_| None,
-                move || {
+            .ensure_control_connection_with(move || {
                     spawn_count_cb.fetch_add(1, Ordering::SeqCst);
                     let child = Command::new("/bin/sleep")
                         .arg("60")

@@ -45,12 +45,12 @@ use futures::StreamExt;
 use mmdb::native_memory::OperationId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 
 #[path = "presentation.rs"]
@@ -82,129 +82,11 @@ const MAX_GRAPH_INTENT_BYTES: usize = 32 * 1024;
 const MAX_GRAPH_DESCRIPTION_BYTES: usize = 32 * 1024;
 const MAX_GRAPH_COLLECTION_ITEMS: usize = 128;
 
-/// Sliding-window rate limiter backed by an in-memory `HashMap` of request
-/// timestamps keyed by the transport peer address.
-///
-/// Each call to [`RateLimiter::check`] prunes timestamps older than
-/// `window_secs` and compares the remaining count against `limit`.
-#[derive(Clone)]
-struct RateLimiter {
-    inner: Arc<std::sync::Mutex<HashMap<String, Vec<Instant>>>>,
-    window_secs: u64,
-}
-
-impl RateLimiter {
-    fn new(window_secs: u64) -> Self {
-        Self {
-            inner: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            window_secs,
-        }
-    }
-
-    /// Returns `Ok(())` when the request is within the limit, or
-    /// `Err(retry_after_secs)` when the caller is being rate-limited.
-    ///
-    /// The retry-after value is the number of seconds until the oldest
-    /// in-window timestamp expires and a slot frees up.
-    fn check(&self, key: &str, limit: usize) -> Result<(), u64> {
-        let now = Instant::now();
-        let window = Duration::from_secs(self.window_secs);
-
-        let mut map = self.inner.lock().unwrap();
-        map.retain(|_, values| {
-            values.retain(|&timestamp| now.duration_since(timestamp) < window);
-            !values.is_empty()
-        });
-        let timestamps = map.entry(key.to_string()).or_default();
-
-        if timestamps.len() >= limit {
-            let retry_after = timestamps
-                .first()
-                .map(|&t| {
-                    window
-                        .checked_sub(now.duration_since(t))
-                        .map(|d| d.as_secs().max(1))
-                        .unwrap_or(1)
-                })
-                .unwrap_or(1);
-            return Err(retry_after);
-        }
-
-        timestamps.push(now);
-        Ok(())
-    }
-}
-
 fn client_ip_from_peer(req: &Request) -> String {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0.ip().to_string())
         .unwrap_or_else(|| "unknown-peer".to_string())
-}
-
-/// Rate-limit middleware.
-///
-/// * `/health` is exempt (no rate limiting).
-/// * `/chat*` endpoints: 30 requests per minute per transport peer.
-/// * All other endpoints: 60 requests per minute per IP.
-///
-/// Returns `429 Too Many Requests` with a `Retry-After` header when a limit
-/// is exceeded, and emits a `tracing::warn!` event.
-async fn rate_limit_middleware(
-    State(limiter): State<RateLimiter>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let path = req.uri().path().to_string();
-
-    // Health checks must always succeed for load-balancers / monitoring.
-    if path == "/health" {
-        return next.run(req).await;
-    }
-
-    let client_ip = client_ip_from_peer(&req);
-
-    // Per-endpoint limit selection.
-    let is_chat = path.starts_with("/chat");
-    let is_work_read = req.method() == axum::http::Method::GET
-        && (path.starts_with("/v1/work-items") || path == "/v1/attention");
-    let limit = if is_chat {
-        30
-    } else if is_work_read {
-        180
-    } else {
-        60
-    };
-
-    // --- Per-IP check (applies to every non-health endpoint) ---
-    let ip_key = format!(
-        "{}:ip:{}",
-        if is_chat {
-            "chat"
-        } else if is_work_read {
-            "work-read"
-        } else {
-            "other"
-        },
-        client_ip
-    );
-    if let Err(retry_after) = limiter.check(&ip_key, limit) {
-        tracing::warn!(
-            client = %client_ip,
-            path = %path,
-            limit = limit,
-            window_secs = limiter.window_secs,
-            "rate limit exceeded (per-IP)"
-        );
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", retry_after.to_string())],
-            "Too Many Requests",
-        )
-            .into_response();
-    }
-
-    next.run(req).await
 }
 
 #[derive(Clone)]
@@ -5240,7 +5122,6 @@ impl ChatServer {
             "memory operator capability has an invalid format"
         );
         runtime.recover_chat_queue().await?;
-        let rate_limiter = RateLimiter::new(60); // 60-second sliding window
 
         let data_root = runtime.paths().root.clone();
         let app = Router::new()
@@ -5402,12 +5283,8 @@ impl ChatServer {
                 post(graph_template_run_handler),
             )
             // Middleware stack is applied bottom-up. Authentication is outer
-            // to rate limiting and all body extractors, so rejected requests
-            // are never buffered. Body limits are route-specific above.
-            .layer(middleware::from_fn_with_state(
-                rate_limiter,
-                rate_limit_middleware,
-            ))
+            // to all body extractors, so rejected requests are never buffered.
+            // Body limits are route-specific above.
             .layer(DefaultBodyLimit::max(MAX_DEFAULT_JSON_BODY_BYTES))
             .layer(middleware::from_fn_with_state(
                 AuthState {
@@ -5715,94 +5592,6 @@ mod tests {
         );
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn session_pagination_resumes_same_cursor_after_daemon_rate_limit() {
-        use crate::runtime::conversation::ConversationTurnRecord;
-        use crate::runtime::run::RunKind;
-        let limiter = RateLimiter::new(1);
-        let page_limiter = limiter.clone();
-        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let page_requested = requested.clone();
-        let throttled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed_throttles = throttled.clone();
-        let router = Router::new()
-            .route(
-                "/v1/sessions/{session}",
-                get(move |Query(query): Query<HashMap<String, String>>| {
-                    let limiter = page_limiter.clone();
-                    let requested = page_requested.clone();
-                    async move {
-                        let cursor = query.get("cursor").cloned();
-                        let index = match cursor.as_deref() {
-                            None => 0,
-                            Some("page-1") => 1,
-                            Some("page-2") => 2,
-                            _ => panic!("unexpected cursor"),
-                        };
-                        requested.lock().unwrap().push(cursor);
-                        if index == 0 {
-                            // Other requests have consumed this peer's shared
-                            // budget between page one and page two.
-                            while limiter.check("other:ip:unknown-peer", 60).is_ok() {}
-                        }
-                        Json(SessionSnapshot {
-                            session_id: "default".into(),
-                            conversations: vec![ConversationTurnRecord::new(
-                                "default",
-                                format!("run-{index}"),
-                                RunKind::Workflow,
-                                format!("page {index}"),
-                            )],
-                            tools: Vec::new(),
-                            next_cursor: (index < 2).then(|| format!("page-{}", index + 1)),
-                        })
-                    }
-                }),
-            )
-            .layer(middleware::from_fn_with_state(
-                limiter,
-                rate_limit_middleware,
-            ))
-            .layer(middleware::from_fn(move |request: Request, next: Next| {
-                let throttled = observed_throttles.clone();
-                async move {
-                    let response = next.run(request).await;
-                    if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                        assert_eq!(response.headers()["retry-after"], "1");
-                        throttled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    response
-                }
-            }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        let client = crate::daemon::client::DaemonClient::connected_for_test(
-            port,
-            "transport-test-capability-00000000".into(),
-        );
-        let snapshot = tokio::time::timeout(Duration::from_secs(10), client.session("default"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            snapshot
-                .conversations
-                .iter()
-                .map(|turn| turn.run_id.as_str())
-                .collect::<Vec<_>>(),
-            ["run-0", "run-1", "run-2"]
-        );
-        assert_eq!(
-            *requested.lock().unwrap(),
-            [None, Some("page-1".into()), Some("page-2".into())]
-        );
-        assert!(throttled.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7182,28 +6971,6 @@ mod tests {
                 .to_string()
                 .contains("not available in this bundle"));
         }
-
-        let chat_bucket_url = format!("http://127.0.0.1:{}/chat/not-a-route", server.port);
-        for index in 0..30 {
-            let response = client
-                .get(&chat_bucket_url)
-                .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-                .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
-                .header("x-forwarded-for", format!("198.51.100.{index}"))
-                .send()
-                .await
-                .unwrap();
-            assert_ne!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
-        }
-        let limited = client
-            .get(&chat_bucket_url)
-            .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-            .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability)
-            .header("x-forwarded-for", "203.0.113.250")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
         shutdown_tx.send(true).unwrap();
         server
