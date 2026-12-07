@@ -26,7 +26,7 @@ pub async fn run_daemon_loop(
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok());
             if let Some(p) = existing {
-                if super::service::is_pid_alive(p) {
+                if miumiu_contracts::daemon::is_pid_alive(p) {
                     anyhow::bail!("daemon already running (pid {p})");
                 }
             }

@@ -12,14 +12,13 @@ use mmdb::native_memory::{
     Actor, AdjudicationAuthority, ArtifactCollectionId, ArtifactCollectionReceipt,
     ArtifactPassageBatchReceipt, ArtifactSnapshotBlob, ArtifactSnapshotId, ArtifactSnapshotReceipt,
     ClaimDomain, ClaimId, CorrectUserClaim, EvidenceClass, EvidenceId, EvidenceLifecycle,
-    EvidenceRevisionPin, InspectedRecord, MemoryDatabase, NewArtifactCollection,
-    NewArtifactPassage, NewArtifactPassageBatch, NewArtifactSnapshot, NewEvidence,
-    NewProposalBundle, NewRecallFeedback, OperationContext, OperationId, ProposalAdjudication,
-    ProposalAdjudicationReceipt, ProposalChange, ProposalDecision, ProposalId, ProposalReviewCase,
-    ProposalReviewCaseId, ProposalRevisionHeader, ProposalSourceJobId,
-    PurgePreview as NativePurgePreview, RecallCaseId, RecallFeedback, RecallFeedbackKind,
-    RecallQuery, RecordRef, RecordRevisionPin, RecordState, RememberUserClaim, RevisionSelector,
-    Scope, TemporalFacts, MAX_OPERATOR_LIST_LIMIT,
+    InspectedRecord, MemoryDatabase, NewArtifactCollection, NewArtifactPassage,
+    NewArtifactPassageBatch, NewArtifactSnapshot, NewEvidence, NewRecallFeedback,
+    OperationContext, OperationId, ProposalAdjudication, ProposalAdjudicationReceipt,
+    ProposalDecision, ProposalId, ProposalReviewCase, ProposalReviewCaseId,
+    ProposalRevisionHeader, PurgePreview as NativePurgePreview, RecallCaseId, RecallFeedback, RecallFeedbackKind, RecallQuery, RecordRef,
+    RecordRevisionPin, RecordState, RememberUserClaim, RevisionSelector, Scope, TemporalFacts,
+    MAX_OPERATOR_LIST_LIMIT,
 };
 use mmdb::{NamespacedStateMutation, StateEntry, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
@@ -28,8 +27,7 @@ use ulid::Ulid;
 
 use crate::memory::inference::MemoryInference;
 use crate::memory::pipeline::{
-    draft_id_for_source_job, source_job_id_for_run, DurablePipelineCheckpoint,
-    MemoryPipelineWorker, PipelineJob,
+    source_job_id_for_run, DurablePipelineCheckpoint, MemoryPipelineWorker, PipelineJob,
 };
 use crate::runtime::store::{
     RecoverBeginSource, RecoveredTerminalStatus, RuntimeSourceKind, RuntimeSourceSnapshot,
@@ -154,14 +152,6 @@ pub(crate) fn reconcile_runtime_memory_era(
     ));
     state.apply_namespaced(mutations)?;
     Ok(true)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryDomain {
-    Personal,
-    Task,
-    Artifact,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,39 +625,6 @@ impl fmt::Debug for MemoryRecallBatch {
 #[serde(tag = "selector", rename_all = "snake_case")]
 pub enum PurgeSelector {
     Record { record: RecordRef },
-    Session { session_id: String },
-    Task { task_id: String },
-    Subject { subject_id: String },
-    ArtifactSnapshot { snapshot_id: String },
-    ArtifactCollection { collection_id: String },
-    Domain { domain: MemoryDomain },
-    ObservedRange { from_ms: i64, through_ms: i64 },
-    AllMemory,
-}
-
-#[derive(Clone)]
-pub enum AgentMemoryCommand {
-    Recall { query: String, limit: usize },
-    ProposeClaim { statement: String },
-}
-
-impl fmt::Debug for AgentMemoryCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Recall { limit, .. } => formatter
-                .debug_struct("Recall")
-                .field("query", &"[redacted]")
-                .field("limit", limit)
-                .finish(),
-            Self::ProposeClaim { statement } => formatter
-                .debug_struct("ProposeClaim")
-                .field(
-                    "statement",
-                    &format_args!("[redacted; {} bytes]", statement.len()),
-                )
-                .finish(),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -846,11 +803,6 @@ pub enum MemoryResponse {
         supersedes_relation_revision: u64,
         invalidation_count: usize,
     },
-    ProposalSubmitted {
-        proposal_id: ProposalId,
-        proposal_revision: u64,
-        evidence_id: EvidenceId,
-    },
     Retraction {
         record: RecordRef,
         revision: u64,
@@ -943,19 +895,8 @@ pub struct AuthorizedMemoryRequest {
 }
 
 enum AuthorizedCommand {
-    Agent {
-        token: MemoryTurnToken,
-        command: AgentMemoryCommand,
-    },
     Runtime(RuntimeMemoryCommand),
     Operator(OperatorMemoryCommand),
-}
-
-#[derive(Clone)]
-pub struct AgentMemoryHandle {
-    memory: Arc<AssistantMemory>,
-    system_id: Ulid,
-    token: MemoryTurnToken,
 }
 
 #[derive(Clone)]
@@ -986,18 +927,6 @@ impl AssistantMemoryBootstrap {
 }
 
 impl RuntimeMemoryHandle {
-    pub fn agent_for_turn(&self, token: &MemoryTurnToken) -> anyhow::Result<AgentMemoryHandle> {
-        anyhow::ensure!(
-            token.system_id == self.system_id,
-            "turn token belongs to a different AssistantMemory instance"
-        );
-        Ok(AgentMemoryHandle {
-            memory: Arc::clone(&self.memory),
-            system_id: self.system_id,
-            token: token.clone(),
-        })
-    }
-
     pub async fn execute(&self, command: RuntimeMemoryCommand) -> anyhow::Result<MemoryResponse> {
         self.memory
             .execute(AuthorizedMemoryRequest {
@@ -1052,20 +981,6 @@ impl RuntimeMemoryHandle {
             "session `{session_id}` has retained memory evidence; purge its evidence records before clearing their canonical conversation and tool sources"
         );
         store.clear_chat_session_data_unchecked(session_id).await
-    }
-}
-
-impl AgentMemoryHandle {
-    pub async fn execute(&self, command: AgentMemoryCommand) -> anyhow::Result<MemoryResponse> {
-        self.memory
-            .execute(AuthorizedMemoryRequest {
-                system_id: self.system_id,
-                command: AuthorizedCommand::Agent {
-                    token: self.token.clone(),
-                    command,
-                },
-            })
-            .await
     }
 }
 
@@ -1697,56 +1612,6 @@ impl AssistantMemory {
         );
         self.ensure_runtime_era().await?;
         match request.command {
-            AuthorizedCommand::Agent { token, command } => {
-                self.validate_live_agent_token(&token).await?;
-                match command {
-                    AgentMemoryCommand::Recall { query, limit } => Ok(MemoryResponse::Recall {
-                        batch: self.recall_personal(query, limit)?,
-                    }),
-                    AgentMemoryCommand::ProposeClaim { statement } => {
-                        anyhow::ensure!(
-                            !statement.trim().is_empty(),
-                            "claim proposal must not be empty"
-                        );
-                        let evidence = self
-                            .memory
-                            .inspect_evidence(token.evidence_id)?
-                            .ok_or_else(|| anyhow::anyhow!("turn evidence is unavailable"))?;
-                        anyhow::ensure!(
-                            evidence.availability.revision == token.evidence_revision,
-                            "turn evidence revision changed before proposal submission"
-                        );
-                        let (source_job_id, operation_id) =
-                            deterministic_agent_proposal_ids(&token.run_id, &statement);
-                        let receipt = self.memory.submit_proposal(
-                            OperationContext {
-                                id: operation_id,
-                                actor: Actor::Assistant,
-                            },
-                            NewProposalBundle {
-                                source_job_id,
-                                scope: Scope::Personal,
-                                source_evidence: vec![EvidenceRevisionPin {
-                                    id: token.evidence_id,
-                                    revision: token.evidence_revision,
-                                }],
-                                changes: vec![ProposalChange::CreateClaim {
-                                    draft_id: draft_id_for_source_job(source_job_id, 0),
-                                    domain: ClaimDomain::UserNote,
-                                    temporal: evidence.header.temporal,
-                                    proposition: statement,
-                                    evidence_ids: vec![token.evidence_id],
-                                }],
-                            },
-                        )?;
-                        Ok(MemoryResponse::ProposalSubmitted {
-                            proposal_id: receipt.id,
-                            proposal_revision: receipt.revision,
-                            evidence_id: token.evidence_id,
-                        })
-                    }
-                }
-            }
             AuthorizedCommand::Runtime(command) => match command {
                 RuntimeMemoryCommand::Recall { query, limit } => Ok(MemoryResponse::Recall {
                     batch: self.recall_personal(query, limit)?,
@@ -1863,30 +1728,24 @@ impl AssistantMemory {
                         revision: receipt.target.revision,
                     })
                 }
-                OperatorMemoryCommand::PreviewPurge { selector } => match selector {
-                    PurgeSelector::Record { record } => {
-                        let preview = self.memory.preview_purge(Actor::Operator, record)?;
-                        let token = encode_token(&preview.token);
-                        let response = MemoryResponse::PurgePreview {
-                            preview_token: token.clone(),
-                            target: preview.target,
-                            payloads_to_make_unavailable: preview
-                                .payloads_to_make_unavailable,
-                            invalidation_count: preview.invalidations.len(),
-                            expires_at_ms: preview.expires_at_ms,
-                        };
-                        self.runtime_state.put(
-                            NS_PURGE_PREVIEWS,
-                            token.as_bytes(),
-                            serde_json::to_value(preview)?,
-                        )?;
-                        Ok(response)
-                    }
-                    _ => Ok(unsupported(
-                        "operator.preview_purge",
-                        "Phase 1 supports exact-record purge only; broad selectors require indexed expansion",
-                    )),
-                },
+                OperatorMemoryCommand::PreviewPurge { selector } => {
+                    let PurgeSelector::Record { record } = selector;
+                    let preview = self.memory.preview_purge(Actor::Operator, record)?;
+                    let token = encode_token(&preview.token);
+                    let response = MemoryResponse::PurgePreview {
+                        preview_token: token.clone(),
+                        target: preview.target,
+                        payloads_to_make_unavailable: preview.payloads_to_make_unavailable,
+                        invalidation_count: preview.invalidations.len(),
+                        expires_at_ms: preview.expires_at_ms,
+                    };
+                    self.runtime_state.put(
+                        NS_PURGE_PREVIEWS,
+                        token.as_bytes(),
+                        serde_json::to_value(preview)?,
+                    )?;
+                    Ok(response)
+                }
                 OperatorMemoryCommand::ConfirmPurge { preview_token } => {
                     anyhow::ensure!(
                         !preview_token.trim().is_empty(),
@@ -2334,28 +2193,6 @@ impl AssistantMemory {
                 .map(|citation| memory_citation_from_native(citation, &self.runtime_state))
                 .collect::<anyhow::Result<Vec<_>>>()?,
         })
-    }
-
-    async fn validate_live_agent_token(&self, token: &MemoryTurnToken) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            token.system_id == self.system_id,
-            "agent token belongs to a different AssistantMemory instance"
-        );
-        anyhow::ensure!(
-            self.capabilities.lock().await.get(&token.run_id).copied() == Some(token.capability_id),
-            "agent token is not the active capability for this run"
-        );
-        let (_, ledger) = get_ledger(&self.runtime_state, &token.run_id)?
-            .ok_or_else(|| anyhow::anyhow!("agent token refers to an unknown run"))?;
-        match ledger.state {
-            DurableTurnState::Ready { evidence_id, .. } if evidence_id == token.evidence_id => {
-                Ok(())
-            }
-            DurableTurnState::Terminal { .. } => {
-                anyhow::bail!("agent token is closed because its turn is terminal")
-            }
-            _ => anyhow::bail!("agent token does not match the durable turn ledger"),
-        }
     }
 
     /// Reconcile durable turn-boundary gaps, then advance the bounded
@@ -3420,24 +3257,6 @@ fn deterministic_job_id(run_id: &str) -> String {
     hasher.update(b"miumiu.assistant-memory.postprocess.v1\0");
     hash_piece(&mut hasher, run_id.as_bytes());
     format!("memory-job-{}", hasher.finalize().to_hex())
-}
-
-fn deterministic_agent_proposal_ids(
-    run_id: &str,
-    statement: &str,
-) -> (ProposalSourceJobId, OperationId) {
-    let mut operation_hasher = blake3::Hasher::new();
-    operation_hasher.update(b"miumiu.assistant-memory.agent-proposal-operation.v1\0");
-    hash_piece(&mut operation_hasher, run_id.as_bytes());
-    hash_piece(&mut operation_hasher, statement.as_bytes());
-    let operation_digest = operation_hasher.finalize();
-    let mut operation_bytes = [0_u8; 16];
-    operation_bytes.copy_from_slice(&operation_digest.as_bytes()[..16]);
-
-    (
-        source_job_id_for_run(run_id),
-        OperationId(Ulid::from(u128::from_be_bytes(operation_bytes))),
-    )
 }
 
 fn memory_job_plan(terminal: &TerminalTurnRef) -> MemoryJobPlan {
@@ -5230,7 +5049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_proposal_is_pending_and_operator_can_purge_an_exact_record() {
+    async fn operator_can_purge_an_exact_record_across_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let memory_path = temp.path().join("memory");
         let runtime_path = temp.path().join("runtime");
@@ -5242,32 +5061,6 @@ mod tests {
             .begin_turn(BeginTurn::new("session-1", "run-authority", "I prefer tea"))
             .await
             .unwrap();
-        let agent = bootstrap.runtime.agent_for_turn(&prepared.token).unwrap();
-
-        let proposed = agent
-            .execute(AgentMemoryCommand::ProposeClaim {
-                statement: "The user prefers tea".to_string(),
-            })
-            .await
-            .unwrap();
-        let MemoryResponse::ProposalSubmitted {
-            proposal_id,
-            proposal_revision: 1,
-            ..
-        } = proposed
-        else {
-            panic!("expected a pending native proposal");
-        };
-        assert_eq!(
-            memory
-                .inspect_proposal(proposal_id)
-                .unwrap()
-                .unwrap()
-                .header
-                .status,
-            mmdb::native_memory::ProposalStatus::PendingReview
-        );
-
         let preview = bootstrap
             .operator
             .execute(OperatorMemoryCommand::PreviewPurge {
@@ -5281,7 +5074,6 @@ mod tests {
             panic!("expected exact purge preview");
         };
         let evidence_id = prepared.token.evidence_id();
-        drop(agent);
         drop(bootstrap);
         drop(memory);
 
@@ -5302,68 +5094,6 @@ mod tests {
             .unwrap()
             .text
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn terminal_pipeline_reviews_the_agent_proposal_for_its_run() {
-        let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
-        let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let bootstrap = AssistantMemory::bootstrap_with_inference(
-            memory.clone(),
-            store.clone(),
-            Arc::new(ApprovingInference),
-        );
-        let run_id = "agent-proposal-reviewed";
-        let mut conversation =
-            ConversationTurnRecord::new("session-1", run_id, RunKind::Chat, "I prefer tea");
-        store.upsert_conversation_turn(&conversation).await.unwrap();
-        let prepared = bootstrap
-            .memory
-            .begin_turn(BeginTurn::new("session-1", run_id, "I prefer tea"))
-            .await
-            .unwrap();
-        let agent = bootstrap.runtime.agent_for_turn(&prepared.token).unwrap();
-        let MemoryResponse::ProposalSubmitted { proposal_id, .. } = agent
-            .execute(AgentMemoryCommand::ProposeClaim {
-                statement: "The user prefers tea".to_string(),
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("unexpected proposal response")
-        };
-        drop(agent);
-
-        conversation.status = ConversationStatus::Completed;
-        conversation.completed_at_ts = Some(1_700_000_000_000);
-        bootstrap
-            .memory
-            .end_turn(
-                prepared.token,
-                TerminalTurnRef::completed(
-                    run_id,
-                    store.terminal_conversation_commit(&conversation).unwrap(),
-                    None,
-                ),
-            )
-            .await
-            .unwrap();
-        let report = bootstrap
-            .memory
-            .drain(Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(report.fully_drained);
-        let proposal = memory.inspect_proposal(proposal_id).unwrap().unwrap();
-        assert_eq!(
-            proposal.header.status,
-            mmdb::native_memory::ProposalStatus::ReviewedApprove
-        );
-        assert!(memory
-            .latest_proposal_review(proposal_id)
-            .unwrap()
-            .is_some());
     }
 
     #[tokio::test]

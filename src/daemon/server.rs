@@ -17,9 +17,7 @@ use crate::daemon::protocol::{
     DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
 };
 use crate::llm::types::ChatContentPart;
-use crate::memory::system::{
-    MemoryCitation, MemoryResponse, OperatorMemoryCommand, RuntimeMemoryCommand,
-};
+use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::graph::model::{
     GraphRun, TemplateCandidate, TemplateRef, WorkflowTemplateVersion,
@@ -29,7 +27,7 @@ use crate::runtime::graph::{
     DraftCandidateRequest, EffectResolution, GraphRunRequest, InputParameterization,
     PromotionRequest, TemplateManager, TemplateSelector,
 };
-use crate::runtime::memory_record::{parse_record_ref, record_ref_label};
+use crate::runtime::memory_record::parse_record_ref;
 use crate::tools::types::ToolInvocationContext;
 use anyhow::Context;
 use axum::body::Body;
@@ -724,19 +722,6 @@ struct ChatRequest {
 struct IncomingChatMessage {
     role: String,
     content: IncomingChatContent,
-}
-
-#[derive(Deserialize)]
-struct MemorySearchQuery {
-    #[serde(default)]
-    q: String,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MemoryRetractRequest {
-    expected_revision: u64,
 }
 
 #[derive(Deserialize)]
@@ -3102,126 +3087,6 @@ async fn chat_new_handler(
     Json(json!({ "ok": true, "sessionId": id, "session": summary })).into_response()
 }
 
-async fn memory_search_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<MemorySearchQuery>,
-) -> Json<Value> {
-    let limit = memory_recall_limit(query.limit);
-    let response = match runtime.runtime_memory() {
-        Ok(memory) => {
-            memory
-                .execute(RuntimeMemoryCommand::Recall {
-                    query: query.q.clone(),
-                    limit,
-                })
-                .await
-        }
-        Err(error) => Err(error),
-    };
-    match response {
-        Ok(MemoryResponse::Recall { batch }) => Json(json!({
-            "query": query.q,
-            "caseId": batch.case_id,
-            "caseRevision": batch.case_revision,
-            "results": batch
-                .citations
-                .iter()
-                .map(memory_search_result_json)
-                .collect::<Vec<_>>(),
-        })),
-        Ok(_) => Json(json!({
-            "query": query.q,
-            "results": [],
-            "error": "native memory returned an unexpected response",
-        })),
-        Err(error) => {
-            tracing::error!("/memory/search failed: {error}");
-            Json(json!({
-                "query": query.q,
-                "results": [],
-                "error": sanitize_error(&error),
-            }))
-        }
-    }
-}
-
-fn memory_recall_limit(requested: Option<usize>) -> usize {
-    requested.unwrap_or(10).clamp(1, 25)
-}
-
-fn memory_search_result_json(citation: &MemoryCitation) -> Value {
-    json!({
-        "id": record_ref_label(citation.record),
-        "record": citation.record,
-        "revision": citation.revision,
-        "text": citation.text,
-        "scope": citation.scope,
-        "temporal": citation.temporal,
-        "evidenceIds": citation.evidence_ids,
-        "evidence": citation.evidence,
-        "exactMatch": citation.exact_match,
-        "matchedTermCount": citation.matched_term_count,
-    })
-}
-
-async fn memory_retract_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(id): Path<String>,
-    Json(request): Json<MemoryRetractRequest>,
-) -> Response {
-    if id.trim().is_empty() || id.len() > MAX_GRAPH_ID_BYTES {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "invalid memory id"})),
-        )
-            .into_response();
-    }
-    let record = match parse_record_ref(&id) {
-        Ok(record) => record,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": error.to_string()})),
-            )
-                .into_response();
-        }
-    };
-    if request.expected_revision == 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "expectedRevision must be positive"})),
-        )
-            .into_response();
-    }
-    match runtime
-        .execute_operator_memory(OperatorMemoryCommand::Retract {
-            record,
-            expected_revision: request.expected_revision,
-        })
-        .await
-    {
-        Ok(MemoryResponse::Retraction { record, revision }) => Json(json!({
-            "ok": true,
-            "record": record,
-            "id": record_ref_label(record),
-            "revision": revision,
-            "operation": "retract",
-            "retention": "immutable evidence and audit history retained",
-        }))
-        .into_response(),
-        Ok(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": "unexpected native memory response"})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::CONFLICT,
-            Json(json!({"ok": false, "error": sanitize_error(&error)})),
-        )
-            .into_response(),
-    }
-}
-
 async fn memory_operator_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(wire): Json<MemoryOperatorRequestV1>,
@@ -5199,8 +5064,6 @@ impl ChatServer {
                 "/graph/runs/{run_id}/constraints",
                 post(graph_constraints_handler),
             )
-            .route("/memory/search", get(memory_search_handler))
-            .route("/memory/{id}/retract", post(memory_retract_handler))
             .route(
                 "/memory/operator",
                 post(memory_operator_handler)
@@ -5343,11 +5206,6 @@ impl ChatServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::system::MemoryEvidenceCitation;
-    use mmdb::native_memory::{
-        ClaimId, EvidenceClass, EvidenceId, EvidenceLifecycleTruth, RecallEvidenceCitation,
-        RecordRef, Scope, TemporalFacts,
-    };
 
     struct TransportTestBundle;
     impl crate::composition::Bundle for TransportTestBundle {
@@ -6079,53 +5937,6 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
-    #[test]
-    fn memory_search_json_exposes_typed_native_record_and_revision() {
-        let claim_id = ClaimId::new();
-        let evidence_id = EvidenceId::new();
-        let citation = MemoryCitation {
-            record: RecordRef::Claim(claim_id),
-            revision: 3,
-            scope: Scope::Personal,
-            temporal: TemporalFacts::observed_at(1),
-            evidence_ids: vec![evidence_id],
-            evidence: vec![MemoryEvidenceCitation {
-                citation: RecallEvidenceCitation {
-                    id: evidence_id,
-                    revision: 1,
-                    class: EvidenceClass::UserAssertion,
-                    lifecycle: EvidenceLifecycleTruth::Direct,
-                    artifact: None,
-                },
-                canonical_source: None,
-            }],
-            text: "prefers oolong tea".to_string(),
-            exact_match: true,
-            matched_term_count: 2,
-        };
-
-        let result = memory_search_result_json(&citation);
-
-        assert_eq!(result["id"], format!("claim:{claim_id}"));
-        assert_eq!(result["revision"], 3);
-        assert_eq!(result["text"], "prefers oolong tea");
-        assert_eq!(result["evidenceIds"][0], evidence_id.to_string());
-        assert_eq!(result["evidence"][0]["class"], "UserAssertion");
-        assert_eq!(result["evidence"][0]["lifecycle"], "Direct");
-    }
-
-    #[test]
-    fn memory_http_contract_clamps_recall_and_requires_retract_revision() {
-        assert_eq!(memory_recall_limit(None), 10);
-        assert_eq!(memory_recall_limit(Some(0)), 1);
-        assert_eq!(memory_recall_limit(Some(500)), 25);
-
-        let request: MemoryRetractRequest =
-            serde_json::from_value(json!({"expectedRevision": 7})).unwrap();
-        assert_eq!(request.expected_revision, 7);
-        assert!(serde_json::from_value::<MemoryRetractRequest>(json!({})).is_err());
-    }
-
     #[tokio::test]
     async fn dropped_sse_receiver_does_not_cancel_the_turn() {
         let (events, subscriber) = tokio::sync::broadcast::channel(8);
@@ -6816,31 +6627,6 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&unauthorized_response[..response_len])
                 .starts_with("HTTP/1.1 401")
-        );
-
-        let unauthenticated_search = client
-            .get(format!(
-                "http://127.0.0.1:{}/memory/search?query=private",
-                server.port
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            unauthenticated_search.status(),
-            reqwest::StatusCode::UNAUTHORIZED
-        );
-        let unauthenticated_retract = client
-            .post(format!(
-                "http://127.0.0.1:{}/memory/not-a-record/retract?expectedRevision=1",
-                server.port
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            unauthenticated_retract.status(),
-            reqwest::StatusCode::UNAUTHORIZED
         );
 
         let command =

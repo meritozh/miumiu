@@ -1,8 +1,11 @@
 use crate::memory::paths::RuntimePaths;
-use miumiu_contracts::daemon::DAEMON_STOP_TIMEOUT;
+use miumiu_contracts::daemon::{
+    is_pid_alive, read_pid_file, try_remove_pid_file_if_matches, DAEMON_STOP_TIMEOUT,
+};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -60,20 +63,9 @@ pub struct ServiceStopResult {
     pub reason: Option<String>,
 }
 
-fn read_pid_file(paths: &RuntimePaths) -> Option<u32> {
-    std::fs::read_to_string(&paths.pid_file)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-pub(super) fn is_pid_alive(pid: u32) -> bool {
-    let result = unsafe { libc::kill(pid as i32, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 pub fn service_status(paths: &RuntimePaths) -> ServiceStatusResult {
     miumiu_contracts::daemon::reap_spawned_children();
-    if let Some(pid) = read_pid_file(paths) {
+    if let Some(pid) = read_pid_file(Path::new(&paths.pid_file)) {
         if is_pid_alive(pid) {
             return ServiceStatusResult {
                 running: true,
@@ -197,7 +189,7 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
     let mut observed_pid = None;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            if let Some(pid) = read_pid_file(paths).filter(|p| is_pid_alive(*p)) {
+            if let Some(pid) = read_pid_file(Path::new(&paths.pid_file)).filter(|p| is_pid_alive(*p)) {
                 if daemon_is_ready(paths, daemon_port, pid) {
                     return ServiceStartResult {
                         started: true,
@@ -212,7 +204,7 @@ pub fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
                 reason: Some(format!("daemon exited before becoming ready ({status})")),
             };
         }
-        if let Some(pid) = read_pid_file(paths) {
+        if let Some(pid) = read_pid_file(Path::new(&paths.pid_file)) {
             if is_pid_alive(pid) {
                 observed_pid = Some(pid);
                 if daemon_is_ready(paths, daemon_port, pid) {
@@ -294,7 +286,7 @@ fn health_response_matches(response: &[u8], expected_pid: u32) -> bool {
 
 pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     miumiu_contracts::daemon::reap_spawned_children();
-    let pid = match read_pid_file(paths) {
+    let pid = match read_pid_file(Path::new(&paths.pid_file)) {
         Some(p) => p,
         None => {
             return ServiceStopResult {
@@ -307,7 +299,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
 
     if !is_pid_alive(pid) {
         // Stale PID file; safe to remove only if it still names this dead pid.
-        try_remove_pid_file_if_matches(paths, pid);
+        try_remove_pid_file_if_matches(Path::new(&paths.pid_file), pid);
         return ServiceStopResult {
             stopped: false,
             pid: Some(pid),
@@ -331,7 +323,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     while Instant::now() < deadline {
         miumiu_contracts::daemon::reap_spawned_children();
         if !is_pid_alive(pid) {
-            try_remove_pid_file_if_matches(paths, pid);
+            try_remove_pid_file_if_matches(Path::new(&paths.pid_file), pid);
             return ServiceStopResult {
                 stopped: true,
                 pid: Some(pid),
@@ -353,19 +345,11 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
             reason: Some(format!("process {pid} survived SIGKILL")),
         };
     }
-    try_remove_pid_file_if_matches(paths, pid);
+    try_remove_pid_file_if_matches(Path::new(&paths.pid_file), pid);
     ServiceStopResult {
         stopped: true,
         pid: Some(pid),
         reason: None,
-    }
-}
-
-fn try_remove_pid_file_if_matches(paths: &RuntimePaths, pid: u32) {
-    if let Ok(contents) = std::fs::read_to_string(&paths.pid_file) {
-        if contents.trim().parse::<u32>().ok() == Some(pid) {
-            let _ = std::fs::remove_file(&paths.pid_file);
-        }
     }
 }
 
