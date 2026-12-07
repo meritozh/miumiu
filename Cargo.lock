@@ -3521,7 +3521,6 @@ dependencies = [
  "http",
  "jsonschema",
  "libc",
- "miumiu-bundle",
  "miumiu-contracts",
  "miumiu-core",
  "miumiu-native",
@@ -3534,7 +3533,6 @@ dependencies = [
  "nsh-engine",
  "nsh-platform-macos",
  "nsh-testing",
- "nucleus-core",
  "plugin-agents",
  "plugin-config",
  "plugin-context",
@@ -3594,16 +3592,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miumiu-bundle"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "nucleus-core",
- "tokio",
-]
-
-[[package]]
 name = "miumiu-contracts"
 version = "0.1.0"
 dependencies = [
@@ -3614,7 +3602,6 @@ dependencies = [
  "libc",
  "miumiu-core",
  "mmdb",
- "nucleus-core",
  "serde",
  "serde_json",
  "thiserror 2.0.19",
@@ -4206,19 +4193,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nucleus-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -5470,7 +5444,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "miumiu-contracts",
- "nucleus-core",
  "serde",
  "tokio",
  "tokio-util",
@@ -5483,17 +5456,14 @@ name = "plugin-config"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "dirs",
  "miumiu-contracts",
  "miumiu-core",
- "nucleus-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.19",
- "tracing",
 ]
 
 [[package]]
@@ -5558,7 +5528,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "miumiu-contracts",
- "nucleus-core",
 ]
 
 [[package]]
@@ -5601,7 +5570,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "miumiu-contracts",
- "nucleus-core",
  "serde",
  "serde_json",
 ]
@@ -5706,7 +5674,6 @@ dependencies = [
  "miumiu-contracts",
  "miumiu-core",
  "mmdb",
- "nucleus-core",
  "serde",
  "serde_json",
  "tokio",
@@ -5721,7 +5688,6 @@ dependencies = [
  "async-trait",
  "libc",
  "miumiu-contracts",
- "nucleus-core",
  "tempfile",
  "uuid",
 ]
@@ -5750,7 +5716,6 @@ dependencies = [
  "miumiu-contracts",
  "miumiu-core",
  "nix 0.30.1",
- "nucleus-core",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5776,10 +5741,7 @@ name = "plugin-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "miumiu-contracts",
  "mmdb",
- "nucleus-core",
 ]
 
 [[package]]
@@ -5789,7 +5751,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "miumiu-contracts",
- "nucleus-core",
  "serde",
  "tokio",
  "uuid",
@@ -5808,7 +5769,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "miumiu-contracts",
- "nucleus-core",
  "tracing",
 ]
 
@@ -5821,7 +5781,6 @@ dependencies = [
  "futures",
  "miumiu-contracts",
  "miumiu-core",
- "nucleus-core",
  "reqwest 0.12.28",
  "serde_json",
  "tempfile",
@@ -5863,7 +5822,6 @@ dependencies = [
  "glob",
  "miumiu-contracts",
  "miumiu-core",
- "nucleus-core",
  "plugin-sandbox",
  "serde_json",
  "tempfile",

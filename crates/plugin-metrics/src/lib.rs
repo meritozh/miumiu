@@ -110,7 +110,7 @@ impl Default for Metrics {
     }
 }
 
-pub use miumiu_contracts::metrics::{MetricsSnapshot, RuntimeMetrics, METRICS};
+pub use miumiu_contracts::metrics::{MetricsSnapshot, RuntimeMetrics};
 /// Shared metrics handle.
 pub type SharedMetrics = Arc<Metrics>;
 
@@ -149,7 +149,6 @@ mod tests {
     }
 }
 
-use nucleus_core::Plugin;
 impl RuntimeMetrics for Metrics {
     fn turn_started(&self) {
         Metrics::turn_started(self)
@@ -180,18 +179,5 @@ impl RuntimeMetrics for Metrics {
     }
     fn snapshot(&self) -> MetricsSnapshot {
         Metrics::snapshot(self)
-    }
-}
-
-pub struct MetricsPlugin;
-
-#[async_trait::async_trait]
-impl Plugin for MetricsPlugin {
-    fn name(&self) -> &str {
-        "miumiu.metrics"
-    }
-
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(METRICS, Arc::new(Metrics::new())).await
     }
 }

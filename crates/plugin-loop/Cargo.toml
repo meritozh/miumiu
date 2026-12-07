@@ -8,4 +8,3 @@ description = "Default MiuMiu agent loop scheduling policy"
 anyhow = "1"
 async-trait = "0.1"
 miumiu-contracts = { path = "../miumiu-contracts" }
-nucleus-core.workspace = true

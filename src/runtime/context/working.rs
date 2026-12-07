@@ -1,63 +1,45 @@
 //! Host boundary: the context plugin owns immutable originals. This adapter
 //! projects only committed events and never dispatches a model or a work tool.
 use super::*;
-use crate::composition::services;
 use miumiu_contracts::working_context::Boundary;
 use plugin_working_context::{DispatchObservation, ProductionRequest, WorkingContext};
-use std::sync::OnceLock;
 
-pub const WORKING_CONTEXT: nucleus_core::ServiceKey<WorkingContext> =
-    nucleus_core::ServiceKey::new("miumiu/working-context");
-pub struct WorkingContextPlugin;
-#[async_trait::async_trait]
-impl nucleus_core::Plugin for WorkingContextPlugin {
-    fn name(&self) -> &str {
-        "miumiu.working-context"
-    }
-    fn inject(&self) -> &[String] {
-        static DEPS: OnceLock<Vec<String>> = OnceLock::new();
-        DEPS.get_or_init(|| {
-            vec![
-                services::CONTEXT.name().into(),
-                services::CONFIG.name().into(),
-                miumiu_contracts::log::TRACE.name().into(),
-            ]
-        })
-    }
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let coordinator = ctx.service_key(services::CONTEXT)?;
-        let config = ctx.service_key(services::CONFIG)?;
-        let wc = Arc::new(
-            WorkingContext::with_trace(
-                coordinator.database.clone(),
-                coordinator.state.clone(),
-                config.shadow_planner_enabled,
-                ctx.service_key(miumiu_contracts::log::TRACE)?,
-            )
-            .map_err(|e| nucleus_core::Error::ApplyFailed(self.name().into(), e.to_string()))?,
-        );
-        ctx.provide_key(WORKING_CONTEXT, wc.clone()).await?;
-        *coordinator
+pub(crate) fn attach_working_context(
+    coordinator: &Arc<ContextCoordinator>,
+    shadow_planner_enabled: bool,
+    trace: Arc<dyn miumiu_contracts::log::DispatchTrace>,
+) -> anyhow::Result<Arc<WorkingContext>> {
+    let wc = Arc::new(WorkingContext::with_trace(
+        coordinator.database.clone(),
+        coordinator.state.clone(),
+        shadow_planner_enabled,
+        trace,
+    )?);
+    *coordinator
+        .working
+        .write()
+        .expect("working-context link poisoned") = Some(wc.clone());
+    Ok(wc)
+}
+
+pub(crate) async fn detach_working_context(
+    coordinator: Arc<ContextCoordinator>,
+    wc: Arc<WorkingContext>,
+) -> anyhow::Result<()> {
+    {
+        let mut link = coordinator
             .working
             .write()
-            .expect("working-context link poisoned") = Some(wc.clone());
-        ctx.try_effect_fn(move || async move {
-            {
-                let mut link = coordinator
-                    .working
-                    .write()
-                    .map_err(|_| anyhow::anyhow!("working-context link poisoned"))?;
-                if link
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &wc))
-                {
-                    link.take();
-                }
-            }
-            tokio::task::spawn_blocking(move || wc.close()).await?
-        });
-        Ok(())
+            .map_err(|_| anyhow::anyhow!("working-context link poisoned"))?;
+        if link
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &wc))
+        {
+            link.take();
+        }
     }
+    tokio::task::spawn_blocking(move || wc.close()).await??;
+    Ok(())
 }
 impl ContextCoordinator {
     fn working(&self) -> Option<Arc<WorkingContext>> {

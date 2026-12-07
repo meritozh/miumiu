@@ -5,7 +5,6 @@ edition = "2021"
 description = "MiuMiu durable run, step, work reservation, recovery and progress lifecycle"
 
 [dependencies]
-nucleus-core = { workspace = true }
 mmdb = { workspace = true }
 miumiu-core = { path = "../miumiu-core" }
 miumiu-contracts = { path = "../miumiu-contracts" }

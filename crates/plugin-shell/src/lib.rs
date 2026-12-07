@@ -4,7 +4,7 @@ use miumiu_core::profiles::{FeatureId, PROCESS_SHELL};
 use miumiu_contracts::tool::{
     NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract,
 };
-use miumiu_contracts::workspace::{Workspace, WORKSPACE};
+use miumiu_contracts::workspace::Workspace;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,26 +87,5 @@ pub fn shell_tool(sandbox: Arc<dyn Workspace>) -> Tool {
             .with_cooperative_timeout(MAX_TIMEOUT_SECS * 1000),
         memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
         handler: Arc::new(ShellHandler { sandbox }),
-    }
-}
-
-pub struct ShellFeaturePlugin;
-#[async_trait::async_trait]
-impl nucleus_core::Plugin for ShellFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.shell"
-    }
-    fn inject(&self) -> &[String] {
-        static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        DEPS.get_or_init(|| {
-            vec![
-                miumiu_contracts::tool::NATIVE_TOOLS.name().into(),
-                WORKSPACE.name().into(),
-            ]
-        })
-    }
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let tools = vec![shell_tool(ctx.service_key(WORKSPACE)?)];
-        miumiu_contracts::tool::install(&ctx, self.name(), tools)
     }
 }

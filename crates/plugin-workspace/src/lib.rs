@@ -3,7 +3,7 @@ use miumiu_core::profiles::{FeatureId, WORKSPACE_READ, WORKSPACE_WRITE};
 use miumiu_contracts::tool::{
     NativeHandler as ToolHandler, NativeTool as Tool, Stopped, ToolEffectContract,
 };
-use miumiu_contracts::workspace::{Workspace, WORKSPACE};
+use miumiu_contracts::workspace::Workspace;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -856,53 +856,5 @@ mod tests {
         let matches = out["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 1);
         assert!(matches[0]["file"].as_str().unwrap().contains("inside.txt"));
-    }
-}
-
-pub struct WorkspaceReadFeaturePlugin;
-#[async_trait::async_trait]
-impl nucleus_core::Plugin for WorkspaceReadFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.workspace-read"
-    }
-    fn inject(&self) -> &[String] {
-        static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        DEPS.get_or_init(|| {
-            vec![
-                miumiu_contracts::tool::NATIVE_TOOLS.name().into(),
-                WORKSPACE.name().into(),
-            ]
-        })
-    }
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let tools = file_tools(ctx.service_key(WORKSPACE)?)
-            .into_iter()
-            .filter(|t| t.feature.as_str() == WORKSPACE_READ)
-            .collect();
-        miumiu_contracts::tool::install(&ctx, self.name(), tools)
-    }
-}
-
-pub struct WorkspaceWriteFeaturePlugin;
-#[async_trait::async_trait]
-impl nucleus_core::Plugin for WorkspaceWriteFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.workspace-write"
-    }
-    fn inject(&self) -> &[String] {
-        static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        DEPS.get_or_init(|| {
-            vec![
-                miumiu_contracts::tool::NATIVE_TOOLS.name().into(),
-                WORKSPACE.name().into(),
-            ]
-        })
-    }
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let tools = file_tools(ctx.service_key(WORKSPACE)?)
-            .into_iter()
-            .filter(|t| t.feature.as_str() == WORKSPACE_WRITE)
-            .collect();
-        miumiu_contracts::tool::install(&ctx, self.name(), tools)
     }
 }

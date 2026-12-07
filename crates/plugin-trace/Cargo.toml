@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2021"
 description = "Structured, content-free model tracing for the daemon subscriber"
 [dependencies]
-nucleus-core.workspace = true
 async-trait = "0.1"
 miumiu-contracts = { path = "../miumiu-contracts" }
 tracing = "0.1"

@@ -1,14 +1,7 @@
 pub mod bundle;
-mod plugins;
-pub mod services;
 
 pub use bundle::{
-    Bundle, CoreComposition, DefaultBundle, MinimalBundle, ResearchBundle, StandardBundle,
+    Bundle, CompositionCleanup, CoreComposition, DefaultBundle, MinimalBundle, ResearchBundle,
+    StandardBundle,
 };
-pub(crate) use plugins::tool_contracts;
-
-#[cfg(feature = "feature-work")]
-mod work;
-
-#[cfg(test)]
-mod contract_tests;
+pub(crate) use bundle::{tool_contracts, WorkRuntimeServices};

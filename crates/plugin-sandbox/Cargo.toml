@@ -6,7 +6,6 @@ description = "Rooted file access and workspace policy"
 
 [dependencies]
 miumiu-contracts = { path = "../miumiu-contracts" }
-nucleus-core = { workspace = true }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"

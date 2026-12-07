@@ -7,7 +7,6 @@ nsh-core = "=0.8.1"
 nsh-base = "=0.8.1"
 nsh-bundler = "=0.8.1"
 nsh-engine = "=0.8.1"
-nucleus-core = { path = "crates/nucleus-core" }
 mmdb = { path = "crates/mmdb" }
 fjall = "2.4"
 ulid = { version = "1.1", features = ["serde"] }
@@ -110,7 +109,6 @@ plugin-context = { path = "crates/plugin-context" }
 plugin-extensions = { path = "crates/plugin-extensions" }
 plugin-mcp = { path = "crates/plugin-mcp" }
 plugin-skills = { path = "crates/plugin-skills" }
-miumiu-bundle = { path = "crates/miumiu-bundle" }
 miumiu-contracts = { path = "crates/miumiu-contracts" }
 plugin-llm = { path = "crates/plugin-llm" }
 plugin-working-context = { path = "crates/plugin-working-context" }
@@ -131,7 +129,6 @@ plugin-agents = { path = "crates/plugin-agents" }
 plugin-prompts = { path = "crates/plugin-prompts" }
 plugin-sandbox = { path = "crates/plugin-sandbox" }
 plugin-graph = { path = "crates/plugin-graph" }
-nucleus-core = { workspace = true }
 miumiu-core = { path = "crates/miumiu-core" }
 
 # Async runtime

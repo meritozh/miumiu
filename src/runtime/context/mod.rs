@@ -15,7 +15,7 @@ mod user_turn;
 pub(crate) use user_turn::HumanTurnLease;
 pub(crate) use user_turn::UserTurnHandle;
 mod working;
-pub use working::WorkingContextPlugin;
+pub(crate) use working::{attach_working_context, detach_working_context};
 mod window;
 pub use turn::ContextTurn;
 pub use window::{bounded_tool_output, WindowBudget};

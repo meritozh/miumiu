@@ -1,7 +1,4 @@
-use super::{
-    registry::ToolRegistry,
-    types::{Tool, ToolHandler, ToolInvocationContext},
-};
+use super::types::{Tool, ToolHandler, ToolInvocationContext};
 use miumiu_contracts::tool::{NativeHandler, NativeTool};
 use std::sync::Arc;
 struct Handler(Arc<dyn NativeHandler>);
@@ -33,24 +30,4 @@ impl ToolHandler for Handler {
 }
 pub(crate) fn bind(tool: NativeTool) -> Tool {
     tool.map_handler(|h| Arc::new(Handler(h)) as Arc<dyn ToolHandler>)
-}
-impl miumiu_contracts::scope::FeatureScopes for ToolRegistry {
-    fn for_component(&self, component: nucleus_core::ScopeId) -> miumiu_core::FeatureScopeId {
-        self.scope_for_component(component)
-    }
-}
-
-impl miumiu_contracts::tool::NativeRegistry for ToolRegistry {
-    fn install(
-        &self,
-        scope: nucleus_core::ScopeId,
-        tools: Vec<NativeTool>,
-    ) -> anyhow::Result<Box<dyn Send + Sync>> {
-        let scope = self.scope_for_component(scope);
-        let leases = tools
-            .into_iter()
-            .map(|t| self.register_scoped(scope, bind(t)))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Box::new(leases))
-    }
 }

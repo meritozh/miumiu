@@ -46,5 +46,3 @@ pub trait Workspace: Send + Sync {
     fn replace(&self, resolved: &Path, bytes: &[u8]) -> anyhow::Result<()>;
     fn pin_target(&self, candidate: &str) -> anyhow::Result<Arc<dyn ApprovedTarget>>;
 }
-pub const WORKSPACE: nucleus_core::ServiceKey<dyn Workspace> =
-    nucleus_core::ServiceKey::new("miumiu/workspace-files");

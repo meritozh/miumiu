@@ -18,7 +18,6 @@ struct RegisteredTool {
 struct RegistryState {
     next_generation: u64,
     next_scope: u64,
-    component_scopes: HashMap<u64, FeatureScopeId>,
     tools: HashMap<(FeatureScopeId, String), RegisteredTool>,
 }
 
@@ -368,22 +367,15 @@ impl ToolRegistry {
         FeatureScopeId::new(state.next_scope)
     }
 
-    /// Nucleus scope numbers are owner identities, not feature scope numbers.
-    pub(crate) fn scope_for_component(&self, owner: u64) -> FeatureScopeId {
-        if owner == 0 {
-            return FeatureScopeId::GLOBAL;
-        }
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(scope) = state.component_scopes.get(&owner) {
-            return *scope;
-        }
-        state.next_scope = state
-            .next_scope
-            .checked_add(1)
-            .expect("feature scope space exhausted");
-        let scope = FeatureScopeId::new(state.next_scope);
-        state.component_scopes.insert(owner, scope);
-        scope
+    pub(crate) fn register_native_tools(
+        &self,
+        scope: FeatureScopeId,
+        tools: Vec<miumiu_contracts::tool::NativeTool>,
+    ) -> anyhow::Result<Vec<ToolRegistration>> {
+        tools
+            .into_iter()
+            .map(|tool| self.register_scoped(scope, super::native::bind(tool)))
+            .collect()
     }
 
     pub(crate) fn execution_snapshot(

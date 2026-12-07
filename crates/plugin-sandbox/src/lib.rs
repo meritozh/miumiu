@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use miumiu_contracts::workspace::SandboxLimits;
-use miumiu_contracts::workspace::{ApprovedTarget, Workspace, WORKSPACE};
+use miumiu_contracts::workspace::{ApprovedTarget, Workspace};
 
 /// Workspace jail. All file-tool paths must canonicalize to a descendant of
 /// `root`. Symlinks that escape the root are rejected.
@@ -197,40 +197,5 @@ impl ApprovedTarget for rooted_file::PinnedTarget {
     }
     fn replace(&self, bytes: &[u8]) -> anyhow::Result<()> {
         self.replace(bytes)
-    }
-}
-
-pub const SANDBOX: nucleus_core::ServiceKey<Sandbox> =
-    nucleus_core::ServiceKey::new("miumiu/sandbox");
-
-use nucleus_core::{Context, Plugin};
-pub struct SandboxPlugin;
-
-#[async_trait::async_trait]
-impl Plugin for SandboxPlugin {
-    fn name(&self) -> &str {
-        "miumiu.sandbox"
-    }
-
-    fn inject(&self) -> &[String] {
-        {
-            static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-            KEYS.get_or_init(|| vec![miumiu_contracts::paths::INSTALLATION_PATHS.name().into()])
-        }
-    }
-
-    async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-        let config = ctx.service_key(miumiu_contracts::paths::INSTALLATION_PATHS)?;
-        let root = match config.workspace_root.as_deref() {
-            Some(path) => std::path::PathBuf::from(path),
-            None => std::env::current_dir().map_err(|error| {
-                nucleus_core::Error::ApplyFailed(self.name().into(), error.to_string())
-            })?,
-        };
-        let sandbox = Sandbox::new(root, SandboxLimits::default()).map_err(|error| {
-            nucleus_core::Error::ApplyFailed(self.name().into(), error.to_string())
-        })?;
-        ctx.provide_key(WORKSPACE, sandbox.clone()).await?;
-        ctx.provide_key(SANDBOX, sandbox).await
     }
 }

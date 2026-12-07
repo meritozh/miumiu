@@ -14,9 +14,7 @@ use uuid::Uuid;
 const SNAPSHOT_CAP: usize = 64;
 const CHANNEL_CAP: usize = 256;
 
-pub use miumiu_contracts::progress::{
-    TaskEvent, TaskInfo, TaskKind, TaskProgress, TaskStatus, TASK_PROGRESS,
-};
+pub use miumiu_contracts::progress::{TaskEvent, TaskInfo, TaskKind, TaskProgress, TaskStatus};
 pub struct TaskBroker {
     inner: Mutex<Vec<TaskInfo>>,
     tx: broadcast::Sender<TaskEvent>,
@@ -276,22 +274,5 @@ impl TaskProgress for TaskBroker {
     }
     fn subscribe(&self) -> broadcast::Receiver<TaskEvent> {
         TaskBroker::subscribe(self)
-    }
-}
-use nucleus_core::{Plugin, ServiceKey};
-pub const TASKS: ServiceKey<TaskBroker> = ServiceKey::new("miumiu/tasks");
-
-pub struct TaskRuntimePlugin;
-
-#[async_trait::async_trait]
-impl Plugin for TaskRuntimePlugin {
-    fn name(&self) -> &str {
-        "miumiu.tasks"
-    }
-
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let registry = Arc::new(TaskBroker::new());
-        ctx.provide_key(TASK_PROGRESS, registry.clone()).await?;
-        ctx.provide_key(TASKS, registry).await
     }
 }

@@ -30,5 +30,3 @@ pub trait RuntimeMetrics: Send + Sync {
     }
     fn snapshot(&self) -> MetricsSnapshot;
 }
-pub const METRICS: nucleus_core::ServiceKey<dyn RuntimeMetrics> =
-    nucleus_core::ServiceKey::new("miumiu/metrics");

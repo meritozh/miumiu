@@ -2,7 +2,6 @@
 //! leases, provenance, idempotency receipts and the final dispatch decision.
 pub use miumiu_core::tool::{MemoryExposureContract, ToolEffectContract};
 use miumiu_core::FeatureId;
-use nucleus_core::{Context, Error, ServiceKey};
 use std::sync::Arc;
 
 /// A single tool: schema, owning feature, effect metadata, and handler.
@@ -77,22 +76,4 @@ pub trait NativeHandler: Send + Sync {
         input: &serde_json::Value,
         stopped: &Stopped<'_>,
     ) -> anyhow::Result<serde_json::Value>;
-}
-
-/// Dropping the returned registration releases exactly the tools in this mount.
-pub trait NativeRegistry: Send + Sync {
-    fn install(
-        &self,
-        scope: nucleus_core::ScopeId,
-        tools: Vec<NativeTool>,
-    ) -> anyhow::Result<Box<dyn Send + Sync>>;
-}
-pub const NATIVE_TOOLS: ServiceKey<dyn NativeRegistry> = ServiceKey::new("miumiu/native-tools");
-pub fn install(ctx: &Context, plugin: &str, tools: Vec<NativeTool>) -> nucleus_core::Result<()> {
-    let lease = ctx
-        .service_key(NATIVE_TOOLS)?
-        .install(ctx.scope(), tools)
-        .map_err(|e| Error::ApplyFailed(plugin.to_string(), e.to_string()))?;
-    ctx.effect_fn(move || async move { drop(lease) });
-    Ok(())
 }

@@ -44,6 +44,3 @@ pub trait Prompts: Send + Sync {
         request: &PromptRequest,
     ) -> PromptSnapshot;
 }
-
-pub const PROMPTS: nucleus_core::ServiceKey<dyn Prompts> =
-    nucleus_core::ServiceKey::new("miumiu/prompts");

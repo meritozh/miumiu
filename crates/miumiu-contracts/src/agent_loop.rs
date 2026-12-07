@@ -23,6 +23,3 @@ pub trait LoopTurn: Send {
 pub trait AgentLoop: Send + Sync {
     async fn run(&self, turn: &mut dyn LoopTurn) -> anyhow::Result<()>;
 }
-
-pub const AGENT_LOOP: nucleus_core::ServiceKey<dyn AgentLoop> =
-    nucleus_core::ServiceKey::new("miumiu/agent-loop");

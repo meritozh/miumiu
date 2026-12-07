@@ -31,9 +31,7 @@ use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
 use crate::workflow::WorkflowRunner;
 use miumiu_contracts::metrics::RuntimeMetrics;
-use miumiu_contracts::progress::{
-    SubagentProgress, TaskProgress, SUBAGENT_PROGRESS, TASK_PROGRESS,
-};
+use miumiu_contracts::progress::{SubagentProgress, TaskProgress};
 use miumiu_contracts::prompt::{PromptRequest, Prompts};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -1653,7 +1651,7 @@ pub struct Runtime {
     pub(crate) run_log: Arc<dyn miumiu_contracts::log::RunLog>,
     pub(crate) context: Arc<ContextCoordinator>,
     router: Arc<crate::llm::router::LlmRouter>,
-    composition_app: nucleus_core::App,
+    composition_cleanup: Mutex<Option<crate::composition::CompositionCleanup>>,
     bundle_name: &'static str,
     compiled_features: &'static [&'static str],
     pub(crate) store: Arc<RuntimeStore>,
@@ -1694,7 +1692,7 @@ pub struct Runtime {
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
     session_runtime: Arc<SessionRuntime>,
-    work_services: Option<Arc<crate::composition::services::WorkRuntimeServices>>,
+    work_services: Option<Arc<crate::composition::WorkRuntimeServices>>,
     /// Tracks spawned turn tasks (daemon SSE, TUI) so we can await their
     /// completion during graceful shutdown after sending abort signals.
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
@@ -1852,30 +1850,37 @@ impl Runtime {
     pub async fn start<B: crate::composition::Bundle>(
         paths: &RuntimePaths,
     ) -> anyhow::Result<Self> {
-        let mounted = crate::composition::CoreComposition::start::<B>(paths).await?;
-        let app = mounted.app;
-        match Self::attach_services::<B>(paths, app.clone()).await {
-            Ok(runtime) => Ok(runtime),
-            Err(error) => match app.shutdown().await {
-                Ok(()) => Err(error),
-                Err(cleanup) => Err(anyhow::anyhow!(
-                    "{error}; runtime startup cleanup failed: {cleanup}"
-                )),
-            },
-        }
+        let composition = crate::composition::CoreComposition::start::<B>(paths).await?;
+        Self::attach_services::<B>(paths, composition).await
     }
 
     async fn attach_services<B: crate::composition::Bundle>(
         paths: &RuntimePaths,
-        composition_app: nucleus_core::App,
+        composition: crate::composition::CoreComposition,
     ) -> anyhow::Result<Self> {
-        use crate::composition::services;
-        let mounted = composition_app.context();
-        let llm_registry = mounted.service_key(services::LLM_REGISTRY)?;
-        let store = mounted.service_key(services::STORE)?;
-        let memory_services = mounted.try_service_key(services::MEMORY);
-        let mcp = mounted.try_service_key(services::MCP);
-        let graph = mounted.try_service_key(services::GRAPH_RUNTIME);
+        let crate::composition::CoreComposition {
+            store,
+            context,
+            llm_registry,
+            llm_router,
+            sandbox,
+            tools,
+            metrics,
+            #[cfg(test)]
+            runs,
+            subagents,
+            tasks,
+            #[cfg(test)]
+            extensions,
+            sessions,
+            memory: memory_services,
+            graph,
+            skills,
+            mcp,
+            workflows: workflow_runner,
+            work: work_services,
+            cleanup,
+        } = composition;
         #[cfg(test)]
         let memory = memory_services
             .as_ref()
@@ -1889,65 +1894,45 @@ impl Runtime {
         let memory_wakeup_tx = memory_services
             .as_ref()
             .map(|services| services.wakeup_tx.clone());
-        #[cfg(test)]
-        let run_engine = mounted.service_key(services::RUNS)?;
-
-        let sandbox = mounted.service_key(services::SANDBOX)?;
         let workspace_root = sandbox.root().to_path_buf();
-
-        let registry = mounted.service_key(services::TOOLS)?;
-        #[cfg(test)]
-        let extensions = mounted.service_key(services::EXTENSIONS)?;
         #[cfg(test)]
         let plugins = Arc::new(extensions.packages.clone());
-        let skills = mounted
-            .try_service_key(services::SKILLS)
-            .unwrap_or_else(|| Arc::new(Vec::new()));
         let mcp_manager = mcp.as_ref().map(|mcp| mcp.manager.clone());
         let plugin_mcp_servers = mcp
             .as_ref()
             .map(|mcp| mcp.plugin_servers.clone())
             .unwrap_or_else(|| Arc::new(BTreeMap::new()));
         let mcp_tool_bridge = mcp.as_ref().map(|mcp| mcp.bridge.clone());
-        let sub_agents = mounted.service_key(SUBAGENT_PROGRESS)?;
         let graph_engine = graph.as_ref().map(|graph| graph.engine.clone());
-        let workflow_runner = mounted.try_service_key(services::WORKFLOWS);
-
-        let session_runtime = mounted
-            .try_service_key(services::SESSIONS)
-            .ok_or_else(|| anyhow::anyhow!("{} bundle did not provide sessions", B::name()))?;
-        let metrics = mounted.service_key(services::METRICS)?;
-
-        let task_broker = mounted.service_key(TASK_PROGRESS)?;
 
         let runtime = Self {
-            run_log: mounted.service_key(miumiu_contracts::log::RUN_LOG)?,
-            work_services: mounted.try_service_key(services::WORK),
-            composition_app,
+            run_log: store.clone(),
+            work_services,
+            composition_cleanup: Mutex::new(Some(cleanup)),
             bundle_name: B::name(),
             compiled_features: B::compiled_features(),
             store,
-            context: mounted.service_key(services::CONTEXT)?,
-            router: mounted.service_key(services::LLM_ROUTER)?,
+            context,
+            router: llm_router,
             #[cfg(test)]
             memory,
             runtime_memory,
             operator_memory,
             #[cfg(test)]
-            run_engine,
+            run_engine: runs,
             graph_engine,
             mcp_manager,
             skills,
             #[cfg(test)]
             plugins,
             workflow_runner,
-            task_broker,
-            sub_agents,
-            subagent_registry: mounted.service_key(services::SUBAGENTS)?,
+            task_broker: tasks,
+            sub_agents: subagents.clone(),
+            subagent_registry: subagents,
             llm_registry,
-            session_runtime,
+            session_runtime: sessions,
             metrics,
-            tool_registry: registry.clone(),
+            tool_registry: tools,
             paths: paths.clone(),
             plugin_mcp_servers,
             mcp_tool_bridge,
@@ -1960,55 +1945,78 @@ impl Runtime {
             control_events: broadcast::channel(64).0,
         };
 
-        runtime
-            .context
-            .restore_action_bindings(
-                &runtime.tool_registry,
-                FeatureScopeId::GLOBAL,
-                runtime.feature_snapshot(),
-            )
-            .await?;
-        if let Some(engine) = runtime.graph_engine_if_available() {
-            engine
-                .set_tool_snapshot(
-                    runtime.tool_registry.generation(),
-                    runtime.tool_contracts().await?,
+        let post_start = async {
+            runtime
+                .context
+                .restore_action_bindings(
+                    &runtime.tool_registry,
+                    FeatureScopeId::GLOBAL,
+                    runtime.feature_snapshot(),
                 )
-                .await;
-        }
-
-        #[cfg(feature = "feature-workflow")]
-        if let (Some(runner), Some(graph)) = (&runtime.workflow_runner, &graph) {
-            let recovery = runner.reconcile_startup_runs().await?;
-            for diagnostic in &recovery.diagnostics {
-                tracing::warn!("workflow startup reconciliation: {diagnostic}");
+                .await?;
+            if let Some(engine) = runtime.graph_engine_if_available() {
+                engine
+                    .set_tool_snapshot(
+                        runtime.tool_registry.generation(),
+                        runtime.tool_contracts().await?,
+                    )
+                    .await;
             }
-            let mut resumable = graph
-                .recovery
-                .resumable_run_ids
-                .iter()
-                .cloned()
-                .collect::<std::collections::HashSet<_>>();
-            resumable.extend(recovery.active_run_ids.iter().cloned());
-            let mut recovered = graph
-                .recovery
-                .recovered_run_ids
-                .iter()
-                .cloned()
-                .collect::<std::collections::HashSet<_>>();
-            recovered.extend(recovery.active_run_ids);
-            for run_id in recovered {
-                runner.spawn_recovered_graph_run(run_id.clone(), resumable.contains(&run_id))?;
+
+            #[cfg(feature = "feature-workflow")]
+            if let (Some(runner), Some(graph)) = (&runtime.workflow_runner, &graph) {
+                let recovery = runner.reconcile_startup_runs().await?;
+                for diagnostic in &recovery.diagnostics {
+                    tracing::warn!("workflow startup reconciliation: {diagnostic}");
+                }
+                let mut resumable = graph
+                    .recovery
+                    .resumable_run_ids
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::HashSet<_>>();
+                resumable.extend(recovery.active_run_ids.iter().cloned());
+                let mut recovered = graph
+                    .recovery
+                    .recovered_run_ids
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::HashSet<_>>();
+                recovered.extend(recovery.active_run_ids);
+                for run_id in recovered {
+                    runner.spawn_recovered_graph_run(run_id.clone(), resumable.contains(&run_id))?;
+                }
+            }
+
+            // Startup reconciliation may have left terminal jobs from an earlier
+            // process. Wake the same bounded worker used by successful turns.
+            if let Some(wakeup) = &runtime.memory_wakeup_tx {
+                let _ = wakeup.try_send(());
+            }
+
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+
+        match post_start {
+            Ok(()) => Ok(runtime),
+            Err(error) => {
+                let cleanup = runtime.composition_cleanup.lock().await.take();
+                match async {
+                    if let Some(cleanup) = cleanup {
+                        cleanup.shutdown().await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+                {
+                    Ok(()) => Err(error),
+                    Err(cleanup_error) => Err(anyhow::anyhow!(
+                        "{error}; runtime startup cleanup failed: {cleanup_error}"
+                    )),
+                }
             }
         }
-
-        // Startup reconciliation may have left terminal jobs from an earlier
-        // process. Wake the same bounded worker used by successful turns.
-        if let Some(wakeup) = &runtime.memory_wakeup_tx {
-            let _ = wakeup.try_send(());
-        }
-
-        Ok(runtime)
     }
 
     /// Finish an operator-driven graph transition and refresh the legacy
@@ -2651,10 +2659,12 @@ impl Runtime {
                 }
             }
 
-            self.composition_app
-                .shutdown()
-                .await
-                .map_err(|error| anyhow::anyhow!("composition shutdown failed: {error}"))?;
+            if let Some(cleanup) = self.composition_cleanup.lock().await.take() {
+                cleanup
+                    .shutdown()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("composition shutdown failed: {error}"))?;
+            }
 
             tracing::info!("shutdown complete");
             Ok::<(), anyhow::Error>(())
@@ -4608,10 +4618,9 @@ mod tests {
 
     #[cfg(feature = "bundle-standard")]
     mod startup_bound_action_recovery {
-        use super::{paths_for_test, AgentEvent, RunContext, Runtime, RuntimePaths};
-        use crate::composition::{services, Bundle, DefaultBundle};
-        use crate::features::{FeatureProfile, FeatureScopeId};
-        use crate::llm::types::ProviderId;
+        use super::{paths_for_test, AgentEvent, RunContext, Runtime};
+        use crate::composition::{CoreComposition, DefaultBundle};
+        use crate::features::FeatureScopeId;
         use crate::runtime::context::{ActionArgument, ActionBinding};
         use crate::runtime::graph::engine::tool_snapshot_digest;
         use crate::runtime::graph::model::{
@@ -4624,68 +4633,8 @@ mod tests {
             ObjectInput, PropertyDefinition, PropertyType, RecordBody, TypeDefinition,
         };
         use mmdb::native_memory::{Actor, OperationId, Scope, TemporalFacts};
-        use nucleus_core::{Context, MountSpec, Plugin, StaticSource};
         use std::collections::BTreeMap;
-        use std::sync::{Arc, OnceLock};
         use std::time::Duration;
-
-        const DRAIN_EARLY_RECOVERY: &str = "test.drain-early-graph-recovery";
-
-        struct DrainEarlyRecovery;
-
-        #[async_trait::async_trait]
-        impl Plugin for DrainEarlyRecovery {
-            fn name(&self) -> &str {
-                DRAIN_EARLY_RECOVERY
-            }
-
-            fn inject(&self) -> &[String] {
-                static DEPENDENCIES: OnceLock<Vec<String>> = OnceLock::new();
-                DEPENDENCIES.get_or_init(|| vec![services::WORKFLOWS.name().to_owned()])
-            }
-
-            async fn apply(&self, ctx: Context) -> nucleus_core::Result<()> {
-                // Workflow recovery reserves its driver count synchronously before
-                // publishing WORKFLOWS. Drain any premature drivers before composition
-                // returns, so they cannot race with Runtime restoring action bindings.
-                // With the correct startup order, no drivers exist here yet.
-                ctx.service_key(services::WORKFLOWS)?
-                    .wait_for_idle_drivers()
-                    .await;
-                Ok(())
-            }
-        }
-
-        struct RecoveryOrderBundle;
-
-        impl Bundle for RecoveryOrderBundle {
-            fn name() -> &'static str {
-                DefaultBundle::name()
-            }
-
-            fn default_profile() -> FeatureProfile {
-                DefaultBundle::default_profile()
-            }
-
-            fn source(paths: RuntimePaths) -> StaticSource {
-                DefaultBundle::source(paths)
-                    .register(DRAIN_EARLY_RECOVERY, |_| Ok(Arc::new(DrainEarlyRecovery)))
-            }
-
-            fn host_plugins() -> Vec<MountSpec> {
-                let mut plugins = DefaultBundle::host_plugins();
-                plugins.push(MountSpec::new(DRAIN_EARLY_RECOVERY));
-                plugins
-            }
-
-            fn compiled_features() -> &'static [&'static str] {
-                DefaultBundle::compiled_features()
-            }
-
-            fn compiled_providers() -> &'static [ProviderId] {
-                DefaultBundle::compiled_providers()
-            }
-        }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn runtime_restart_restores_bound_actions_before_driving_persisted_graphs() {
@@ -4712,7 +4661,17 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let runtime = Runtime::start::<RecoveryOrderBundle>(&paths).await.unwrap();
+            let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
+            assert_eq!(
+                composition
+                    .workflows
+                    .as_ref()
+                    .unwrap()
+                    .active_driver_count(),
+                0
+            );
+            composition.shutdown().await.unwrap();
+            let runtime = Runtime::start::<DefaultBundle>(&paths).await.unwrap();
             let session = "bound-action-startup-recovery";
             let run_context = RunContext::chat(session, runtime.feature_snapshot());
             let source = runtime
@@ -4852,7 +4811,7 @@ mod tests {
 
             // The timeout bounds a hang; the plugin's driver drain establishes ordering.
             let restarted = tokio::time::timeout(Duration::from_secs(15), async {
-                let runtime = Runtime::start::<RecoveryOrderBundle>(&paths).await.unwrap();
+                let runtime = Runtime::start::<DefaultBundle>(&paths).await.unwrap();
                 runtime
                     .workflow_runner()
                     .unwrap()

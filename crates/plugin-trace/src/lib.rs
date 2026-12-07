@@ -28,17 +28,3 @@ impl miumiu_contracts::log::DispatchTrace for TracingSink {
         model_iteration(outcome);
     }
 }
-pub struct TracePlugin;
-#[async_trait::async_trait]
-impl nucleus_core::Plugin for TracePlugin {
-    fn name(&self) -> &str {
-        "miumiu.dispatch-trace"
-    }
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        ctx.provide_key(
-            miumiu_contracts::log::TRACE,
-            std::sync::Arc::new(TracingSink),
-        )
-        .await
-    }
-}

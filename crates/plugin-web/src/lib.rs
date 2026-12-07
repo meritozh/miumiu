@@ -641,19 +641,3 @@ mod tests {
         assert_eq!(results[0]["url"], "https://example.com/docs");
     }
 }
-
-pub struct WebFeaturePlugin;
-#[async_trait::async_trait]
-impl nucleus_core::Plugin for WebFeaturePlugin {
-    fn name(&self) -> &str {
-        "miumiu.feature.web"
-    }
-    fn inject(&self) -> &[String] {
-        static DEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-        DEPS.get_or_init(|| vec![miumiu_contracts::tool::NATIVE_TOOLS.name().into()])
-    }
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let tools = search_tools();
-        miumiu_contracts::tool::install(&ctx, self.name(), tools)
-    }
-}

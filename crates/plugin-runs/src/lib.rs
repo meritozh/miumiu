@@ -15,8 +15,6 @@ const NS_RUN_STEPS: &str = "runtime.run_steps";
 const NS_AGENT_PROGRESS: &str = "runtime.agent_progress";
 const RUN_SCHEMA_VERSION: u32 = 2;
 
-pub const RUNS: nucleus_core::ServiceKey<RunEngine> = nucleus_core::ServiceKey::new("miumiu/runs");
-
 pub trait RunStorage: RunProjections {
     fn shared_state(&self) -> Arc<StateStore>;
 }

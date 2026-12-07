@@ -6,7 +6,6 @@ description = "Built-in workspace operations and scoped registration"
 
 [dependencies]
 miumiu-contracts = { path = "../miumiu-contracts" }
-nucleus-core = { workspace = true }
 async-trait = "0.1"
 anyhow = "1"
 miumiu-core = { path = "../miumiu-core" }

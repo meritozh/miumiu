@@ -22,7 +22,7 @@ const CHANNEL_CAP: usize = 256;
 const LAST_TEXT_MAX: usize = 240;
 
 pub use miumiu_contracts::progress::{
-    SubAgentEvent, SubAgentInfo, SubAgentStatus, SubagentProgress, SUBAGENT_PROGRESS,
+    SubAgentEvent, SubAgentInfo, SubAgentStatus, SubagentProgress,
 };
 pub struct SubAgentRegistry {
     inner: Mutex<Vec<SubAgentInfo>>,
@@ -541,22 +541,5 @@ impl SubagentProgress for SubAgentRegistry {
     }
     fn subscribe(&self) -> broadcast::Receiver<SubAgentEvent> {
         SubAgentRegistry::subscribe(self)
-    }
-}
-use nucleus_core::{Plugin, ServiceKey};
-pub const SUBAGENTS: ServiceKey<SubAgentRegistry> = ServiceKey::new("miumiu/subagents");
-
-pub struct SubagentRuntimePlugin;
-
-#[async_trait::async_trait]
-impl Plugin for SubagentRuntimePlugin {
-    fn name(&self) -> &str {
-        "miumiu.subagents"
-    }
-
-    async fn apply(&self, ctx: nucleus_core::Context) -> nucleus_core::Result<()> {
-        let registry = Arc::new(SubAgentRegistry::new());
-        ctx.provide_key(SUBAGENT_PROGRESS, registry.clone()).await?;
-        ctx.provide_key(SUBAGENTS, registry).await
     }
 }

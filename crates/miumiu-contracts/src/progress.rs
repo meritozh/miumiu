@@ -51,8 +51,6 @@ pub trait TaskProgress: Send + Sync {
     fn snapshot(&self) -> Vec<TaskInfo>;
     fn subscribe(&self) -> broadcast::Receiver<TaskEvent>;
 }
-pub const TASK_PROGRESS: nucleus_core::ServiceKey<dyn TaskProgress> =
-    nucleus_core::ServiceKey::new("miumiu/task-progress");
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SubAgentStatus {
@@ -101,5 +99,3 @@ pub trait SubagentProgress: Send + Sync {
     fn snapshot(&self) -> Vec<SubAgentInfo>;
     fn subscribe(&self) -> broadcast::Receiver<SubAgentEvent>;
 }
-pub const SUBAGENT_PROGRESS: nucleus_core::ServiceKey<dyn SubagentProgress> =
-    nucleus_core::ServiceKey::new("miumiu/subagent-progress");
