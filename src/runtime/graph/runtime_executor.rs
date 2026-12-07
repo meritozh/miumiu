@@ -1152,7 +1152,8 @@ mod tests {
     fn open_test_context(path: &std::path::Path) -> (Arc<ContextCoordinator>, RuntimeMemoryHandle) {
         let database = Arc::new(MemoryDatabase::create_context(path.join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(path.join("runtime")).unwrap());
-        let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+        let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
+            .runtime_handle();
         let context = ContextCoordinator::new(database, runtime).unwrap();
         (context, memory)
     }
@@ -1570,7 +1571,8 @@ mod integration_boundaries {
                 Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
             let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
             let memory =
-                AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+                Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
+                    .runtime_handle();
             let context = ContextCoordinator::new(database, runtime).unwrap();
             let seed_run =
                 RunContext::chat("knowledge-source", &crate::features::standard_snapshot());

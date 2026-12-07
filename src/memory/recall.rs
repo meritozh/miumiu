@@ -84,31 +84,19 @@ pub fn memory_citation_from_native(
 /// that payload bound use an explicit digest-marked projection and remain
 /// resolvable through their canonical runtime source pin.
 pub fn bounded_native_source_text(text: &str) -> String {
-    if text.len() <= MAX_NATIVE_SOURCE_PROJECTION_BYTES {
-        return text.to_string();
-    }
-    let marker = format!(
-        "\n[truncated for native evidence; original_bytes={}; blake3={}]",
-        text.len(),
-        blake3::hash(text.as_bytes()).to_hex()
-    );
-    let mut end = MAX_NATIVE_SOURCE_PROJECTION_BYTES.saturating_sub(marker.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{}", &text[..end], marker)
+    bounded_native_text(text, MAX_NATIVE_SOURCE_PROJECTION_BYTES, "native evidence")
 }
 
-pub fn bounded_native_recall_query(text: &str) -> String {
-    if text.len() <= MAX_NATIVE_RECALL_QUERY_BYTES {
+pub(crate) fn bounded_native_text(text: &str, max_bytes: usize, label: &str) -> String {
+    if text.len() <= max_bytes {
         return text.to_string();
     }
     let marker = format!(
-        "\n[truncated for native recall; original_bytes={}; blake3={}]",
+        "\n[truncated for {label}; original_bytes={}; blake3={}]",
         text.len(),
         blake3::hash(text.as_bytes()).to_hex()
     );
-    let mut end = MAX_NATIVE_RECALL_QUERY_BYTES.saturating_sub(marker.len());
+    let mut end = max_bytes.saturating_sub(marker.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }

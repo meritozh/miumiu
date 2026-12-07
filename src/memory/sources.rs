@@ -3,6 +3,8 @@ use mmdb::native_memory::{EvidenceId, MemoryDatabase, PurgeReceipt, RecordRef, R
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use crate::runtime::store::{RuntimeSourceKind, RuntimeSourceSnapshot, RuntimeStore};
+
 pub const NS_EVIDENCE_SOURCES: &str = "assistant_memory.evidence_sources.v1";
 pub const NS_EVIDENCE_SOURCES_BY_SESSION: &str = "assistant_memory.evidence_sources_by_session.v1";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +122,14 @@ pub fn resolve_evidence(
     memory: &MemoryDatabase,
     state: &StateStore,
     evidence_id: EvidenceId,
+) -> anyhow::Result<(CanonicalRuntimeSourcePin, Vec<u8>)> {
+    resolve_evidence_with(memory, state, evidence_id, |pin| read_runtime_source(state, pin))
+}
+
+fn resolve_evidence_with(
+    memory: &MemoryDatabase,
+    state: &StateStore,
+    evidence_id: EvidenceId,
     read: impl FnOnce(&CanonicalRuntimeSourcePin) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<(CanonicalRuntimeSourcePin, Vec<u8>)> {
     let evidence = memory
@@ -193,6 +203,156 @@ pub fn purge_cleanup(
     Ok(cleanup)
 }
 
+pub(crate) fn pin_conversation_evidence_source(
+    state: &StateStore,
+    evidence_id: EvidenceId,
+    session_id: &str,
+    run_id: &str,
+    item_id: &str,
+) -> anyhow::Result<CanonicalRuntimeSourcePin> {
+    pin_runtime_source(
+        state,
+        evidence_id,
+        session_id,
+        run_id,
+        |kind| {
+            matches!(
+                kind,
+                CanonicalRuntimeSourceKind::ConversationItem {
+                    item_id: existing,
+                    ..
+                } if existing == item_id
+            )
+        },
+        "evidence is already pinned to a different canonical conversation item",
+        || {
+            RuntimeStore::conversation_source(state, session_id, run_id, item_id)?
+                .ok_or_else(|| anyhow::anyhow!("canonical conversation source is unavailable"))
+        },
+    )
+}
+
+pub(crate) fn pin_tool_evidence_source(
+    state: &StateStore,
+    evidence_id: EvidenceId,
+    session_id: &str,
+    run_id: &str,
+    tool_call_id: &str,
+) -> anyhow::Result<CanonicalRuntimeSourcePin> {
+    pin_runtime_source(
+        state,
+        evidence_id,
+        session_id,
+        run_id,
+        |kind| {
+            matches!(
+                kind,
+                CanonicalRuntimeSourceKind::ToolCall {
+                    tool_call_id: existing,
+                } if existing == tool_call_id
+            )
+        },
+        "evidence is already pinned to a different canonical tool call",
+        || {
+            RuntimeStore::tool_source(state, session_id, run_id, tool_call_id)?
+                .ok_or_else(|| anyhow::anyhow!("canonical tool-call source is unavailable"))
+        },
+    )
+}
+
+fn pin_runtime_source(
+    state: &StateStore,
+    evidence_id: EvidenceId,
+    session_id: &str,
+    run_id: &str,
+    matches_source: impl FnOnce(&CanonicalRuntimeSourceKind) -> bool,
+    mismatch_message: &str,
+    load_snapshot: impl FnOnce() -> anyhow::Result<RuntimeSourceSnapshot>,
+) -> anyhow::Result<CanonicalRuntimeSourcePin> {
+    if let Some(existing) = evidence_source_pin(state, evidence_id)? {
+        anyhow::ensure!(
+            existing.session_id == session_id
+                && existing.run_id == run_id
+                && matches_source(&existing.source),
+            "{mismatch_message}"
+        );
+        resolve_canonical_runtime_source(state, &existing)?;
+        return Ok(existing);
+    }
+    pin_runtime_source_snapshot(state, evidence_id, load_snapshot()?)
+}
+
+pub(crate) fn pin_runtime_source_snapshot(
+    state: &StateStore,
+    evidence_id: EvidenceId,
+    snapshot: RuntimeSourceSnapshot,
+) -> anyhow::Result<CanonicalRuntimeSourcePin> {
+    let source = match snapshot.source {
+        RuntimeSourceKind::ConversationItem {
+            item_id,
+            item_revision,
+        } => CanonicalRuntimeSourceKind::ConversationItem {
+            item_id,
+            item_revision,
+        },
+        RuntimeSourceKind::ToolCall { tool_call_id } => {
+            CanonicalRuntimeSourceKind::ToolCall { tool_call_id }
+        }
+    };
+    if let Some(existing) = evidence_source_pin(state, evidence_id)? {
+        anyhow::ensure!(
+            existing.session_id == snapshot.session_id
+                && existing.run_id == snapshot.run_id
+                && existing.source == source,
+            "evidence is already pinned to a different canonical runtime source"
+        );
+        resolve_canonical_runtime_source(state, &existing)?;
+        return Ok(existing);
+    }
+    let pin = CanonicalRuntimeSourcePin {
+        session_id: snapshot.session_id,
+        run_id: snapshot.run_id,
+        observed_state_revision: snapshot.observed_state_revision,
+        source,
+        content_digest: *blake3::hash(&snapshot.bytes).as_bytes(),
+        byte_len: snapshot.bytes.len() as u64,
+    };
+    persist_evidence_source_pin(state, evidence_id, &pin)?;
+    Ok(pin)
+}
+
+pub(crate) fn resolve_canonical_runtime_source(
+    state: &StateStore,
+    pin: &CanonicalRuntimeSourcePin,
+) -> anyhow::Result<Vec<u8>> {
+    pin.verify(read_runtime_source(state, pin)?)
+}
+
+fn read_runtime_source(
+    state: &StateStore,
+    pin: &CanonicalRuntimeSourcePin,
+) -> anyhow::Result<Vec<u8>> {
+    let source = match &pin.source {
+        CanonicalRuntimeSourceKind::ConversationItem {
+            item_id,
+            item_revision,
+        } => RuntimeSourceKind::ConversationItem {
+            item_id: item_id.clone(),
+            item_revision: *item_revision,
+        },
+        CanonicalRuntimeSourceKind::ToolCall { tool_call_id } => RuntimeSourceKind::ToolCall {
+            tool_call_id: tool_call_id.clone(),
+        },
+    };
+    RuntimeStore::resolve_source(
+        state,
+        &pin.session_id,
+        &pin.run_id,
+        pin.observed_state_revision,
+        &source,
+    )
+}
+
 #[cfg(test)]
 mod operator_source_tests {
     use mmdb::native_memory::{
@@ -200,8 +360,8 @@ mod operator_source_tests {
         RecordRef, Scope, TemporalFacts,
     };
     use mmdb::{StateStore, StoreFormatDescriptor};
-        use super::{
-        persist_evidence_source_pin, resolve_evidence, CanonicalRuntimeSourceKind,
+    use super::{
+        persist_evidence_source_pin, resolve_evidence_with, CanonicalRuntimeSourceKind,
         CanonicalRuntimeSourcePin,
     };
 
@@ -241,22 +401,22 @@ mod operator_source_tests {
             byte_len: original.len() as u64,
         };
         persist_evidence_source_pin(&state, id, &pin).unwrap();
-        assert!(resolve_evidence(&memory, &state, id, |_| Ok(vec![b'X'; original.len()])).is_err());
-        let (p, bytes) = resolve_evidence(&memory, &state, id, |p| {
+        assert!(resolve_evidence_with(&memory, &state, id, |_| Ok(vec![b'X'; original.len()])).is_err());
+        let (p, bytes) = resolve_evidence_with(&memory, &state, id, |p| {
             assert_eq!(p, &pin);
             Ok(original.to_vec())
         })
         .unwrap();
         assert_eq!(p, pin);
         assert_eq!(bytes, original);
-        let err = resolve_evidence(&memory, &state, id, |_| {
+        let err = resolve_evidence_with(&memory, &state, id, |_| {
             let preview = memory.preview_purge(Actor::Operator, RecordRef::Evidence(id))?;
             memory.commit_purge(OperationContext::new(Actor::Operator), preview)?;
             Ok(original.to_vec())
         })
         .unwrap_err();
         assert!(err.to_string().contains("purged while resolving"));
-        assert!(resolve_evidence(&memory, &state, id, |_| panic!(
+        assert!(resolve_evidence_with(&memory, &state, id, |_| panic!(
             "purged sources must not be read"
         ))
         .is_err());

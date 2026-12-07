@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::runtime::conversation::{
     ConversationDisposition, ConversationItemContent, ConversationStatus, ConversationTurnRecord,
 };
-use crate::runtime::run::{RunKind, RunPhase, RunRecord, RunStatus};
+use crate::runtime::run::{RunKind, RunRecord};
 use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
 
 const NS_CHAT_SESSIONS: &str = "runtime.chat_sessions";
@@ -52,47 +52,6 @@ pub use crate::runtime::run::ToolCallEntry;
 
 pub(crate) use crate::runtime::run::ToolReceiptFact;
 
-/// Opaque authority to replace one durable running conversation with its
-/// terminal projection. Runtime storage details never cross this interface.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct TerminalConversationCommit {
-    state_identity: usize,
-    session_id: String,
-    key: Vec<u8>,
-    expected_revision: u64,
-    value: Value,
-}
-
-impl std::fmt::Debug for TerminalConversationCommit {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("TerminalConversationCommit")
-            .field("state", &"[sealed]")
-            .field("key", &"[redacted]")
-            .field("expected_revision", &self.expected_revision)
-            .field("value", &"[redacted]")
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecoveredTerminalStatus {
-    Completed,
-    Failed,
-    Cancelled,
-    Interrupted,
-}
-
-/// Runtime-neutral terminal facts needed by memory recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecoveredTerminalTurn {
-    pub(crate) state_commit: TerminalConversationCommit,
-    pub(crate) status: RecoveredTerminalStatus,
-    pub(crate) committed_assistant_message_id: Option<String>,
-    pub(crate) model_started: bool,
-    pub(crate) tool_outcome_ids: Vec<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RuntimeSourceKind {
     ConversationItem { item_id: String, item_revision: u64 },
@@ -122,17 +81,6 @@ impl std::fmt::Debug for RuntimeSourceSnapshot {
             )
             .finish()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RecoverBeginSource {
-    NonTerminal,
-    MissingCanonicalConversation,
-    MissingCanonicalUserMessage,
-    Ready {
-        user_text: String,
-        source: RuntimeSourceSnapshot,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,180 +175,6 @@ impl RuntimeStore {
 
     /// Seal the exact persisted running conversation revision for an atomic
     /// terminal memory commit. Callers must not persist `turn` separately.
-    #[cfg(test)]
-    pub(crate) fn terminal_conversation_commit(
-        &self,
-        turn: &ConversationTurnRecord,
-    ) -> anyhow::Result<TerminalConversationCommit> {
-        let key = conversation_turn_key(turn);
-        let running = self
-            .state
-            .get(NS_CONVERSATION_TURNS, &key)?
-            .ok_or_else(|| anyhow::anyhow!("conversation run '{}' is not durable", turn.run_id))?;
-        let running_turn: ConversationTurnRecord = serde_json::from_value(running.value)?;
-        anyhow::ensure!(
-            running_turn.run_id == turn.run_id
-                && running_turn.session_id == turn.session_id
-                && running_turn.status == ConversationStatus::Running,
-            "terminal conversation must replace its durable running projection"
-        );
-        anyhow::ensure!(
-            turn.status != ConversationStatus::Running,
-            "terminal conversation projection must have a terminal status"
-        );
-        Ok(TerminalConversationCommit {
-            state_identity: state_identity(&self.state),
-            session_id: turn.session_id.clone(),
-            key,
-            expected_revision: running.revision,
-            value: serde_json::to_value(turn)?,
-        })
-    }
-
-    /// Atomically install the sealed terminal conversation and the caller's
-    /// memory-owned ledger/outbox mutations in the shared runtime store.
-    pub(crate) fn commit_terminal_memory(
-        state: &StateStore,
-        commit: TerminalConversationCommit,
-        memory_mutations: Vec<NamespacedStateMutation>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            commit.state_identity == state_identity(state),
-            "terminal conversation commit belongs to a different runtime store"
-        );
-        anyhow::ensure!(
-            memory_mutations
-                .iter()
-                .all(|mutation| mutation.namespace() != NS_CONVERSATION_TURNS),
-            "memory mutations cannot write the runtime conversation namespace"
-        );
-        let mut mutations = vec![turn_view_changed(&commit.session_id)];
-        mutations.push(NamespacedStateMutation::new(
-            NS_CONVERSATION_TURNS,
-            StateMutation::Put {
-                key: commit.key,
-                value: commit.value,
-                expected_revision: Some(commit.expected_revision),
-            },
-        ));
-        mutations.extend(memory_mutations);
-        state.apply_namespaced(mutations)?;
-        Ok(())
-    }
-
-    /// Resolve and seal terminal runtime truth for restart reconciliation.
-    /// Runtime persistence records remain private to this module; memory sees
-    /// only the neutral terminal facts and an opaque commit capability.
-    pub(crate) fn recover_terminal_turn(
-        state: &StateStore,
-        session_id: &str,
-        run_id: &str,
-    ) -> anyhow::Result<Option<RecoveredTerminalTurn>> {
-        let run = state
-            .get(NS_RUNS, run_id.as_bytes())?
-            .map(|entry| serde_json::from_value::<RunRecord>(entry.value))
-            .transpose()?;
-        let conversation_key = conversation_turn_key_from_ids(session_id, run_id);
-        let Some(entry) = state.get(NS_CONVERSATION_TURNS, &conversation_key)? else {
-            return Ok(None);
-        };
-        let mut conversation: ConversationTurnRecord = serde_json::from_value(entry.value.clone())?;
-        anyhow::ensure!(
-            conversation.session_id == session_id && conversation.run_id == run_id,
-            "canonical conversation identity does not match its durable key"
-        );
-        let Some(status) = recovered_terminal_status(run.as_ref(), &conversation) else {
-            return Ok(None);
-        };
-        finalize_recovered_conversation(
-            &mut conversation,
-            status,
-            run.as_ref().and_then(|run| run.completed_at_ts),
-            run.as_ref().and_then(|run| run.error.clone()),
-        );
-        let model_started =
-            run.as_ref()
-                .is_some_and(|run| run.phase != RunPhase::Prepare)
-                || conversation.items.iter().any(|item| {
-                    !matches!(&item.content, ConversationItemContent::UserMessage { .. })
-                });
-        let committed_assistant_message_id = (status == ConversationStatus::Completed)
-            .then(|| {
-                conversation.items.iter().rev().find_map(|item| {
-                    matches!(
-                        &item.content,
-                        ConversationItemContent::AssistantMessage { .. }
-                    )
-                    .then(|| item.item_id.clone())
-                })
-            })
-            .flatten();
-        let tool_outcome_ids = terminal_tool_outcome_ids_from_state(state, run_id)?;
-        Ok(Some(RecoveredTerminalTurn {
-            state_commit: TerminalConversationCommit {
-                state_identity: state_identity(state),
-                session_id: session_id.into(),
-                key: entry.key,
-                expected_revision: entry.revision,
-                value: serde_json::to_value(conversation)?,
-            },
-            status: match status {
-                ConversationStatus::Completed => RecoveredTerminalStatus::Completed,
-                ConversationStatus::Failed => RecoveredTerminalStatus::Failed,
-                ConversationStatus::Cancelled => RecoveredTerminalStatus::Cancelled,
-                ConversationStatus::Interrupted => RecoveredTerminalStatus::Interrupted,
-                ConversationStatus::Running => unreachable!("terminal status was checked"),
-            },
-            committed_assistant_message_id,
-            model_started,
-            tool_outcome_ids,
-        }))
-    }
-
-    pub(crate) fn recover_begin_source(
-        state: &StateStore,
-        session_id: &str,
-        run_id: &str,
-    ) -> anyhow::Result<RecoverBeginSource> {
-        let run = runtime_run(state, run_id)?;
-        let conversation = conversation_entry(state, session_id, run_id)?;
-        let is_terminal = run
-            .as_ref()
-            .is_some_and(|run| run.status != RunStatus::Running)
-            || conversation
-                .as_ref()
-                .is_some_and(|(_, turn)| turn.status != ConversationStatus::Running);
-        if !is_terminal {
-            return Ok(RecoverBeginSource::NonTerminal);
-        }
-        let Some((entry, turn)) = conversation else {
-            return Ok(RecoverBeginSource::MissingCanonicalConversation);
-        };
-        let Some(item) = turn
-            .items
-            .iter()
-            .find(|item| matches!(&item.content, ConversationItemContent::UserMessage { .. }))
-        else {
-            return Ok(RecoverBeginSource::MissingCanonicalUserMessage);
-        };
-        let ConversationItemContent::UserMessage { text, .. } = &item.content else {
-            unreachable!("the canonical user item was matched above")
-        };
-        Ok(RecoverBeginSource::Ready {
-            user_text: text.clone(),
-            source: RuntimeSourceSnapshot {
-                session_id: turn.session_id.clone(),
-                run_id: turn.run_id.clone(),
-                observed_state_revision: entry.revision,
-                source: RuntimeSourceKind::ConversationItem {
-                    item_id: item.item_id.clone(),
-                    item_revision: item.revision,
-                },
-                bytes: text.as_bytes().to_vec(),
-            },
-        })
-    }
-
     pub(crate) fn conversation_source(
         state: &StateStore,
         session_id: &str,
@@ -423,35 +197,6 @@ impl RuntimeStore {
                 item_revision: item.revision,
             },
             bytes,
-        }))
-    }
-
-    pub(crate) fn matching_user_source(
-        state: &StateStore,
-        session_id: &str,
-        run_id: &str,
-        expected_text: &str,
-    ) -> anyhow::Result<Option<RuntimeSourceSnapshot>> {
-        let Some((entry, turn)) = conversation_entry(state, session_id, run_id)? else {
-            return Ok(None);
-        };
-        let Some(item) = turn.items.iter().find(|item| {
-            matches!(
-                &item.content,
-                ConversationItemContent::UserMessage { text, .. } if text == expected_text
-            )
-        }) else {
-            return Ok(None);
-        };
-        Ok(Some(RuntimeSourceSnapshot {
-            session_id: turn.session_id.clone(),
-            run_id: turn.run_id.clone(),
-            observed_state_revision: entry.revision,
-            source: RuntimeSourceKind::ConversationItem {
-                item_id: item.item_id.clone(),
-                item_revision: item.revision,
-            },
-            bytes: expected_text.as_bytes().to_vec(),
         }))
     }
 
@@ -539,10 +284,6 @@ impl RuntimeStore {
                 Ok(serde_json::to_vec(&call)?)
             }
         }
-    }
-
-    pub(crate) fn run_is_terminal(state: &StateStore, run_id: &str) -> anyhow::Result<bool> {
-        Ok(runtime_run(state, run_id)?.is_some_and(|run| run.status != RunStatus::Running))
     }
 
     /// Missing legacy ownership is unclaimed. A durable JSON null is an
@@ -1774,10 +1515,6 @@ fn turn_tool_call_index_key(turn_id: &str, tool_call_id: &str) -> Vec<u8> {
     key
 }
 
-fn state_identity(state: &StateStore) -> usize {
-    std::ptr::from_ref(state) as usize
-}
-
 fn terminal_tool_outcome_ids_from_state(
     state: &StateStore,
     turn_id: &str,
@@ -1798,13 +1535,6 @@ fn terminal_tool_outcome_ids_from_state(
             .cmp(&(right.started_at_ts, right.tool_call_id.as_str()))
     });
     Ok(calls.into_iter().map(|call| call.tool_call_id).collect())
-}
-
-fn runtime_run(state: &StateStore, run_id: &str) -> anyhow::Result<Option<RunRecord>> {
-    state
-        .get(NS_RUNS, run_id.as_bytes())?
-        .map(|entry| serde_json::from_value(entry.value).map_err(Into::into))
-        .transpose()
 }
 
 fn conversation_entry(
@@ -1831,52 +1561,6 @@ fn conversation_text_bytes(content: &ConversationItemContent) -> anyhow::Result<
         ConversationItemContent::UserMessage { text, .. }
         | ConversationItemContent::AssistantMessage { text } => Ok(text.as_bytes().to_vec()),
         _ => anyhow::bail!("only user or assistant messages can back text evidence"),
-    }
-}
-
-fn recovered_terminal_status(
-    run: Option<&RunRecord>,
-    turn: &ConversationTurnRecord,
-) -> Option<ConversationStatus> {
-    if let Some(run) = run {
-        return match run.status {
-            RunStatus::Running => {
-                (turn.status != ConversationStatus::Running).then_some(turn.status)
-            }
-            RunStatus::Completed => Some(ConversationStatus::Completed),
-            RunStatus::Failed => Some(ConversationStatus::Failed),
-            RunStatus::Cancelled => Some(ConversationStatus::Cancelled),
-            RunStatus::Interrupted => Some(ConversationStatus::Interrupted),
-        };
-    }
-    (turn.status != ConversationStatus::Running).then_some(turn.status)
-}
-
-fn finalize_recovered_conversation(
-    turn: &mut ConversationTurnRecord,
-    status: ConversationStatus,
-    completed_at_ts: Option<u64>,
-    error: Option<String>,
-) {
-    let completed_at_ts = completed_at_ts
-        .or(turn.completed_at_ts)
-        .unwrap_or_else(now_u64);
-    turn.status = status;
-    turn.completed_at_ts = Some(completed_at_ts);
-    turn.elapsed_ms = Some(completed_at_ts.saturating_sub(turn.started_at_ts));
-    turn.error = match status {
-        ConversationStatus::Completed => None,
-        ConversationStatus::Failed
-        | ConversationStatus::Cancelled
-        | ConversationStatus::Interrupted => error.or_else(|| Some("turn terminated".to_string())),
-        ConversationStatus::Running => None,
-    };
-    for item in &mut turn.items {
-        if item.status == ConversationStatus::Running {
-            item.status = status;
-            item.completed_at_ts = Some(completed_at_ts);
-            item.revision = item.revision.saturating_add(1);
-        }
     }
 }
 
@@ -1969,18 +1653,13 @@ fn strip_dynamic_context(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use mmdb::{NamespacedStateMutation, StateMutation};
-
     use crate::runtime::conversation::{
         ConversationItemContent, ConversationItemRecord, ConversationStatus, ConversationTurnRecord,
     };
     use crate::runtime::run::RunKind;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
 
-    use super::{
-        scoped_prefix, RecoverBeginSource, RecoveredTerminalStatus, RuntimeSourceKind,
-        RuntimeStore, NS_CONVERSATION_TURNS, NS_TOOL_CALLS,
-    };
+    use super::{RuntimeStore, NS_TOOL_CALLS};
 
     #[tokio::test]
     async fn runtime_records_reopen_from_a_standalone_state_store() {
@@ -2073,98 +1752,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_memory_commit_atomically_composes_conversation_and_outbox() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
-
-        let mut turn =
-            ConversationTurnRecord::new("session-1", "run-1", RunKind::Chat, "Remember tea");
-        store.upsert_conversation_turn(&turn).await.unwrap();
-        turn.status = ConversationStatus::Completed;
-        turn.completed_at_ts = Some(1);
-
-        RuntimeStore::commit_terminal_memory(
-            store.state(),
-            store.terminal_conversation_commit(&turn).unwrap(),
-            vec![NamespacedStateMutation::new(
-                "assistant_memory.outbox.test",
-                StateMutation::Put {
-                    key: b"run-1".to_vec(),
-                    value: serde_json::json!({"state": "pending"}),
-                    expected_revision: Some(0),
-                },
-            )],
-        )
-        .unwrap();
-
-        let persisted = store
-            .get_conversation_turn("session-1", "run-1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(persisted.status, ConversationStatus::Completed);
-        assert_eq!(
-            store
-                .state()
-                .get("assistant_memory.outbox.test", b"run-1")
-                .unwrap()
-                .unwrap()
-                .value,
-            serde_json::json!({"state": "pending"})
-        );
-
-        let mut conflicted =
-            ConversationTurnRecord::new("session-1", "run-2", RunKind::Chat, "Remember coffee");
-        store.upsert_conversation_turn(&conflicted).await.unwrap();
-        store
-            .state()
-            .put(
-                "assistant_memory.outbox.test",
-                b"run-2",
-                serde_json::json!({"state": "already-present"}),
-            )
-            .unwrap();
-        conflicted.status = ConversationStatus::Failed;
-        conflicted.completed_at_ts = Some(2);
-        let error = RuntimeStore::commit_terminal_memory(
-            store.state(),
-            store.terminal_conversation_commit(&conflicted).unwrap(),
-            vec![NamespacedStateMutation::new(
-                "assistant_memory.outbox.test",
-                StateMutation::Put {
-                    key: b"run-2".to_vec(),
-                    value: serde_json::json!({"state": "replacement"}),
-                    expected_revision: Some(0),
-                },
-            )],
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("revision conflict"));
-        assert_eq!(
-            store
-                .get_conversation_turn("session-1", "run-2")
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            ConversationStatus::Running
-        );
-    }
-
-    #[tokio::test]
-    async fn recovered_terminal_turn_is_runtime_neutral_and_uses_the_turn_index() {
+    async fn runtime_source_lookup_and_tamper_verification() {
         let temp = tempfile::tempdir().unwrap();
         let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
         let mut turn =
             ConversationTurnRecord::new("session-1", "run-1", RunKind::Chat, "Remember tea");
-        turn.status = ConversationStatus::Interrupted;
-        turn.completed_at_ts = Some(42);
         turn.items.push(ConversationItemRecord {
             source: None,
             item_id: "assistant-1".to_string(),
             sequence: 1,
             revision: 1,
-            status: ConversationStatus::Interrupted,
+            status: ConversationStatus::Completed,
             started_at_ts: 40,
             completed_at_ts: Some(42),
             content: ConversationItemContent::AssistantMessage {
@@ -2172,16 +1770,6 @@ mod tests {
             },
         });
         store.upsert_conversation_turn(&turn).await.unwrap();
-        let mut unrelated_conversation_key = scoped_prefix("session-1");
-        unrelated_conversation_key.push(0);
-        store
-            .state()
-            .put(
-                NS_CONVERSATION_TURNS,
-                unrelated_conversation_key,
-                serde_json::json!({"not": "a conversation"}),
-            )
-            .unwrap();
         store
             .record_tool_call_start(
                 "session-1",
@@ -2202,31 +1790,23 @@ mod tests {
             )
             .await
             .unwrap();
-        store
-            .state()
-            .put(
-                NS_TOOL_CALLS,
-                b"unrelated-corrupt-record",
-                serde_json::json!({"not": "a tool call"}),
-            )
-            .unwrap();
 
-        let begin =
-            RuntimeStore::recover_begin_source(store.state(), "session-1", "run-1").unwrap();
-        let RecoverBeginSource::Ready { user_text, source } = begin else {
-            panic!("terminal turn has a canonical begin source");
-        };
-        assert_eq!(user_text, "Remember tea");
-        assert_eq!(source.bytes, b"Remember tea");
-        assert!(matches!(
-            source.source,
-            RuntimeSourceKind::ConversationItem { .. }
-        ));
         let assistant =
             RuntimeStore::conversation_source(store.state(), "session-1", "run-1", "assistant-1")
                 .unwrap()
                 .expect("assistant source");
         assert_eq!(assistant.bytes, b"I will remember");
+        assert_eq!(
+            RuntimeStore::resolve_source(
+                store.state(),
+                &assistant.session_id,
+                &assistant.run_id,
+                assistant.observed_state_revision,
+                &assistant.source,
+            )
+            .unwrap(),
+            b"I will remember"
+        );
         let tool = RuntimeStore::tool_source(store.state(), "session-1", "run-1", "call-1")
             .unwrap()
             .expect("terminal tool source");
@@ -2241,15 +1821,6 @@ mod tests {
             .unwrap(),
             tool.bytes
         );
-
-        let recovered = RuntimeStore::recover_terminal_turn(store.state(), "session-1", "run-1")
-            .unwrap()
-            .expect("terminal conversation is recoverable");
-
-        assert_eq!(recovered.status, RecoveredTerminalStatus::Interrupted);
-        assert_eq!(recovered.committed_assistant_message_id, None);
-        assert!(recovered.model_started);
-        assert_eq!(recovered.tool_outcome_ids, ["call-1"]);
     }
 
     #[tokio::test]

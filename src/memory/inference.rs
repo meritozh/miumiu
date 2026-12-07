@@ -155,6 +155,17 @@ mod tests {
         stop_reason: StopReason,
     }
 
+    impl FakeRouter {
+        fn new(responses: Vec<&str>, stop_reason: StopReason) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into_iter().map(str::to_string).collect()),
+                tasks: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                stop_reason,
+            })
+        }
+    }
+
     #[async_trait]
     impl ModelCompletion for FakeRouter {
         async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
@@ -216,14 +227,8 @@ mod tests {
             providers: HashMap::new(),
             routing: HashMap::from([
                 (TaskType::Chat, route("openai", None)),
-                (
-                    TaskType::MemoryDream,
-                    route(memory_provider, memory_fallback),
-                ),
-                (
-                    TaskType::MemoryLawyer,
-                    route(memory_provider, memory_fallback),
-                ),
+                (TaskType::MemoryDream, route(memory_provider, memory_fallback)),
+                (TaskType::MemoryLawyer, route(memory_provider, memory_fallback)),
                 (TaskType::General, route("openai", None)),
             ]),
             enabled_providers: None,
@@ -233,20 +238,17 @@ mod tests {
     }
 
     #[test]
-    fn dream_json_rejects_unknown_fields_and_unsupplied_tokens() {
-        let unknown =
-            serde_json::from_str::<DreamOutput>(r#"{"changes":[],"unexpected":"authority"}"#);
-        assert!(unknown.is_err());
-
+    fn dream_json_and_sensitivity_filters_enforce_boundaries() {
+        assert!(
+            serde_json::from_str::<DreamOutput>(r#"{"changes":[],"unexpected":"authority"}"#)
+                .is_err()
+        );
         let invented: DreamOutput = serde_json::from_str(
             r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers tea","evidence":["invented"]}]}"#,
         )
         .unwrap();
         assert!(invented.validate_for(&input()).is_err());
-    }
 
-    #[test]
-    fn sensitivity_filter_recognizes_common_credential_shapes_without_echoing_context() {
         for value in [
             "password=hunter2",
             "Authorization: Bearer abcdef",
@@ -262,55 +264,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dream_and_lawyer_use_distinct_routes_without_tools() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![
-                r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers tea","evidence":["e0"]}]}"#.into(),
-                r#"{"verdict":"approve","findings":[]}"#.into(),
-            ]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
+    async fn dream_and_lawyer_use_distinct_routes_without_tools_and_reject_invalid_json() {
+        let router = FakeRouter::new(
+            vec![
+                r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers tea","evidence":["e0"]}]}"#,
+                r#"{"verdict":"approve","findings":[]}"#,
+            ],
+            StopReason::Stop,
+        );
         let inference = LlmMemoryInference::trusted_for_test(router.clone());
         let dream_input = input();
         let proposal = inference.dream(&dream_input).await.unwrap();
-        let lawyer_input = LawyerInput::new(dream_input, proposal).unwrap();
-        inference.lawyer(&lawyer_input).await.unwrap();
-
+        inference
+            .lawyer(&LawyerInput::new(dream_input, proposal).unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             *router.tasks.lock().unwrap(),
             vec![TaskType::MemoryDream, TaskType::MemoryLawyer]
         );
-    }
 
-    #[tokio::test]
-    async fn malformed_model_output_is_rejected() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec!["not json".into()]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
-        let inference = LlmMemoryInference::trusted_for_test(router);
-        assert!(inference.dream(&input()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn truncated_json_response_is_rejected_even_when_parseable() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![r#"{"changes":[]}"#.into()]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Length,
-        });
-        let inference = LlmMemoryInference::trusted_for_test(router);
-
-        assert!(inference.dream(&input()).await.is_err());
+        for (response, stop_reason) in [
+            ("not json", StopReason::Stop),
+            (r#"{"changes":[]}"#, StopReason::Length),
+        ] {
+            let err_router = FakeRouter::new(vec![response], stop_reason);
+            assert!(LlmMemoryInference::trusted_for_test(err_router)
+                .dream(&input())
+                .await
+                .is_err());
+        }
     }
 
     #[test]
-    fn production_prompts_define_every_output_variant_and_field_grammar() {
+    fn prompts_verdict_invariants_and_provider_trust_gates_hold() {
         for required in [
             "create_claim",
             "create_entity",
@@ -340,10 +327,7 @@ mod tests {
                 "missing {required}"
             );
         }
-    }
 
-    #[test]
-    fn lawyer_verdict_cannot_contradict_its_structured_findings() {
         let dream = input();
         let proposal = DreamOutput {
             changes: vec![DreamChange::CreateClaim {
@@ -369,29 +353,20 @@ mod tests {
         }
         .validate_for(&lawyer_input)
         .is_err());
-    }
 
-    #[test]
-    fn independent_memory_provider_and_every_untrusted_fallback_fail_closed() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(Vec::new()),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
+        let router = FakeRouter::new(vec![], StopReason::Stop);
+        assert!(
+            LlmMemoryInference::from_config(router.clone(), &llm_config("anthropic", None, Vec::new()))
+                .is_err()
+        );
         assert!(LlmMemoryInference::from_config(
             router.clone(),
-            &llm_config("anthropic", None, Vec::new())
+            &llm_config("openai", Some("anthropic"), Vec::new()),
         )
         .is_err());
         assert!(LlmMemoryInference::from_config(
             router.clone(),
-            &llm_config("openai", Some("anthropic"), Vec::new())
-        )
-        .is_err());
-        assert!(LlmMemoryInference::from_config(
-            router.clone(),
-            &llm_config("anthropic", Some("anthropic"), vec![ProviderId::Anthropic])
+            &llm_config("anthropic", Some("anthropic"), vec![ProviderId::Anthropic]),
         )
         .is_ok());
         assert!(LlmMemoryInference::from_config(
@@ -402,28 +377,25 @@ mod tests {
                 enabled_providers: None,
                 disabled_providers: Vec::new(),
                 memory_inference: MemoryInferenceConfig::default(),
-            }
+            },
         )
         .is_ok());
     }
 
     #[tokio::test]
-    async fn user_assistant_and_candidate_secrets_are_structurally_redacted_before_routing() {
+    async fn secrets_are_redacted_before_routing_and_blocked_in_model_outputs() {
         const USER_SECRET: &str = "USER_SECRET_742a5890";
         const ASSISTANT_SECRET: &str = "ASSISTANT_SECRET_3ea9f791";
         const CLAIM_SECRET: &str = "CLAIM_SECRET_0ddf1169";
         const ENTITY_SECRET: &str = "ENTITY_SECRET_1728f07a";
         const EVIDENCE_SECRET: &str = "EVIDENCE_SECRET_665fac37";
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![r#"{"changes":[]}"#.into()]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
+        const MODEL_SECRET: &str = "MODEL_SECRET_c35961e0";
+
+        let router = FakeRouter::new(vec![r#"{"changes":[]}"#], StopReason::Stop);
         let inference = LlmMemoryInference::trusted_for_test(router.clone());
-        let mut input = input();
-        input.evidence[0].text = format!("remember {USER_SECRET}");
-        input.evidence.push(DreamEvidence {
+        let mut dream_input = input();
+        dream_input.evidence[0].text = format!("remember {USER_SECRET}");
+        dream_input.evidence.push(DreamEvidence {
             token: EvidenceToken::for_index(1),
             class: EvidenceClass::AssistantCommitment,
             temporal: TemporalFacts::observed_at(101).into(),
@@ -432,8 +404,8 @@ mod tests {
             },
             text: format!("I promise {ASSISTANT_SECRET}"),
         });
-        input.candidates[0].text = format!("prior fact {CLAIM_SECRET}");
-        input.candidates.push(DreamCandidate {
+        dream_input.candidates[0].text = format!("prior fact {CLAIM_SECRET}");
+        dream_input.candidates.push(DreamCandidate {
             token: CandidateToken::for_index(1),
             kind: CandidateKind::Entity,
             temporal: TemporalFacts::observed_at(90).into(),
@@ -443,7 +415,7 @@ mod tests {
             relation: None,
             text: format!("private identity {ENTITY_SECRET}"),
         });
-        input.candidates.push(DreamCandidate {
+        dream_input.candidates.push(DreamCandidate {
             token: CandidateToken::for_index(2),
             kind: CandidateKind::Evidence,
             temporal: TemporalFacts::observed_at(80).into(),
@@ -454,8 +426,7 @@ mod tests {
             text: format!("older assertion {EVIDENCE_SECRET}"),
         });
 
-        inference.dream(&input).await.unwrap();
-
+        inference.dream(&dream_input).await.unwrap();
         let routed = serde_json::to_string(&*router.requests.lock().unwrap()).unwrap();
         for secret in [
             USER_SECRET,
@@ -467,28 +438,20 @@ mod tests {
             assert!(!routed.contains(secret), "provider request leaked {secret}");
         }
         assert_eq!(routed.matches(SENSITIVE_ITEM_WITHHELD).count(), 5);
-    }
 
-    #[tokio::test]
-    async fn secret_looking_model_output_is_rejected() {
-        const MODEL_SECRET: &str = "MODEL_SECRET_c35961e0";
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![format!(
+        let bad_router = FakeRouter::new(
+            vec![&format!(
                 r#"{{"changes":[{{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"{MODEL_SECRET}","evidence":["e0"]}}]}}"#
-            )]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
-        let inference = LlmMemoryInference::trusted_for_test(router);
+            )],
+            StopReason::Stop,
+        );
+        assert!(LlmMemoryInference::trusted_for_test(bad_router)
+            .dream(&input())
+            .await
+            .is_err());
 
-        assert!(inference.dream(&input()).await.is_err());
-    }
-
-    #[test]
-    fn every_model_authored_text_field_has_the_native_payload_sensitivity_gate() {
         let secret = "MODEL_PRIVATE_554c3936";
-        let outputs = [
+        for output in [
             DreamOutput {
                 changes: vec![DreamChange::CreateEntity {
                     draft: DraftToken::for_index(0),
@@ -521,8 +484,7 @@ mod tests {
                     qualifier: Some(secret.into()),
                 }],
             },
-        ];
-        for output in outputs {
+        ] {
             assert!(output.validate_provider_safe().is_err());
         }
     }

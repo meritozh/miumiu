@@ -11,9 +11,7 @@ use crate::llm::types::{content_parts_text, ChatContentPart};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
-#[cfg(test)]
-use crate::memory::system::BeginTurn;
-use crate::memory::system::{AssistantMemory, OperatorMemoryHandle, RuntimeMemoryHandle};
+use crate::memory::system::{AssistantMemory, RuntimeMemoryHandle};
 #[cfg(test)]
 use crate::plugins::AgentPlugin;
 use crate::runtime::context::ContextCoordinator;
@@ -41,7 +39,9 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::task::JoinSet;
 
 const MCP_STARTUP_BUDGET_SECS: u64 = 35;
+#[cfg(any(test, feature = "feature-memory"))]
 const MEMORY_WORKER_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(any(test, feature = "feature-memory"))]
 const MEMORY_WORKER_STALL_RETRY_DELAYS: [std::time::Duration; 2] = [
     std::time::Duration::from_secs(1),
     std::time::Duration::from_secs(2),
@@ -1090,6 +1090,7 @@ fn reap_finished_tasks(tasks: &mut JoinSet<()>, label: &str) {
     }
 }
 
+#[cfg(any(test, feature = "feature-memory"))]
 pub(crate) async fn memory_worker_loop(
     memory: Arc<AssistantMemory>,
     mut wakeups: mpsc::Receiver<()>,
@@ -1097,8 +1098,6 @@ pub(crate) async fn memory_worker_loop(
     while wakeups.recv().await.is_some() {
         while wakeups.try_recv().is_ok() {}
         let mut stalled_retries = 0;
-        let mut pass_start_cursor: Option<Option<Vec<u8>>> = None;
-        let mut pass_wrapped = false;
         loop {
             match memory.drain(MEMORY_WORKER_DRAIN_BUDGET).await {
                 Ok(report) if report.fully_drained => break,
@@ -1110,35 +1109,10 @@ pub(crate) async fn memory_worker_loop(
                     break;
                 }
                 Ok(report) if report.retired_jobs > 0 => {
-                    // A bounded batch left the scheduler. Yield so live turns
-                    // can acquire short memory gates, then continue this same
-                    // wake until even very large startup backlogs are drained.
                     stalled_retries = 0;
-                    pass_start_cursor = None;
-                    pass_wrapped = false;
                     tokio::task::yield_now().await;
                 }
                 Ok(report) => {
-                    let start_cursor = pass_start_cursor
-                        .get_or_insert_with(|| report.scheduler_cursor_before.clone());
-                    pass_wrapped |= report.scheduler_wrapped;
-                    let completed_pass = match start_cursor {
-                        None => report.scheduler_reached_end,
-                        Some(start_cursor) => {
-                            pass_wrapped
-                                && (report.scheduler_reached_end
-                                    || report
-                                        .scheduler_cursor_after
-                                        .as_deref()
-                                        .is_some_and(|after| after >= start_cursor.as_slice()))
-                        }
-                    };
-                    if !completed_pass {
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
-                    pass_start_cursor = None;
-                    pass_wrapped = false;
                     let Some(delay) = MEMORY_WORKER_STALL_RETRY_DELAYS.get(stalled_retries) else {
                         tracing::debug!(
                             pending_jobs = report.pending_jobs,
@@ -1306,10 +1280,8 @@ pub struct Runtime {
     bundle_name: &'static str,
     compiled_features: &'static [&'static str],
     pub(crate) store: Arc<RuntimeStore>,
-    #[cfg(test)]
     pub(crate) memory: Option<Arc<AssistantMemory>>,
     pub(crate) runtime_memory: Option<RuntimeMemoryHandle>,
-    operator_memory: Option<OperatorMemoryHandle>,
     #[cfg(test)]
     pub(crate) run_engine: Arc<RunEngine>,
     pub(crate) graph_engine: Option<Arc<GraphEngine>>,
@@ -1454,11 +1426,11 @@ impl Runtime {
         &self,
         command: crate::memory::system::OperatorMemoryCommand,
     ) -> anyhow::Result<crate::memory::system::MemoryResponse> {
-        let operator = self
-            .operator_memory
+        let memory = self
+            .memory
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("knowledge/memory is not available in this bundle"))?;
-        let response = operator.execute(command).await?;
+        let response = memory.execute_operator(command).await?;
         if let Some(wakeup) = &self.memory_wakeup_tx {
             wake_memory_worker_after_operator_response(&response, wakeup);
         }
@@ -1516,16 +1488,12 @@ impl Runtime {
             work: work_services,
             cleanup,
         } = composition;
-        #[cfg(test)]
         let memory = memory_services
             .as_ref()
             .map(|services| services.memory.clone());
         let runtime_memory = memory_services
             .as_ref()
             .map(|services| services.runtime.clone());
-        let operator_memory = memory_services
-            .as_ref()
-            .map(|services| services.operator.clone());
         let memory_wakeup_tx = memory_services
             .as_ref()
             .map(|services| services.wakeup_tx.clone());
@@ -1549,10 +1517,8 @@ impl Runtime {
             store,
             context,
             router: llm_router,
-            #[cfg(test)]
             memory,
             runtime_memory,
-            operator_memory,
             #[cfg(test)]
             run_engine: runs,
             graph_engine,
@@ -2243,9 +2209,10 @@ mod tests {
     use crate::memory::inference::{
         DreamInput, DreamOutput, LawyerInput, LawyerOutput, MemoryInference,
     };
+    #[cfg(feature = "feature-memory")]
+    use crate::memory::system::{OperatorMemoryCommand, UserClaimDomain};
     use crate::memory::system::{
-        MemoryOutboxJob, MemoryOutboxJobState, MemoryResponse, OperatorMemoryCommand,
-        TerminalTurnRef, UserClaimDomain,
+        MemoryOutboxJob, MemoryOutboxJobState, MemoryResponse, TerminalTurnOutcome,
     };
     use crate::runtime::run::{RunStatus, StepStatus};
     use async_trait::async_trait;
@@ -2743,7 +2710,7 @@ mod tests {
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let dream_called = Arc::new(tokio::sync::Notify::new());
         let dream_calls = Arc::new(AtomicUsize::new(0));
-        let bootstrap = AssistantMemory::bootstrap_with_inference(
+        let memory = Arc::new(AssistantMemory::with_inference(
             memory_db,
             store.clone(),
             Arc::new(NoChangesMemoryInference {
@@ -2751,47 +2718,28 @@ mod tests {
                 dream_calls,
                 expected_calls: 1,
             }),
-        );
-        let run_id = "background-memory-run";
-        let mut conversation = ConversationTurnRecord::new(
-            "session-1",
-            run_id,
-            RunKind::Chat,
-            "remember this terminal turn",
-        );
-        store.upsert_conversation_turn(&conversation).await.unwrap();
-        let prepared = bootstrap
-            .memory
-            .begin_turn(BeginTurn::new(
+        ));
+        memory
+            .enqueue_turn_job(
                 "session-1",
-                run_id,
+                "background-memory-run",
                 "remember this terminal turn",
-            ))
-            .await
-            .unwrap();
-        conversation.status = ConversationStatus::Completed;
-        conversation.completed_at_ts = Some(1_700_000_000_000);
-        bootstrap
-            .memory
-            .end_turn(
-                prepared.token,
-                TerminalTurnRef::completed(
-                    run_id,
-                    store.terminal_conversation_commit(&conversation).unwrap(),
-                    None,
-                ),
+                TerminalTurnOutcome::Completed {
+                    committed_assistant_message_id: None,
+                },
+                Vec::new(),
             )
             .await
             .unwrap();
 
         let (wakeup_tx, wakeup_rx) = mpsc::channel(1);
-        let worker = tokio::spawn(memory_worker_loop(bootstrap.memory.clone(), wakeup_rx));
+        let worker = tokio::spawn(memory_worker_loop(memory.clone(), wakeup_rx));
         wakeup_tx.try_send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), dream_called.notified())
             .await
             .unwrap();
 
-        let report = wait_for_background_memory_drain(&bootstrap.memory).await;
+        let report = wait_for_background_memory_drain(&memory).await;
         assert!(report.fully_drained);
         assert_eq!(report.pending_jobs, 0);
         worker.abort();
@@ -2806,7 +2754,7 @@ mod tests {
         let dream_called = Arc::new(tokio::sync::Notify::new());
         let dream_calls = Arc::new(AtomicUsize::new(0));
         let job_count = crate::memory::system::MAX_DRAIN_BATCH * 3 + 1;
-        let bootstrap = AssistantMemory::bootstrap_with_inference(
+        let memory = Arc::new(AssistantMemory::with_inference(
             memory_db,
             store.clone(),
             Arc::new(NoChangesMemoryInference {
@@ -2814,44 +2762,34 @@ mod tests {
                 dream_calls: dream_calls.clone(),
                 expected_calls: job_count,
             }),
-        );
+        ));
 
         for index in 0..job_count {
             let run_id = format!("startup-backlog-{index:03}");
             let user_text = format!("remember startup item {index}");
-            let mut conversation =
-                ConversationTurnRecord::new("session-1", &run_id, RunKind::Chat, &user_text);
-            store.upsert_conversation_turn(&conversation).await.unwrap();
-            let prepared = bootstrap
-                .memory
-                .begin_turn(BeginTurn::new("session-1", &run_id, &user_text))
-                .await
-                .unwrap();
-            conversation.status = ConversationStatus::Completed;
-            conversation.completed_at_ts = Some(1_700_000_000_000 + index as u64);
-            bootstrap
-                .memory
-                .end_turn(
-                    prepared.token,
-                    TerminalTurnRef::completed(
-                        &run_id,
-                        store.terminal_conversation_commit(&conversation).unwrap(),
-                        None,
-                    ),
+            memory
+                .enqueue_turn_job(
+                    "session-1",
+                    &run_id,
+                    &user_text,
+                    TerminalTurnOutcome::Completed {
+                        committed_assistant_message_id: None,
+                    },
+                    Vec::new(),
                 )
                 .await
                 .unwrap();
         }
 
         let (wakeup_tx, wakeup_rx) = mpsc::channel(1);
-        let worker = tokio::spawn(memory_worker_loop(bootstrap.memory.clone(), wakeup_rx));
+        let worker = tokio::spawn(memory_worker_loop(memory.clone(), wakeup_rx));
         wakeup_tx.try_send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), dream_called.notified())
             .await
             .unwrap();
 
         assert_eq!(dream_calls.load(Ordering::SeqCst), job_count);
-        let report = wait_for_background_memory_drain(&bootstrap.memory).await;
+        let report = wait_for_background_memory_drain(&memory).await;
         assert!(report.fully_drained);
         assert_eq!(report.pending_jobs, 0);
         worker.abort();

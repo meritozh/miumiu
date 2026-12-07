@@ -657,23 +657,13 @@ fn rhai_memory_search_result_json(record: crate::memory::system::MemoryCitation)
 }
 
 async fn run_memory_put(
-    memory: RuntimeMemoryHandle,
-    content: &str,
-    kind: &str,
+    _memory: RuntimeMemoryHandle,
+    _content: &str,
+    _kind: &str,
 ) -> anyhow::Result<Dynamic> {
-    match memory
-        .execute(RuntimeMemoryCommand::RecordExternalEvidence {
-            source_id: format!("workflow:rhai:{kind}"),
-            content: content.to_string(),
-            observed_at_ms: mmdb::now_ms(),
-        })
-        .await?
-    {
-        MemoryResponse::Unsupported { operation, reason } => {
-            anyhow::bail!("{operation} is not available: {reason}")
-        }
-        _ => anyhow::bail!("native memory write returned an unexpected response"),
-    }
+    anyhow::bail!(
+        "runtime.record_external_evidence is not available: native external evidence does not yet retain the caller's source identifier"
+    )
 }
 
 // ── Conversion helpers ──────────────────────────────────────────────────
@@ -758,7 +748,8 @@ mod tests {
         let database =
             Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+        let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
+            .runtime_handle();
 
         let registry = Arc::new(ToolRegistry::new());
         let features = Arc::new(crate::features::standard_snapshot());
@@ -813,7 +804,8 @@ mod tests {
         let database =
             Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = AssistantMemory::bootstrap(database.clone(), runtime.shared_state()).runtime;
+        let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
+            .runtime_handle();
         let context = ContextCoordinator::new(database, runtime).unwrap();
         let registry = Arc::new(ToolRegistry::new());
         let features = Arc::new(crate::features::standard_snapshot());

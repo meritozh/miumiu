@@ -32,12 +32,10 @@ use crate::llm::router::LlmRouter;
 use crate::llm::types::{ProviderId, RouteConfig};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
-use crate::memory::paths::RuntimePaths;
 #[cfg(feature = "feature-memory")]
 use crate::memory::inference::LlmMemoryInference;
-#[cfg(any(test, feature = "feature-memory"))]
-use crate::memory::system::AssistantMemory;
-use crate::memory::system::{OperatorMemoryHandle, RuntimeMemoryHandle};
+use crate::memory::paths::RuntimePaths;
+use crate::memory::system::{AssistantMemory, RuntimeMemoryHandle};
 #[cfg(test)]
 use crate::plugins::AgentPlugin;
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
@@ -172,10 +170,8 @@ pub type DefaultBundle = ResearchBundle;
 pub type DefaultBundle = StandardBundle;
 
 pub(crate) struct MemoryRuntimeServices {
-    #[cfg(test)]
     pub memory: Arc<AssistantMemory>,
     pub runtime: RuntimeMemoryHandle,
-    pub operator: OperatorMemoryHandle,
     pub wakeup_tx: tokio::sync::mpsc::Sender<()>,
 }
 
@@ -833,31 +829,29 @@ async fn start_memory(
         .tool_registrations
         .push(tools.register_scoped(FeatureScopeId::GLOBAL, coordinator.tool())?);
     let inference = Arc::new(LlmMemoryInference::from_config(router.clone(), &config.llm)?);
-    let bootstrap = AssistantMemory::bootstrap_with_inference(
+    let memory = Arc::new(AssistantMemory::with_inference(
         coordinator.database.clone(),
         store.clone(),
         inference,
-    );
-    let report = bootstrap.memory.drain(Duration::ZERO).await?;
+    ));
+    let report = memory.drain(Duration::ZERO).await?;
     if report.pending_jobs > 0 {
         tracing::info!(
             accepted_jobs = report.accepted_jobs,
             pending_jobs = report.pending_jobs,
-            "reconciled memory turn boundaries; projection work remains durable"
+            "drained startup memory outbox; projection work remains durable"
         );
     }
     let (wakeup_tx, wakeup_rx) = tokio::sync::mpsc::channel(1);
     let worker = tokio::spawn(crate::runtime::chat_runtime::memory_worker_loop(
-        bootstrap.memory.clone(),
+        memory.clone(),
         wakeup_rx,
     ));
     let _ = wakeup_tx.try_send(());
-    cleanup.memory = Some((bootstrap.memory.clone(), worker));
+    cleanup.memory = Some((memory.clone(), worker));
     Ok(Arc::new(MemoryRuntimeServices {
-        #[cfg(test)]
-        memory: bootstrap.memory,
-        runtime: bootstrap.runtime,
-        operator: bootstrap.operator,
+        runtime: memory.runtime_handle(),
+        memory,
         wakeup_tx,
     }))
 }

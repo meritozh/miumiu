@@ -128,15 +128,21 @@ mod tests {
     use mmdb::native_memory::MemoryDatabase;
     use mmdb::StateStore;
 
-    #[test]
-    fn unknown_work_format_blocks_reset_before_changing_the_context_era() {
+    fn reset_fixture() -> (tempfile::TempDir, RuntimePaths, String) {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let paths = RuntimePaths::resolve(root.join("client").to_str().unwrap());
         std::fs::create_dir_all(&paths.state_dir).unwrap();
-        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
-        let old_era = database.era_id().to_string();
-        drop(database);
+        let old_era = MemoryDatabase::create_context(&paths.memory_store_dir)
+            .unwrap()
+            .era_id()
+            .to_string();
+        (temp, paths, old_era)
+    }
+
+    #[test]
+    fn preview_and_commit_enforce_work_format_and_digest_and_retire_runtime_state() {
+        let (_temp, paths, old_era) = reset_fixture();
         let state =
             StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();
         state
@@ -147,6 +153,7 @@ mod tests {
             )
             .unwrap();
         drop(state);
+
         let preview = preview_memory_reset(&paths, &[]).unwrap();
         let error = commit_memory_reset(&preview, preview.confirmation_digest(), &[]).unwrap_err();
         assert!(
@@ -155,105 +162,53 @@ mod tests {
                 .contains("work schema 4294967295 is unsupported"),
             "{error}"
         );
-        let database = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
-        assert_eq!(database.era_id().to_string(), old_era);
-    }
+        assert_eq!(
+            MemoryDatabase::open_context(&paths.memory_store_dir)
+                .unwrap()
+                .era_id()
+                .to_string(),
+            old_era
+        );
 
-    #[test]
-    fn exact_digest_replaces_the_closed_memory_store_and_retains_quarantine() {
-        let temp = tempfile::tempdir().unwrap();
-        let canonical_temp = std::fs::canonicalize(temp.path()).unwrap();
-        let paths = RuntimePaths::resolve(canonical_temp.join("client").to_str().unwrap());
-        std::fs::create_dir_all(&paths.state_dir).unwrap();
-        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
-        let old_era = database.era_id().to_string();
-        drop(database);
+        let (_temp2, paths, old_era) = reset_fixture();
+        let runtime =
+            StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();
+        for (ns, key, value) in [
+            ("assistant_memory.outbox.v1", &b"old-run"[..], serde_json::json!({"era": "old"})),
+            (
+                "assistant_memory.evidence_sources.v1",
+                b"old-evidence",
+                serde_json::json!({"sessionId": "session-1"}),
+            ),
+            ("runtime.conversation_turns", b"session-1/old-run", serde_json::json!({"status": "completed"})),
+            ("runtime.workflow_runs", b"workflow-1", serde_json::json!({"status": "completed"})),
+        ] {
+            runtime.put(ns, key, value).unwrap();
+        }
+        drop(runtime);
 
         let preview = preview_memory_reset(&paths, &[]).unwrap();
         assert_eq!(preview.old_store_era_id().as_str(), old_era);
         assert_eq!(preview.canonical_root(), Path::new(&paths.memory_store_dir));
-        assert!(preview.entry_count() > 0);
-        assert!(!preview.confirmation_digest().is_empty());
+        assert!(preview.entry_count() > 0 && !preview.confirmation_digest().is_empty());
+        assert!(commit_memory_reset(&preview, "not-the-digest", &[]).is_err());
 
+        let new_era = preview.new_store_era_id().as_str().to_string();
         let receipt = commit_memory_reset(&preview, preview.confirmation_digest(), &[]).unwrap();
         assert_eq!(receipt.old_store_era_id(), preview.old_store_era_id());
         assert_eq!(receipt.new_store_era_id(), preview.new_store_era_id());
         assert!(receipt.quarantine_path().is_dir());
-
-        let reopened = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
         assert_eq!(
-            reopened.era_id().to_string(),
-            preview.new_store_era_id().as_str()
+            MemoryDatabase::open_context(&paths.memory_store_dir)
+                .unwrap()
+                .era_id()
+                .to_string(),
+            new_era
         );
-    }
-
-    #[test]
-    fn wrong_digest_changes_nothing() {
-        let temp = tempfile::tempdir().unwrap();
-        let canonical_temp = std::fs::canonicalize(temp.path()).unwrap();
-        let paths = RuntimePaths::resolve(canonical_temp.join("client").to_str().unwrap());
-        std::fs::create_dir_all(&paths.state_dir).unwrap();
-        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
-        let old_era = database.era_id();
-        drop(database);
-
-        let preview = preview_memory_reset(&paths, &[]).unwrap();
-        assert!(commit_memory_reset(&preview, "not-the-digest", &[]).is_err());
-        let reopened = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
-        assert_eq!(reopened.era_id(), old_era);
-    }
-
-    #[test]
-    fn reset_retires_memory_runtime_state_but_preserves_conversations_and_workflows() {
-        let temp = tempfile::tempdir().unwrap();
-        let canonical_temp = std::fs::canonicalize(temp.path()).unwrap();
-        let paths = RuntimePaths::resolve(canonical_temp.join("client").to_str().unwrap());
-        std::fs::create_dir_all(&paths.state_dir).unwrap();
-
-        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
-        drop(database);
-        let runtime =
-            StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();
-        runtime
-            .put(
-                "assistant_memory.outbox.v1",
-                b"old-run",
-                serde_json::json!({"era": "old"}),
-            )
-            .unwrap();
-        runtime
-            .put(
-                "assistant_memory.evidence_sources.v1",
-                b"old-evidence",
-                serde_json::json!({"sessionId": "session-1"}),
-            )
-            .unwrap();
-        runtime
-            .put(
-                "runtime.conversation_turns",
-                b"session-1/old-run",
-                serde_json::json!({"status": "completed"}),
-            )
-            .unwrap();
-        runtime
-            .put(
-                "runtime.workflow_runs",
-                b"workflow-1",
-                serde_json::json!({"status": "completed"}),
-            )
-            .unwrap();
-        drop(runtime);
-
-        let preview = preview_memory_reset(&paths, &[]).unwrap();
-        let new_era = preview.new_store_era_id().as_str().to_string();
-        commit_memory_reset(&preview, preview.confirmation_digest(), &[]).unwrap();
 
         let runtime =
             StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();
-        assert!(runtime
-            .get("assistant_memory.outbox.v1", b"old-run")
-            .unwrap()
-            .is_none());
+        assert!(runtime.get("assistant_memory.outbox.v1", b"old-run").unwrap().is_none());
         assert!(runtime
             .get("assistant_memory.evidence_sources.v1", b"old-evidence")
             .unwrap()
@@ -262,10 +217,7 @@ mod tests {
             .get("runtime.conversation_turns", b"session-1/old-run")
             .unwrap()
             .is_some());
-        assert!(runtime
-            .get("runtime.workflow_runs", b"workflow-1")
-            .unwrap()
-            .is_some());
+        assert!(runtime.get("runtime.workflow_runs", b"workflow-1").unwrap().is_some());
         let marker = runtime
             .get("assistant_memory.era.v1", b"active")
             .unwrap()
