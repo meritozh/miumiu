@@ -2,8 +2,6 @@
 //! holds replayable write intents and execution state, never a second history.
 mod read;
 pub use read::{ContextReadRequest, ContextSourcePage};
-mod actions;
-pub use actions::{ActionArgument, ActionBinding};
 mod recovery;
 mod session_index;
 #[cfg(test)]
@@ -70,11 +68,8 @@ pub struct ContextCoordinator {
     write: Mutex<()>,
     session_index_write: Mutex<()>,
     blocking: Arc<crate::runtime::blocking::BlockingTasks>,
-    action_registrations: std::sync::Mutex<Vec<actions::ActionRegistrations>>,
     #[cfg(test)]
     fail_ack: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    fail_action_completion: std::sync::atomic::AtomicBool,
 }
 
 impl ContextCoordinator {
@@ -94,8 +89,6 @@ impl ContextCoordinator {
                     NS_ANCHORS,
                     "context.pending_checkpoints",
                     "context.compact",
-                    "context.action_bindings",
-                    "context.action_completions",
                     "context.dialogue_revision",
                 ] {
                     state.replace_prefix(namespace, [], Vec::new())?;
@@ -113,11 +106,8 @@ impl ContextCoordinator {
             write: Mutex::new(()),
             session_index_write: Mutex::new(()),
             blocking: Arc::default(),
-            action_registrations: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_ack: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            fail_action_completion: std::sync::atomic::AtomicBool::new(false),
         });
         coordinator.runtime.attach_context(&coordinator);
         Ok(coordinator)

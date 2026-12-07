@@ -639,7 +639,6 @@ impl ContextCoordinator {
                 None => break,
             }
         }
-        recovered += self.recover_action_completions().await?;
         Ok(recovered)
     }
 

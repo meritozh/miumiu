@@ -45,13 +45,6 @@ pub(in crate::runtime::context) fn context_ref_schema() -> Value {
     ])
 }
 
-pub(in crate::runtime::context) fn record_pin_schema() -> Value {
-    object([
-        ("record", context_ref_schema()),
-        ("revision", integer(1, u64::MAX)),
-    ])
-}
-
 pub(super) fn input_schema() -> Value {
     let text = json!({"type":"string"});
     let timestamp = json!({"type":"integer"});

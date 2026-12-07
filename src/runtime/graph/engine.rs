@@ -217,12 +217,7 @@ impl GraphEngine {
     }
 
     async fn available_tools(&self, snapshot: &ToolSnapshot) -> anyhow::Result<Vec<ToolContract>> {
-        let mut tools = snapshot.contracts.clone();
-        if let Some(context) = &self.context {
-            let (all, available, _) = context.action_availability().await?;
-            tools.retain(|tool| !all.contains(&tool.name) || available.contains(&tool.name));
-        }
-        Ok(tools)
+        Ok(snapshot.contracts.clone())
     }
 
     pub fn store(&self) -> &GraphStore {

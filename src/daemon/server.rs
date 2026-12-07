@@ -3741,35 +3741,6 @@ async fn context_text_handler(
     }
 }
 
-async fn context_bind_action_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Json(binding): Json<crate::runtime::context::ActionBinding>,
-) -> Response {
-    match runtime
-        .context
-        .bind_action(
-            &runtime.tool_registry,
-            crate::features::FeatureScopeId::GLOBAL,
-            runtime.feature_snapshot(),
-            binding,
-        )
-        .await
-    {
-        Ok(name) => {
-            match runtime.tool_contracts().await {
-                Ok(contracts) => {
-                    if let Some(graph) = runtime.graph_engine_if_available() {
-                        graph.set_tool_contracts(contracts).await;
-                    }
-                }
-                Err(error) => return graph_operation_error("refreshActionContracts", &error),
-            }
-            Json(json!({"ok":true,"tool":name})).into_response()
-        }
-        Err(error) => graph_operation_error("bindAction", &error),
-    }
-}
-
 async fn graph_constraints_handler(
     State(runtime): State<Arc<Runtime>>,
     Path(run_id): Path<String>,
@@ -5412,7 +5383,6 @@ impl ChatServer {
             )
             .route("/context/read", post(context_read_handler))
             .route("/context/source-text", post(context_text_handler))
-            .route("/context/actions/bind", post(context_bind_action_handler))
             .route(
                 "/graph/runs/{run_id}/constraints",
                 post(graph_constraints_handler),
@@ -6987,7 +6957,6 @@ mod tests {
 
         for route in [
             "/context/read",
-            "/context/actions/bind",
             "/graph/runs/unknown/constraints",
         ] {
             let denied = client

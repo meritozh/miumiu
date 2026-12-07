@@ -782,25 +782,13 @@ where
         }
         let mut snapshot_attempt = 0;
         let (tool_snapshot, tools) = loop {
-            let (snapshot, availability_epoch) = if let Some(context) = &params.context {
-                // Reconcile current action availability before freezing the
-                // definitions AND execution handlers for this model response.
-                let (snapshot, epoch) = context
-                    .coordinator
-                    .model_tools(
-                        &params.registry,
-                        params.feature_scope,
-                        &params.feature_snapshot,
-                    )
-                    .await?;
-                (snapshot, Some(epoch))
+            let snapshot = params
+                .registry
+                .snapshot(params.feature_scope, &params.feature_snapshot);
+            let availability_epoch = if let Some(context) = &params.context {
+                Some(context.coordinator.availability_epoch().await?)
             } else {
-                (
-                    params
-                        .registry
-                        .snapshot(params.feature_scope, &params.feature_snapshot),
-                    None,
-                )
+                None
             };
             let snapshot = if let Some(execution) = &params.control.execution {
                 params.registry.execution_snapshot(execution)
