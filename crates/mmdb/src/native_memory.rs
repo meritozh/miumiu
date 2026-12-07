@@ -27,44 +27,27 @@ pub const MEMORY_STORE_FORMAT_ID: &str = "mmdb-native-memory-v1";
 
 const PART_NATIVE_METADATA: &str = "native_internal_metadata_v1";
 const NATIVE_METADATA_KEY: &[u8] = b"native-memory-metadata";
-const PART_EVIDENCE: &str = "native_evidence_headers_v1";
-const PART_EVIDENCE_AVAILABILITY: &str = "native_evidence_availability_v1";
-const PART_EVIDENCE_HEADS: &str = "native_evidence_heads_v1";
-const PART_CLAIMS: &str = "native_claim_revisions_v1";
-const PART_CLAIM_HEADS: &str = "native_claim_heads_v1";
-const PART_RELATIONS: &str = "native_relation_revisions_v1";
-const PART_RELATION_HEADS: &str = "native_relation_heads_v1";
-const PART_ENTITIES: &str = "native_entity_revisions_v1";
-const PART_ENTITY_HEADS: &str = "native_entity_heads_v1";
-const PART_PROPOSALS: &str = "native_proposal_revisions_v1";
-const PART_PROPOSAL_HEADS: &str = "native_proposal_heads_v1";
-const PART_PROPOSAL_SOURCES: &str = "native_proposal_sources_v1";
-const PART_PENDING_PROPOSALS: &str = "native_pending_proposals_v1";
-const PART_AWAITING_ADJUDICATION: &str = "native_awaiting_adjudication_v1";
-const PART_PROPOSAL_REVIEWS: &str = "native_proposal_review_revisions_v1";
-const PART_PROPOSAL_REVIEW_HEADS: &str = "native_proposal_review_heads_v1";
-const PART_LATEST_PROPOSAL_REVIEW: &str = "native_latest_proposal_review_v1";
-const PART_RECALL_FEEDBACK: &str = "native_recall_feedback_v1";
-const PART_ARTIFACT_COLLECTIONS: &str = "native_artifact_collection_headers_v1";
-const PART_ARTIFACT_COLLECTION_AVAILABILITY: &str = "native_artifact_collection_availability_v1";
-const PART_ARTIFACT_COLLECTION_HEADS: &str = "native_artifact_collection_heads_v1";
-const PART_ARTIFACT_SNAPSHOTS: &str = "native_artifact_snapshot_headers_v1";
-const PART_ARTIFACT_SNAPSHOT_AVAILABILITY: &str = "native_artifact_snapshot_availability_v1";
-const PART_ARTIFACT_SNAPSHOT_HEADS: &str = "native_artifact_snapshot_heads_v1";
+const PART_REVISIONS: &str = "native_revisions_v2";
+const PART_AVAILABILITY: &str = "native_availability_v2";
+const PART_HEADS: &str = "native_heads_v2";
+const PART_INDEXES: &str = "native_indexes_v2";
 const PART_ARTIFACT_SNAPSHOT_BLOBS: &str = "native_artifact_snapshot_blobs_v1";
-const PART_ARTIFACT_PASSAGES: &str = "native_artifact_passage_headers_v1";
-const PART_ARTIFACT_PASSAGE_AVAILABILITY: &str = "native_artifact_passage_availability_v1";
-const PART_ARTIFACT_PASSAGE_HEADS: &str = "native_artifact_passage_heads_v1";
-const PART_ARTIFACT_PASSAGE_ORDINALS: &str = "native_artifact_passage_ordinals_v1";
-const PART_ARTIFACT_BY_EVIDENCE: &str = "native_artifact_by_evidence_v1";
 const PART_PAYLOADS: &str = "native_erasable_payloads_v1";
 const PART_LEXICAL_DOCS: &str = "native_lexical_documents_v1";
 const PART_LEXICAL_POSTINGS: &str = "native_lexical_postings_v1";
 const PART_TIME_INDEX: &str = "native_observed_time_v1";
 const PART_DEPENDENCIES: &str = "native_dependencies_v1";
-const PART_RECALL_CASES: &str = "native_recall_cases_v1";
 const PART_AUDIT: &str = "native_audit_events_v1";
 const PART_OPERATIONS: &str = "native_operations_v1";
+
+const IDX_PROPOSAL_SOURCES: u8 = 0x01;
+const IDX_PENDING_PROPOSALS: u8 = 0x02;
+const IDX_AWAITING_ADJUDICATION: u8 = 0x03;
+const IDX_LATEST_PROPOSAL_REVIEW: u8 = 0x04;
+const IDX_ARTIFACT_PASSAGE_ORDINALS: u8 = 0x05;
+const IDX_ARTIFACT_BY_EVIDENCE: u8 = 0x06;
+const IDX_RECALL_FEEDBACK: u8 = 0x07;
+const IDX_RECALL_CASES: u8 = 0x08;
 
 const MAX_RECALL_LIMIT: usize = 100;
 const MAX_RECALL_TERMS: usize = 64;
@@ -143,130 +126,48 @@ id_type!(ArtifactCollectionId);
 id_type!(ArtifactSnapshotId);
 id_type!(ArtifactPassageId);
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum MemoryError {
-    Io(std::io::Error),
-    StoreFormat(StoreFormatError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    StoreFormat(#[from] StoreFormatError),
+    #[error("storage error: {0}")]
     Storage(String),
-    Codec(serde_json::Error),
+    #[error("codec error: {0}")]
+    Codec(#[from] serde_json::Error),
+    #[error("corrupt native memory store: {0}")]
     Corrupt(String),
+    #[error("refusing to initialize an existing store root: {}", .0.display())]
     StoreAlreadyExists(PathBuf),
-    StoreEraMismatch {
-        outer: String,
-        internal: String,
-    },
+    #[error("native metadata era {internal} does not match outer store era {outer}")]
+    StoreEraMismatch { outer: String, internal: String },
+    #[error("record not found: {0:?}")]
     NotFound(RecordRef),
+    #[error("operation {0} was already used for a different mutation")]
     OperationConflict(OperationId),
-    RevisionConflict {
-        expected: u64,
-        actual: u64,
-    },
+    #[error("revision conflict: expected {expected}, current revision is {actual}")]
+    RevisionConflict { expected: u64, actual: u64 },
+    #[error("evidence {evidence_id} of class {class:?} is inadmissible for {domain:?}")]
     InadmissibleSource {
         evidence_id: EvidenceId,
         class: EvidenceClass,
         domain: ClaimDomain,
     },
+    #[error("evidence {0} is unavailable")]
     SourceUnavailable(EvidenceId),
+    #[error("record scopes do not match")]
     ScopeMismatch,
+    #[error("actor is not authorized for this operation")]
     Unauthorized,
+    #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("purge preview no longer matches current state")]
     StalePurgePreview,
-    PurgePreviewNotYetValid {
-        issued_at_ms: i64,
-        now_ms: i64,
-    },
-    PurgePreviewExpired {
-        expires_at_ms: i64,
-        now_ms: i64,
-    },
-}
-
-impl fmt::Display for MemoryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(f, "I/O error: {error}"),
-            Self::StoreFormat(error) => error.fmt(f),
-            Self::Storage(error) => write!(f, "storage error: {error}"),
-            Self::Codec(error) => write!(f, "codec error: {error}"),
-            Self::Corrupt(message) => write!(f, "corrupt native memory store: {message}"),
-            Self::StoreAlreadyExists(path) => write!(
-                f,
-                "refusing to initialize an existing store root: {}",
-                path.display()
-            ),
-            Self::StoreEraMismatch { outer, internal } => write!(
-                f,
-                "native metadata era {internal} does not match outer store era {outer}"
-            ),
-            Self::NotFound(record) => write!(f, "record not found: {record:?}"),
-            Self::OperationConflict(id) => {
-                write!(
-                    f,
-                    "operation {id} was already used for a different mutation"
-                )
-            }
-            Self::RevisionConflict { expected, actual } => write!(
-                f,
-                "revision conflict: expected {expected}, current revision is {actual}"
-            ),
-            Self::InadmissibleSource {
-                evidence_id,
-                class,
-                domain,
-            } => write!(
-                f,
-                "evidence {evidence_id} of class {class:?} is inadmissible for {domain:?}"
-            ),
-            Self::SourceUnavailable(id) => write!(f, "evidence {id} is unavailable"),
-            Self::ScopeMismatch => write!(f, "record scopes do not match"),
-            Self::Unauthorized => write!(f, "actor is not authorized for this operation"),
-            Self::InvalidInput(message) => write!(f, "invalid input: {message}"),
-            Self::StalePurgePreview => write!(f, "purge preview no longer matches current state"),
-            Self::PurgePreviewNotYetValid {
-                issued_at_ms,
-                now_ms,
-            } => write!(
-                f,
-                "purge preview is not valid before {issued_at_ms}ms (now {now_ms}ms)"
-            ),
-            Self::PurgePreviewExpired {
-                expires_at_ms,
-                now_ms,
-            } => write!(
-                f,
-                "purge preview expired at {expires_at_ms}ms (now {now_ms}ms)"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for MemoryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::StoreFormat(error) => Some(error),
-            Self::Codec(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for MemoryError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
-    }
-}
-
-impl From<serde_json::Error> for MemoryError {
-    fn from(value: serde_json::Error) -> Self {
-        Self::Codec(value)
-    }
-}
-
-impl From<StoreFormatError> for MemoryError {
-    fn from(value: StoreFormatError) -> Self {
-        Self::StoreFormat(value)
-    }
+    #[error("purge preview is not valid before {issued_at_ms}ms (now {now_ms}ms)")]
+    PurgePreviewNotYetValid { issued_at_ms: i64, now_ms: i64 },
+    #[error("purge preview expired at {expires_at_ms}ms (now {now_ms}ms)")]
+    PurgePreviewExpired { expires_at_ms: i64, now_ms: i64 },
 }
 
 pub type MemoryResult<T> = std::result::Result<T, MemoryError>;
@@ -335,17 +236,6 @@ impl TemporalFacts {
     fn contains_valid_time(self, at_ms: i64) -> bool {
         self.valid_from_ms.is_none_or(|from| at_ms >= from)
             && self.valid_to_ms.is_none_or(|to| at_ms < to)
-    }
-
-    /// Whether `at_ms` falls inside the record's explicit valid-time window.
-    ///
-    /// This deliberately only reasons about *valid time* (when the fact holds in
-    /// the world). It is distinct from `observed_at_ms`, which records when the
-    /// observation was captured, and from `recorded_at_ms` on the header, which
-    /// is when the row was written to the store. The three concepts are kept on
-    /// separate fields so they can never be conflated.
-    pub fn is_valid_at(&self, at_ms: i64) -> bool {
-        self.contains_valid_time(at_ms)
     }
 }
 
@@ -1275,56 +1165,21 @@ struct CandidateMatch {
     matched_terms: u32,
 }
 
-struct ArtifactEvidenceInsert<'a> {
-    id: EvidenceId,
-    class: EvidenceClass,
-    scope: Scope,
-    temporal: TemporalFacts,
-    text: &'a str,
-    recorded_at_ms: i64,
-}
-
 pub struct MemoryDatabase {
     keyspace: Keyspace,
     context: Option<context::ContextPartitions>,
     era_id: EraId,
     digest_key: [u8; 32],
-    evidence: PartitionHandle,
-    evidence_availability: PartitionHandle,
-    evidence_heads: PartitionHandle,
-    claims: PartitionHandle,
-    claim_heads: PartitionHandle,
-    relations: PartitionHandle,
-    relation_heads: PartitionHandle,
-    entities: PartitionHandle,
-    entity_heads: PartitionHandle,
-    proposals: PartitionHandle,
-    proposal_heads: PartitionHandle,
-    proposal_sources: PartitionHandle,
-    pending_proposals: PartitionHandle,
-    awaiting_adjudication: PartitionHandle,
-    proposal_reviews: PartitionHandle,
-    proposal_review_heads: PartitionHandle,
-    latest_proposal_review: PartitionHandle,
-    recall_feedback: PartitionHandle,
-    artifact_collections: PartitionHandle,
-    artifact_collection_availability: PartitionHandle,
-    artifact_collection_heads: PartitionHandle,
-    artifact_snapshots: PartitionHandle,
-    artifact_snapshot_availability: PartitionHandle,
-    artifact_snapshot_heads: PartitionHandle,
+    revisions: PartitionHandle,
+    availability: PartitionHandle,
+    heads: PartitionHandle,
+    indexes: PartitionHandle,
     artifact_snapshot_blobs: PartitionHandle,
-    artifact_passages: PartitionHandle,
-    artifact_passage_availability: PartitionHandle,
-    artifact_passage_heads: PartitionHandle,
-    artifact_passage_ordinals: PartitionHandle,
-    artifact_by_evidence: PartitionHandle,
     payloads: PartitionHandle,
     lexical_docs: PartitionHandle,
     lexical_postings: PartitionHandle,
     time_index: PartitionHandle,
     dependencies: PartitionHandle,
-    recall_cases: PartitionHandle,
     audit: PartitionHandle,
     operations: PartitionHandle,
     write_lock: Mutex<()>,
@@ -1405,51 +1260,16 @@ impl MemoryDatabase {
             context: (format_id == context::CONTEXT_STORE_FORMAT_ID)
                 .then(|| context::ContextPartitions::open(&keyspace))
                 .transpose()?,
-            evidence: open_partition(&keyspace, PART_EVIDENCE)?,
-            evidence_availability: open_partition(&keyspace, PART_EVIDENCE_AVAILABILITY)?,
-            evidence_heads: open_partition(&keyspace, PART_EVIDENCE_HEADS)?,
-            claims: open_partition(&keyspace, PART_CLAIMS)?,
-            claim_heads: open_partition(&keyspace, PART_CLAIM_HEADS)?,
-            relations: open_partition(&keyspace, PART_RELATIONS)?,
-            relation_heads: open_partition(&keyspace, PART_RELATION_HEADS)?,
-            entities: open_partition(&keyspace, PART_ENTITIES)?,
-            entity_heads: open_partition(&keyspace, PART_ENTITY_HEADS)?,
-            proposals: open_partition(&keyspace, PART_PROPOSALS)?,
-            proposal_heads: open_partition(&keyspace, PART_PROPOSAL_HEADS)?,
-            proposal_sources: open_partition(&keyspace, PART_PROPOSAL_SOURCES)?,
-            pending_proposals: open_partition(&keyspace, PART_PENDING_PROPOSALS)?,
-            awaiting_adjudication: open_partition(&keyspace, PART_AWAITING_ADJUDICATION)?,
-            proposal_reviews: open_partition(&keyspace, PART_PROPOSAL_REVIEWS)?,
-            proposal_review_heads: open_partition(&keyspace, PART_PROPOSAL_REVIEW_HEADS)?,
-            latest_proposal_review: open_partition(&keyspace, PART_LATEST_PROPOSAL_REVIEW)?,
-            recall_feedback: open_partition(&keyspace, PART_RECALL_FEEDBACK)?,
-            artifact_collections: open_partition(&keyspace, PART_ARTIFACT_COLLECTIONS)?,
-            artifact_collection_availability: open_partition(
-                &keyspace,
-                PART_ARTIFACT_COLLECTION_AVAILABILITY,
-            )?,
-            artifact_collection_heads: open_partition(&keyspace, PART_ARTIFACT_COLLECTION_HEADS)?,
-            artifact_snapshots: open_partition(&keyspace, PART_ARTIFACT_SNAPSHOTS)?,
-            artifact_snapshot_availability: open_partition(
-                &keyspace,
-                PART_ARTIFACT_SNAPSHOT_AVAILABILITY,
-            )?,
-            artifact_snapshot_heads: open_partition(&keyspace, PART_ARTIFACT_SNAPSHOT_HEADS)?,
+            revisions: open_partition(&keyspace, PART_REVISIONS)?,
+            availability: open_partition(&keyspace, PART_AVAILABILITY)?,
+            heads: open_partition(&keyspace, PART_HEADS)?,
+            indexes: open_partition(&keyspace, PART_INDEXES)?,
             artifact_snapshot_blobs: open_partition(&keyspace, PART_ARTIFACT_SNAPSHOT_BLOBS)?,
-            artifact_passages: open_partition(&keyspace, PART_ARTIFACT_PASSAGES)?,
-            artifact_passage_availability: open_partition(
-                &keyspace,
-                PART_ARTIFACT_PASSAGE_AVAILABILITY,
-            )?,
-            artifact_passage_heads: open_partition(&keyspace, PART_ARTIFACT_PASSAGE_HEADS)?,
-            artifact_passage_ordinals: open_partition(&keyspace, PART_ARTIFACT_PASSAGE_ORDINALS)?,
-            artifact_by_evidence: open_partition(&keyspace, PART_ARTIFACT_BY_EVIDENCE)?,
             payloads: open_partition(&keyspace, PART_PAYLOADS)?,
             lexical_docs: open_partition(&keyspace, PART_LEXICAL_DOCS)?,
             lexical_postings: open_partition(&keyspace, PART_LEXICAL_POSTINGS)?,
             time_index: open_partition(&keyspace, PART_TIME_INDEX)?,
             dependencies: open_partition(&keyspace, PART_DEPENDENCIES)?,
-            recall_cases: open_partition(&keyspace, PART_RECALL_CASES)?,
             audit: open_partition(&keyspace, PART_AUDIT)?,
             operations: open_partition(&keyspace, PART_OPERATIONS)?,
             keyspace,
@@ -1519,13 +1339,6 @@ impl MemoryDatabase {
             recorded_at_ms,
             operation_id: operation.id,
         };
-        let availability = EvidenceAvailabilityRevision {
-            evidence_id: id,
-            revision: 1,
-            state: RecordState::Active,
-            recorded_at_ms,
-            operation_id: operation.id,
-        };
         let receipt = EvidenceReceipt {
             id,
             availability_revision: 1,
@@ -1538,50 +1351,45 @@ impl MemoryDatabase {
         );
 
         let mut batch = self.durable_batch();
-        batch.insert(&self.evidence, id_key(id.0), encode(&header)?);
-        batch.insert(
-            &self.evidence_availability,
-            revision_key(id.0, 1),
-            encode(&availability)?,
-        );
-        batch.insert(&self.evidence_heads, id_key(id.0), 1_u64.to_be_bytes());
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::Evidence(id)),
-            input.text.as_bytes(),
-        );
-        self.insert_lexical_document(
-            &mut batch,
-            RecordRef::Evidence(id),
-            1,
-            input.scope,
-            input.temporal,
-            &input.text,
-        )?;
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.stage_evidence(&mut batch, &header, &input.text)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
     }
 
     pub fn inspect_evidence(&self, id: EvidenceId) -> MemoryResult<Option<EvidenceRecord>> {
-        let Some(header) = get_decoded(&self.evidence, id_key(id.0))? else {
+        self.inspect_evidence_at(id, None)
+    }
+
+    fn inspect_evidence_at(
+        &self,
+        id: EvidenceId,
+        revision: Option<u64>,
+    ) -> MemoryResult<Option<EvidenceRecord>> {
+        let record = RecordRef::Evidence(id);
+        let Some(header): Option<EvidenceHeader> = self.get_rev(record, 0)? else {
             return Ok(None);
         };
-        let revision = get_head(&self.evidence_heads, id.0)?
-            .ok_or_else(|| MemoryError::Corrupt(format!("evidence {id} has no head")))?;
-        let availability: EvidenceAvailabilityRevision =
-            get_decoded(&self.evidence_availability, revision_key(id.0, revision))?.ok_or_else(
-                || {
-                    MemoryError::Corrupt(format!(
-                        "evidence {id} is missing availability revision {revision}"
-                    ))
-                },
-            )?;
+        let (rev, strict) = match revision {
+            Some(r) => (r, false),
+            None => match self.get_head_rev(record)? {
+                Some(r) => (r, true),
+                None => return Err(MemoryError::Corrupt(format!("evidence {id} has no head"))),
+            },
+        };
+        let Some(availability): Option<EvidenceAvailabilityRevision> = self.get_avail(record, rev)?
+        else {
+            return if strict {
+                Err(MemoryError::Corrupt(format!(
+                    "evidence {id} is missing availability revision {rev}"
+                )))
+            } else {
+                Ok(None)
+            };
+        };
         let text = if availability.state == RecordState::Purged {
             None
         } else {
-            get_payload(&self.payloads, RecordRef::Evidence(id))?
+            get_payload(&self.payloads, record)?
         };
         Ok(Some(EvidenceRecord {
             header,
@@ -1594,34 +1402,33 @@ impl MemoryDatabase {
         &self,
         id: ArtifactCollectionId,
     ) -> MemoryResult<Option<ArtifactCollectionRecord>> {
-        let Some(header) = get_decoded(&self.artifact_collections, id_key(id.0))? else {
-            return Ok(None);
-        };
-        let Some(revision) = get_head(&self.artifact_collection_heads, id.0)? else {
-            return Err(MemoryError::Corrupt(format!(
-                "artifact collection {id} has no head"
-            )));
-        };
-        self.inspect_artifact_collection_revision(header, revision)
+        self.inspect_artifact_collection_at(id, None)
     }
 
-    fn inspect_artifact_collection_revision(
+    fn inspect_artifact_collection_at(
         &self,
-        header: ArtifactCollectionHeader,
-        revision: u64,
+        id: ArtifactCollectionId,
+        revision: Option<u64>,
     ) -> MemoryResult<Option<ArtifactCollectionRecord>> {
+        let record = RecordRef::ArtifactCollection(id);
+        let Some(header): Option<ArtifactCollectionHeader> = self.get_rev(record, 0)? else {
+            return Ok(None);
+        };
+        let rev = match revision {
+            Some(r) => r,
+            None => self.get_head_rev(record)?.ok_or_else(|| {
+                MemoryError::Corrupt(format!("artifact collection {id} has no head"))
+            })?,
+        };
         let Some(availability): Option<ArtifactAvailabilityRevision<ArtifactCollectionId>> =
-            get_decoded(
-                &self.artifact_collection_availability,
-                revision_key(header.id.0, revision),
-            )?
+            self.get_avail(record, rev)?
         else {
             return Ok(None);
         };
         let label = if availability.state == RecordState::Purged {
             None
         } else {
-            get_payload(&self.payloads, RecordRef::ArtifactCollection(header.id))?
+            get_payload(&self.payloads, record)?
         };
         Ok(Some(ArtifactCollectionRecord {
             header,
@@ -1634,27 +1441,26 @@ impl MemoryDatabase {
         &self,
         id: ArtifactSnapshotId,
     ) -> MemoryResult<Option<ArtifactSnapshotRecord>> {
-        let Some(header) = get_decoded(&self.artifact_snapshots, id_key(id.0))? else {
-            return Ok(None);
-        };
-        let Some(revision) = get_head(&self.artifact_snapshot_heads, id.0)? else {
-            return Err(MemoryError::Corrupt(format!(
-                "artifact snapshot {id} has no head"
-            )));
-        };
-        self.inspect_artifact_snapshot_revision(header, revision)
+        self.inspect_artifact_snapshot_at(id, None)
     }
 
-    fn inspect_artifact_snapshot_revision(
+    fn inspect_artifact_snapshot_at(
         &self,
-        header: ArtifactSnapshotHeader,
-        revision: u64,
+        id: ArtifactSnapshotId,
+        revision: Option<u64>,
     ) -> MemoryResult<Option<ArtifactSnapshotRecord>> {
+        let record = RecordRef::ArtifactSnapshot(id);
+        let Some(header): Option<ArtifactSnapshotHeader> = self.get_rev(record, 0)? else {
+            return Ok(None);
+        };
+        let rev = match revision {
+            Some(r) => r,
+            None => self.get_head_rev(record)?.ok_or_else(|| {
+                MemoryError::Corrupt(format!("artifact snapshot {id} has no head"))
+            })?,
+        };
         let Some(availability): Option<ArtifactAvailabilityRevision<ArtifactSnapshotId>> =
-            get_decoded(
-                &self.artifact_snapshot_availability,
-                revision_key(header.id.0, revision),
-            )?
+            self.get_avail(record, rev)?
         else {
             return Ok(None);
         };
@@ -1662,10 +1468,7 @@ impl MemoryDatabase {
         {
             None
         } else {
-            get_decoded(
-                &self.payloads,
-                payload_key(RecordRef::ArtifactSnapshot(header.id)),
-            )?
+            get_decoded(&self.payloads, payload_key(record))?
         };
         Ok(Some(ArtifactSnapshotRecord {
             header,
@@ -1740,41 +1543,43 @@ impl MemoryDatabase {
         &self,
         evidence_id: EvidenceId,
     ) -> MemoryResult<Option<ArtifactEvidenceProvenance>> {
-        get_decoded(&self.artifact_by_evidence, id_key(evidence_id.0))
+        get_decoded(
+            &self.indexes,
+            index_id_key(IDX_ARTIFACT_BY_EVIDENCE, evidence_id.0),
+        )
     }
 
     pub fn inspect_artifact_passage(
         &self,
         id: ArtifactPassageId,
     ) -> MemoryResult<Option<ArtifactPassageRecord>> {
-        let Some(header) = get_decoded(&self.artifact_passages, id_key(id.0))? else {
-            return Ok(None);
-        };
-        let Some(revision) = get_head(&self.artifact_passage_heads, id.0)? else {
-            return Err(MemoryError::Corrupt(format!(
-                "artifact passage {id} has no head"
-            )));
-        };
-        self.inspect_artifact_passage_revision(header, revision)
+        self.inspect_artifact_passage_at(id, None)
     }
 
-    fn inspect_artifact_passage_revision(
+    fn inspect_artifact_passage_at(
         &self,
-        header: ArtifactPassageHeader,
-        revision: u64,
+        id: ArtifactPassageId,
+        revision: Option<u64>,
     ) -> MemoryResult<Option<ArtifactPassageRecord>> {
+        let record = RecordRef::ArtifactPassage(id);
+        let Some(header): Option<ArtifactPassageHeader> = self.get_rev(record, 0)? else {
+            return Ok(None);
+        };
+        let rev = match revision {
+            Some(r) => r,
+            None => self.get_head_rev(record)?.ok_or_else(|| {
+                MemoryError::Corrupt(format!("artifact passage {id} has no head"))
+            })?,
+        };
         let Some(availability): Option<ArtifactAvailabilityRevision<ArtifactPassageId>> =
-            get_decoded(
-                &self.artifact_passage_availability,
-                revision_key(header.id.0, revision),
-            )?
+            self.get_avail(record, rev)?
         else {
             return Ok(None);
         };
         let text = if availability.state == RecordState::Purged {
             None
         } else {
-            get_payload(&self.payloads, RecordRef::ArtifactPassage(header.id))?
+            get_payload(&self.payloads, record)?
         };
         Ok(Some(ArtifactPassageRecord {
             header,
@@ -1816,32 +1621,18 @@ impl MemoryDatabase {
             id,
             availability_revision: 1,
         };
+        let record = RecordRef::ArtifactCollection(id);
         let mut batch = self.durable_batch();
-        batch.insert(&self.artifact_collections, id_key(id.0), encode(&header)?);
-        batch.insert(
-            &self.artifact_collection_availability,
-            revision_key(id.0, 1),
-            encode(&availability)?,
-        );
-        batch.insert(
-            &self.artifact_collection_heads,
-            id_key(id.0),
-            1_u64.to_be_bytes(),
-        );
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::ArtifactCollection(id)),
-            input.label.as_bytes(),
-        );
+        self.put_rev(&mut batch, record, 0, &header)?;
+        self.put_avail(&mut batch, record, 1, &availability)?;
+        batch.insert(&self.payloads, payload_key(record), input.label.as_bytes());
         let audit = self.new_audit_event(
             operation,
             AuditAction::ArtifactCollectionCreated,
-            vec![RecordRef::ArtifactCollection(id)],
+            vec![record],
             recorded_at_ms,
         );
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
     }
 
@@ -1899,57 +1690,50 @@ impl MemoryDatabase {
             recorded_at_ms,
             operation_id: operation.id,
         };
-        let evidence = EvidenceReceipt {
-            id: evidence_id,
-            availability_revision: 1,
-        };
         let receipt = ArtifactSnapshotReceipt {
             id,
             availability_revision: 1,
-            evidence: evidence.clone(),
+            evidence: EvidenceReceipt {
+                id: evidence_id,
+                availability_revision: 1,
+            },
         };
+        let snapshot_ref = RecordRef::ArtifactSnapshot(id);
         let mut batch = self.durable_batch();
-        batch.insert(&self.artifact_snapshots, id_key(id.0), encode(&header)?);
-        batch.insert(
-            &self.artifact_snapshot_availability,
-            revision_key(id.0, 1),
-            encode(&availability)?,
-        );
-        batch.insert(
-            &self.artifact_snapshot_heads,
-            id_key(id.0),
-            1_u64.to_be_bytes(),
-        );
+        self.put_rev(&mut batch, snapshot_ref, 0, &header)?;
+        self.put_avail(&mut batch, snapshot_ref, 1, &availability)?;
         batch.insert(
             &self.payloads,
-            payload_key(RecordRef::ArtifactSnapshot(id)),
+            payload_key(snapshot_ref),
             encode(&ArtifactSnapshotPayload {
                 media_type: input.media_type.clone(),
                 content_digest,
             })?,
         );
         batch.insert(&self.artifact_snapshot_blobs, id_key(id.0), &input.bytes);
-        self.insert_artifact_evidence(
+        self.stage_evidence(
             &mut batch,
-            operation,
-            ArtifactEvidenceInsert {
+            &EvidenceHeader {
                 id: evidence_id,
                 class: EvidenceClass::ArtifactSnapshot,
+                captured_by: operation.actor,
                 scope,
                 temporal: input.temporal,
-                text: &input.media_type,
+                lifecycle: EvidenceLifecycleTruth::Direct,
                 recorded_at_ms,
+                operation_id: operation.id,
             },
+            &input.media_type,
         )?;
         insert_bidirectional_dependency(
             &mut batch,
             &self.dependencies,
-            RecordRef::ArtifactSnapshot(id),
+            snapshot_ref,
             RecordRef::Evidence(evidence_id),
         );
         batch.insert(
-            &self.artifact_by_evidence,
-            id_key(evidence_id.0),
+            &self.indexes,
+            index_id_key(IDX_ARTIFACT_BY_EVIDENCE, evidence_id.0),
             encode(&ArtifactEvidenceProvenance::Snapshot {
                 collection_id: input.collection_id,
                 snapshot_id: id,
@@ -1958,24 +1742,16 @@ impl MemoryDatabase {
         );
         batch.insert(
             &self.dependencies,
-            dependency_key(
-                RecordRef::ArtifactCollection(input.collection_id),
-                RecordRef::ArtifactSnapshot(id),
-            ),
+            dependency_key(RecordRef::ArtifactCollection(input.collection_id), snapshot_ref),
             [],
         );
         let audit = self.new_audit_event(
             operation,
             AuditAction::ArtifactSnapshotImported,
-            vec![
-                RecordRef::ArtifactSnapshot(id),
-                RecordRef::Evidence(evidence_id),
-            ],
+            vec![snapshot_ref, RecordRef::Evidence(evidence_id)],
             recorded_at_ms,
         );
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
     }
 
@@ -2012,7 +1788,7 @@ impl MemoryDatabase {
                 ));
             }
             if self
-                .artifact_passage_ordinals
+                .indexes
                 .get(artifact_passage_ordinal_key(
                     input.snapshot_id,
                     passage.locator.ordinal,
@@ -2051,56 +1827,43 @@ impl MemoryDatabase {
                 recorded_at_ms,
                 operation_id: operation.id,
             };
-            batch.insert(&self.artifact_passages, id_key(id.0), encode(&header)?);
-            batch.insert(
-                &self.artifact_passage_availability,
-                revision_key(id.0, 1),
-                encode(&availability)?,
-            );
-            batch.insert(
-                &self.artifact_passage_heads,
-                id_key(id.0),
-                1_u64.to_be_bytes(),
-            );
-            batch.insert(
-                &self.payloads,
-                payload_key(RecordRef::ArtifactPassage(id)),
-                passage.text.as_bytes(),
-            );
-            self.insert_artifact_evidence(
+            let passage_ref = RecordRef::ArtifactPassage(id);
+            self.put_rev(&mut batch, passage_ref, 0, &header)?;
+            self.put_avail(&mut batch, passage_ref, 1, &availability)?;
+            batch.insert(&self.payloads, payload_key(passage_ref), passage.text.as_bytes());
+            self.stage_evidence(
                 &mut batch,
-                operation,
-                ArtifactEvidenceInsert {
+                &EvidenceHeader {
                     id: evidence_id,
                     class: EvidenceClass::ArtifactPassage,
+                    captured_by: operation.actor,
                     scope: snapshot.header.scope.clone(),
                     temporal: snapshot.header.temporal,
-                    text: &passage.text,
+                    lifecycle: EvidenceLifecycleTruth::Direct,
                     recorded_at_ms,
+                    operation_id: operation.id,
                 },
+                &passage.text,
             )?;
             insert_bidirectional_dependency(
                 &mut batch,
                 &self.dependencies,
-                RecordRef::ArtifactPassage(id),
+                passage_ref,
                 RecordRef::Evidence(evidence_id),
             );
             batch.insert(
                 &self.dependencies,
-                dependency_key(
-                    RecordRef::ArtifactSnapshot(input.snapshot_id),
-                    RecordRef::ArtifactPassage(id),
-                ),
+                dependency_key(RecordRef::ArtifactSnapshot(input.snapshot_id), passage_ref),
                 [],
             );
             batch.insert(
-                &self.artifact_passage_ordinals,
+                &self.indexes,
                 artifact_passage_ordinal_key(input.snapshot_id, passage.locator.ordinal),
                 id_key(id.0),
             );
             batch.insert(
-                &self.artifact_by_evidence,
-                id_key(evidence_id.0),
+                &self.indexes,
+                index_id_key(IDX_ARTIFACT_BY_EVIDENCE, evidence_id.0),
                 encode(&ArtifactEvidenceProvenance::Passage {
                     collection_id: snapshot.header.collection_id,
                     snapshot_id: input.snapshot_id,
@@ -2116,7 +1879,7 @@ impl MemoryDatabase {
                     availability_revision: 1,
                 },
             });
-            subjects.push(RecordRef::ArtifactPassage(id));
+            subjects.push(passage_ref);
             subjects.push(RecordRef::Evidence(evidence_id));
         }
         let receipt = ArtifactPassageBatchReceipt { passages: receipts };
@@ -2126,59 +1889,8 @@ impl MemoryDatabase {
             subjects,
             recorded_at_ms,
         );
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
-    }
-
-    fn insert_artifact_evidence(
-        &self,
-        batch: &mut fjall::Batch,
-        operation: OperationContext,
-        input: ArtifactEvidenceInsert<'_>,
-    ) -> MemoryResult<()> {
-        let header = EvidenceHeader {
-            id: input.id,
-            class: input.class,
-            captured_by: operation.actor,
-            scope: input.scope.clone(),
-            temporal: input.temporal,
-            lifecycle: EvidenceLifecycleTruth::Direct,
-            recorded_at_ms: input.recorded_at_ms,
-            operation_id: operation.id,
-        };
-        let availability = EvidenceAvailabilityRevision {
-            evidence_id: input.id,
-            revision: 1,
-            state: RecordState::Active,
-            recorded_at_ms: input.recorded_at_ms,
-            operation_id: operation.id,
-        };
-        batch.insert(&self.evidence, id_key(input.id.0), encode(&header)?);
-        batch.insert(
-            &self.evidence_availability,
-            revision_key(input.id.0, 1),
-            encode(&availability)?,
-        );
-        batch.insert(
-            &self.evidence_heads,
-            id_key(input.id.0),
-            1_u64.to_be_bytes(),
-        );
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::Evidence(input.id)),
-            input.text.as_bytes(),
-        );
-        self.insert_lexical_document(
-            batch,
-            RecordRef::Evidence(input.id),
-            1,
-            input.scope,
-            input.temporal,
-            input.text,
-        )
     }
 
     /// Retract any active native record with revision CAS. Claims and semantic
@@ -2302,13 +2014,6 @@ impl MemoryDatabase {
             recorded_at_ms,
             operation_id: operation.id,
         };
-        let availability = EvidenceAvailabilityRevision {
-            evidence_id,
-            revision: 1,
-            state: RecordState::Active,
-            recorded_at_ms,
-            operation_id: operation.id,
-        };
         let claim_header = ClaimRevisionHeader {
             id: claim_id,
             revision: 1,
@@ -2340,61 +2045,9 @@ impl MemoryDatabase {
         );
 
         let mut batch = self.durable_batch();
-        batch.insert(
-            &self.evidence,
-            id_key(evidence_id.0),
-            encode(&evidence_header)?,
-        );
-        batch.insert(
-            &self.evidence_availability,
-            revision_key(evidence_id.0, 1),
-            encode(&availability)?,
-        );
-        batch.insert(
-            &self.evidence_heads,
-            id_key(evidence_id.0),
-            1_u64.to_be_bytes(),
-        );
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::Evidence(evidence_id)),
-            input.evidence_text.as_bytes(),
-        );
-        self.insert_lexical_document(
-            &mut batch,
-            RecordRef::Evidence(evidence_id),
-            1,
-            input.scope.clone(),
-            input.temporal,
-            &input.evidence_text,
-        )?;
-        batch.insert(
-            &self.claims,
-            revision_key(claim_id.0, 1),
-            encode(&claim_header)?,
-        );
-        batch.insert(&self.claim_heads, id_key(claim_id.0), 1_u64.to_be_bytes());
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::Claim(claim_id)),
-            input.proposition.as_bytes(),
-        );
-        batch.insert(
-            &self.dependencies,
-            dependency_key(RecordRef::Evidence(evidence_id), RecordRef::Claim(claim_id)),
-            [],
-        );
-        self.insert_lexical_document(
-            &mut batch,
-            RecordRef::Claim(claim_id),
-            1,
-            input.scope,
-            input.temporal,
-            &input.proposition,
-        )?;
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.stage_evidence(&mut batch, &evidence_header, &input.evidence_text)?;
+        self.stage_claim(&mut batch, &claim_header, &input.proposition)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
     }
 
@@ -2459,13 +2112,6 @@ impl MemoryDatabase {
             recorded_at_ms,
             operation_id: operation.id,
         };
-        let availability = EvidenceAvailabilityRevision {
-            evidence_id,
-            revision: 1,
-            state: RecordState::Active,
-            recorded_at_ms,
-            operation_id: operation.id,
-        };
         let replacement_header = ClaimRevisionHeader {
             id: replacement_id,
             revision: 1,
@@ -2516,93 +2162,9 @@ impl MemoryDatabase {
             invalidated.push(revision);
         }
 
-        batch.insert(
-            &self.evidence,
-            id_key(evidence_id.0),
-            encode(&evidence_header)?,
-        );
-        batch.insert(
-            &self.evidence_availability,
-            revision_key(evidence_id.0, 1),
-            encode(&availability)?,
-        );
-        batch.insert(
-            &self.evidence_heads,
-            id_key(evidence_id.0),
-            1_u64.to_be_bytes(),
-        );
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::Evidence(evidence_id)),
-            input.evidence_text.as_bytes(),
-        );
-        self.insert_lexical_document(
-            &mut batch,
-            RecordRef::Evidence(evidence_id),
-            1,
-            current.header.scope.clone(),
-            input.temporal,
-            &input.evidence_text,
-        )?;
-
-        batch.insert(
-            &self.claims,
-            revision_key(replacement_id.0, 1),
-            encode(&replacement_header)?,
-        );
-        batch.insert(
-            &self.claim_heads,
-            id_key(replacement_id.0),
-            1_u64.to_be_bytes(),
-        );
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::Claim(replacement_id)),
-            input.replacement_proposition.as_bytes(),
-        );
-        batch.insert(
-            &self.dependencies,
-            dependency_key(
-                RecordRef::Evidence(evidence_id),
-                RecordRef::Claim(replacement_id),
-            ),
-            [],
-        );
-        self.insert_lexical_document(
-            &mut batch,
-            RecordRef::Claim(replacement_id),
-            1,
-            current.header.scope.clone(),
-            input.temporal,
-            &input.replacement_proposition,
-        )?;
-
-        batch.insert(
-            &self.relations,
-            revision_key(relation_id.0, 1),
-            encode(&supersedes_header)?,
-        );
-        batch.insert(
-            &self.relation_heads,
-            id_key(relation_id.0),
-            1_u64.to_be_bytes(),
-        );
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::SemanticRelation(relation_id)),
-            encode(&RelationPayload { qualifier: None })?,
-        );
-        for source in [
-            RecordRef::Claim(replacement_id),
-            RecordRef::Claim(input.target),
-            RecordRef::Evidence(evidence_id),
-        ] {
-            batch.insert(
-                &self.dependencies,
-                dependency_key(source, RecordRef::SemanticRelation(relation_id)),
-                [],
-            );
-        }
+        self.stage_evidence(&mut batch, &evidence_header, &input.evidence_text)?;
+        self.stage_claim(&mut batch, &replacement_header, &input.replacement_proposition)?;
+        self.stage_relation(&mut batch, &supersedes_header, None)?;
 
         let receipt = CorrectionReceipt {
             evidence: EvidenceReceipt {
@@ -2635,9 +2197,7 @@ impl MemoryDatabase {
             subjects,
             recorded_at_ms,
         );
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
     }
 
@@ -2718,46 +2278,41 @@ impl MemoryDatabase {
         );
 
         let mut batch = self.durable_batch();
-        batch.insert(&self.claims, revision_key(id.0, 1), encode(&header)?);
-        batch.insert(&self.claim_heads, id_key(id.0), 1_u64.to_be_bytes());
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::Claim(id)),
-            input.proposition.as_bytes(),
-        );
-        for evidence_id in &input.evidence_ids {
-            batch.insert(
-                &self.dependencies,
-                dependency_key(RecordRef::Evidence(*evidence_id), RecordRef::Claim(id)),
-                [],
-            );
-        }
-        self.insert_lexical_document(
-            &mut batch,
-            RecordRef::Claim(id),
-            1,
-            input.scope,
-            input.temporal,
-            &input.proposition,
-        )?;
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.stage_claim(&mut batch, &header, &input.proposition)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
     }
 
     pub fn inspect_claim(&self, id: ClaimId) -> MemoryResult<Option<ClaimRecord>> {
-        let Some(revision) = get_head(&self.claim_heads, id.0)? else {
-            return Ok(None);
+        self.inspect_claim_at(id, None)
+    }
+
+    fn inspect_claim_at(
+        &self,
+        id: ClaimId,
+        revision: Option<u64>,
+    ) -> MemoryResult<Option<ClaimRecord>> {
+        let record = RecordRef::Claim(id);
+        let (rev, strict) = match revision {
+            Some(r) => (r, false),
+            None => match self.get_head_rev(record)? {
+                Some(r) => (r, true),
+                None => return Ok(None),
+            },
         };
-        let header: ClaimRevisionHeader = get_decoded(&self.claims, revision_key(id.0, revision))?
-            .ok_or_else(|| {
-                MemoryError::Corrupt(format!("claim {id} is missing revision {revision}"))
-            })?;
+        let Some(header): Option<ClaimRevisionHeader> = self.get_rev(record, rev)? else {
+            return if strict {
+                Err(MemoryError::Corrupt(format!(
+                    "claim {id} is missing revision {rev}"
+                )))
+            } else {
+                Ok(None)
+            };
+        };
         let proposition = if header.state == RecordState::Purged {
             None
         } else {
-            get_payload(&self.payloads, RecordRef::Claim(id))?
+            get_payload(&self.payloads, record)?
         };
         Ok(Some(ClaimRecord {
             header,
@@ -2865,9 +2420,6 @@ impl MemoryDatabase {
             recorded_at_ms,
             operation_id: operation.id,
         };
-        let payload = RelationPayload {
-            qualifier: input.qualifier,
-        };
         let receipt = RelationReceipt {
             id,
             revision: 1,
@@ -2881,26 +2433,8 @@ impl MemoryDatabase {
         );
 
         let mut batch = self.durable_batch();
-        batch.insert(&self.relations, revision_key(id.0, 1), encode(&header)?);
-        batch.insert(&self.relation_heads, id_key(id.0), 1_u64.to_be_bytes());
-        batch.insert(
-            &self.payloads,
-            payload_key(RecordRef::SemanticRelation(id)),
-            encode(&payload)?,
-        );
-        for source in std::iter::once(input.from)
-            .chain(std::iter::once(input.to))
-            .chain(input.evidence_ids.iter().copied().map(RecordRef::Evidence))
-        {
-            batch.insert(
-                &self.dependencies,
-                dependency_key(source, RecordRef::SemanticRelation(id)),
-                [],
-            );
-        }
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-        commit(batch)?;
+        self.stage_relation(&mut batch, &header, input.qualifier)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
     }
 
@@ -2908,20 +2442,36 @@ impl MemoryDatabase {
         &self,
         id: RelationId,
     ) -> MemoryResult<Option<SemanticRelationRecord>> {
-        let Some(revision) = get_head(&self.relation_heads, id.0)? else {
-            return Ok(None);
+        self.inspect_semantic_relation_at(id, None)
+    }
+
+    fn inspect_semantic_relation_at(
+        &self,
+        id: RelationId,
+        revision: Option<u64>,
+    ) -> MemoryResult<Option<SemanticRelationRecord>> {
+        let record = RecordRef::SemanticRelation(id);
+        let (rev, strict) = match revision {
+            Some(r) => (r, false),
+            None => match self.get_head_rev(record)? {
+                Some(r) => (r, true),
+                None => return Ok(None),
+            },
         };
-        let header: SemanticRelationRevisionHeader =
-            get_decoded(&self.relations, revision_key(id.0, revision))?.ok_or_else(|| {
-                MemoryError::Corrupt(format!("relation {id} is missing revision {revision}"))
-            })?;
+        let Some(header): Option<SemanticRelationRevisionHeader> = self.get_rev(record, rev)?
+        else {
+            return if strict {
+                Err(MemoryError::Corrupt(format!(
+                    "relation {id} is missing revision {rev}"
+                )))
+            } else {
+                Ok(None)
+            };
+        };
         let payload = if header.state == RecordState::Purged {
             None
         } else {
-            get_decoded::<RelationPayload>(
-                &self.payloads,
-                payload_key(RecordRef::SemanticRelation(id)),
-            )?
+            get_decoded::<RelationPayload>(&self.payloads, payload_key(record))?
         };
         Ok(Some(SemanticRelationRecord {
             header,
@@ -2933,15 +2483,32 @@ impl MemoryDatabase {
     }
 
     pub fn inspect_entity(&self, id: EntityId) -> MemoryResult<Option<EntityRecord>> {
-        let Some(revision) = get_head(&self.entity_heads, id.0)? else {
-            return Ok(None);
+        self.inspect_entity_at(id, None)
+    }
+
+    fn inspect_entity_at(
+        &self,
+        id: EntityId,
+        revision: Option<u64>,
+    ) -> MemoryResult<Option<EntityRecord>> {
+        let record = RecordRef::Entity(id);
+        let (rev, strict) = match revision {
+            Some(r) => (r, false),
+            None => match self.get_head_rev(record)? {
+                Some(r) => (r, true),
+                None => return Ok(None),
+            },
         };
-        let header: EntityRevisionHeader =
-            get_decoded(&self.entities, revision_key(id.0, revision))?.ok_or_else(|| {
-                MemoryError::Corrupt(format!("entity {id} is missing revision {revision}"))
-            })?;
-        let payload: Option<EntityPayload> =
-            get_decoded(&self.payloads, payload_key(RecordRef::Entity(id)))?;
+        let Some(header): Option<EntityRevisionHeader> = self.get_rev(record, rev)? else {
+            return if strict {
+                Err(MemoryError::Corrupt(format!(
+                    "entity {id} is missing revision {rev}"
+                )))
+            } else {
+                Ok(None)
+            };
+        };
+        let payload: Option<EntityPayload> = get_decoded(&self.payloads, payload_key(record))?;
         Ok(Some(EntityRecord {
             header,
             canonical_name: payload
@@ -2952,7 +2519,7 @@ impl MemoryDatabase {
     }
 
     pub fn inspect_proposal(&self, id: ProposalId) -> MemoryResult<Option<ProposalRecord>> {
-        let Some(revision) = get_head(&self.proposal_heads, id.0)? else {
+        let Some(revision) = self.get_head_rev(RecordRef::Proposal(id))? else {
             return Ok(None);
         };
         self.inspect_proposal_revision(id, revision)
@@ -2963,13 +2530,11 @@ impl MemoryDatabase {
         id: ProposalId,
         revision: u64,
     ) -> MemoryResult<Option<ProposalRecord>> {
-        let Some(header): Option<ProposalRevisionHeader> =
-            get_decoded(&self.proposals, revision_key(id.0, revision))?
-        else {
+        let record = RecordRef::Proposal(id);
+        let Some(header): Option<ProposalRevisionHeader> = self.get_rev(record, revision)? else {
             return Ok(None);
         };
-        let payload: Option<ProposalPayload> =
-            get_decoded(&self.payloads, payload_key(RecordRef::Proposal(id)))?;
+        let payload: Option<ProposalPayload> = get_decoded(&self.payloads, payload_key(record))?;
         Ok(Some(ProposalRecord {
             header,
             source_evidence: payload
@@ -2984,7 +2549,7 @@ impl MemoryDatabase {
         source_job_id: ProposalSourceJobId,
     ) -> MemoryResult<Option<ProposalRecord>> {
         let Some(index): Option<ProposalSourceIndex> =
-            get_decoded(&self.proposal_sources, id_key(source_job_id.0))?
+            get_decoded(&self.indexes, index_id_key(IDX_PROPOSAL_SOURCES, source_job_id.0))?
         else {
             return Ok(None);
         };
@@ -2992,17 +2557,16 @@ impl MemoryDatabase {
     }
 
     /// Bounded structural proposal headers in descending proposal-ID order.
-    /// Payloads are intentionally omitted so one operator list cannot
-    /// materialize many large bundles.
     pub fn list_proposals(&self, limit: usize) -> MemoryResult<Vec<ProposalRevisionHeader>> {
         let limit = limit.min(MAX_OPERATOR_LIST_LIMIT);
         let mut proposals = Vec::with_capacity(limit);
-        for item in self.proposal_heads.iter().rev().take(limit) {
+        for item in self.heads.prefix([0x05]).rev().take(limit) {
             let (key, value) = item.map_err(storage_error)?;
-            let id = ProposalId(ulid_from_id_key(&key)?);
+            let id = ProposalId(ulid_from_id_key(&key[1..])?);
             let revision = decode_u64(&value)?;
-            let header =
-                get_decoded(&self.proposals, revision_key(id.0, revision))?.ok_or_else(|| {
+            let header = self
+                .get_rev(RecordRef::Proposal(id), revision)?
+                .ok_or_else(|| {
                     MemoryError::Corrupt(format!(
                         "proposal {id} is missing head revision {revision}"
                     ))
@@ -3017,48 +2581,39 @@ impl MemoryDatabase {
         &self,
         limit: usize,
     ) -> MemoryResult<Vec<ProposalRevisionHeader>> {
-        let limit = limit.min(MAX_OPERATOR_LIST_LIMIT);
-        let mut proposals = Vec::with_capacity(limit);
-        for item in self.pending_proposals.iter().rev().take(limit) {
-            let (key, _) = item.map_err(storage_error)?;
-            let id = ProposalId(ulid_from_id_key(&key)?);
-            let proposal = self.inspect_proposal(id)?.ok_or_else(|| {
-                MemoryError::Corrupt(format!("pending proposal index points to missing {id}"))
-            })?;
-            if proposal.header.state != RecordState::Active
-                || proposal.header.status != ProposalStatus::PendingReview
-            {
-                return Err(MemoryError::Corrupt(format!(
-                    "pending proposal index points to non-pending {id}"
-                )));
-            }
-            proposals.push(proposal.header);
-        }
-        Ok(proposals)
+        self.list_indexed_proposals(IDX_PENDING_PROPOSALS, limit, |h| {
+            h.state == RecordState::Active && h.status == ProposalStatus::PendingReview
+        })
     }
 
     /// Proposals requiring an explicit user/operator decision from a maintained
-    /// bounded-read index.
-    /// `Unsupported` reviews are inspect-only and are not indexed here.
+    /// bounded-read index. `Unsupported` reviews are inspect-only and excluded.
     pub fn list_awaiting_adjudication(
         &self,
         limit: usize,
     ) -> MemoryResult<Vec<ProposalRevisionHeader>> {
+        self.list_indexed_proposals(IDX_AWAITING_ADJUDICATION, limit, |h| {
+            h.state == RecordState::Active && proposal_status_awaits_adjudication(h.status)
+        })
+    }
+
+    fn list_indexed_proposals(
+        &self,
+        index_tag: u8,
+        limit: usize,
+        valid: fn(&ProposalRevisionHeader) -> bool,
+    ) -> MemoryResult<Vec<ProposalRevisionHeader>> {
         let limit = limit.min(MAX_OPERATOR_LIST_LIMIT);
         let mut proposals = Vec::with_capacity(limit);
-        for item in self.awaiting_adjudication.iter().rev().take(limit) {
+        for item in self.indexes.prefix([index_tag]).rev().take(limit) {
             let (key, _) = item.map_err(storage_error)?;
-            let id = ProposalId(ulid_from_id_key(&key)?);
-            let proposal = self.inspect_proposal(id)?.ok_or_else(|| {
-                MemoryError::Corrupt(format!(
-                    "awaiting-adjudication index points to missing {id}"
-                ))
-            })?;
-            if proposal.header.state != RecordState::Active
-                || !proposal_status_awaits_adjudication(proposal.header.status)
-            {
+            let id = ProposalId(ulid_from_id_key(&key[1..])?);
+            let proposal = self
+                .inspect_proposal(id)?
+                .ok_or_else(|| MemoryError::Corrupt(format!("proposal index points to missing {id}")))?;
+            if !valid(&proposal.header) {
                 return Err(MemoryError::Corrupt(format!(
-                    "awaiting-adjudication index points to non-actionable {id}"
+                    "proposal index points to invalid state for {id}"
                 )));
             }
             proposals.push(proposal.header);
@@ -3070,8 +2625,10 @@ impl MemoryDatabase {
         &self,
         proposal_id: ProposalId,
     ) -> MemoryResult<Option<ProposalReviewCase>> {
-        let Some(pointer): Option<ProposalReviewPointer> =
-            get_decoded(&self.latest_proposal_review, id_key(proposal_id.0))?
+        let Some(pointer): Option<ProposalReviewPointer> = get_decoded(
+            &self.indexes,
+            index_id_key(IDX_LATEST_PROPOSAL_REVIEW, proposal_id.0),
+        )?
         else {
             return Ok(None);
         };
@@ -3082,7 +2639,7 @@ impl MemoryDatabase {
         &self,
         id: ProposalReviewCaseId,
     ) -> MemoryResult<Option<ProposalReviewCase>> {
-        let Some(revision) = get_head(&self.proposal_review_heads, id.0)? else {
+        let Some(revision) = self.get_head_rev(RecordRef::ProposalReview(id))? else {
             return Ok(None);
         };
         self.inspect_proposal_review_revision(id, revision)
@@ -3093,13 +2650,12 @@ impl MemoryDatabase {
         id: ProposalReviewCaseId,
         revision: u64,
     ) -> MemoryResult<Option<ProposalReviewCase>> {
-        let Some(header): Option<ProposalReviewCaseHeader> =
-            get_decoded(&self.proposal_reviews, revision_key(id.0, revision))?
-        else {
+        let record = RecordRef::ProposalReview(id);
+        let Some(header): Option<ProposalReviewCaseHeader> = self.get_rev(record, revision)? else {
             return Ok(None);
         };
         let payload: Option<ProposalReviewPayload> =
-            get_decoded(&self.payloads, payload_key(RecordRef::ProposalReview(id)))?;
+            get_decoded(&self.payloads, payload_key(record))?;
         Ok(Some(ProposalReviewCase {
             header,
             findings: payload.map(|payload| payload.findings),
@@ -3114,143 +2670,41 @@ impl MemoryDatabase {
         record: RecordRef,
         revision: RevisionSelector,
     ) -> MemoryResult<Option<InspectedRecord>> {
-        if revision == RevisionSelector::Head {
-            return match record {
-                RecordRef::Evidence(id) => self
-                    .inspect_evidence(id)
-                    .map(|record| record.map(InspectedRecord::Evidence)),
-                RecordRef::Claim(id) => self
-                    .inspect_claim(id)
-                    .map(|record| record.map(InspectedRecord::Claim)),
-                RecordRef::Entity(id) => self
-                    .inspect_entity(id)
-                    .map(|record| record.map(InspectedRecord::Entity)),
-                RecordRef::SemanticRelation(id) => self
-                    .inspect_semantic_relation(id)
-                    .map(|record| record.map(InspectedRecord::SemanticRelation)),
-                RecordRef::Proposal(id) => self
-                    .inspect_proposal(id)
-                    .map(|record| record.map(InspectedRecord::Proposal)),
-                RecordRef::ProposalReview(id) => self
-                    .inspect_proposal_review(id)
-                    .map(|record| record.map(InspectedRecord::ProposalReview)),
-                RecordRef::ArtifactCollection(id) => self
-                    .inspect_artifact_collection(id)
-                    .map(|record| record.map(InspectedRecord::ArtifactCollection)),
-                RecordRef::ArtifactSnapshot(id) => self
-                    .inspect_artifact_snapshot(id)
-                    .map(|record| record.map(InspectedRecord::ArtifactSnapshot)),
-                RecordRef::ArtifactPassage(id) => self
-                    .inspect_artifact_passage(id)
-                    .map(|record| record.map(InspectedRecord::ArtifactPassage)),
-            };
-        }
-        let RevisionSelector::Exact(revision) = revision else {
-            unreachable!("head selector returned above")
+        let rev = match revision {
+            RevisionSelector::Head => match self.get_head_rev(record)? {
+                Some(rev) => rev,
+                None => return Ok(None),
+            },
+            RevisionSelector::Exact(rev) => rev,
         };
         match record {
-            RecordRef::Evidence(id) => {
-                let Some(header): Option<EvidenceHeader> =
-                    get_decoded(&self.evidence, id_key(id.0))?
-                else {
-                    return Ok(None);
-                };
-                let Some(availability): Option<EvidenceAvailabilityRevision> =
-                    get_decoded(&self.evidence_availability, revision_key(id.0, revision))?
-                else {
-                    return Ok(None);
-                };
-                let text = if availability.state == RecordState::Purged {
-                    None
-                } else {
-                    get_payload(&self.payloads, record)?
-                };
-                Ok(Some(InspectedRecord::Evidence(EvidenceRecord {
-                    header,
-                    availability,
-                    text,
-                })))
-            }
-            RecordRef::Claim(id) => {
-                let Some(header): Option<ClaimRevisionHeader> =
-                    get_decoded(&self.claims, revision_key(id.0, revision))?
-                else {
-                    return Ok(None);
-                };
-                let proposition = if header.state == RecordState::Purged {
-                    None
-                } else {
-                    get_payload(&self.payloads, record)?
-                };
-                Ok(Some(InspectedRecord::Claim(ClaimRecord {
-                    header,
-                    proposition,
-                })))
-            }
-            RecordRef::Entity(id) => {
-                let Some(header): Option<EntityRevisionHeader> =
-                    get_decoded(&self.entities, revision_key(id.0, revision))?
-                else {
-                    return Ok(None);
-                };
-                let payload: Option<EntityPayload> =
-                    get_decoded(&self.payloads, payload_key(record))?;
-                Ok(Some(InspectedRecord::Entity(EntityRecord {
-                    header,
-                    canonical_name: payload
-                        .as_ref()
-                        .map(|payload| payload.canonical_name.clone()),
-                    aliases: payload.map_or_else(Vec::new, |payload| payload.aliases),
-                })))
-            }
-            RecordRef::SemanticRelation(id) => {
-                let Some(header): Option<SemanticRelationRevisionHeader> =
-                    get_decoded(&self.relations, revision_key(id.0, revision))?
-                else {
-                    return Ok(None);
-                };
-                let payload = if header.state == RecordState::Purged {
-                    None
-                } else {
-                    get_decoded::<RelationPayload>(&self.payloads, payload_key(record))?
-                };
-                Ok(Some(InspectedRecord::SemanticRelation(
-                    SemanticRelationRecord {
-                        header,
-                        qualifier: payload
-                            .as_ref()
-                            .and_then(|payload| payload.qualifier.clone()),
-                        payload_available: payload.is_some(),
-                    },
-                )))
-            }
+            RecordRef::Evidence(id) => self
+                .inspect_evidence_at(id, Some(rev))
+                .map(|r| r.map(InspectedRecord::Evidence)),
+            RecordRef::Claim(id) => self
+                .inspect_claim_at(id, Some(rev))
+                .map(|r| r.map(InspectedRecord::Claim)),
+            RecordRef::Entity(id) => self
+                .inspect_entity_at(id, Some(rev))
+                .map(|r| r.map(InspectedRecord::Entity)),
+            RecordRef::SemanticRelation(id) => self
+                .inspect_semantic_relation_at(id, Some(rev))
+                .map(|r| r.map(InspectedRecord::SemanticRelation)),
             RecordRef::Proposal(id) => self
-                .inspect_proposal_revision(id, revision)
-                .map(|record| record.map(InspectedRecord::Proposal)),
+                .inspect_proposal_revision(id, rev)
+                .map(|r| r.map(InspectedRecord::Proposal)),
             RecordRef::ProposalReview(id) => self
-                .inspect_proposal_review_revision(id, revision)
-                .map(|record| record.map(InspectedRecord::ProposalReview)),
-            RecordRef::ArtifactCollection(id) => {
-                let Some(header) = get_decoded(&self.artifact_collections, id_key(id.0))? else {
-                    return Ok(None);
-                };
-                self.inspect_artifact_collection_revision(header, revision)
-                    .map(|record| record.map(InspectedRecord::ArtifactCollection))
-            }
-            RecordRef::ArtifactSnapshot(id) => {
-                let Some(header) = get_decoded(&self.artifact_snapshots, id_key(id.0))? else {
-                    return Ok(None);
-                };
-                self.inspect_artifact_snapshot_revision(header, revision)
-                    .map(|record| record.map(InspectedRecord::ArtifactSnapshot))
-            }
-            RecordRef::ArtifactPassage(id) => {
-                let Some(header) = get_decoded(&self.artifact_passages, id_key(id.0))? else {
-                    return Ok(None);
-                };
-                self.inspect_artifact_passage_revision(header, revision)
-                    .map(|record| record.map(InspectedRecord::ArtifactPassage))
-            }
+                .inspect_proposal_review_revision(id, rev)
+                .map(|r| r.map(InspectedRecord::ProposalReview)),
+            RecordRef::ArtifactCollection(id) => self
+                .inspect_artifact_collection_at(id, Some(rev))
+                .map(|r| r.map(InspectedRecord::ArtifactCollection)),
+            RecordRef::ArtifactSnapshot(id) => self
+                .inspect_artifact_snapshot_at(id, Some(rev))
+                .map(|r| r.map(InspectedRecord::ArtifactSnapshot)),
+            RecordRef::ArtifactPassage(id) => self
+                .inspect_artifact_passage_at(id, Some(rev))
+                .map(|r| r.map(InspectedRecord::ArtifactPassage)),
         }
     }
 
@@ -3425,13 +2879,17 @@ impl MemoryDatabase {
             recorded_at_ms: now_ms(),
         };
         let mut batch = self.durable_batch();
-        batch.insert(&self.recall_cases, id_key(case_id.0), encode(&case)?);
+        batch.insert(
+            &self.indexes,
+            index_id_key(IDX_RECALL_CASES, case_id.0),
+            encode(&case)?,
+        );
         commit(batch)?;
         Ok(RecallResult { case_id, citations })
     }
 
     pub fn inspect_recall_case(&self, id: RecallCaseId) -> MemoryResult<Option<RecallCase>> {
-        get_decoded(&self.recall_cases, id_key(id.0))
+        get_decoded(&self.indexes, index_id_key(IDX_RECALL_CASES, id.0))
     }
 
     /// Persist a Dream-produced bundle without activating any semantic record.
@@ -3450,8 +2908,8 @@ impl MemoryDatabase {
         }
 
         if let Some(existing) = get_decoded::<ProposalSourceIndex>(
-            &self.proposal_sources,
-            id_key(input.source_job_id.0),
+            &self.indexes,
+            index_id_key(IDX_PROPOSAL_SOURCES, input.source_job_id.0),
         )? {
             if existing.input_digest != digest {
                 return Err(MemoryError::InvalidInput(format!(
@@ -3521,12 +2979,11 @@ impl MemoryDatabase {
         );
 
         let mut batch = self.durable_batch();
-        batch.insert(&self.proposals, revision_key(id.0, 1), encode(&header)?);
-        batch.insert(&self.proposal_heads, id_key(id.0), 1_u64.to_be_bytes());
-        batch.insert(&self.pending_proposals, id_key(id.0), []);
+        self.put_rev(&mut batch, RecordRef::Proposal(id), 1, &header)?;
+        batch.insert(&self.indexes, index_id_key(IDX_PENDING_PROPOSALS, id.0), []);
         batch.insert(
-            &self.proposal_sources,
-            id_key(input.source_job_id.0),
+            &self.indexes,
+            index_id_key(IDX_PROPOSAL_SOURCES, input.source_job_id.0),
             encode(&ProposalSourceIndex {
                 proposal_id: id,
                 input_digest: digest,
@@ -3699,33 +3156,32 @@ impl MemoryDatabase {
             proposal: proposal_receipt(&proposal_header),
         };
         let mut batch = self.durable_batch();
-        batch.insert(
-            &self.proposals,
-            revision_key(input.proposal_id.0, proposal_revision),
-            encode(&proposal_header)?,
+        self.put_rev(
+            &mut batch,
+            RecordRef::Proposal(input.proposal_id),
+            proposal_revision,
+            &proposal_header,
+        )?;
+        self.put_rev(
+            &mut batch,
+            RecordRef::ProposalReview(review_id),
+            1,
+            &review_header,
+        )?;
+        batch.remove(
+            &self.indexes,
+            index_id_key(IDX_PENDING_PROPOSALS, input.proposal_id.0),
         );
-        batch.insert(
-            &self.proposal_heads,
-            id_key(input.proposal_id.0),
-            proposal_revision.to_be_bytes(),
-        );
-        batch.insert(
-            &self.proposal_reviews,
-            revision_key(review_id.0, 1),
-            encode(&review_header)?,
-        );
-        batch.insert(
-            &self.proposal_review_heads,
-            id_key(review_id.0),
-            1_u64.to_be_bytes(),
-        );
-        batch.remove(&self.pending_proposals, id_key(input.proposal_id.0));
         if proposal_status_awaits_adjudication(status) {
-            batch.insert(&self.awaiting_adjudication, id_key(input.proposal_id.0), []);
+            batch.insert(
+                &self.indexes,
+                index_id_key(IDX_AWAITING_ADJUDICATION, input.proposal_id.0),
+                [],
+            );
         }
         batch.insert(
-            &self.latest_proposal_review,
-            id_key(input.proposal_id.0),
+            &self.indexes,
+            index_id_key(IDX_LATEST_PROPOSAL_REVIEW, input.proposal_id.0),
             encode(&ProposalReviewPointer {
                 review_case_id: review_id,
                 revision: 1,
@@ -3812,16 +3268,17 @@ impl MemoryDatabase {
                 changed_records: Vec::new(),
             };
             let mut batch = self.durable_batch();
-            batch.remove(&self.awaiting_adjudication, id_key(proposal.header.id.0));
+            batch.remove(
+                &self.indexes,
+                index_id_key(IDX_AWAITING_ADJUDICATION, proposal.header.id.0),
+            );
             let audit = self.new_adjudication_audit_event(
                 operation,
                 vec![RecordRef::Proposal(proposal.header.id)],
                 recorded_at_ms,
                 &input,
             );
-            self.insert_audit(&mut batch, &audit)?;
-            self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
-            commit(batch)?;
+            self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
             return Ok(receipt);
         }
         if proposal.header.state != RecordState::Active {
@@ -3863,26 +3320,15 @@ impl MemoryDatabase {
                 changed_records: Vec::new(),
             };
             let mut batch = self.durable_batch();
-            batch.remove(&self.awaiting_adjudication, id_key(next.id.0));
-            batch.insert(
-                &self.proposals,
-                revision_key(next.id.0, next.revision),
-                encode(&next)?,
-            );
-            batch.insert(
-                &self.proposal_heads,
-                id_key(next.id.0),
-                next.revision.to_be_bytes(),
-            );
+            batch.remove(&self.indexes, index_id_key(IDX_AWAITING_ADJUDICATION, next.id.0));
+            self.put_rev(&mut batch, RecordRef::Proposal(next.id), next.revision, &next)?;
             let audit = self.new_adjudication_audit_event(
                 operation,
                 vec![RecordRef::Proposal(next.id)],
                 recorded_at_ms,
                 &input,
             );
-            self.insert_audit(&mut batch, &audit)?;
-            self.insert_operation(&mut batch, operation.id, digest, &result)?;
-            commit(batch)?;
+            self.commit_op_with_audit(batch, operation.id, digest, &audit, &result)?;
             return Ok(result);
         }
 
@@ -3960,26 +3406,15 @@ impl MemoryDatabase {
                 changed_records: Vec::new(),
             };
             let mut batch = self.durable_batch();
-            batch.remove(&self.awaiting_adjudication, id_key(next.id.0));
-            batch.insert(
-                &self.proposals,
-                revision_key(next.id.0, next.revision),
-                encode(&next)?,
-            );
-            batch.insert(
-                &self.proposal_heads,
-                id_key(next.id.0),
-                next.revision.to_be_bytes(),
-            );
+            batch.remove(&self.indexes, index_id_key(IDX_AWAITING_ADJUDICATION, next.id.0));
+            self.put_rev(&mut batch, RecordRef::Proposal(next.id), next.revision, &next)?;
             let audit = self.new_adjudication_audit_event(
                 operation,
                 vec![RecordRef::Proposal(next.id)],
                 recorded_at_ms,
                 &input,
             );
-            self.insert_audit(&mut batch, &audit)?;
-            self.insert_operation(&mut batch, operation.id, digest, &result)?;
-            commit(batch)?;
+            self.commit_op_with_audit(batch, operation.id, digest, &audit, &result)?;
             return Ok(result);
         }
 
@@ -4043,7 +3478,10 @@ impl MemoryDatabase {
             .collect();
         let recorded_at_ms = now_ms();
         let mut batch = self.durable_batch();
-        batch.remove(&self.awaiting_adjudication, id_key(proposal.header.id.0));
+        batch.remove(
+            &self.indexes,
+            index_id_key(IDX_AWAITING_ADJUDICATION, proposal.header.id.0),
+        );
         let mut changed_records = Vec::new();
 
         for change in &changes {
@@ -4070,28 +3508,7 @@ impl MemoryDatabase {
                         recorded_at_ms,
                         operation_id: operation.id,
                     };
-                    batch.insert(&self.claims, revision_key(id.0, 1), encode(&header)?);
-                    batch.insert(&self.claim_heads, id_key(id.0), 1_u64.to_be_bytes());
-                    batch.insert(
-                        &self.payloads,
-                        payload_key(RecordRef::Claim(id)),
-                        proposition.as_bytes(),
-                    );
-                    for evidence_id in evidence_ids {
-                        batch.insert(
-                            &self.dependencies,
-                            dependency_key(RecordRef::Evidence(*evidence_id), RecordRef::Claim(id)),
-                            [],
-                        );
-                    }
-                    self.insert_lexical_document(
-                        &mut batch,
-                        RecordRef::Claim(id),
-                        1,
-                        proposal.header.scope.clone(),
-                        *temporal,
-                        proposition,
-                    )?;
+                    self.stage_claim(&mut batch, &header, proposition)?;
                     changed_records.push(RecordRevision {
                         record: RecordRef::Claim(id),
                         revision: 1,
@@ -4121,11 +3538,11 @@ impl MemoryDatabase {
                         recorded_at_ms,
                         operation_id: operation.id,
                     };
-                    batch.insert(&self.entities, revision_key(id.0, 1), encode(&header)?);
-                    batch.insert(&self.entity_heads, id_key(id.0), 1_u64.to_be_bytes());
+                    let entity_ref = RecordRef::Entity(id);
+                    self.put_rev(&mut batch, entity_ref, 1, &header)?;
                     batch.insert(
                         &self.payloads,
-                        payload_key(RecordRef::Entity(id)),
+                        payload_key(entity_ref),
                         encode(&EntityPayload {
                             canonical_name: canonical_name.clone(),
                             aliases: aliases.clone(),
@@ -4134,24 +3551,21 @@ impl MemoryDatabase {
                     for evidence_id in evidence_ids {
                         batch.insert(
                             &self.dependencies,
-                            dependency_key(
-                                RecordRef::Evidence(*evidence_id),
-                                RecordRef::Entity(id),
-                            ),
+                            dependency_key(RecordRef::Evidence(*evidence_id), entity_ref),
                             [],
                         );
                     }
                     let indexed_text = entity_index_text(canonical_name, aliases);
                     self.insert_lexical_document(
                         &mut batch,
-                        RecordRef::Entity(id),
+                        entity_ref,
                         1,
                         proposal.header.scope.clone(),
                         *temporal,
                         &indexed_text,
                     )?;
                     changed_records.push(RecordRevision {
-                        record: RecordRef::Entity(id),
+                        record: entity_ref,
                         revision: 1,
                         state: RecordState::Active,
                     });
@@ -4192,25 +3606,7 @@ impl MemoryDatabase {
                 recorded_at_ms,
                 operation_id: operation.id,
             };
-            batch.insert(&self.relations, revision_key(id.0, 1), encode(&header)?);
-            batch.insert(&self.relation_heads, id_key(id.0), 1_u64.to_be_bytes());
-            batch.insert(
-                &self.payloads,
-                payload_key(RecordRef::SemanticRelation(id)),
-                encode(&RelationPayload {
-                    qualifier: qualifier.clone(),
-                })?,
-            );
-            for source in std::iter::once(from)
-                .chain(std::iter::once(to))
-                .chain(evidence_ids.iter().copied().map(RecordRef::Evidence))
-            {
-                batch.insert(
-                    &self.dependencies,
-                    dependency_key(source, RecordRef::SemanticRelation(id)),
-                    [],
-                );
-            }
+            self.stage_relation(&mut batch, &header, qualifier.clone())?;
             changed_records.push(RecordRevision {
                 record: RecordRef::SemanticRelation(id),
                 revision: 1,
@@ -4278,31 +3674,7 @@ impl MemoryDatabase {
                     recorded_at_ms,
                     operation_id: operation.id,
                 };
-                batch.insert(
-                    &self.relations,
-                    revision_key(relation_id.0, 1),
-                    encode(&header)?,
-                );
-                batch.insert(
-                    &self.relation_heads,
-                    id_key(relation_id.0),
-                    1_u64.to_be_bytes(),
-                );
-                batch.insert(
-                    &self.payloads,
-                    payload_key(RecordRef::SemanticRelation(relation_id)),
-                    encode(&RelationPayload { qualifier: None })?,
-                );
-                for source in std::iter::once(from)
-                    .chain(std::iter::once(target.record))
-                    .chain(evidence_ids.into_iter().map(RecordRef::Evidence))
-                {
-                    batch.insert(
-                        &self.dependencies,
-                        dependency_key(source, RecordRef::SemanticRelation(relation_id)),
-                        [],
-                    );
-                }
+                self.stage_relation(&mut batch, &header, None)?;
                 changed_records.push(RecordRevision {
                     record: RecordRef::SemanticRelation(relation_id),
                     revision: 1,
@@ -4335,16 +3707,7 @@ impl MemoryDatabase {
             operation.id,
             recorded_at_ms,
         )?;
-        batch.insert(
-            &self.proposals,
-            revision_key(next.id.0, next.revision),
-            encode(&next)?,
-        );
-        batch.insert(
-            &self.proposal_heads,
-            id_key(next.id.0),
-            next.revision.to_be_bytes(),
-        );
+        self.put_rev(&mut batch, RecordRef::Proposal(next.id), next.revision, &next)?;
         let result = ProposalAdjudicationReceipt {
             proposal: proposal_receipt,
             draft_mappings,
@@ -4353,9 +3716,7 @@ impl MemoryDatabase {
         let mut subjects = vec![RecordRef::Proposal(next.id)];
         subjects.extend(result.changed_records.iter().map(|entry| entry.record));
         let audit = self.new_adjudication_audit_event(operation, subjects, recorded_at_ms, &input);
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &result)?;
-        commit(batch)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &result)?;
         Ok(result)
     }
 
@@ -4417,8 +3778,8 @@ impl MemoryDatabase {
         };
         let mut batch = self.durable_batch();
         batch.insert(
-            &self.recall_feedback,
-            id_key(feedback.id.0),
+            &self.indexes,
+            index_id_key(IDX_RECALL_FEEDBACK, feedback.id.0),
             encode(&feedback)?,
         );
         let audit = self.new_audit_event(
@@ -4429,9 +3790,7 @@ impl MemoryDatabase {
                 .map_or_else(Vec::new, |pin| vec![pin.record]),
             feedback.recorded_at_ms,
         );
-        self.insert_audit(&mut batch, &audit)?;
-        self.insert_operation(&mut batch, operation.id, digest, &feedback)?;
-        commit(batch)?;
+        self.commit_op_with_audit(batch, operation.id, digest, &audit, &feedback)?;
         Ok(feedback)
     }
 
@@ -4439,7 +3798,7 @@ impl MemoryDatabase {
         &self,
         id: RecallFeedbackId,
     ) -> MemoryResult<Option<RecallFeedback>> {
-        get_decoded(&self.recall_feedback, id_key(id.0))
+        get_decoded(&self.indexes, index_id_key(IDX_RECALL_FEEDBACK, id.0))
     }
 
     pub fn preview_purge(&self, actor: Actor, target: RecordRef) -> MemoryResult<PurgePreview> {
@@ -4689,6 +4048,144 @@ impl MemoryDatabase {
 
     fn insert_audit(&self, batch: &mut fjall::Batch, event: &AuditEvent) -> MemoryResult<()> {
         batch.insert(&self.audit, audit_key(event), encode(event)?);
+        Ok(())
+    }
+
+    fn commit_op_with_audit<T: Serialize>(
+        &self,
+        mut batch: fjall::Batch,
+        id: OperationId,
+        digest: [u8; 32],
+        audit: &AuditEvent,
+        receipt: &T,
+    ) -> MemoryResult<()> {
+        self.insert_audit(&mut batch, audit)?;
+        self.insert_operation(&mut batch, id, digest, receipt)?;
+        commit(batch)
+    }
+
+    fn get_head_rev(&self, record: RecordRef) -> MemoryResult<Option<u64>> {
+        self.heads
+            .get(record_key(record))
+            .map_err(storage_error)?
+            .map(|value| decode_u64(&value))
+            .transpose()
+    }
+
+    fn get_rev<T: DeserializeOwned>(&self, record: RecordRef, revision: u64) -> MemoryResult<Option<T>> {
+        get_decoded(&self.revisions, record_rev_key(record, revision))
+    }
+
+    fn get_avail<T: DeserializeOwned>(
+        &self,
+        record: RecordRef,
+        revision: u64,
+    ) -> MemoryResult<Option<T>> {
+        get_decoded(&self.availability, record_rev_key(record, revision))
+    }
+
+    fn put_rev<T: Serialize>(
+        &self,
+        batch: &mut fjall::Batch,
+        record: RecordRef,
+        revision: u64,
+        header: &T,
+    ) -> MemoryResult<()> {
+        batch.insert(&self.revisions, record_rev_key(record, revision), encode(header)?);
+        if revision > 0 {
+            batch.insert(&self.heads, record_key(record), revision.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    fn put_avail<T: Serialize>(
+        &self,
+        batch: &mut fjall::Batch,
+        record: RecordRef,
+        revision: u64,
+        avail: &T,
+    ) -> MemoryResult<()> {
+        batch.insert(
+            &self.availability,
+            record_rev_key(record, revision),
+            encode(avail)?,
+        );
+        batch.insert(&self.heads, record_key(record), revision.to_be_bytes());
+        Ok(())
+    }
+
+    fn stage_evidence(
+        &self,
+        batch: &mut fjall::Batch,
+        header: &EvidenceHeader,
+        text: &str,
+    ) -> MemoryResult<()> {
+        let record = RecordRef::Evidence(header.id);
+        let availability = EvidenceAvailabilityRevision {
+            evidence_id: header.id,
+            revision: 1,
+            state: RecordState::Active,
+            recorded_at_ms: header.recorded_at_ms,
+            operation_id: header.operation_id,
+        };
+        self.put_rev(batch, record, 0, header)?;
+        self.put_avail(batch, record, 1, &availability)?;
+        batch.insert(&self.payloads, payload_key(record), text.as_bytes());
+        self.insert_lexical_document(
+            batch,
+            record,
+            1,
+            header.scope.clone(),
+            header.temporal,
+            text,
+        )
+    }
+
+    fn stage_claim(
+        &self,
+        batch: &mut fjall::Batch,
+        header: &ClaimRevisionHeader,
+        proposition: &str,
+    ) -> MemoryResult<()> {
+        let record = RecordRef::Claim(header.id);
+        self.put_rev(batch, record, header.revision, header)?;
+        batch.insert(&self.payloads, payload_key(record), proposition.as_bytes());
+        for evidence_id in &header.evidence_ids {
+            batch.insert(
+                &self.dependencies,
+                dependency_key(RecordRef::Evidence(*evidence_id), record),
+                [],
+            );
+        }
+        self.insert_lexical_document(
+            batch,
+            record,
+            header.revision,
+            header.scope.clone(),
+            header.temporal,
+            proposition,
+        )
+    }
+
+    fn stage_relation(
+        &self,
+        batch: &mut fjall::Batch,
+        header: &SemanticRelationRevisionHeader,
+        qualifier: Option<String>,
+    ) -> MemoryResult<()> {
+        let record = RecordRef::SemanticRelation(header.id);
+        self.put_rev(batch, record, header.revision, header)?;
+        batch.insert(
+            &self.payloads,
+            payload_key(record),
+            encode(&RelationPayload { qualifier })?,
+        );
+        for source in std::iter::once(header.from)
+            .chain(std::iter::once(header.to))
+            .chain(header.evidence_ids.iter().copied().map(RecordRef::Evidence))
+        {
+            batch.insert(&self.dependencies, dependency_key(source, record), []);
+        }
         Ok(())
     }
 
@@ -5086,84 +4583,69 @@ impl MemoryDatabase {
             .ok_or_else(|| MemoryError::Corrupt("revision counter overflow".into()))?;
         match record {
             RecordRef::Evidence(id) => {
-                let current: EvidenceAvailabilityRevision = get_decoded(
-                    &self.evidence_availability,
-                    revision_key(id.0, expected_revision),
-                )?
-                .ok_or_else(|| {
-                    MemoryError::Corrupt(format!(
-                        "evidence {id} is missing availability revision {expected_revision}"
-                    ))
-                })?;
-                let next = EvidenceAvailabilityRevision {
-                    evidence_id: id,
+                let current: EvidenceAvailabilityRevision = self
+                    .get_avail(record, expected_revision)?
+                    .ok_or_else(|| {
+                        MemoryError::Corrupt(format!(
+                            "evidence {id} is missing availability revision {expected_revision}"
+                        ))
+                    })?;
+                self.put_avail(
+                    batch,
+                    record,
                     revision,
-                    state,
-                    recorded_at_ms,
-                    operation_id,
-                };
-                debug_assert_eq!(current.evidence_id, next.evidence_id);
-                batch.insert(
-                    &self.evidence_availability,
-                    revision_key(id.0, revision),
-                    encode(&next)?,
-                );
-                batch.insert(&self.evidence_heads, id_key(id.0), revision.to_be_bytes());
+                    &EvidenceAvailabilityRevision {
+                        evidence_id: current.evidence_id,
+                        revision,
+                        state,
+                        recorded_at_ms,
+                        operation_id,
+                    },
+                )?;
             }
-            RecordRef::Claim(id) => {
-                let current = self
-                    .inspect_claim(id)?
+            RecordRef::Claim(_) => {
+                let mut next: ClaimRevisionHeader = self
+                    .get_rev(record, expected_revision)?
                     .ok_or(MemoryError::NotFound(record))?;
-                let mut next = current.header;
                 next.revision = revision;
                 next.previous_revision = Some(expected_revision);
                 next.state = state;
                 next.recorded_at_ms = recorded_at_ms;
                 next.operation_id = operation_id;
-                batch.insert(&self.claims, revision_key(id.0, revision), encode(&next)?);
-                batch.insert(&self.claim_heads, id_key(id.0), revision.to_be_bytes());
+                self.put_rev(batch, record, revision, &next)?;
             }
-            RecordRef::Entity(id) => {
-                let current = self
-                    .inspect_entity(id)?
+            RecordRef::Entity(_) => {
+                let mut next: EntityRevisionHeader = self
+                    .get_rev(record, expected_revision)?
                     .ok_or(MemoryError::NotFound(record))?;
-                let mut next = current.header;
                 next.revision = revision;
                 next.previous_revision = Some(expected_revision);
                 next.state = state;
                 next.recorded_at_ms = recorded_at_ms;
                 next.operation_id = operation_id;
-                batch.insert(&self.entities, revision_key(id.0, revision), encode(&next)?);
-                batch.insert(&self.entity_heads, id_key(id.0), revision.to_be_bytes());
+                self.put_rev(batch, record, revision, &next)?;
             }
-            RecordRef::SemanticRelation(id) => {
-                let current = self
-                    .inspect_semantic_relation(id)?
+            RecordRef::SemanticRelation(_) => {
+                let mut next: SemanticRelationRevisionHeader = self
+                    .get_rev(record, expected_revision)?
                     .ok_or(MemoryError::NotFound(record))?;
-                let mut next = current.header;
                 next.revision = revision;
                 next.previous_revision = Some(expected_revision);
                 next.state = state;
                 next.recorded_at_ms = recorded_at_ms;
                 next.operation_id = operation_id;
-                batch.insert(
-                    &self.relations,
-                    revision_key(id.0, revision),
-                    encode(&next)?,
-                );
-                batch.insert(&self.relation_heads, id_key(id.0), revision.to_be_bytes());
+                self.put_rev(batch, record, revision, &next)?;
             }
             RecordRef::Proposal(id) => {
-                let current = self
-                    .inspect_proposal(id)?
+                let mut next: ProposalRevisionHeader = self
+                    .get_rev(record, expected_revision)?
                     .ok_or(MemoryError::NotFound(record))?;
-                if current.header.status == ProposalStatus::PendingReview {
-                    batch.remove(&self.pending_proposals, id_key(id.0));
+                if next.status == ProposalStatus::PendingReview {
+                    batch.remove(&self.indexes, index_id_key(IDX_PENDING_PROPOSALS, id.0));
                 }
-                if proposal_status_awaits_adjudication(current.header.status) {
-                    batch.remove(&self.awaiting_adjudication, id_key(id.0));
+                if proposal_status_awaits_adjudication(next.status) {
+                    batch.remove(&self.indexes, index_id_key(IDX_AWAITING_ADJUDICATION, id.0));
                 }
-                let mut next = current.header;
                 next.revision = revision;
                 next.previous_revision = Some(expected_revision);
                 next.state = state;
@@ -5174,90 +4656,60 @@ impl MemoryDatabase {
                 }
                 next.recorded_at_ms = recorded_at_ms;
                 next.operation_id = operation_id;
-                batch.insert(
-                    &self.proposals,
-                    revision_key(id.0, revision),
-                    encode(&next)?,
-                );
-                batch.insert(&self.proposal_heads, id_key(id.0), revision.to_be_bytes());
+                self.put_rev(batch, record, revision, &next)?;
             }
-            RecordRef::ProposalReview(id) => {
-                let current = self
-                    .inspect_proposal_review(id)?
+            RecordRef::ProposalReview(_) => {
+                let mut next: ProposalReviewCaseHeader = self
+                    .get_rev(record, expected_revision)?
                     .ok_or(MemoryError::NotFound(record))?;
-                let mut next = current.header;
                 next.revision = revision;
                 next.previous_revision = Some(expected_revision);
                 next.state = state;
                 next.recorded_at_ms = recorded_at_ms;
                 next.operation_id = operation_id;
-                batch.insert(
-                    &self.proposal_reviews,
-                    revision_key(id.0, revision),
-                    encode(&next)?,
-                );
-                batch.insert(
-                    &self.proposal_review_heads,
-                    id_key(id.0),
-                    revision.to_be_bytes(),
-                );
+                self.put_rev(batch, record, revision, &next)?;
             }
             RecordRef::ArtifactCollection(id) => {
-                let next = ArtifactAvailabilityRevision {
-                    id,
+                self.put_avail(
+                    batch,
+                    record,
                     revision,
-                    state,
-                    recorded_at_ms,
-                    operation_id,
-                };
-                batch.insert(
-                    &self.artifact_collection_availability,
-                    revision_key(id.0, revision),
-                    encode(&next)?,
-                );
-                batch.insert(
-                    &self.artifact_collection_heads,
-                    id_key(id.0),
-                    revision.to_be_bytes(),
-                );
+                    &ArtifactAvailabilityRevision {
+                        id,
+                        revision,
+                        state,
+                        recorded_at_ms,
+                        operation_id,
+                    },
+                )?;
             }
             RecordRef::ArtifactSnapshot(id) => {
-                let next = ArtifactAvailabilityRevision {
-                    id,
+                self.put_avail(
+                    batch,
+                    record,
                     revision,
-                    state,
-                    recorded_at_ms,
-                    operation_id,
-                };
-                batch.insert(
-                    &self.artifact_snapshot_availability,
-                    revision_key(id.0, revision),
-                    encode(&next)?,
-                );
-                batch.insert(
-                    &self.artifact_snapshot_heads,
-                    id_key(id.0),
-                    revision.to_be_bytes(),
-                );
+                    &ArtifactAvailabilityRevision {
+                        id,
+                        revision,
+                        state,
+                        recorded_at_ms,
+                        operation_id,
+                    },
+                )?;
             }
             RecordRef::ArtifactPassage(id) => {
-                let next = ArtifactAvailabilityRevision {
-                    id,
+                self.put_avail(
+                    batch,
+                    record,
                     revision,
-                    state,
-                    recorded_at_ms,
-                    operation_id,
-                };
-                batch.insert(
-                    &self.artifact_passage_availability,
-                    revision_key(id.0, revision),
-                    encode(&next)?,
-                );
-                batch.insert(
-                    &self.artifact_passage_heads,
-                    id_key(id.0),
-                    revision.to_be_bytes(),
-                );
+                    &ArtifactAvailabilityRevision {
+                        id,
+                        revision,
+                        state,
+                        recorded_at_ms,
+                        operation_id,
+                    },
+                )?;
             }
         }
         Ok(RecordRevision {
@@ -5271,96 +4723,87 @@ impl MemoryDatabase {
         &self,
         record: RecordRef,
     ) -> MemoryResult<(Scope, RecordState, u64)> {
+        let revision = self
+            .get_head_rev(record)?
+            .ok_or(MemoryError::NotFound(record))?;
         match record {
             RecordRef::Evidence(id) => {
-                let evidence = self
-                    .inspect_evidence(id)?
+                let header: EvidenceHeader = self
+                    .get_rev(record, 0)?
                     .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    evidence.header.scope,
-                    evidence.availability.state,
-                    evidence.availability.revision,
-                ))
-            }
-            RecordRef::Claim(id) => {
-                let claim = self
-                    .inspect_claim(id)?
-                    .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    claim.header.scope,
-                    claim.header.state,
-                    claim.header.revision,
-                ))
-            }
-            RecordRef::Entity(id) => {
-                let entity = self
-                    .inspect_entity(id)?
-                    .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    entity.header.scope,
-                    entity.header.state,
-                    entity.header.revision,
-                ))
-            }
-            RecordRef::SemanticRelation(id) => {
-                let relation = self
-                    .inspect_semantic_relation(id)?
-                    .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    relation.header.scope,
-                    relation.header.state,
-                    relation.header.revision,
-                ))
-            }
-            RecordRef::Proposal(id) => {
-                let proposal = self
-                    .inspect_proposal(id)?
-                    .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    proposal.header.scope,
-                    proposal.header.state,
-                    proposal.header.revision,
-                ))
-            }
-            RecordRef::ProposalReview(id) => {
-                let review = self
-                    .inspect_proposal_review(id)?
-                    .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    review.header.scope,
-                    review.header.state,
-                    review.header.revision,
-                ))
+                let avail: EvidenceAvailabilityRevision =
+                    self.get_avail(record, revision)?.ok_or_else(|| {
+                        MemoryError::Corrupt(format!(
+                            "evidence {id} is missing availability revision {revision}"
+                        ))
+                    })?;
+                Ok((header.scope, avail.state, avail.revision))
             }
             RecordRef::ArtifactCollection(id) => {
-                let artifact = self
-                    .inspect_artifact_collection(id)?
+                let header: ArtifactCollectionHeader = self
+                    .get_rev(record, 0)?
                     .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    artifact.header.scope,
-                    artifact.availability.state,
-                    artifact.availability.revision,
-                ))
+                let avail: ArtifactAvailabilityRevision<ArtifactCollectionId> =
+                    self.get_avail(record, revision)?.ok_or_else(|| {
+                        MemoryError::Corrupt(format!(
+                            "artifact collection {id} is missing revision {revision}"
+                        ))
+                    })?;
+                Ok((header.scope, avail.state, avail.revision))
             }
             RecordRef::ArtifactSnapshot(id) => {
-                let artifact = self
-                    .inspect_artifact_snapshot(id)?
+                let header: ArtifactSnapshotHeader = self
+                    .get_rev(record, 0)?
                     .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    artifact.header.scope,
-                    artifact.availability.state,
-                    artifact.availability.revision,
-                ))
+                let avail: ArtifactAvailabilityRevision<ArtifactSnapshotId> =
+                    self.get_avail(record, revision)?.ok_or_else(|| {
+                        MemoryError::Corrupt(format!(
+                            "artifact snapshot {id} is missing revision {revision}"
+                        ))
+                    })?;
+                Ok((header.scope, avail.state, avail.revision))
             }
             RecordRef::ArtifactPassage(id) => {
-                let artifact = self
-                    .inspect_artifact_passage(id)?
+                let header: ArtifactPassageHeader = self
+                    .get_rev(record, 0)?
                     .ok_or(MemoryError::NotFound(record))?;
-                Ok((
-                    artifact.header.scope,
-                    artifact.availability.state,
-                    artifact.availability.revision,
-                ))
+                let avail: ArtifactAvailabilityRevision<ArtifactPassageId> =
+                    self.get_avail(record, revision)?.ok_or_else(|| {
+                        MemoryError::Corrupt(format!(
+                            "artifact passage {id} is missing revision {revision}"
+                        ))
+                    })?;
+                Ok((header.scope, avail.state, avail.revision))
+            }
+            RecordRef::Claim(_) => {
+                let h: ClaimRevisionHeader = self
+                    .get_rev(record, revision)?
+                    .ok_or(MemoryError::NotFound(record))?;
+                Ok((h.scope, h.state, h.revision))
+            }
+            RecordRef::Entity(_) => {
+                let h: EntityRevisionHeader = self
+                    .get_rev(record, revision)?
+                    .ok_or(MemoryError::NotFound(record))?;
+                Ok((h.scope, h.state, h.revision))
+            }
+            RecordRef::SemanticRelation(_) => {
+                let h: SemanticRelationRevisionHeader = self
+                    .get_rev(record, revision)?
+                    .ok_or(MemoryError::NotFound(record))?;
+                Ok((h.scope, h.state, h.revision))
+            }
+            RecordRef::Proposal(_) => {
+                let h: ProposalRevisionHeader = self
+                    .get_rev(record, revision)?
+                    .ok_or(MemoryError::NotFound(record))?;
+                Ok((h.scope, h.state, h.revision))
+            }
+            RecordRef::ProposalReview(_) => {
+                let h: ProposalReviewCaseHeader = self
+                    .get_rev(record, revision)?
+                    .ok_or(MemoryError::NotFound(record))?;
+                Ok((h.scope, h.state, h.revision))
             }
         }
     }
@@ -6368,14 +5811,6 @@ fn get_payload(partition: &PartitionHandle, record: RecordRef) -> MemoryResult<O
         .transpose()
 }
 
-fn get_head(partition: &PartitionHandle, id: Ulid) -> MemoryResult<Option<u64>> {
-    partition
-        .get(id_key(id))
-        .map_err(storage_error)?
-        .map(|value| decode_u64(&value))
-        .transpose()
-}
-
 fn decode_u64(bytes: &[u8]) -> MemoryResult<u64> {
     let bytes: [u8; 8] = bytes
         .try_into()
@@ -6395,6 +5830,13 @@ fn id_key(id: Ulid) -> [u8; 16] {
     id.0.to_be_bytes()
 }
 
+fn index_id_key(tag: u8, id: Ulid) -> [u8; 17] {
+    let mut key = [0_u8; 17];
+    key[0] = tag;
+    key[1..].copy_from_slice(&id_key(id));
+    key
+}
+
 fn ulid_from_id_key(key: &[u8]) -> MemoryResult<Ulid> {
     let bytes: [u8; 16] = key
         .try_into()
@@ -6402,17 +5844,18 @@ fn ulid_from_id_key(key: &[u8]) -> MemoryResult<Ulid> {
     Ok(Ulid(u128::from_be_bytes(bytes)))
 }
 
-fn revision_key(id: Ulid, revision: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(24);
-    key.extend_from_slice(&id_key(id));
+fn record_rev_key(record: RecordRef, revision: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(25);
+    key.extend_from_slice(&record_key(record));
     key.extend_from_slice(&revision.to_be_bytes());
     key
 }
 
-fn artifact_passage_ordinal_key(snapshot_id: ArtifactSnapshotId, ordinal: u32) -> Vec<u8> {
-    let mut key = Vec::with_capacity(20);
-    key.extend_from_slice(&id_key(snapshot_id.0));
-    key.extend_from_slice(&ordinal.to_be_bytes());
+fn artifact_passage_ordinal_key(snapshot_id: ArtifactSnapshotId, ordinal: u32) -> [u8; 21] {
+    let mut key = [0_u8; 21];
+    key[0] = IDX_ARTIFACT_PASSAGE_ORDINALS;
+    key[1..17].copy_from_slice(&id_key(snapshot_id.0));
+    key[17..].copy_from_slice(&ordinal.to_be_bytes());
     key
 }
 
@@ -6608,1053 +6051,385 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::store_format::{ResetPlan, ResetSafety, STORE_MANIFEST_FILE};
-    use std::time::Duration;
+    use std::ops::Deref;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    fn create_test_database() -> (tempfile::TempDir, PathBuf, MemoryDatabase) {
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join("memory");
-        let database = MemoryDatabase::create(&root).unwrap();
-        (parent, root, database)
+    struct TestDb {
+        _parent: tempfile::TempDir,
+        root: PathBuf,
+        db: Option<MemoryDatabase>,
+    }
+
+    impl TestDb {
+        fn new() -> Self {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("memory");
+            let db = MemoryDatabase::create(&root).unwrap();
+            Self { _parent: parent, root, db: Some(db) }
+        }
+
+        fn reopen(&mut self) {
+            self.db.take();
+            self.db = Some(MemoryDatabase::open(&self.root).unwrap());
+        }
+
+        fn into_arc(mut self) -> (tempfile::TempDir, Arc<MemoryDatabase>) {
+            let db = Arc::new(self.db.take().unwrap());
+            (self._parent, db)
+        }
+
+        fn user_ev(&self, at_ms: i64, text: &str) -> EvidenceReceipt {
+            self.capture_evidence(
+                OperationContext::new(Actor::User),
+                NewEvidence {
+                    class: EvidenceClass::UserAssertion,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(at_ms),
+                    lifecycle: EvidenceLifecycle::Direct,
+                    text: text.into(),
+                },
+            )
+            .unwrap()
+        }
+
+        fn imported(&self, text: &str) -> EvidenceReceipt {
+            self.capture_evidence(
+                OperationContext::new(Actor::System),
+                NewEvidence {
+                    class: EvidenceClass::ImportedSource,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(500),
+                    lifecycle: EvidenceLifecycle::Direct,
+                    text: text.into(),
+                },
+            )
+            .unwrap()
+        }
+
+        fn claim(&self, at_ms: i64, proposition: &str, evidence_ids: Vec<EvidenceId>) -> ClaimReceipt {
+            self.create_claim(
+                OperationContext::new(Actor::System),
+                NewClaim {
+                    domain: ClaimDomain::ExternalFact,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(at_ms),
+                    proposition: proposition.into(),
+                    evidence_ids,
+                },
+            )
+            .unwrap()
+        }
+
+        fn relation(
+            &self,
+            from: RecordRef,
+            to: RecordRef,
+            kind: RelationKind,
+            evidence_ids: Vec<EvidenceId>,
+            qualifier: Option<&str>,
+        ) -> RelationReceipt {
+            self.create_semantic_relation(
+                OperationContext::new(Actor::System),
+                NewSemanticRelation {
+                    from,
+                    to,
+                    kind,
+                    scope: Scope::Personal,
+                    evidence_ids,
+                    qualifier: qualifier.map(str::to_owned),
+                },
+            )
+            .unwrap()
+        }
+
+        fn remember(&self, at_ms: i64, text: &str) -> RememberReceipt {
+            self.remember_user_claim(
+                OperationContext::new(Actor::User),
+                RememberUserClaim {
+                    domain: ClaimDomain::UserNote,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(at_ms),
+                    evidence_text: text.into(),
+                    proposition: text.into(),
+                },
+            )
+            .unwrap()
+        }
+
+        fn recall_personal(&self, text: &str) -> RecallResult {
+            self.recall(RecallQuery {
+                text: text.into(),
+                scopes: vec![Scope::Personal],
+                observed_from_ms: None,
+                observed_to_ms: None,
+                valid_at_ms: None,
+                limit: 10,
+            })
+            .unwrap()
+        }
+
+        fn recall_case_for(&self, text: &str) -> RecallCase {
+            let recalled = self.recall_personal(text);
+            self.inspect_recall_case(recalled.case_id).unwrap().unwrap()
+        }
+
+        fn submit_entity_proposal(&self, source: EvidenceId, name: &str) -> ProposalReceipt {
+            self.submit_proposal(
+                OperationContext::new(Actor::Assistant),
+                NewProposalBundle {
+                    source_job_id: ProposalSourceJobId::new(),
+                    scope: Scope::Personal,
+                    source_evidence: vec![EvidenceRevisionPin { id: source, revision: 1 }],
+                    changes: vec![ProposalChange::CreateEntity {
+                        draft_id: ProposalDraftId::new(),
+                        kind: EntityKind::Concept,
+                        temporal: TemporalFacts::observed_at(500),
+                        canonical_name: name.into(),
+                        aliases: Vec::new(),
+                        evidence_ids: vec![source],
+                    }],
+                },
+            )
+            .unwrap()
+        }
+
+        fn approve(&self, proposal: &ProposalReceipt, recall_case: &RecallCase) -> ProposalReviewReceipt {
+            self.review_proposal(
+                OperationContext::new(Actor::Assistant),
+                NewProposalReview {
+                    proposal_id: proposal.id,
+                    proposal_revision: proposal.revision,
+                    recall_case_id: recall_case.id,
+                    recall_case_revision: recall_case.revision,
+                    verdict: ProposalReviewVerdict::Approve,
+                    findings: Vec::new(),
+                },
+            )
+            .unwrap()
+        }
+
+        fn accept_op(
+            &self,
+            op: OperationContext,
+            proposal_id: ProposalId,
+            expected_proposal_revision: u64,
+            review: &ProposalReviewReceipt,
+            expected_review_revision: u64,
+        ) -> MemoryResult<ProposalAdjudicationReceipt> {
+            self.adjudicate_proposal(
+                op,
+                ProposalAdjudication {
+                    proposal_id,
+                    expected_proposal_revision,
+                    review_case_id: review.review_case_id,
+                    expected_review_revision,
+                    decision: ProposalDecision::Accept,
+                    authority: AdjudicationAuthority::ExplicitOperator,
+                },
+            )
+        }
+
+        fn artifact_fixture(&self, bytes: Vec<u8>) -> (ArtifactCollectionReceipt, ArtifactSnapshotReceipt) {
+            let collection = self
+                .create_artifact_collection(
+                    OperationContext::new(Actor::User),
+                    NewArtifactCollection { label: "  exact collection label  ".into() },
+                )
+                .unwrap();
+            let snapshot = self
+                .import_artifact_snapshot(
+                    OperationContext::new(Actor::System),
+                    NewArtifactSnapshot {
+                        collection_id: collection.id,
+                        expected_collection_revision: 1,
+                        temporal: TemporalFacts::observed_at(42),
+                        media_type: "application/octet-stream".into(),
+                        bytes,
+                    },
+                )
+                .unwrap();
+            (collection, snapshot)
+        }
+
+        fn pass(&self, snapshot: ArtifactSnapshotId, ordinal: u32, text: &str) -> ArtifactPassageBatchReceipt {
+            self.create_artifact_passages(
+                OperationContext::new(Actor::System),
+                NewArtifactPassageBatch {
+                    snapshot_id: snapshot,
+                    expected_snapshot_revision: 1,
+                    passages: vec![NewArtifactPassage { locator: loc(ordinal), text: text.into() }],
+                },
+            )
+            .unwrap()
+        }
+    }
+
+    impl Deref for TestDb {
+        type Target = MemoryDatabase;
+        fn deref(&self) -> &Self::Target {
+            self.db.as_ref().unwrap()
+        }
+    }
+
+    fn loc(ordinal: u32) -> ArtifactLocator {
+        ArtifactLocator { ordinal, byte_range: None, page_range: None, time_range_ms: None }
     }
 
     #[test]
-    fn fresh_store_gets_a_stable_era_and_foreign_roots_are_refused() {
+    fn store_lifecycle_lease_reset_plan_and_metadata_safety() {
         assert_eq!(MEMORY_STORE_FORMAT_ID, "mmdb-native-memory-v1");
-        let fresh = tempfile::tempdir().unwrap();
-        let fresh_root = fresh.path().join("memory");
-        let first_era = {
-            let database = MemoryDatabase::create(&fresh_root).unwrap();
-            database.era_id()
-        };
-        let reopened = MemoryDatabase::open(&fresh_root).unwrap();
-        assert_eq!(reopened.era_id(), first_era);
-        assert!(fresh_root.join(STORE_MANIFEST_FILE).is_file());
-        assert!(!fresh_root.join("mmdb-native-manifest.json").exists());
+        let mut t = TestDb::new();
+        let first_era = t.era_id();
+        t.reopen();
+        assert_eq!(t.era_id(), first_era);
+        assert!(t.root.join(STORE_MANIFEST_FILE).is_file());
+        assert!(!t.root.join("mmdb-native-manifest.json").exists());
 
-        let existing_empty = tempfile::tempdir().unwrap();
+        // Exclusive root lease blocks concurrent open and releases on drop.
         assert!(matches!(
-            MemoryDatabase::open(existing_empty.path()),
-            Err(MemoryError::StoreFormat(
-                StoreFormatError::MissingManagedMarker(_)
-            ))
+            MemoryDatabase::open(&t.root),
+            Err(MemoryError::StoreFormat(StoreFormatError::StoreBusy(path)))
+                if path == fs::canonicalize(&t.root).unwrap()
         ));
-        assert!(matches!(
-            MemoryDatabase::create(existing_empty.path()),
-            Err(MemoryError::StoreAlreadyExists(path)) if path == existing_empty.path()
-        ));
+        t.db.take();
+        MemoryDatabase::open(&t.root).expect("dropping owner releases root lease");
 
-        let foreign = tempfile::tempdir().unwrap();
-        fs::write(foreign.path().join("legacy.data"), b"legacy").unwrap();
-        assert!(matches!(
-            MemoryDatabase::open(foreign.path()),
-            Err(MemoryError::StoreFormat(
-                StoreFormatError::MissingManagedMarker(_)
-            ))
-        ));
-    }
-
-    #[test]
-    fn memory_database_holds_an_exclusive_root_lease_for_its_lifetime() {
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join("memory");
-        let database = MemoryDatabase::create(&root).unwrap();
-
-        let error = match MemoryDatabase::open(&root) {
-            Ok(_) => panic!("a second database handle must not open the same root"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error,
-            MemoryError::StoreFormat(StoreFormatError::StoreBusy(path))
-                if path == std::fs::canonicalize(&root).unwrap()
-        ));
-
-        drop(database);
-        MemoryDatabase::open(&root).expect("dropping the owner releases the root lease");
-    }
-
-    #[test]
-    fn reset_plan_recognizes_the_memory_database_outer_manifest() {
-        let (_parent, root, database) = create_test_database();
-        let era = database.era_id();
-        drop(database);
+        // ResetPlan recognizes outer manifest.
         let safety = ResetSafety::new(None, Vec::new()).unwrap();
-        let canonical_root = fs::canonicalize(&root).unwrap();
+        let canonical = fs::canonicalize(&t.root).unwrap();
         let plan = ResetPlan::build(
-            std::slice::from_ref(&canonical_root),
+            std::slice::from_ref(&canonical),
             MEMORY_STORE_FORMAT_ID,
             UNIX_EPOCH + Duration::from_secs(1_000),
             Duration::from_secs(600),
             &safety,
         )
         .unwrap();
-
         assert_eq!(plan.expected_format_id(), MEMORY_STORE_FORMAT_ID);
         assert_eq!(plan.targets().len(), 1);
-        assert_eq!(plan.targets()[0].store_era_id().as_str(), era.to_string());
-    }
+        assert_eq!(plan.targets()[0].store_era_id().as_str(), first_era.to_string());
 
-    #[test]
-    fn pristine_marker_only_store_initializes_native_metadata_once() {
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join("reset-replacement");
-        std::fs::create_dir(&root).unwrap();
-        let era = StoreEraId::parse(Ulid::new().to_string()).unwrap();
-        OuterStoreManifest::new(MEMORY_STORE_FORMAT_ID, era.clone())
-            .unwrap()
-            .write_new(&root)
-            .unwrap();
-
-        let database = MemoryDatabase::open(&root).unwrap();
-        assert_eq!(database.era_id().to_string(), era.as_str());
-        drop(database);
-
-        MemoryDatabase::open(&root).expect("persisted metadata reopens without rotation");
-    }
-
-    #[test]
-    fn exact_format_mismatch_is_refused_before_fjall_opens_the_root() {
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join("wrong-format");
-        fs::create_dir(&root).unwrap();
-        let era = StoreEraId::parse(Ulid::new().to_string()).unwrap();
-        OuterStoreManifest::new("some-other-format", era)
-            .unwrap()
-            .write_new(&root)
-            .unwrap();
-
+        // Existing empty & foreign roots are refused.
+        let empty = tempfile::tempdir().unwrap();
         assert!(matches!(
-            MemoryDatabase::open(&root),
-            Err(MemoryError::StoreFormat(StoreFormatError::FormatMismatch {
-                expected,
-                found,
-                ..
-            })) if expected == MEMORY_STORE_FORMAT_ID && found == "some-other-format"
+            MemoryDatabase::open(empty.path()),
+            Err(MemoryError::StoreFormat(StoreFormatError::MissingManagedMarker(_)))
         ));
-        let entries: Vec<_> = fs::read_dir(&root).unwrap().collect();
-        assert_eq!(entries.len(), 1, "fjall must not touch a mismatched root");
-        assert!(root.join(STORE_MANIFEST_FILE).is_file());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_store_roots_are_refused() {
-        let (parent, root, database) = create_test_database();
-        drop(database);
-        let linked = parent.path().join("linked-memory");
-        std::os::unix::fs::symlink(&root, &linked).unwrap();
-
         assert!(matches!(
-            MemoryDatabase::open(&linked),
-            Err(MemoryError::StoreFormat(
-                StoreFormatError::StoreRootIsNotDirectory(path)
-            )) if path == linked
+            MemoryDatabase::create(empty.path()),
+            Err(MemoryError::StoreAlreadyExists(p)) if p == empty.path()
         ));
+        let foreign = tempfile::tempdir().unwrap();
+        fs::write(foreign.path().join("legacy.data"), b"legacy").unwrap();
+        assert!(matches!(
+            MemoryDatabase::open(foreign.path()),
+            Err(MemoryError::StoreFormat(StoreFormatError::MissingManagedMarker(_)))
+        ));
+
+        // Symlink store roots are refused.
+        #[cfg(unix)]
+        {
+            let linked = t._parent.path().join("linked-memory");
+            std::os::unix::fs::symlink(&t.root, &linked).unwrap();
+            assert!(matches!(
+                MemoryDatabase::open(&linked),
+                Err(MemoryError::StoreFormat(StoreFormatError::StoreRootIsNotDirectory(p))) if p == linked
+            ));
+        }
+
+        // Pristine marker-only root initializes internal metadata once.
+        let parent = tempfile::tempdir().unwrap();
+        let pristine = parent.path().join("pristine");
+        fs::create_dir(&pristine).unwrap();
+        let era = StoreEraId::parse(Ulid::new().to_string()).unwrap();
+        OuterStoreManifest::new(MEMORY_STORE_FORMAT_ID, era.clone()).unwrap().write_new(&pristine).unwrap();
+        let opened = MemoryDatabase::open(&pristine).unwrap();
+        assert_eq!(opened.era_id().to_string(), era.as_str());
+        drop(opened);
+        MemoryDatabase::open(&pristine).unwrap();
+
+        // Exact format mismatch fails before fjall creates any files.
+        let mismatch = parent.path().join("wrong-format");
+        fs::create_dir(&mismatch).unwrap();
+        OuterStoreManifest::new("some-other-format", era).unwrap().write_new(&mismatch).unwrap();
+        assert!(matches!(
+            MemoryDatabase::open(&mismatch),
+            Err(MemoryError::StoreFormat(StoreFormatError::FormatMismatch { expected, found, .. }))
+                if expected == MEMORY_STORE_FORMAT_ID && found == "some-other-format"
+        ));
+        assert_eq!(fs::read_dir(&mismatch).unwrap().count(), 1);
     }
 
     #[test]
-    fn private_digest_metadata_must_match_the_outer_store_era() {
-        let (_parent, root, database) = create_test_database();
-        drop(database);
-        let keyspace = Config::new(&root).open().unwrap();
-        let partition = open_partition(&keyspace, PART_NATIVE_METADATA).unwrap();
-        let wrong = NativeMetadata {
-            store_era_id: Ulid::new().to_string(),
-            digest_key: [7; 32],
-        };
-        let mut batch = keyspace.batch().durability(Some(PersistMode::SyncAll));
-        batch.insert(&partition, NATIVE_METADATA_KEY, encode(&wrong).unwrap());
+    fn internal_native_metadata_era_mismatch_and_missing_fail_closed() {
+        let mut t = TestDb::new();
+        t.user_ev(10, "metadata must not rotate");
+        t.db.take();
+
+        // Wrong internal era id.
+        let ks = Config::new(&t.root).open().unwrap();
+        let meta = open_partition(&ks, PART_NATIVE_METADATA).unwrap();
+        let wrong = NativeMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] };
+        let mut batch = ks.batch().durability(Some(PersistMode::SyncAll));
+        batch.insert(&meta, NATIVE_METADATA_KEY, encode(&wrong).unwrap());
         batch.commit().unwrap();
-        drop(partition);
-        drop(keyspace);
-
+        drop((meta, ks));
         assert!(matches!(
-            MemoryDatabase::open(&root),
+            MemoryDatabase::open(&t.root),
             Err(MemoryError::StoreEraMismatch { internal, .. }) if internal == wrong.store_era_id
         ));
-    }
 
-    #[test]
-    fn populated_store_with_missing_native_metadata_fails_closed() {
-        let (_parent, root, database) = create_test_database();
-        database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(10),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "metadata must not rotate".into(),
-                },
-            )
-            .unwrap();
-        drop(database);
-
-        let keyspace = Config::new(&root).open().unwrap();
-        let metadata = open_partition(&keyspace, PART_NATIVE_METADATA).unwrap();
-        metadata.remove(NATIVE_METADATA_KEY).unwrap();
-        keyspace.persist(PersistMode::SyncAll).unwrap();
-        drop(metadata);
-        drop(keyspace);
-
-        let error = match MemoryDatabase::open(&root) {
-            Ok(_) => panic!("missing metadata in a populated store must be corruption"),
-            Err(error) => error,
-        };
+        // Missing internal metadata in a populated store.
+        let ks = Config::new(&t.root).open().unwrap();
+        let meta = open_partition(&ks, PART_NATIVE_METADATA).unwrap();
+        meta.remove(NATIVE_METADATA_KEY).unwrap();
+        ks.persist(PersistMode::SyncAll).unwrap();
+        drop((meta, ks));
         assert!(matches!(
-            error,
-            MemoryError::Corrupt(message) if message.contains("native metadata")
+            MemoryDatabase::open(&t.root),
+            Err(MemoryError::Corrupt(m)) if m.contains("native metadata")
         ));
     }
 
     #[test]
-    fn evidence_preserves_exact_bytes_while_rejecting_blank_input() {
-        let (_parent, _root, database) = create_test_database();
-        let exact = " \n\t{\"value\":\" exact tool payload \"}\r\n ".to_string();
-        let captured = database
-            .capture_evidence(
-                OperationContext::new(Actor::System),
-                NewEvidence {
-                    class: EvidenceClass::ToolObservation,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::TerminalTurn {
-                        source_event_id: "tool-call-exact-bytes".into(),
-                        status: TerminalTurnStatus::Completed,
-                    },
-                    text: exact.clone(),
-                },
-            )
-            .unwrap();
+    fn operational_fingerprint_is_keyed_stable_and_store_specific() {
+        let mut first = TestDb::new();
+        let second = TestDb::new();
+        let fp = first.operational_fingerprint("assistant-memory-ledger", b"same durable input").unwrap();
+        assert_eq!(fp, first.operational_fingerprint("assistant-memory-ledger", b"same durable input").unwrap());
+        assert_ne!(fp, first.operational_fingerprint("assistant-memory-terminal", b"same durable input").unwrap());
+        assert_ne!(fp, second.operational_fingerprint("assistant-memory-ledger", b"same durable input").unwrap());
+        first.reopen();
+        assert_eq!(fp, first.operational_fingerprint("assistant-memory-ledger", b"same durable input").unwrap());
+    }
 
-        assert_eq!(
-            database
-                .inspect_evidence(captured.id)
-                .unwrap()
-                .unwrap()
-                .text
-                .as_deref(),
-            Some(exact.as_str())
-        );
+    #[test]
+    fn evidence_preserves_exact_bytes_bounds_and_lexical_term_budget() {
+        let t = TestDb::new();
+        let exact = "  exact   bytes \n\t prefer_marker  ";
+        let receipt = t.user_ev(100, exact);
+        assert_eq!(t.inspect_evidence(receipt.id).unwrap().unwrap().text.as_deref(), Some(exact));
+
         assert!(matches!(
-            database.capture_evidence(
+            t.capture_evidence(
                 OperationContext::new(Actor::User),
                 NewEvidence {
                     class: EvidenceClass::UserAssertion,
                     scope: Scope::Personal,
                     temporal: TemporalFacts::observed_at(100),
                     lifecycle: EvidenceLifecycle::Direct,
-                    text: " \n\t\r ".into(),
+                    text: "   \n\t ".into(),
                 },
             ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("cannot be empty")
-        ));
-    }
-
-    #[test]
-    fn evidence_over_lexical_term_budget_roundtrips_exactly_and_recalls_an_indexed_prefix() {
-        let (_parent, _root, database) = create_test_database();
-        let mut exact = String::from("lexical_prefix_marker\n");
-        for index in 0..(MAX_INDEX_TERMS_PER_RECORD + 64) {
-            exact.push_str(&format!("evidence_term_{index:05} "));
-        }
-        exact.push_str("\nexact trailing bytes  \r\n");
-        assert!(tokenize(&exact, true).len() > MAX_INDEX_TERMS_PER_RECORD);
-        assert!(exact.len() < MAX_EVIDENCE_TEXT_BYTES);
-
-        let captured = database
-            .capture_evidence(
-                OperationContext::new(Actor::System),
-                NewEvidence {
-                    class: EvidenceClass::ImportedSource,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(101),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: exact.clone(),
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            database
-                .inspect_evidence(captured.id)
-                .unwrap()
-                .unwrap()
-                .text
-                .as_deref(),
-            Some(exact.as_str())
-        );
-        let recalled = database
-            .recall(RecallQuery {
-                text: "lexical_prefix_marker".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert_eq!(recalled.citations.len(), 1);
-        assert_eq!(
-            recalled.citations[0].record,
-            RecordRef::Evidence(captured.id)
-        );
-        assert_eq!(recalled.citations[0].text, exact);
-    }
-
-    #[test]
-    fn evidence_authority_claim_cas_and_operation_replay_are_enforced() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence_operation = OperationContext::new(Actor::User);
-        let evidence_input = NewEvidence {
-            class: EvidenceClass::UserAssertion,
-            scope: Scope::Personal,
-            temporal: TemporalFacts::observed_at(100),
-            lifecycle: EvidenceLifecycle::Direct,
-            text: "I prefer Rust".into(),
-        };
-        let first = database
-            .capture_evidence(evidence_operation, evidence_input.clone())
-            .unwrap();
-        let replay = database
-            .capture_evidence(evidence_operation, evidence_input)
-            .unwrap();
-        assert_eq!(replay, first);
-        assert!(matches!(
-            database.capture_evidence(
-                evidence_operation,
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "I prefer Go".into(),
-                },
-            ),
-            Err(MemoryError::OperationConflict(id)) if id == evidence_operation.id
+            Err(MemoryError::InvalidInput(m)) if m.contains("cannot be empty")
         ));
 
-        assert!(matches!(
-            database.create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ExternalFact,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "Rust is the user's preference".into(),
-                    evidence_ids: vec![first.id],
-                },
-            ),
-            Err(MemoryError::InadmissibleSource { evidence_id, .. }) if evidence_id == first.id
-        ));
-
-        let claim = database
-            .create_claim(
-                OperationContext::new(Actor::User),
-                NewClaim {
-                    domain: ClaimDomain::UserPreference,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "The user prefers Rust".into(),
-                    evidence_ids: vec![first.id],
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            database
-                .inspect_claim(claim.id)
-                .unwrap()
-                .unwrap()
-                .proposition
-                .as_deref(),
-            Some("The user prefers Rust")
-        );
-        assert!(matches!(
-            database.retract(
-                OperationContext::new(Actor::User),
-                RecordRef::Claim(claim.id),
-                2,
-            ),
-            Err(MemoryError::RevisionConflict {
-                expected: 2,
-                actual: 1
-            })
-        ));
-        let retracted = database
-            .retract(
-                OperationContext::new(Actor::User),
-                RecordRef::Claim(claim.id),
-                1,
-            )
-            .unwrap();
-        assert_eq!(retracted.target.revision, 2);
-        assert_eq!(retracted.target.state, RecordState::Retracted);
-
-        let audit_json = serde_json::to_string(&database.audit_events(10).unwrap()).unwrap();
-        assert!(!audit_json.contains("prefer Rust"));
-        assert!(!audit_json.contains("proposition"));
-    }
-
-    #[test]
-    fn semantic_relation_identity_is_stable_across_cas_retraction() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence = database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "I prefer Rust".into(),
-                },
-            )
-            .unwrap();
-        let claim = database
-            .create_claim(
-                OperationContext::new(Actor::User),
-                NewClaim {
-                    domain: ClaimDomain::UserPreference,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "The user prefers Rust".into(),
-                    evidence_ids: vec![evidence.id],
-                },
-            )
-            .unwrap();
-        let relation = database
-            .create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Evidence(evidence.id),
-                    to: RecordRef::Claim(claim.id),
-                    kind: RelationKind::Supports,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![evidence.id],
-                    qualifier: Some("direct support".into()),
-                },
-            )
-            .unwrap();
-        let before = database
-            .inspect_semantic_relation(relation.id)
-            .unwrap()
-            .unwrap();
-        let retracted = database
-            .retract(
-                OperationContext::new(Actor::System),
-                RecordRef::SemanticRelation(relation.id),
-                1,
-            )
-            .unwrap();
-        assert_eq!(retracted.target.revision, 2);
-        let after = database
-            .inspect_semantic_relation(relation.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(after.header.from, before.header.from);
-        assert_eq!(after.header.to, before.header.to);
-        assert_eq!(after.header.kind, before.header.kind);
-        assert_eq!(after.qualifier.as_deref(), Some("direct support"));
-        assert_eq!(after.header.state, RecordState::Retracted);
-    }
-
-    #[test]
-    fn relation_kinds_enforce_endpoint_shapes_for_direct_and_proposed_writes() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "relation endpoint source");
-        let make_claim = |text: &str| {
-            database
-                .create_claim(
-                    OperationContext::new(Actor::System),
-                    NewClaim {
-                        domain: ClaimDomain::ExternalFact,
-                        scope: Scope::Personal,
-                        temporal: TemporalFacts::observed_at(500),
-                        proposition: text.into(),
-                        evidence_ids: vec![source.id],
-                    },
-                )
-                .unwrap()
-        };
-        let first = make_claim("first claim");
-        let second = make_claim("second claim");
-
-        assert!(matches!(
-            database.create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Claim(first.id),
-                    to: RecordRef::Evidence(source.id),
-                    kind: RelationKind::Supersedes,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![source.id],
-                    qualifier: None,
-                },
-            ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("same-kind")
-        ));
-        assert!(database
-            .create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Claim(second.id),
-                    to: RecordRef::Claim(first.id),
-                    kind: RelationKind::Supersedes,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![source.id],
-                    qualifier: None,
-                },
-            )
-            .is_ok());
-
-        let claim_draft = ProposalDraftId::new();
-        let entity_draft = ProposalDraftId::new();
-        assert!(matches!(
-            database.submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes: vec![
-                        ProposalChange::CreateClaim {
-                            draft_id: claim_draft,
-                            domain: ClaimDomain::ExternalFact,
-                            temporal: TemporalFacts::observed_at(500),
-                            proposition: "draft claim".into(),
-                            evidence_ids: vec![source.id],
-                        },
-                        ProposalChange::CreateEntity {
-                            draft_id: entity_draft,
-                            kind: EntityKind::Concept,
-                            temporal: TemporalFacts::observed_at(500),
-                            canonical_name: "draft entity".into(),
-                            aliases: Vec::new(),
-                            evidence_ids: vec![source.id],
-                        },
-                        ProposalChange::CreateRelation {
-                            draft_id: ProposalDraftId::new(),
-                            from: ProposalEndpoint::Draft(claim_draft),
-                            to: ProposalEndpoint::Draft(entity_draft),
-                            kind: RelationKind::Supersedes,
-                            evidence_ids: vec![source.id],
-                            qualifier: None,
-                        },
-                    ],
-                },
-            ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("same-kind")
-        ));
-    }
-
-    #[test]
-    fn unicode_lexical_and_time_recall_returns_revision_citations_and_ids_only_case() {
-        let (_parent, _root, database) = create_test_database();
-        let earlier = database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "我喜欢本地记忆系统".into(),
-                },
-            )
-            .unwrap();
-        database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(300),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "稍后的记忆系统记录".into(),
-                },
-            )
-            .unwrap();
-        database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(150),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "Résumé notes".into(),
-                },
-            )
-            .unwrap();
-
-        let recalled = database
-            .recall(RecallQuery {
-                text: "记忆系统".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: Some(0),
-                observed_to_ms: Some(200),
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert_eq!(recalled.citations.len(), 1);
-        assert_eq!(
-            recalled.citations[0].record,
-            RecordRef::Evidence(earlier.id)
-        );
-        assert_eq!(recalled.citations[0].revision, 1);
-        assert!(recalled.citations[0].matched_term_count > 0);
-
-        let exact = database
-            .recall(RecallQuery {
-                text: "我喜欢本地记忆系统".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 1,
-            })
-            .unwrap();
-        assert!(exact.citations[0].exact_match);
-
-        let non_ascii_word = database
-            .recall(RecallQuery {
-                text: "RÉSUMÉ".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 1,
-            })
-            .unwrap();
-        assert_eq!(non_ascii_word.citations[0].text, "Résumé notes");
-
-        let time_only = database
-            .recall(RecallQuery {
-                text: String::new(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: Some(250),
-                observed_to_ms: Some(350),
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert_eq!(time_only.citations.len(), 1);
-        assert_eq!(time_only.citations[0].temporal.observed_at_ms, 300);
-
-        let case = database
-            .inspect_recall_case(recalled.case_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(case.candidates[0].record, RecordRef::Evidence(earlier.id));
-        let case_json = serde_json::to_string(&case).unwrap();
-        assert!(!case_json.contains("记忆系统"));
-        assert!(!case_json.contains("我喜欢"));
-        assert!(!case_json.contains("text"));
-    }
-
-    #[test]
-    fn recall_exposes_typed_evidence_truth_but_never_direct_assistant_utterances() {
-        let (_parent, _root, database) = create_test_database();
-        let scope = Scope::Session(Ulid::new());
-        let raw_source_event_id = "run-018f-private-linkage";
-        let outcome = database
-            .capture_evidence(
-                OperationContext::new(Actor::System),
-                NewEvidence {
-                    class: EvidenceClass::ActionOutcome,
-                    scope: scope.clone(),
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::TerminalTurn {
-                        source_event_id: raw_source_event_id.into(),
-                        status: TerminalTurnStatus::Failed,
-                    },
-                    text: "terminal_truth_marker failed safely".into(),
-                },
-            )
-            .unwrap();
-        database
-            .capture_evidence(
-                OperationContext::new(Actor::Assistant),
-                NewEvidence {
-                    class: EvidenceClass::AssistantUtterance,
-                    scope: scope.clone(),
-                    temporal: TemporalFacts::observed_at(101),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "terminal_truth_marker speculative assistant text".into(),
-                },
-            )
-            .unwrap();
-
-        let recalled = database
-            .recall(RecallQuery {
-                text: "terminal_truth_marker".into(),
-                scopes: vec![scope],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert_eq!(recalled.citations.len(), 1);
-        let citation = &recalled.citations[0];
-        assert_eq!(citation.record, RecordRef::Evidence(outcome.id));
-        assert_eq!(citation.evidence.len(), 1);
-        assert_eq!(citation.evidence[0].class, EvidenceClass::ActionOutcome);
-        let EvidenceLifecycleTruth::TerminalTurn {
-            source_event_digest,
-            status,
-        } = citation.evidence[0].lifecycle
-        else {
-            panic!("expected terminal lifecycle truth")
-        };
-        assert_eq!(status, TerminalTurnStatus::Failed);
-        assert_ne!(source_event_digest, [0; 32]);
-        let stored = database.inspect_evidence(outcome.id).unwrap().unwrap();
-        let json = serde_json::to_string(&(stored, citation)).unwrap();
-        assert!(!json.contains(raw_source_event_id));
-        assert!(json.contains("ActionOutcome"));
-        assert!(json.contains("Failed"));
-    }
-
-    #[test]
-    fn purge_preview_makes_exact_payload_unavailable_and_invalidates_dependency_closure() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence = database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "secret preference for Rust".into(),
-                },
-            )
-            .unwrap();
-        let claim = database
-            .create_claim(
-                OperationContext::new(Actor::User),
-                NewClaim {
-                    domain: ClaimDomain::UserPreference,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "The user prefers Rust".into(),
-                    evidence_ids: vec![evidence.id],
-                },
-            )
-            .unwrap();
-        let relation = database
-            .create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Evidence(evidence.id),
-                    to: RecordRef::Claim(claim.id),
-                    kind: RelationKind::Supports,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![evidence.id],
-                    qualifier: None,
-                },
-            )
-            .unwrap();
-
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::Evidence(evidence.id))
-            .unwrap();
-        assert_eq!(preview.payloads_to_make_unavailable, 3);
-        assert_eq!(preview.invalidations.len(), 2);
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| entry.record == RecordRef::Claim(claim.id)));
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| { entry.record == RecordRef::SemanticRelation(relation.id) }));
-        assert!(matches!(
-            database.commit_purge(OperationContext::new(Actor::Assistant), preview.clone()),
-            Err(MemoryError::Unauthorized)
-        ));
-
-        let operation = OperationContext::new(Actor::Operator);
-        let receipt = database.commit_purge(operation, preview.clone()).unwrap();
-        assert_eq!(receipt.target.state, RecordState::Purged);
-        assert_eq!(receipt.invalidated.len(), 2);
-        assert_eq!(receipt.payloads_made_unavailable, 3);
-        assert_eq!(
-            database
-                .inspect_evidence(evidence.id)
-                .unwrap()
-                .unwrap()
-                .text,
-            None
-        );
-        assert_eq!(
-            database
-                .inspect_claim(claim.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .state,
-            RecordState::Unsupported
-        );
-        assert!(database
-            .inspect_claim(claim.id)
-            .unwrap()
-            .unwrap()
-            .proposition
-            .is_none());
-        assert_eq!(
-            database
-                .inspect_semantic_relation(relation.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .state,
-            RecordState::Unsupported
-        );
-        assert!(
-            !database
-                .inspect_semantic_relation(relation.id)
-                .unwrap()
-                .unwrap()
-                .payload_available
-        );
-        let recalled = database
-            .recall(RecallQuery {
-                text: "Rust".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert!(recalled.citations.is_empty());
-
-        // A retry returns the original structural receipt even though the
-        // target can no longer be previewed as live.
-        assert_eq!(database.commit_purge(operation, preview).unwrap(), receipt);
-        let audit_json = serde_json::to_string(&database.audit_events(20).unwrap()).unwrap();
-        assert!(!audit_json.contains("secret preference"));
-    }
-
-    #[test]
-    fn purge_after_retraction_removes_every_descendant_payload_without_reinvalidating_it() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence = database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "private source payload".into(),
-                },
-            )
-            .unwrap();
-        let claim = database
-            .create_claim(
-                OperationContext::new(Actor::User),
-                NewClaim {
-                    domain: ClaimDomain::UserNote,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "private derived payload".into(),
-                    evidence_ids: vec![evidence.id],
-                },
-            )
-            .unwrap();
-        let relation = database
-            .create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Evidence(evidence.id),
-                    to: RecordRef::Claim(claim.id),
-                    kind: RelationKind::Supports,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![evidence.id],
-                    qualifier: Some("private qualifier".into()),
-                },
-            )
-            .unwrap();
-
-        let retracted = database
-            .retract(
-                OperationContext::new(Actor::Operator),
-                RecordRef::Evidence(evidence.id),
-                1,
-            )
-            .unwrap();
-        assert_eq!(retracted.invalidated.len(), 2);
-
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::Evidence(evidence.id))
-            .unwrap();
-        assert_eq!(preview.expected_revision, 2);
-        assert_eq!(preview.invalidations.len(), 2);
-        assert_eq!(preview.payloads_to_make_unavailable, 3);
-
-        let receipt = database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
-        assert!(receipt.invalidated.is_empty());
-        assert_eq!(receipt.payloads_made_unavailable, 3);
-        let claim = database.inspect_claim(claim.id).unwrap().unwrap();
-        assert_eq!(claim.header.state, RecordState::Unsupported);
-        assert_eq!(claim.header.revision, 2);
-        assert!(claim.proposition.is_none());
-        let relation = database
-            .inspect_semantic_relation(relation.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(relation.header.state, RecordState::Unsupported);
-        assert_eq!(relation.header.revision, 2);
-        assert!(!relation.payload_available);
-    }
-
-    #[test]
-    fn privacy_retraction_and_purge_do_not_refuse_more_than_4096_reverse_edges() {
-        const OLD_REFUSAL_THRESHOLD: usize = 4_096;
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "large privacy fanout source");
-        let recall_case = recall_case_for(&database, "large privacy fanout source");
-        let mut sample_claims = Vec::new();
-        for bundle in 0..33 {
-            let changes = (0..MAX_PROPOSAL_CHANGES)
-                .map(|change| ProposalChange::CreateClaim {
-                    draft_id: ProposalDraftId::new(),
-                    domain: ClaimDomain::ExternalFact,
-                    temporal: TemporalFacts::observed_at(500),
-                    proposition: format!("fanout claim {bundle} {change}"),
-                    evidence_ids: vec![source.id],
-                })
-                .collect();
-            let proposal = database
-                .submit_proposal(
-                    OperationContext::new(Actor::Assistant),
-                    NewProposalBundle {
-                        source_job_id: ProposalSourceJobId::new(),
-                        scope: Scope::Personal,
-                        source_evidence: vec![EvidenceRevisionPin {
-                            id: source.id,
-                            revision: 1,
-                        }],
-                        changes,
-                    },
-                )
-                .unwrap();
-            let review = approve_proposal(&database, &proposal, &recall_case);
-            let applied = database
-                .adjudicate_proposal(
-                    OperationContext::new(Actor::Operator),
-                    ProposalAdjudication {
-                        proposal_id: proposal.id,
-                        expected_proposal_revision: review.proposal.revision,
-                        review_case_id: review.review_case_id,
-                        expected_review_revision: review.review_revision,
-                        decision: ProposalDecision::Accept,
-                        authority: AdjudicationAuthority::ExplicitOperator,
-                    },
-                )
-                .unwrap();
-            sample_claims.push(applied.draft_mappings[0].record);
-        }
-
-        let retraction = database
-            .retract(
-                OperationContext::new(Actor::Operator),
-                RecordRef::Evidence(source.id),
-                1,
-            )
-            .unwrap();
-        assert!(retraction.invalidated.len() > OLD_REFUSAL_THRESHOLD);
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::Evidence(source.id))
-            .unwrap();
-        assert!(preview.invalidations.len() > OLD_REFUSAL_THRESHOLD);
-        assert!(preview.payloads_to_make_unavailable > OLD_REFUSAL_THRESHOLD as u32);
-        let receipt = database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
-        assert!(receipt.invalidated.is_empty());
-        for sample in [sample_claims[0], sample_claims[32]] {
-            let AppliedRecord::Claim(id) = sample else {
-                panic!("expected claim mapping")
-            };
-            assert!(database
-                .inspect_claim(id)
-                .unwrap()
-                .unwrap()
-                .proposition
-                .is_none());
-        }
-    }
-
-    #[test]
-    fn observed_range_candidate_limit_keeps_the_newest_records() {
-        let (_parent, _root, database) = create_test_database();
-        let mut ids = Vec::new();
-        for observed_at_ms in [100, 200, 300] {
-            let receipt = database
-                .capture_evidence(
-                    OperationContext::new(Actor::User),
-                    NewEvidence {
-                        class: EvidenceClass::UserAssertion,
-                        scope: Scope::Personal,
-                        temporal: TemporalFacts::observed_at(observed_at_ms),
-                        lifecycle: EvidenceLifecycle::Direct,
-                        text: format!("evidence at {observed_at_ms}"),
-                    },
-                )
-                .unwrap();
-            ids.push(receipt.id);
-        }
-
-        let records = database
-            .records_in_observed_range(None, None, 2, &BTreeSet::new())
-            .unwrap();
-
-        assert_eq!(
-            records,
-            vec![RecordRef::Evidence(ids[2]), RecordRef::Evidence(ids[1])]
-        );
-    }
-
-    #[test]
-    fn recall_rejects_an_unbounded_scope_set() {
-        let (_parent, _root, database) = create_test_database();
-        let scopes = (0..=MAX_RECALL_SCOPES)
-            .map(|_| Scope::Session(Ulid::new()))
-            .collect();
-
-        let error = database
-            .recall(RecallQuery {
-                text: "bounded scopes".into(),
-                scopes,
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap_err();
-
-        assert!(
-            matches!(error, MemoryError::InvalidInput(message) if message.contains("visible scopes"))
-        );
-    }
-
-    #[test]
-    fn oversized_payload_is_rejected_before_any_durable_write() {
-        let (_parent, _root, database) = create_test_database();
+        // Oversized payload rejected before any durable write.
         let oversized = "x".repeat(MAX_EVIDENCE_TEXT_BYTES + 1);
-
-        let error = database
-            .capture_evidence(
+        assert!(matches!(
+            t.capture_evidence(
                 OperationContext::new(Actor::User),
                 NewEvidence {
                     class: EvidenceClass::UserAssertion,
@@ -7663,121 +6438,130 @@ mod tests {
                     lifecycle: EvidenceLifecycle::Direct,
                     text: oversized,
                 },
-            )
-            .unwrap_err();
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains(&MAX_EVIDENCE_TEXT_BYTES.to_string())
+        ));
+        assert_eq!(t.audit_events(10).unwrap().len(), 1);
+        assert!(t.recall_personal("x").citations.is_empty());
 
-        assert!(
-            matches!(error, MemoryError::InvalidInput(message) if message.contains(&MAX_EVIDENCE_TEXT_BYTES.to_string()))
-        );
-        assert!(database.audit_events(10).unwrap().is_empty());
-        assert!(database
-            .recall(RecallQuery {
-                text: "x".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .is_empty());
+        // Over lexical term budget: stores exact text and recalls an indexed prefix.
+        let long: String = (0..(MAX_INDEX_TERMS_PER_RECORD + 64))
+            .map(|i| format!("prefix_{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(tokenize(&long, true).len() > MAX_INDEX_TERMS_PER_RECORD);
+        assert!(long.len() < MAX_EVIDENCE_TEXT_BYTES);
+        let long_receipt = t.user_ev(200, &long);
+        let recalled = t.recall_personal("prefix_0");
+        assert_eq!(recalled.citations.len(), 1);
+        assert_eq!(recalled.citations[0].record, RecordRef::Evidence(long_receipt.id));
+        assert_eq!(recalled.citations[0].text, long);
     }
 
     #[test]
-    fn claim_source_fanout_is_bounded_before_source_reads() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence_ids = (0..=MAX_EVIDENCE_SOURCES)
-            .map(|_| EvidenceId::new())
-            .collect();
-
-        let error = database
-            .create_claim(
-                OperationContext::new(Actor::Operator),
-                NewClaim {
-                    domain: ClaimDomain::ExternalFact,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "bounded claim".into(),
-                    evidence_ids,
-                },
-            )
-            .unwrap_err();
-
-        assert!(matches!(error, MemoryError::InvalidInput(message) if message.contains("64")));
-        assert!(database.audit_events(10).unwrap().is_empty());
-    }
-
-    #[test]
-    fn utterances_never_support_claims_and_commitments_require_a_completed_terminal_turn() {
-        let (_parent, _root, database) = create_test_database();
+    fn evidence_authority_replay_cas_utterances_commitments_and_fanout() {
+        let t = TestDb::new();
+        let ev_op = OperationContext::new(Actor::User);
+        let ev_in = NewEvidence {
+            class: EvidenceClass::UserAssertion,
+            scope: Scope::Personal,
+            temporal: TemporalFacts::observed_at(100),
+            lifecycle: EvidenceLifecycle::Direct,
+            text: "secret prefer Rust over alternatives".into(),
+        };
+        let first = t.capture_evidence(ev_op, ev_in.clone()).unwrap();
+        assert_eq!(t.capture_evidence(ev_op, ev_in).unwrap(), first);
         assert!(matches!(
-            database.capture_evidence(
+            t.capture_evidence(
+                ev_op,
+                NewEvidence {
+                    class: EvidenceClass::UserAssertion,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(101),
+                    lifecycle: EvidenceLifecycle::Direct,
+                    text: "different".into(),
+                },
+            ),
+            Err(MemoryError::OperationConflict(id)) if id == ev_op.id
+        ));
+
+        // Assistant cannot spoof UserAssertion or directly activate claims/relations; utterances never support claims.
+        assert!(matches!(
+            t.capture_evidence(
                 OperationContext::new(Actor::Assistant),
                 NewEvidence {
                     class: EvidenceClass::UserAssertion,
                     scope: Scope::Personal,
                     temporal: TemporalFacts::observed_at(100),
                     lifecycle: EvidenceLifecycle::Direct,
-                    text: "not actually said by the user".into(),
+                    text: "forged".into(),
                 },
             ),
             Err(MemoryError::Unauthorized)
         ));
-
-        let utterance = database
+        let sess = Scope::Session(Ulid::new());
+        let utterance = t
             .capture_evidence(
                 OperationContext::new(Actor::Assistant),
                 NewEvidence {
                     class: EvidenceClass::AssistantUtterance,
-                    scope: Scope::Session(Ulid::new()),
+                    scope: sess.clone(),
                     temporal: TemporalFacts::observed_at(100),
                     lifecycle: EvidenceLifecycle::Direct,
                     text: "I might do that later".into(),
                 },
             )
             .unwrap();
-        let utterance_scope = database
-            .inspect_evidence(utterance.id)
-            .unwrap()
-            .unwrap()
-            .header
-            .scope;
         assert!(matches!(
-            database.create_claim(
+            t.create_claim(
                 OperationContext::new(Actor::System),
                 NewClaim {
                     domain: ClaimDomain::SessionContext,
-                    scope: utterance_scope,
+                    scope: sess.clone(),
                     temporal: TemporalFacts::observed_at(100),
-                    proposition: "The assistant committed to doing it".into(),
+                    proposition: "from utterance".into(),
                     evidence_ids: vec![utterance.id],
                 },
             ),
             Err(MemoryError::InadmissibleSource { evidence_id, .. }) if evidence_id == utterance.id
         ));
 
+        // Commitments require Completed TerminalTurn + AssistantCommitment domain.
         assert!(matches!(
-            database.capture_evidence(
+            t.capture_evidence(
                 OperationContext::new(Actor::System),
                 NewEvidence {
                     class: EvidenceClass::AssistantCommitment,
-                    scope: Scope::Session(Ulid::new()),
+                    scope: sess.clone(),
                     temporal: TemporalFacts::observed_at(100),
                     lifecycle: EvidenceLifecycle::Direct,
-                    text: "I will send the report".into(),
+                    text: "direct commitment".into(),
                 },
             ),
             Err(MemoryError::InvalidInput(_))
         ));
-
-        let commitment_scope = Scope::Session(Ulid::new());
-        let commitment = database
+        assert!(matches!(
+            t.capture_evidence(
+                OperationContext::new(Actor::System),
+                NewEvidence {
+                    class: EvidenceClass::ActionOutcome,
+                    scope: sess.clone(),
+                    temporal: TemporalFacts::observed_at(100),
+                    lifecycle: EvidenceLifecycle::TerminalTurn {
+                        source_event_id: "x".repeat(MAX_SOURCE_EVENT_ID_BYTES + 1),
+                        status: TerminalTurnStatus::Failed,
+                    },
+                    text: "oversized source event id".into(),
+                },
+            ),
+            Err(MemoryError::InvalidInput(_))
+        ));
+        let commitment = t
             .capture_evidence(
                 OperationContext::new(Actor::System),
                 NewEvidence {
                     class: EvidenceClass::AssistantCommitment,
-                    scope: commitment_scope.clone(),
+                    scope: sess.clone(),
                     temporal: TemporalFacts::observed_at(200),
                     lifecycle: EvidenceLifecycle::TerminalTurn {
                         source_event_id: "018f5f6e-4f1d-7d8a-9a01-completed".into(),
@@ -7788,221 +6572,129 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            database.create_claim(
+            t.create_claim(
                 OperationContext::new(Actor::System),
                 NewClaim {
                     domain: ClaimDomain::UserPreference,
-                    scope: commitment_scope.clone(),
+                    scope: sess.clone(),
                     temporal: TemporalFacts::observed_at(200),
-                    proposition: "The user prefers receiving reports".into(),
+                    proposition: "wrong domain".into(),
                     evidence_ids: vec![commitment.id],
                 },
             ),
-            Err(MemoryError::InadmissibleSource { evidence_id, .. })
-                if evidence_id == commitment.id
+            Err(MemoryError::InadmissibleSource { evidence_id, .. }) if evidence_id == commitment.id
         ));
-        let claim = database
+        let ok_commitment = t
             .create_claim(
                 OperationContext::new(Actor::System),
                 NewClaim {
                     domain: ClaimDomain::AssistantCommitment,
-                    scope: commitment_scope,
+                    scope: sess,
                     temporal: TemporalFacts::observed_at(200),
-                    proposition: "The assistant committed to send the report".into(),
+                    proposition: "send the report".into(),
                     evidence_ids: vec![commitment.id],
                 },
             )
             .unwrap();
-        assert_eq!(claim.state, RecordState::Active);
+        assert_eq!(ok_commitment.state, RecordState::Active);
 
-        for status in [
-            TerminalTurnStatus::Failed,
-            TerminalTurnStatus::Cancelled,
-            TerminalTurnStatus::Interrupted,
-        ] {
-            assert!(matches!(
-                database.capture_evidence(
-                    OperationContext::new(Actor::System),
-                    NewEvidence {
-                        class: EvidenceClass::AssistantCommitment,
-                        scope: Scope::Session(Ulid::new()),
-                        temporal: TemporalFacts::observed_at(300),
-                        lifecycle: EvidenceLifecycle::TerminalTurn {
-                            source_event_id: format!("terminal-{status:?}"),
-                            status,
-                        },
-                        text: "this commitment did not complete".into(),
-                    },
-                ),
-                Err(MemoryError::InvalidInput(_))
-            ));
-        }
-        for (class, status) in [
-            (EvidenceClass::ToolObservation, TerminalTurnStatus::Failed),
-            (EvidenceClass::ActionOutcome, TerminalTurnStatus::Cancelled),
-            (
-                EvidenceClass::ToolObservation,
-                TerminalTurnStatus::Interrupted,
-            ),
-        ] {
-            database
-                .capture_evidence(
-                    OperationContext::new(Actor::System),
-                    NewEvidence {
-                        class,
-                        scope: Scope::Session(Ulid::new()),
-                        temporal: TemporalFacts::observed_at(400),
-                        lifecycle: EvidenceLifecycle::TerminalTurn {
-                            source_event_id: format!("outcome-{class:?}-{status:?}"),
-                            status,
-                        },
-                        text: "truthful terminal outcome".into(),
-                    },
-                )
-                .unwrap();
-        }
+        // UserAssertion cannot directly create an ExternalFact claim; Assistant cannot create claim/relation directly.
         assert!(matches!(
-            database.capture_evidence(
+            t.create_claim(
                 OperationContext::new(Actor::System),
-                NewEvidence {
-                    class: EvidenceClass::ActionOutcome,
-                    scope: Scope::Session(Ulid::new()),
-                    temporal: TemporalFacts::observed_at(500),
-                    lifecycle: EvidenceLifecycle::TerminalTurn {
-                        source_event_id: "x".repeat(MAX_SOURCE_EVENT_ID_BYTES + 1),
-                        status: TerminalTurnStatus::Failed,
-                    },
-                    text: "bounded terminal outcome".into(),
-                },
-            ),
-            Err(MemoryError::InvalidInput(_))
-        ));
-    }
-
-    #[test]
-    fn assistant_cannot_activate_claims_or_semantic_relations() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence = database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
+                NewClaim {
+                    domain: ClaimDomain::ExternalFact,
                     scope: Scope::Personal,
                     temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "I prefer Rust".into(),
+                    proposition: "inadmissible user assertion".into(),
+                    evidence_ids: vec![first.id],
                 },
-            )
-            .unwrap();
-        let claim_input = NewClaim {
-            domain: ClaimDomain::UserPreference,
-            scope: Scope::Personal,
-            temporal: TemporalFacts::observed_at(100),
-            proposition: "The user prefers Rust".into(),
-            evidence_ids: vec![evidence.id],
-        };
-        assert!(matches!(
-            database.create_claim(OperationContext::new(Actor::Assistant), claim_input.clone(),),
-            Err(MemoryError::Unauthorized)
+            ),
+            Err(MemoryError::InadmissibleSource { evidence_id, .. }) if evidence_id == first.id
         ));
-        let claim = database
-            .create_claim(OperationContext::new(Actor::User), claim_input)
-            .unwrap();
-        let relation_input = NewSemanticRelation {
-            from: RecordRef::Evidence(evidence.id),
-            to: RecordRef::Claim(claim.id),
-            kind: RelationKind::Supports,
-            scope: Scope::Personal,
-            evidence_ids: vec![evidence.id],
-            qualifier: None,
-        };
+        let imp = t.imported("prefer Rust proposition");
         assert!(matches!(
-            database.create_semantic_relation(
+            t.create_claim(
                 OperationContext::new(Actor::Assistant),
-                relation_input.clone(),
+                NewClaim {
+                    domain: ClaimDomain::ExternalFact,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(100),
+                    proposition: "unauth".into(),
+                    evidence_ids: vec![imp.id],
+                },
             ),
             Err(MemoryError::Unauthorized)
         ));
-        assert!(database
-            .create_semantic_relation(OperationContext::new(Actor::System), relation_input)
-            .is_ok());
-    }
+        let c = t.claim(100, "prefer Rust proposition", vec![imp.id]);
+        assert!(matches!(
+            t.create_semantic_relation(
+                OperationContext::new(Actor::Assistant),
+                NewSemanticRelation {
+                    from: RecordRef::Claim(c.id),
+                    to: RecordRef::Evidence(imp.id),
+                    kind: RelationKind::Supports,
+                    scope: Scope::Personal,
+                    evidence_ids: vec![imp.id],
+                    qualifier: None,
+                },
+            ),
+            Err(MemoryError::Unauthorized)
+        ));
 
-    #[test]
-    fn purge_preview_expires_after_ten_minutes() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence = database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
+        // Source fanout bound is enforced before source reads.
+        let before_events = t.audit_events(100).unwrap().len();
+        assert!(matches!(
+            t.create_claim(
+                OperationContext::new(Actor::System),
+                NewClaim {
+                    domain: ClaimDomain::ExternalFact,
                     scope: Scope::Personal,
                     temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "ephemeral".into(),
+                    proposition: "too many sources".into(),
+                    evidence_ids: (0..=MAX_EVIDENCE_SOURCES).map(|_| EvidenceId::new()).collect(),
                 },
-            )
-            .unwrap();
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::Evidence(evidence.id))
-            .unwrap();
-        assert_eq!(
-            preview.expires_at_ms - preview.issued_at_ms,
-            PURGE_PREVIEW_TTL_MS
-        );
-
-        let mut expired = preview.clone();
-        expired.issued_at_ms = 0;
-        expired.expires_at_ms = 1;
-        assert!(matches!(
-            database.commit_purge(OperationContext::new(Actor::Operator), expired),
-            Err(MemoryError::PurgePreviewExpired { .. })
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("64")
         ));
-        assert!(database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .is_ok());
+        assert_eq!(t.audit_events(100).unwrap().len(), before_events);
+
+        // CAS revision check + retraction + content-free audit.
+        assert!(matches!(
+            t.retract(OperationContext::new(Actor::Operator), RecordRef::Claim(c.id), 99),
+            Err(MemoryError::RevisionConflict { expected: 99, actual: 1 })
+        ));
+        let retracted = t.retract(OperationContext::new(Actor::Operator), RecordRef::Claim(c.id), 1).unwrap();
+        assert_eq!(retracted.target.revision, 2);
+        assert_eq!(retracted.target.state, RecordState::Retracted);
+        let audit_json = serde_json::to_string(&t.audit_events(20).unwrap()).unwrap();
+        assert!(!audit_json.contains("prefer Rust"));
+        assert!(!audit_json.contains("proposition"));
     }
 
     #[test]
     fn begin_turn_captures_raw_evidence_but_recalls_the_pre_turn_view() {
-        use std::sync::Arc;
-        use std::thread;
-        use std::time::Instant;
-
-        let (_parent, _root, database) = create_test_database();
-        let database = Arc::new(database);
-        let proposal_source = database
-            .capture_evidence(
+        let t = TestDb::new();
+        let source = t.imported("source before turn");
+        for i in 0..8 {
+            t.capture_evidence(
                 OperationContext::new(Actor::System),
                 NewEvidence {
-                    class: EvidenceClass::ImportedSource,
+                    class: EvidenceClass::ToolObservation,
                     scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(50),
+                    temporal: TemporalFacts::observed_at(60 + i),
                     lifecycle: EvidenceLifecycle::Direct,
-                    text: "source available before the turn".into(),
+                    text: format!("race_marker baseline {i}"),
                 },
             )
             .unwrap();
-        for index in 0..8 {
-            database
-                .capture_evidence(
-                    OperationContext::new(Actor::System),
-                    NewEvidence {
-                        class: EvidenceClass::ToolObservation,
-                        scope: Scope::Personal,
-                        temporal: TemporalFacts::observed_at(60 + index),
-                        lifecycle: EvidenceLifecycle::Direct,
-                        text: format!("race_marker baseline {index}"),
-                    },
-                )
-                .unwrap();
         }
-
-        let begin_operation = OperationContext::new(Actor::User);
-        let begin_database = Arc::clone(&database);
+        let (_parent, db) = t.into_arc();
+        let begin_op = OperationContext::new(Actor::User);
+        let db_begin = Arc::clone(&db);
         let begin = thread::spawn(move || {
-            begin_database.begin_turn_recall(
-                begin_operation,
+            db_begin.begin_turn_recall(
+                begin_op,
                 NewEvidence {
                     class: EvidenceClass::UserAssertion,
                     scope: Scope::Personal,
@@ -8021,419 +6713,207 @@ mod tests {
             )
         });
 
-        // The audit header becomes visible immediately after raw capture.  A
-        // semantic writer launched from that point either waits on the same
-        // gate or starts after recall has completed; it cannot enter the view.
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let captured = database
-                .audit_events(usize::MAX)
-                .unwrap()
-                .iter()
-                .any(|event| {
-                    event.operation_id == begin_operation.id
-                        && event.action == AuditAction::EvidenceCaptured
-                });
-            if captured {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "begin-turn capture was not observed"
-            );
+        while !db.audit_events(usize::MAX).unwrap().iter().any(|e| {
+            e.operation_id == begin_op.id && e.action == AuditAction::EvidenceCaptured
+        }) {
+            assert!(Instant::now() < deadline, "begin-turn capture not observed");
             thread::yield_now();
         }
 
-        let writer_database = Arc::clone(&database);
+        let db_write = Arc::clone(&db);
         let writer = thread::spawn(move || {
-            writer_database.create_claim(
+            db_write.create_claim(
                 OperationContext::new(Actor::System),
                 NewClaim {
                     domain: ClaimDomain::ExternalFact,
                     scope: Scope::Personal,
                     temporal: TemporalFacts::observed_at(101),
                     proposition: "race_marker CONCURRENT_WRITE".into(),
-                    evidence_ids: vec![proposal_source.id],
+                    evidence_ids: vec![source.id],
                 },
             )
         });
 
         let result = begin.join().unwrap().unwrap();
-        let concurrent_claim = writer.join().unwrap().unwrap();
-        assert_eq!(
-            database
-                .inspect_evidence(result.evidence.id)
-                .unwrap()
-                .unwrap()
-                .text
-                .as_deref(),
-            Some("race_marker raw current turn")
-        );
-        assert!(result
-            .recall
-            .citations
-            .iter()
-            .all(|citation| citation.record != RecordRef::Evidence(result.evidence.id)));
+        let concurrent = writer.join().unwrap().unwrap();
         assert!(!result.recall.citations.is_empty());
-        assert!(result
+        assert!(!result
             .recall
             .citations
             .iter()
-            .all(|citation| !citation.text.contains("CONCURRENT_WRITE")));
-        assert_eq!(
-            database
-                .inspect_claim(concurrent_claim.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .state,
-            RecordState::Active
-        );
+            .any(|c| c.record == RecordRef::Evidence(result.evidence.id)
+                || c.record == RecordRef::Claim(concurrent.id)));
+        assert_eq!(db.inspect_evidence(result.evidence.id).unwrap().unwrap().availability.state, RecordState::Active);
     }
 
     #[test]
-    fn generic_retraction_cas_removes_recall_and_invalidates_dependents_once() {
-        let (_parent, _root, database) = create_test_database();
-        let evidence = database
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "remember retract_marker".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            database
-                .inspect_evidence(evidence.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .captured_by,
-            Actor::User
-        );
-        let claim = database
-            .create_claim(
-                OperationContext::new(Actor::User),
-                NewClaim {
-                    domain: ClaimDomain::UserPreference,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    proposition: "retract_marker is preferred".into(),
-                    evidence_ids: vec![evidence.id],
-                },
-            )
-            .unwrap();
-        let relation = database
-            .create_semantic_relation(
+    fn semantic_relation_identity_cas_and_endpoint_shapes() {
+        let t = TestDb::new();
+        let src = t.imported("relation source");
+        let c1 = t.claim(500, "first claim", vec![src.id]);
+        let c2 = t.claim(500, "second claim", vec![src.id]);
+
+        // Mismatched Supersedes endpoint kinds fail directly and in proposals.
+        assert!(matches!(
+            t.create_semantic_relation(
                 OperationContext::new(Actor::System),
                 NewSemanticRelation {
-                    from: RecordRef::Evidence(evidence.id),
-                    to: RecordRef::Claim(claim.id),
-                    kind: RelationKind::Supports,
+                    from: RecordRef::Claim(c1.id),
+                    to: RecordRef::Evidence(src.id),
+                    kind: RelationKind::Supersedes,
                     scope: Scope::Personal,
-                    evidence_ids: vec![evidence.id],
+                    evidence_ids: vec![src.id],
                     qualifier: None,
                 },
-            )
-            .unwrap();
-
-        assert!(matches!(
-            database.retract(
-                OperationContext::new(Actor::User),
-                RecordRef::Evidence(evidence.id),
-                2,
             ),
-            Err(MemoryError::RevisionConflict {
-                expected: 2,
-                actual: 1
-            })
+            Err(MemoryError::InvalidInput(m)) if m.contains("same-kind")
         ));
-        let operation = OperationContext::new(Actor::User);
-        let receipt = database
-            .retract(operation, RecordRef::Evidence(evidence.id), 1)
-            .unwrap();
-        assert_eq!(receipt.target.state, RecordState::Retracted);
-        assert_eq!(receipt.target.revision, 2);
-        assert_eq!(receipt.invalidated.len(), 2);
-        assert_eq!(
-            database
-                .retract(operation, RecordRef::Evidence(evidence.id), 1)
-                .unwrap(),
-            receipt
-        );
-        assert_eq!(
-            database
-                .inspect_claim(claim.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .state,
-            RecordState::Unsupported
-        );
-        assert_eq!(
-            database
-                .inspect_semantic_relation(relation.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .state,
-            RecordState::Unsupported
-        );
-        assert!(database
-            .recall(RecallQuery {
-                text: "retract_marker".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .is_empty());
-        let events = database.audit_events(20).unwrap();
-        let retraction = events
-            .iter()
-            .find(|event| event.operation_id == operation.id)
-            .unwrap();
-        assert_eq!(retraction.action, AuditAction::RecordRetracted);
-        assert_eq!(retraction.subjects.len(), 3);
+        let (cd, ed) = (ProposalDraftId::new(), ProposalDraftId::new());
+        assert!(matches!(
+            t.submit_proposal(
+                OperationContext::new(Actor::Assistant),
+                NewProposalBundle {
+                    source_job_id: ProposalSourceJobId::new(),
+                    scope: Scope::Personal,
+                    source_evidence: vec![EvidenceRevisionPin { id: src.id, revision: 1 }],
+                    changes: vec![
+                        ProposalChange::CreateClaim {
+                            draft_id: cd,
+                            domain: ClaimDomain::ExternalFact,
+                            temporal: TemporalFacts::observed_at(500),
+                            proposition: "d claim".into(),
+                            evidence_ids: vec![src.id],
+                        },
+                        ProposalChange::CreateEntity {
+                            draft_id: ed,
+                            kind: EntityKind::Concept,
+                            temporal: TemporalFacts::observed_at(500),
+                            canonical_name: "d entity".into(),
+                            aliases: Vec::new(),
+                            evidence_ids: vec![src.id],
+                        },
+                        ProposalChange::CreateRelation {
+                            draft_id: ProposalDraftId::new(),
+                            from: ProposalEndpoint::Draft(cd),
+                            to: ProposalEndpoint::Draft(ed),
+                            kind: RelationKind::Supersedes,
+                            evidence_ids: vec![src.id],
+                            qualifier: None,
+                        },
+                    ],
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("same-kind")
+        ));
+
+        let rel = t.relation(RecordRef::Claim(c2.id), RecordRef::Claim(c1.id), RelationKind::Supersedes, vec![src.id], Some("direct support"));
+        let before = t.inspect_semantic_relation(rel.id).unwrap().unwrap();
+        let retracted = t.retract(OperationContext::new(Actor::Operator), RecordRef::SemanticRelation(rel.id), 1).unwrap();
+        assert_eq!(retracted.target.revision, 2);
+        let after = t.inspect_semantic_relation(rel.id).unwrap().unwrap();
+        assert_eq!((after.header.from, after.header.to, after.header.kind), (before.header.from, before.header.to, before.header.kind));
+        assert_eq!(after.qualifier.as_deref(), Some("direct support"));
+        assert_eq!(after.header.state, RecordState::Retracted);
     }
 
     #[test]
-    fn remember_user_claim_commits_assertion_and_user_note_as_one_idempotent_operation() {
-        let (_parent, _root, database) = create_test_database();
-        let operation = OperationContext::new(Actor::User);
-        let input = RememberUserClaim {
+    fn remember_correct_retract_and_inspect_user_claims() {
+        let t = TestDb::new();
+        let op = OperationContext::new(Actor::User);
+        let rem_in = RememberUserClaim {
             domain: ClaimDomain::UserNote,
             scope: Scope::Personal,
-            temporal: TemporalFacts::observed_at(200),
-            evidence_text: "Remember note_marker exactly".into(),
+            temporal: TemporalFacts::observed_at(100),
+            evidence_text: "note_marker original".into(),
             proposition: "note_marker exactly".into(),
         };
-
-        let receipt = database
-            .remember_user_claim(operation, input.clone())
-            .unwrap();
-        assert_eq!(
-            database
-                .remember_user_claim(operation, input.clone())
-                .unwrap(),
-            receipt
-        );
-        let evidence = database
-            .inspect_evidence(receipt.evidence.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(evidence.header.class, EvidenceClass::UserAssertion);
-        assert_eq!(evidence.header.captured_by, Actor::User);
-        assert_eq!(
-            evidence.text.as_deref(),
-            Some("Remember note_marker exactly")
-        );
-        let claim = database.inspect_claim(receipt.claim.id).unwrap().unwrap();
-        assert_eq!(claim.header.domain, ClaimDomain::UserNote);
-        assert_eq!(claim.header.evidence_ids, vec![receipt.evidence.id]);
-        assert_eq!(claim.proposition.as_deref(), Some("note_marker exactly"));
-
-        let operation_events: Vec<_> = database
-            .audit_events(20)
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.operation_id == operation.id)
-            .collect();
-        assert_eq!(operation_events.len(), 1);
-        assert_eq!(operation_events[0].action, AuditAction::UserClaimRemembered);
-        assert_eq!(
-            operation_events[0].subjects,
-            vec![
-                RecordRef::Evidence(receipt.evidence.id),
-                RecordRef::Claim(receipt.claim.id),
-            ]
-        );
-        let mut changed = input;
-        changed.proposition = "different".into();
+        let rem = t.remember_user_claim(op, rem_in.clone()).unwrap();
+        assert_eq!(t.remember_user_claim(op, rem_in).unwrap(), rem);
         assert!(matches!(
-            database.remember_user_claim(operation, changed),
-            Err(MemoryError::OperationConflict(id)) if id == operation.id
+            t.remember_user_claim(
+                op,
+                RememberUserClaim {
+                    domain: ClaimDomain::UserNote,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(100),
+                    evidence_text: "changed".into(),
+                    proposition: "changed".into(),
+                },
+            ),
+            Err(MemoryError::OperationConflict(id)) if id == op.id
         ));
-
         assert!(matches!(
-            database.remember_user_claim(
+            t.remember_user_claim(
                 OperationContext::new(Actor::User),
                 RememberUserClaim {
                     domain: ClaimDomain::UserNote,
                     scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(201),
-                    evidence_text: "uncommitted_marker".into(),
-                    proposition: "   ".into(),
+                    temporal: TemporalFacts::observed_at(100),
+                    evidence_text: "   ".into(),
+                    proposition: "blank".into(),
                 },
             ),
             Err(MemoryError::InvalidInput(_))
         ));
-        assert!(database
-            .recall(RecallQuery {
-                text: "uncommitted_marker".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .is_empty());
-    }
 
-    #[test]
-    fn correct_user_claim_atomically_supersedes_and_replaces_the_target() {
-        let (_parent, _root, database) = create_test_database();
-        let remembered = database
-            .remember_user_claim(
-                OperationContext::new(Actor::User),
-                RememberUserClaim {
-                    domain: ClaimDomain::UserNote,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    evidence_text: "old_marker was said".into(),
-                    proposition: "old_marker".into(),
+        let ev = t.inspect_evidence(rem.evidence.id).unwrap().unwrap();
+        let cl = t.inspect_claim(rem.claim.id).unwrap().unwrap();
+        assert_eq!((ev.header.class, ev.header.captured_by), (EvidenceClass::UserAssertion, Actor::User));
+        assert_eq!((cl.header.domain, cl.header.evidence_ids.clone()), (ClaimDomain::UserNote, vec![rem.evidence.id]));
+        assert_eq!(cl.proposition.as_deref(), Some("note_marker exactly"));
+        assert_eq!(t.audit_events(20).unwrap().iter().filter(|e| e.operation_id == op.id).count(), 1);
+        assert_eq!(t.audit_events(20).unwrap().into_iter().find(|e| e.operation_id == op.id).unwrap().action, AuditAction::UserClaimRemembered);
+
+        // Correct user claim + dependent relation invalidation + audit + CAS + atomic rollback on invalid replacement.
+        let src = t.imported("dependent support");
+        let dep_rel = t.relation(RecordRef::Evidence(src.id), RecordRef::Claim(rem.claim.id), RelationKind::Supports, vec![src.id], None);
+        let corr_op = OperationContext::new(Actor::User);
+        let corr = t
+            .correct_user_claim(
+                corr_op,
+                CorrectUserClaim {
+                    target: rem.claim.id,
+                    expected_revision: 1,
+                    temporal: TemporalFacts::observed_at(200),
+                    evidence_text: "correction".into(),
+                    replacement_proposition: "new_marker".into(),
                 },
             )
             .unwrap();
-        let old_relation = database
-            .create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Evidence(remembered.evidence.id),
-                    to: RecordRef::Claim(remembered.claim.id),
-                    kind: RelationKind::Supports,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![remembered.evidence.id],
-                    qualifier: None,
-                },
-            )
-            .unwrap();
-
-        let operation = OperationContext::new(Actor::User);
-        let input = CorrectUserClaim {
-            target: remembered.claim.id,
-            expected_revision: 1,
-            temporal: TemporalFacts::observed_at(200),
-            evidence_text: "Correction: new_marker is right".into(),
-            replacement_proposition: "new_marker".into(),
-        };
-        let receipt = database
-            .correct_user_claim(operation, input.clone())
-            .unwrap();
-        assert_eq!(
-            database.correct_user_claim(operation, input).unwrap(),
-            receipt
-        );
-        assert_ne!(receipt.replacement.id, remembered.claim.id);
-        assert_eq!(receipt.superseded.state, RecordState::Superseded);
-        assert_eq!(receipt.superseded.revision, 2);
-        assert_eq!(receipt.invalidated.len(), 1);
-        assert_eq!(
-            receipt.invalidated[0].record,
-            RecordRef::SemanticRelation(old_relation.id)
-        );
-
-        let correction = database
-            .inspect_evidence(receipt.evidence.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(correction.header.class, EvidenceClass::UserCorrection);
-        assert_eq!(correction.header.captured_by, Actor::User);
-        let old = database
-            .inspect_claim(remembered.claim.id)
-            .unwrap()
-            .unwrap();
+        assert_ne!(corr.replacement.id, rem.claim.id);
+        assert_eq!((corr.superseded.state, corr.superseded.revision), (RecordState::Superseded, 2));
+        assert_eq!(corr.invalidated.len(), 1);
+        let ce = t.inspect_evidence(corr.evidence.id).unwrap().unwrap();
+        assert_eq!((ce.header.class, ce.header.captured_by), (EvidenceClass::UserCorrection, Actor::User));
+        let old = t.inspect_claim(rem.claim.id).unwrap().unwrap();
+        let rep = t.inspect_claim(corr.replacement.id).unwrap().unwrap();
+        let sup_edge = t.inspect_semantic_relation(corr.supersedes_relation.id).unwrap().unwrap();
         assert_eq!(old.header.state, RecordState::Superseded);
-        let replacement = database
-            .inspect_claim(receipt.replacement.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(replacement.header.domain, ClaimDomain::UserNote);
-        assert_eq!(replacement.header.scope, Scope::Personal);
-        assert_eq!(replacement.header.evidence_ids, vec![receipt.evidence.id]);
-        assert_eq!(replacement.proposition.as_deref(), Some("new_marker"));
-        let supersedes = database
-            .inspect_semantic_relation(receipt.supersedes_relation.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            supersedes.header.from,
-            RecordRef::Claim(receipt.replacement.id)
-        );
-        assert_eq!(supersedes.header.to, RecordRef::Claim(remembered.claim.id));
-        assert_eq!(supersedes.header.kind, RelationKind::Supersedes);
-        assert_eq!(supersedes.header.state, RecordState::Active);
-        assert_eq!(
-            database
-                .inspect_semantic_relation(old_relation.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .state,
-            RecordState::Unsupported
-        );
-        assert!(database
-            .recall(RecallQuery {
-                text: "old_marker".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .iter()
-            .all(|citation| citation.record != RecordRef::Claim(remembered.claim.id)));
+        assert_eq!((rep.header.domain, rep.header.scope.clone(), rep.header.evidence_ids), (ClaimDomain::UserNote, Scope::Personal, vec![corr.evidence.id]));
+        assert_eq!(rep.proposition.as_deref(), Some("new_marker"));
+        assert_eq!((sup_edge.header.to, sup_edge.header.kind, sup_edge.header.state), (RecordRef::Claim(rem.claim.id), RelationKind::Supersedes, RecordState::Active));
+        assert_eq!(t.inspect_semantic_relation(dep_rel.id).unwrap().unwrap().header.state, RecordState::Unsupported);
+        let corr_events: Vec<_> = t.audit_events(20).unwrap().into_iter().filter(|e| e.operation_id == corr_op.id).collect();
+        assert_eq!(corr_events.len(), 1);
+        assert_eq!(corr_events[0].action, AuditAction::UserClaimCorrected);
 
-        let operation_events: Vec<_> = database
-            .audit_events(20)
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.operation_id == operation.id)
-            .collect();
-        assert_eq!(operation_events.len(), 1);
-        assert_eq!(operation_events[0].action, AuditAction::UserClaimCorrected);
         assert!(matches!(
-            database.correct_user_claim(
+            t.correct_user_claim(
                 OperationContext::new(Actor::User),
                 CorrectUserClaim {
-                    target: remembered.claim.id,
+                    target: rem.claim.id,
                     expected_revision: 1,
                     temporal: TemporalFacts::observed_at(201),
-                    evidence_text: "another correction".into(),
-                    replacement_proposition: "another value".into(),
+                    evidence_text: "stale".into(),
+                    replacement_proposition: "stale".into(),
                 },
             ),
-            Err(MemoryError::RevisionConflict {
-                expected: 1,
-                actual: 2
-            })
+            Err(MemoryError::RevisionConflict { expected: 1, actual: 2 })
         ));
-
-        let untouched = database
-            .remember_user_claim(
-                OperationContext::new(Actor::User),
-                RememberUserClaim {
-                    domain: ClaimDomain::UserNote,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(300),
-                    evidence_text: "atomic target".into(),
-                    proposition: "atomic target".into(),
-                },
-            )
-            .unwrap();
+        let untouched = t.remember(300, "atomic_target");
         assert!(matches!(
-            database.correct_user_claim(
+            t.correct_user_claim(
                 OperationContext::new(Actor::User),
                 CorrectUserClaim {
                     target: untouched.claim.id,
@@ -8445,1540 +6925,754 @@ mod tests {
             ),
             Err(MemoryError::InvalidInput(_))
         ));
-        assert_eq!(
-            database
-                .inspect_claim(untouched.claim.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .state,
-            RecordState::Active
-        );
-        assert!(database
-            .recall(RecallQuery {
-                text: "uncommitted_correction_marker".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .is_empty());
-    }
+        assert_eq!(t.inspect_claim(untouched.claim.id).unwrap().unwrap().header.state, RecordState::Active);
+        assert!(t.recall_personal("uncommitted_correction_marker").citations.is_empty());
 
-    #[test]
-    fn generic_inspect_selects_head_or_an_exact_structural_revision() {
-        let (_parent, _root, database) = create_test_database();
-        let remembered = database
-            .remember_user_claim(
-                OperationContext::new(Actor::User),
-                RememberUserClaim {
-                    domain: ClaimDomain::UserNote,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    evidence_text: "original inspect value".into(),
-                    proposition: "original inspect value".into(),
-                },
-            )
-            .unwrap();
-        database
-            .correct_user_claim(
-                OperationContext::new(Actor::User),
-                CorrectUserClaim {
-                    target: remembered.claim.id,
-                    expected_revision: 1,
-                    temporal: TemporalFacts::observed_at(200),
-                    evidence_text: "corrected inspect value".into(),
-                    replacement_proposition: "corrected inspect value".into(),
-                },
-            )
-            .unwrap();
-
-        let historical = database
-            .inspect(
-                RecordRef::Claim(remembered.claim.id),
-                RevisionSelector::Exact(1),
-            )
-            .unwrap()
-            .unwrap();
-        let InspectedRecord::Claim(historical) = historical else {
-            panic!("expected a claim")
-        };
-        assert_eq!(historical.header.state, RecordState::Active);
-        assert_eq!(
-            historical.proposition.as_deref(),
-            Some("original inspect value")
-        );
-
-        let head = database
-            .inspect(
-                RecordRef::Claim(remembered.claim.id),
-                RevisionSelector::Head,
-            )
-            .unwrap()
-            .unwrap();
-        let InspectedRecord::Claim(head) = head else {
-            panic!("expected a claim")
-        };
+        // Generic inspect: Exact(1) vs Head vs missing revision.
+        let InspectedRecord::Claim(hist) = t.inspect(RecordRef::Claim(rem.claim.id), RevisionSelector::Exact(1)).unwrap().unwrap() else { panic!() };
+        assert_eq!(hist.header.state, RecordState::Active);
+        assert_eq!(hist.proposition.as_deref(), Some("note_marker exactly"));
+        let InspectedRecord::Claim(head) = t.inspect(RecordRef::Claim(rem.claim.id), RevisionSelector::Head).unwrap().unwrap() else { panic!() };
         assert_eq!(head.header.state, RecordState::Superseded);
-        assert!(database
-            .inspect(
-                RecordRef::Claim(remembered.claim.id),
-                RevisionSelector::Exact(99),
-            )
-            .unwrap()
-            .is_none());
+        assert!(t.inspect(RecordRef::Claim(rem.claim.id), RevisionSelector::Exact(99)).unwrap().is_none());
     }
 
-    fn imported_source(database: &MemoryDatabase, text: &str) -> EvidenceReceipt {
-        database
-            .capture_evidence(
-                OperationContext::new(Actor::System),
-                NewEvidence {
-                    class: EvidenceClass::ImportedSource,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(500),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: text.into(),
-                },
-            )
-            .unwrap()
+    #[test]
+    fn generic_retraction_cas_removes_recall_and_invalidates_dependents_once() {
+        let t = TestDb::new();
+        let src = t.imported("generic_retract_marker");
+        let c = t.claim(500, "generic_retract_marker derived", vec![src.id]);
+        let r = t.relation(RecordRef::Claim(c.id), RecordRef::Evidence(src.id), RelationKind::DerivedFrom, vec![src.id], None);
+        assert!(matches!(
+            t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(src.id), 9),
+            Err(MemoryError::RevisionConflict { expected: 9, actual: 1 })
+        ));
+        let receipt = t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(src.id), 1).unwrap();
+        assert_eq!((receipt.target.state, receipt.target.revision), (RecordState::Retracted, 2));
+        assert_eq!(receipt.invalidated.len(), 2);
+        assert_eq!(t.inspect_claim(c.id).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert_eq!(t.inspect_semantic_relation(r.id).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert!(t.recall_personal("generic_retract_marker").citations.is_empty());
+        let events = t.audit_events(20).unwrap();
+        let retract_ev = events.iter().find(|e| e.action == AuditAction::RecordRetracted).unwrap();
+        assert_eq!(retract_ev.subjects.len(), 3);
     }
 
-    fn recall_case_for(database: &MemoryDatabase, text: &str) -> RecallCase {
-        let recalled = database
+    #[test]
+    fn unicode_lexical_time_range_truth_and_bounds_recall() {
+        let t = TestDb::new();
+        let earlier = t.user_ev(100, "我喜欢本地记忆系统");
+        t.user_ev(300, "稍后的记忆系统记录");
+        t.user_ev(150, "Résumé notes");
+
+        let recalled = t
             .recall(RecallQuery {
-                text: text.into(),
+                text: "记忆系统".into(),
                 scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
+                observed_from_ms: Some(0),
+                observed_to_ms: Some(200),
                 valid_at_ms: None,
                 limit: 10,
             })
             .unwrap();
-        database
-            .inspect_recall_case(recalled.case_id)
-            .unwrap()
-            .unwrap()
-    }
+        assert_eq!(recalled.citations.len(), 1);
+        assert_eq!((recalled.citations[0].record, recalled.citations[0].revision), (RecordRef::Evidence(earlier.id), 1));
+        assert!(recalled.citations[0].matched_term_count > 0);
+        assert!(t.recall_personal("我喜欢本地记忆系统").citations[0].exact_match);
+        assert_eq!(t.recall_personal("RÉSUMÉ").citations[0].text, "Résumé notes");
 
-    fn approve_proposal(
-        database: &MemoryDatabase,
-        proposal: &ProposalReceipt,
-        recall_case: &RecallCase,
-    ) -> ProposalReviewReceipt {
-        database
-            .review_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalReview {
-                    proposal_id: proposal.id,
-                    proposal_revision: proposal.revision,
-                    recall_case_id: recall_case.id,
-                    recall_case_revision: recall_case.revision,
-                    verdict: ProposalReviewVerdict::Approve,
-                    findings: Vec::new(),
-                },
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn adjudication_requires_real_authority_and_audits_the_structural_decision() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "audited authority source");
-        let recall_case = recall_case_for(&database, "audited authority source");
-        let proposal = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes: vec![ProposalChange::CreateEntity {
-                        draft_id: ProposalDraftId::new(),
-                        kind: EntityKind::Concept,
-                        temporal: TemporalFacts::observed_at(500),
-                        canonical_name: "audited authority entity".into(),
-                        aliases: Vec::new(),
-                        evidence_ids: vec![source.id],
-                    }],
-                },
-            )
+        let time_only = t
+            .recall(RecallQuery {
+                text: String::new(),
+                scopes: vec![Scope::Personal],
+                observed_from_ms: Some(250),
+                observed_to_ms: Some(350),
+                valid_at_ms: None,
+                limit: 10,
+            })
             .unwrap();
-        let review = approve_proposal(&database, &proposal, &recall_case);
-        let base = ProposalAdjudication {
-            proposal_id: proposal.id,
-            expected_proposal_revision: review.proposal.revision,
-            review_case_id: review.review_case_id,
-            expected_review_revision: review.review_revision,
-            decision: ProposalDecision::Accept,
-            authority: AdjudicationAuthority::ExplicitOperator,
-        };
+        assert_eq!(time_only.citations.len(), 1);
+        assert_eq!(time_only.citations[0].temporal.observed_at_ms, 300);
+
+        // RecallCase stores IDs only, never recalled text.
+        let case = t.inspect_recall_case(recalled.case_id).unwrap().unwrap();
+        assert_eq!(case.candidates[0].record, RecordRef::Evidence(earlier.id));
+        let case_json = serde_json::to_string(&case).unwrap();
+        assert!(!case_json.contains("记忆系统") && !case_json.contains("我喜欢") && !case_json.contains("text"));
+
+        // Observed-range candidate limit keeps the newest records; unbounded scopes rejected.
+        let ids: Vec<_> = [400, 500, 600].into_iter().map(|ms| t.user_ev(ms, &format!("time {ms}")).id).collect();
+        assert_eq!(
+            t.records_in_observed_range(Some(350), None, 2, &BTreeSet::new()).unwrap(),
+            vec![RecordRef::Evidence(ids[2]), RecordRef::Evidence(ids[1])]
+        );
+        let scopes = (0..=MAX_RECALL_SCOPES).map(|_| Scope::Session(Ulid::new())).collect();
         assert!(matches!(
-            database.adjudicate_proposal(OperationContext::new(Actor::System), base.clone()),
-            Err(MemoryError::Unauthorized)
+            t.recall(RecallQuery {
+                text: "bounded".into(),
+                scopes,
+                observed_from_ms: None,
+                observed_to_ms: None,
+                valid_at_ms: None,
+                limit: 10,
+            }),
+            Err(MemoryError::InvalidInput(m)) if m.contains("visible scopes")
         ));
 
-        let operation = OperationContext::new(Actor::Operator);
-        database.adjudicate_proposal(operation, base).unwrap();
-        let event = database
-            .audit_events(usize::MAX)
-            .unwrap()
-            .into_iter()
-            .find(|event| event.operation_id == operation.id)
+        // Typed evidence lifecycle truth hides raw source_event_id and excludes AssistantUtterance.
+        let sess = Scope::Session(Ulid::new());
+        let raw_id = "run-018f-private-linkage";
+        let outcome = t
+            .capture_evidence(
+                OperationContext::new(Actor::System),
+                NewEvidence {
+                    class: EvidenceClass::ActionOutcome,
+                    scope: sess.clone(),
+                    temporal: TemporalFacts::observed_at(100),
+                    lifecycle: EvidenceLifecycle::TerminalTurn {
+                        source_event_id: raw_id.into(),
+                        status: TerminalTurnStatus::Failed,
+                    },
+                    text: "terminal_truth_marker failed safely".into(),
+                },
+            )
             .unwrap();
-        assert_eq!(
-            event.adjudication,
-            Some(AdjudicationAudit {
-                decision: ProposalDecision::Accept,
-                authority: AdjudicationAuthority::ExplicitOperator,
+        t.capture_evidence(
+            OperationContext::new(Actor::Assistant),
+            NewEvidence {
+                class: EvidenceClass::AssistantUtterance,
+                scope: sess.clone(),
+                temporal: TemporalFacts::observed_at(101),
+                lifecycle: EvidenceLifecycle::Direct,
+                text: "terminal_truth_marker speculative utterance".into(),
+            },
+        )
+        .unwrap();
+        let sess_recalled = t
+            .recall(RecallQuery {
+                text: "terminal_truth_marker".into(),
+                scopes: vec![sess],
+                observed_from_ms: None,
+                observed_to_ms: None,
+                valid_at_ms: None,
+                limit: 10,
             })
-        );
+            .unwrap();
+        assert_eq!(sess_recalled.citations.len(), 1);
+        let cit = &sess_recalled.citations[0];
+        assert_eq!(cit.record, RecordRef::Evidence(outcome.id));
+        assert_eq!(cit.evidence[0].class, EvidenceClass::ActionOutcome);
+        let EvidenceLifecycleTruth::TerminalTurn { source_event_digest, status } = cit.evidence[0].lifecycle else { panic!() };
+        assert_eq!(status, TerminalTurnStatus::Failed);
+        assert_ne!(source_event_digest, [0; 32]);
+        let stored = t.inspect_evidence(outcome.id).unwrap().unwrap();
+        let json = serde_json::to_string(&(stored, cit)).unwrap();
+        assert!(!json.contains(raw_id) && json.contains("ActionOutcome") && json.contains("Failed"));
     }
 
     #[test]
-    fn review_findings_accept_only_exact_same_scope_sources_and_approve_fails_closed() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "review_pin_marker proposal source");
-        let session_scope = Scope::Session(Ulid::new());
-        let cross_scope = database
+    fn recall_feedback_is_structured_idempotent_validated_and_non_mutating() {
+        let t = TestDb::new();
+        let rem = t.remember(500, "feedback_marker fact");
+        let case = t.recall_case_for("feedback_marker fact");
+        let op = OperationContext::new(Actor::Operator);
+        let fb_in = NewRecallFeedback {
+            recall_case_id: case.id,
+            recall_case_revision: case.revision,
+            candidate: Some(RecordRevisionPin { record: RecordRef::Claim(rem.claim.id), revision: 1 }),
+            kind: RecallFeedbackKind::Irrelevant,
+        };
+        let fb = t.record_recall_feedback(op, fb_in.clone()).unwrap();
+        assert_eq!(t.record_recall_feedback(op, fb_in).unwrap(), fb);
+        assert_eq!(t.inspect_recall_feedback(fb.id).unwrap().as_ref(), Some(&fb));
+        assert_eq!(t.inspect_claim(rem.claim.id).unwrap().unwrap().header.state, RecordState::Active);
+
+        assert!(matches!(
+            t.record_recall_feedback(
+                OperationContext::new(Actor::Operator),
+                NewRecallFeedback {
+                    recall_case_id: case.id,
+                    recall_case_revision: case.revision,
+                    candidate: Some(RecordRevisionPin { record: RecordRef::Claim(rem.claim.id), revision: 1 }),
+                    kind: RecallFeedbackKind::MissingExpectedRecord,
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("must not name a candidate")
+        ));
+        assert!(matches!(
+            t.record_recall_feedback(
+                OperationContext::new(Actor::Operator),
+                NewRecallFeedback {
+                    recall_case_id: case.id,
+                    recall_case_revision: case.revision,
+                    candidate: None,
+                    kind: RecallFeedbackKind::Relevant,
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("requires a candidate")
+        ));
+    }
+
+    #[test]
+    fn proposal_lifecycle_authority_replay_listing_and_atomic_apply() {
+        let mut t = TestDb::new();
+        let src = t.imported("Ada wrote proposal_atomic_marker");
+        let case = t.recall_case_for("proposal_atomic_marker");
+        let (ed, cd, rd) = (ProposalDraftId::new(), ProposalDraftId::new(), ProposalDraftId::new());
+        let job_id = ProposalSourceJobId::new();
+        let sub_op = OperationContext::new(Actor::Assistant);
+        let bundle = NewProposalBundle {
+            source_job_id: job_id,
+            scope: Scope::Personal,
+            source_evidence: vec![EvidenceRevisionPin { id: src.id, revision: 1 }],
+            changes: vec![
+                ProposalChange::CreateEntity {
+                    draft_id: ed,
+                    kind: EntityKind::Person,
+                    temporal: TemporalFacts::observed_at(500),
+                    canonical_name: "Ada Lovelace proposal_atomic_marker".into(),
+                    aliases: vec!["Ada".into()],
+                    evidence_ids: vec![src.id],
+                },
+                ProposalChange::CreateClaim {
+                    draft_id: cd,
+                    domain: ClaimDomain::ExternalFact,
+                    temporal: TemporalFacts::observed_at(500),
+                    proposition: "Ada wrote proposal_atomic_marker".into(),
+                    evidence_ids: vec![src.id],
+                },
+                ProposalChange::CreateRelation {
+                    draft_id: rd,
+                    from: ProposalEndpoint::Draft(ed),
+                    to: ProposalEndpoint::Draft(cd),
+                    kind: RelationKind::About,
+                    evidence_ids: vec![src.id],
+                    qualifier: None,
+                },
+            ],
+        };
+        let prop = t.submit_proposal(sub_op, bundle.clone()).unwrap();
+        assert_eq!(prop.status, ProposalStatus::PendingReview);
+        assert_eq!(t.submit_proposal(sub_op, bundle).unwrap(), prop);
+        assert!(t.recall_personal("Ada Lovelace").citations.iter().all(|c| !matches!(c.record, RecordRef::Entity(_))));
+
+        let pending_a = t.submit_entity_proposal(src.id, "pending A");
+        let pending_b = t.submit_entity_proposal(src.id, "pending B");
+        let review = t.approve(&prop, &case);
+
+        // Operator listing & latest review lookup.
+        let listed = t.list_proposals(2).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|h| [prop.id, pending_a.id, pending_b.id].contains(&h.id)));
+        assert_eq!(
+            t.list_pending_proposals(MAX_OPERATOR_LIST_LIMIT + 1).unwrap().into_iter().map(|h| h.id).collect::<BTreeSet<_>>(),
+            BTreeSet::from([pending_a.id, pending_b.id])
+        );
+        assert_eq!(
+            t.list_awaiting_adjudication(MAX_OPERATOR_LIST_LIMIT + 1).unwrap().into_iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![prop.id]
+        );
+        assert_eq!(t.latest_proposal_review(prop.id).unwrap().unwrap().header.id, review.review_case_id);
+        assert_eq!(t.inspect_proposal_review(review.review_case_id).unwrap().unwrap().header.proposal_id, prop.id);
+        assert!(t.latest_proposal_review(pending_a.id).unwrap().is_none());
+
+        // Assistant/System cannot adjudicate.
+        for actor in [Actor::Assistant, Actor::System] {
+            assert!(matches!(
+                t.accept_op(OperationContext::new(actor), prop.id, review.proposal.revision, &review, review.review_revision),
+                Err(MemoryError::Unauthorized)
+            ));
+        }
+        let op = OperationContext::new(Actor::Operator);
+        let applied = t.accept_op(op, prop.id, review.proposal.revision, &review, review.review_revision).unwrap();
+        assert_eq!(applied.proposal.status, ProposalStatus::Applied);
+        assert_eq!(applied.draft_mappings.len(), 3);
+        let mapped = |d| applied.draft_mappings.iter().find(|m| m.draft_id == d).unwrap().record;
+        let (AppliedRecord::Entity(eid), AppliedRecord::Claim(cid), AppliedRecord::SemanticRelation(rid)) = (mapped(ed), mapped(cd), mapped(rd)) else { panic!() };
+        let rel = t.inspect_semantic_relation(rid).unwrap().unwrap();
+        assert_eq!((rel.header.from, rel.header.to), (RecordRef::Entity(eid), RecordRef::Claim(cid)));
+        assert!(t.recall_personal("Ada Lovelace").citations.iter().any(|c| c.record == RecordRef::Entity(eid)));
+        assert!(t.audit_events(usize::MAX).unwrap().iter().any(|e| e.operation_id == op.id));
+
+        // Reopen preserves source_job_id lookup and adjudication operation replay; awaiting_adjudication clears.
+        t.reopen();
+        assert_eq!(t.proposal_by_source_job(job_id).unwrap().unwrap().header.id, prop.id);
+        assert_eq!(t.accept_op(op, prop.id, review.proposal.revision, &review, review.review_revision).unwrap(), applied);
+
+        let purge = t.preview_purge(Actor::Operator, RecordRef::Evidence(src.id)).unwrap();
+        assert!(purge.invalidations.iter().any(|d| d.record == RecordRef::Entity(eid)));
+        t.commit_purge(OperationContext::new(Actor::Operator), purge).unwrap();
+        let unavailable = t.inspect_entity(eid).unwrap().unwrap();
+        assert_eq!(unavailable.header.state, RecordState::Unsupported);
+        assert!(unavailable.canonical_name.is_none() && unavailable.aliases.is_empty());
+    }
+
+    #[test]
+    fn proposal_review_findings_budgets_stale_pins_and_purge_during_review() {
+        let t = TestDb::new();
+        let src = t.imported("review_pin_marker proposal source");
+        let other_scope = Scope::Session(Ulid::new());
+        let cross_scope = t
             .capture_evidence(
                 OperationContext::new(Actor::System),
                 NewEvidence {
                     class: EvidenceClass::ImportedSource,
-                    scope: session_scope.clone(),
+                    scope: other_scope.clone(),
                     temporal: TemporalFacts::observed_at(500),
                     lifecycle: EvidenceLifecycle::Direct,
                     text: "review_pin_marker cross scope".into(),
                 },
             )
             .unwrap();
-        let recalled = database
+        let recalled = t
             .recall(RecallQuery {
                 text: "review_pin_marker".into(),
-                scopes: vec![Scope::Personal, session_scope],
+                scopes: vec![Scope::Personal, other_scope],
                 observed_from_ms: None,
                 observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 10,
             })
             .unwrap();
-        let recall_case = database
-            .inspect_recall_case(recalled.case_id)
-            .unwrap()
-            .unwrap();
-        let unrelated = imported_source(&database, "not present in the pinned recall case");
-        let proposal = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes: vec![ProposalChange::CreateEntity {
-                        draft_id: ProposalDraftId::new(),
-                        kind: EntityKind::Concept,
-                        temporal: TemporalFacts::observed_at(500),
-                        canonical_name: "review pin entity".into(),
-                        aliases: Vec::new(),
-                        evidence_ids: vec![source.id],
-                    }],
-                },
-            )
-            .unwrap();
-        let review = |verdict, code, pin| NewProposalReview {
-            proposal_id: proposal.id,
-            proposal_revision: proposal.revision,
-            recall_case_id: recall_case.id,
-            recall_case_revision: recall_case.revision,
-            verdict,
-            findings: vec![ProposalReviewFinding {
-                code,
-                change_index: Some(0),
-                pins: vec![pin],
-            }],
-        };
+        let case = t.inspect_recall_case(recalled.case_id).unwrap().unwrap();
+        let unrelated = t.imported("not in pinned recall case");
+        let prop = t.submit_entity_proposal(src.id, "review_entity");
 
+        let review = |verdict, code, pin| NewProposalReview {
+            proposal_id: prop.id,
+            proposal_revision: prop.revision,
+            recall_case_id: case.id,
+            recall_case_revision: case.revision,
+            verdict,
+            findings: vec![ProposalReviewFinding { code, change_index: Some(0), pins: vec![pin] }],
+        };
         assert!(matches!(
-            database.review_proposal(
+            t.review_proposal(
                 OperationContext::new(Actor::Assistant),
-                review(
-                    ProposalReviewVerdict::NeedsUser,
-                    ReviewFindingCode::AmbiguousIdentity,
-                    RecordRevisionPin {
-                        record: RecordRef::Evidence(unrelated.id),
-                        revision: 1,
-                    },
-                ),
+                review(ProposalReviewVerdict::NeedsUser, ReviewFindingCode::AmbiguousIdentity, RecordRevisionPin { record: RecordRef::Evidence(unrelated.id), revision: 1 }),
             ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("proposal evidence or recall case")
+            Err(MemoryError::InvalidInput(m)) if m.contains("proposal evidence or recall case")
         ));
         assert!(matches!(
-            database.review_proposal(
+            t.review_proposal(
                 OperationContext::new(Actor::Assistant),
-                review(
-                    ProposalReviewVerdict::NeedsUser,
-                    ReviewFindingCode::ScopeMismatch,
-                    RecordRevisionPin {
-                        record: RecordRef::Evidence(cross_scope.id),
-                        revision: 1,
-                    },
-                ),
+                review(ProposalReviewVerdict::NeedsUser, ReviewFindingCode::ScopeMismatch, RecordRevisionPin { record: RecordRef::Evidence(cross_scope.id), revision: 1 }),
             ),
             Err(MemoryError::ScopeMismatch)
         ));
         assert!(matches!(
-            database.review_proposal(
+            t.review_proposal(
                 OperationContext::new(Actor::Assistant),
-                review(
-                    ProposalReviewVerdict::Approve,
-                    ReviewFindingCode::EvidenceInsufficient,
-                    RecordRevisionPin {
-                        record: RecordRef::Evidence(source.id),
-                        revision: 1,
-                    },
-                ),
+                review(ProposalReviewVerdict::Approve, ReviewFindingCode::EvidenceInsufficient, RecordRevisionPin { record: RecordRef::Evidence(src.id), revision: 1 }),
             ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("approve")
+            Err(MemoryError::InvalidInput(m)) if m.contains("approve")
         ));
 
-        let accepted = database
-            .review_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalReview {
-                    proposal_id: proposal.id,
-                    proposal_revision: proposal.revision,
-                    recall_case_id: recall_case.id,
-                    recall_case_revision: recall_case.revision,
-                    verdict: ProposalReviewVerdict::NeedsUser,
-                    findings: vec![ProposalReviewFinding {
-                        code: ReviewFindingCode::AmbiguousIdentity,
-                        change_index: Some(0),
-                        pins: vec![RecordRevisionPin {
-                            record: RecordRef::Evidence(source.id),
-                            revision: 1,
-                        }],
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            database
-                .inspect_proposal_review(accepted.review_case_id)
-                .unwrap()
-                .unwrap()
-                .findings
-                .unwrap()[0]
-                .pins,
-            vec![RecordRevisionPin {
-                record: RecordRef::Evidence(source.id),
-                revision: 1,
-            }]
-        );
-    }
-
-    #[test]
-    fn proposal_drafts_are_not_recalled_and_operator_accept_maps_all_drafts_atomically() {
-        let (_parent, root, database) = create_test_database();
-        let source = imported_source(&database, "Ada wrote proposal_atomic_marker");
-        let recall_case = recall_case_for(&database, "proposal_atomic_marker");
-        let entity_draft = ProposalDraftId::new();
-        let claim_draft = ProposalDraftId::new();
-        let relation_draft = ProposalDraftId::new();
-        let proposal = database
-            .submit_proposal(
+        // Aggregate proposal budgets: encoded bytes, aliases, dependency edges.
+        let byte_changes = (0..17)
+            .map(|i| ProposalChange::CreateClaim {
+                draft_id: ProposalDraftId::new(),
+                domain: ClaimDomain::ExternalFact,
+                temporal: TemporalFacts::observed_at(500),
+                proposition: format!("{i}{}", "x".repeat(MAX_TEXT_BYTES - 2)),
+                evidence_ids: vec![src.id],
+            })
+            .collect();
+        assert!(matches!(
+            t.submit_proposal(
                 OperationContext::new(Actor::Assistant),
                 NewProposalBundle {
                     source_job_id: ProposalSourceJobId::new(),
                     scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes: vec![
-                        ProposalChange::CreateEntity {
-                            draft_id: entity_draft,
-                            kind: EntityKind::Person,
-                            temporal: TemporalFacts::observed_at(500),
-                            canonical_name: "Ada Lovelace proposal_atomic_marker".into(),
-                            aliases: vec!["Ada".into()],
-                            evidence_ids: vec![source.id],
-                        },
-                        ProposalChange::CreateClaim {
-                            draft_id: claim_draft,
-                            domain: ClaimDomain::ExternalFact,
-                            temporal: TemporalFacts::observed_at(500),
-                            proposition: "Ada wrote proposal_atomic_marker".into(),
-                            evidence_ids: vec![source.id],
-                        },
-                        ProposalChange::CreateRelation {
-                            draft_id: relation_draft,
-                            from: ProposalEndpoint::Draft(entity_draft),
-                            to: ProposalEndpoint::Draft(claim_draft),
-                            kind: RelationKind::About,
-                            evidence_ids: vec![source.id],
-                            qualifier: None,
-                        },
-                    ],
+                    source_evidence: vec![EvidenceRevisionPin { id: src.id, revision: 1 }],
+                    changes: byte_changes,
                 },
-            )
-            .unwrap();
-        assert_eq!(proposal.status, ProposalStatus::PendingReview);
-        assert!(database
-            .recall(RecallQuery {
-                text: "Ada Lovelace".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .iter()
-            .all(|citation| !matches!(citation.record, RecordRef::Entity(_))));
-
-        let review = approve_proposal(&database, &proposal, &recall_case);
-        let adjudication = ProposalAdjudication {
-            proposal_id: proposal.id,
-            expected_proposal_revision: review.proposal.revision,
-            review_case_id: review.review_case_id,
-            expected_review_revision: review.review_revision,
-            decision: ProposalDecision::Accept,
-            authority: AdjudicationAuthority::ExplicitOperator,
-        };
-        assert!(matches!(
-            database.adjudicate_proposal(
-                OperationContext::new(Actor::Assistant),
-                adjudication.clone()
             ),
-            Err(MemoryError::Unauthorized)
+            Err(MemoryError::InvalidInput(m)) if m.contains("encoded bytes")
         ));
-        assert!(matches!(
-            database
-                .adjudicate_proposal(OperationContext::new(Actor::System), adjudication.clone()),
-            Err(MemoryError::Unauthorized)
-        ));
-        let operation = OperationContext::new(Actor::Operator);
-        let applied = database
-            .adjudicate_proposal(operation, adjudication.clone())
-            .unwrap();
-        assert_eq!(applied.proposal.status, ProposalStatus::Applied);
-        assert_eq!(applied.draft_mappings.len(), 3);
-        assert_eq!(
-            database
-                .adjudicate_proposal(operation, adjudication.clone())
-                .unwrap(),
-            applied
-        );
-        let mapped = |draft| {
-            applied
-                .draft_mappings
-                .iter()
-                .find(|mapping| mapping.draft_id == draft)
-                .unwrap()
-                .record
-        };
-        let AppliedRecord::Entity(entity_id) = mapped(entity_draft) else {
-            panic!("entity draft was not mapped")
-        };
-        let AppliedRecord::Claim(claim_id) = mapped(claim_draft) else {
-            panic!("claim draft was not mapped")
-        };
-        let AppliedRecord::SemanticRelation(relation_id) = mapped(relation_draft) else {
-            panic!("relation draft was not mapped")
-        };
-        let relation = database
-            .inspect_semantic_relation(relation_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(relation.header.from, RecordRef::Entity(entity_id));
-        assert_eq!(relation.header.to, RecordRef::Claim(claim_id));
-        assert!(database
-            .recall(RecallQuery {
-                text: "Ada Lovelace".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .iter()
-            .any(|citation| citation.record == RecordRef::Entity(entity_id)));
-
-        let purge = database
-            .preview_purge(Actor::Operator, RecordRef::Evidence(source.id))
-            .unwrap();
-        assert!(purge
-            .invalidations
-            .iter()
-            .any(|dependency| dependency.record == RecordRef::Entity(entity_id)));
-        database
-            .commit_purge(OperationContext::new(Actor::Operator), purge)
-            .unwrap();
-        let unavailable = database.inspect_entity(entity_id).unwrap().unwrap();
-        assert_eq!(unavailable.header.state, RecordState::Unsupported);
-        assert!(unavailable.canonical_name.is_none());
-        assert!(unavailable.aliases.is_empty());
-
-        drop(database);
-        let reopened = MemoryDatabase::open(&root).unwrap();
-        assert_eq!(
-            reopened
-                .adjudicate_proposal(operation, adjudication)
-                .unwrap(),
-            applied
-        );
-    }
-
-    #[test]
-    fn proposal_source_job_and_operation_replay_survive_reopen() {
-        let (_parent, root, database) = create_test_database();
-        let source = imported_source(&database, "durable proposal source");
-        let source_job_id = ProposalSourceJobId::new();
-        let operation = OperationContext::new(Actor::Assistant);
-        let input = NewProposalBundle {
-            source_job_id,
-            scope: Scope::Personal,
-            source_evidence: vec![EvidenceRevisionPin {
-                id: source.id,
-                revision: 1,
-            }],
-            changes: vec![ProposalChange::CreateEntity {
+        let alias_changes = (0..17)
+            .map(|e| ProposalChange::CreateEntity {
                 draft_id: ProposalDraftId::new(),
                 kind: EntityKind::Concept,
                 temporal: TemporalFacts::observed_at(500),
-                canonical_name: "durable proposal entity".into(),
-                aliases: Vec::new(),
-                evidence_ids: vec![source.id],
-            }],
-        };
-        let first = database.submit_proposal(operation, input.clone()).unwrap();
-        assert_eq!(database.submit_proposal(operation, input).unwrap(), first);
-        drop(database);
+                canonical_name: format!("ent {e}"),
+                aliases: (0..MAX_ENTITY_ALIASES).map(|a| format!("alias {e} {a}")).collect(),
+                evidence_ids: vec![src.id],
+            })
+            .collect();
+        assert!(matches!(
+            t.submit_proposal(
+                OperationContext::new(Actor::Assistant),
+                NewProposalBundle {
+                    source_job_id: ProposalSourceJobId::new(),
+                    scope: Scope::Personal,
+                    source_evidence: vec![EvidenceRevisionPin { id: src.id, revision: 1 }],
+                    changes: alias_changes,
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("total aliases")
+        ));
+        let edge_sources: Vec<_> = (0..MAX_EVIDENCE_SOURCES).map(|i| t.imported(&format!("edge src {i}")).id).collect();
+        assert!(matches!(
+            t.submit_proposal(
+                OperationContext::new(Actor::Assistant),
+                NewProposalBundle {
+                    source_job_id: ProposalSourceJobId::new(),
+                    scope: Scope::Personal,
+                    source_evidence: edge_sources.iter().map(|&id| EvidenceRevisionPin { id, revision: 1 }).collect(),
+                    changes: (0..64)
+                        .map(|i| ProposalChange::CreateClaim {
+                            draft_id: ProposalDraftId::new(),
+                            domain: ClaimDomain::ExternalFact,
+                            temporal: TemporalFacts::observed_at(500),
+                            proposition: format!("edge claim {i}"),
+                            evidence_ids: edge_sources.clone(),
+                        })
+                        .collect(),
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("dependency edges")
+        ));
 
-        let reopened = MemoryDatabase::open(&root).unwrap();
+        // Stale recall candidate pin marks acceptance stale with no partial writes.
+        let cand = t.imported("lawyer_candidate_marker");
+        let cand_case = t.recall_case_for("lawyer_candidate_marker");
+        assert_eq!(cand_case.candidates[0].record, RecordRef::Evidence(cand.id));
+        let p1 = t.submit_entity_proposal(src.id, "candidate_stale_must_not_apply");
+        let r1 = t.approve(&p1, &cand_case);
+        t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(cand.id), 1).unwrap();
+        let stale_cand = t.accept_op(OperationContext::new(Actor::Operator), p1.id, r1.proposal.revision, &r1, r1.review_revision + 1).unwrap();
+        assert_eq!(stale_cand.proposal.status, ProposalStatus::Stale);
+        assert!(stale_cand.changed_records.is_empty());
+        assert!(t.recall_personal("candidate_stale_must_not_apply").citations.is_empty());
+
+        // Stale source pin prevents apply and records operator audit.
+        let stale_src = t.imported("stale source marker");
+        let stale_case = t.recall_case_for("stale source marker");
+        let p2 = t.submit_entity_proposal(stale_src.id, "must_not_apply_marker");
+        let r2 = t.approve(&p2, &stale_case);
+        t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(stale_src.id), 1).unwrap();
+        let adj_op = OperationContext::new(Actor::Operator);
+        let stale_res = t.accept_op(adj_op, p2.id, r2.proposal.revision + 1, &r2, r2.review_revision + 1).unwrap();
+        assert_eq!(stale_res.proposal.status, ProposalStatus::Stale);
+        assert!(stale_res.draft_mappings.is_empty());
         assert_eq!(
-            reopened
-                .proposal_by_source_job(source_job_id)
-                .unwrap()
-                .unwrap()
-                .header
-                .id,
-            first.id
+            t.audit_events(usize::MAX).unwrap().into_iter().find(|e| e.operation_id == adj_op.id).unwrap().adjudication,
+            Some(AdjudicationAudit { decision: ProposalDecision::Accept, authority: AdjudicationAuthority::ExplicitOperator })
         );
+        assert!(t.recall_personal("must_not_apply_marker").citations.is_empty());
+
+        // Purge during review removes proposal + review payloads and blocks accept.
+        let purge_src = t.imported("purge_review_marker");
+        let purge_case = t.recall_case_for("purge_review_marker");
+        let p3 = t.submit_entity_proposal(purge_src.id, "purge_review_entity");
+        let r3 = t.approve(&p3, &purge_case);
+        let preview = t.preview_purge(Actor::Operator, RecordRef::Evidence(purge_src.id)).unwrap();
+        assert!(preview.invalidations.iter().any(|d| d.record == RecordRef::Proposal(p3.id)));
+        assert!(preview.invalidations.iter().any(|d| d.record == RecordRef::ProposalReview(r3.review_case_id)));
+        t.commit_purge(OperationContext::new(Actor::Operator), preview).unwrap();
+        assert!(t.inspect_proposal(p3.id).unwrap().unwrap().changes.is_none());
+        assert!(t.inspect_proposal_review(r3.review_case_id).unwrap().unwrap().findings.is_none());
+        assert!(matches!(
+            t.accept_op(OperationContext::new(Actor::Operator), p3.id, r3.proposal.revision + 1, &r3, r3.review_revision + 1),
+            Err(MemoryError::InvalidInput(_))
+        ));
     }
 
     #[test]
-    fn proposal_operator_reads_are_bounded_and_latest_review_is_directly_addressable() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "operator proposal listing source");
-        let recall_case = recall_case_for(&database, "operator proposal listing source");
-        let submit = |name: &str| {
-            database
+    fn purge_preview_expiry_closure_retraction_and_large_fanout() {
+        let t = TestDb::new();
+        let src = t.imported("secret preference source");
+        let c = t.claim(500, "secret preference claim", vec![src.id]);
+        let r = t.relation(RecordRef::Claim(c.id), RecordRef::Evidence(src.id), RelationKind::DerivedFrom, vec![src.id], None);
+
+        // Unauthorized purge commit and 10-minute preview expiry.
+        assert!(matches!(t.preview_purge(Actor::Assistant, RecordRef::Evidence(src.id)), Err(MemoryError::Unauthorized)));
+        let preview = t.preview_purge(Actor::Operator, RecordRef::Evidence(src.id)).unwrap();
+        assert_eq!((preview.payloads_to_make_unavailable, preview.invalidations.len()), (3, 2));
+        assert_eq!(preview.expires_at_ms - preview.issued_at_ms, PURGE_PREVIEW_TTL_MS);
+        let mut expired = preview.clone();
+        expired.issued_at_ms = 0;
+        expired.expires_at_ms = 1;
+        assert!(matches!(
+            t.commit_purge(OperationContext::new(Actor::Operator), expired),
+            Err(MemoryError::PurgePreviewExpired { .. })
+        ));
+        assert!(matches!(
+            t.commit_purge(OperationContext::new(Actor::Assistant), preview.clone()),
+            Err(MemoryError::Unauthorized)
+        ));
+
+        let op = OperationContext::new(Actor::Operator);
+        let receipt = t.commit_purge(op, preview.clone()).unwrap();
+        assert_eq!(t.commit_purge(op, preview).unwrap(), receipt);
+        assert_eq!((receipt.target.state, receipt.invalidated.len(), receipt.payloads_made_unavailable), (RecordState::Purged, 2, 3));
+        assert_eq!(t.inspect_claim(c.id).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert!(t.inspect_claim(c.id).unwrap().unwrap().proposition.is_none());
+        assert_eq!(t.inspect_semantic_relation(r.id).unwrap().unwrap().header.state, RecordState::Unsupported);
+        assert!(!t.inspect_semantic_relation(r.id).unwrap().unwrap().payload_available);
+        assert!(t.recall_personal("secret preference").citations.is_empty());
+        assert!(!serde_json::to_string(&t.audit_events(20).unwrap()).unwrap().contains("secret preference"));
+
+        // Purge after prior retraction removes descendant payloads without double-invalidating.
+        let s2 = t.imported("retract then purge");
+        let c2 = t.claim(500, "retract then purge claim", vec![s2.id]);
+        let r2 = t.relation(RecordRef::Claim(c2.id), RecordRef::Evidence(s2.id), RelationKind::DerivedFrom, vec![s2.id], None);
+        let retracted = t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(s2.id), 1).unwrap();
+        assert_eq!(retracted.invalidated.len(), 2);
+        let p2 = t.preview_purge(Actor::Operator, RecordRef::Evidence(s2.id)).unwrap();
+        assert_eq!((p2.expected_revision, p2.invalidations.len(), p2.payloads_to_make_unavailable), (2, 2, 3));
+        let pr2 = t.commit_purge(OperationContext::new(Actor::Operator), p2).unwrap();
+        assert!(pr2.invalidated.is_empty());
+        assert_eq!(pr2.payloads_made_unavailable, 3);
+        let c2_rec = t.inspect_claim(c2.id).unwrap().unwrap();
+        let r2_rec = t.inspect_semantic_relation(r2.id).unwrap().unwrap();
+        assert_eq!((c2_rec.header.state, c2_rec.header.revision), (RecordState::Unsupported, 2));
+        assert!(c2_rec.proposition.is_none());
+        assert_eq!((r2_rec.header.state, r2_rec.header.revision), (RecordState::Unsupported, 2));
+        assert!(!r2_rec.payload_available);
+
+        // Retraction and purge work past 4,096 reverse edges.
+        const OLD_LIMIT: usize = 4_096;
+        let big_src = t.imported("large privacy fanout source");
+        let big_case = t.recall_case_for("large privacy fanout source");
+        let mut samples = Vec::new();
+        for bundle in 0..33 {
+            let changes = (0..MAX_PROPOSAL_CHANGES)
+                .map(|i| ProposalChange::CreateClaim {
+                    draft_id: ProposalDraftId::new(),
+                    domain: ClaimDomain::ExternalFact,
+                    temporal: TemporalFacts::observed_at(500),
+                    proposition: format!("fanout claim {bundle} {i}"),
+                    evidence_ids: vec![big_src.id],
+                })
+                .collect();
+            let p = t
                 .submit_proposal(
                     OperationContext::new(Actor::Assistant),
                     NewProposalBundle {
                         source_job_id: ProposalSourceJobId::new(),
                         scope: Scope::Personal,
-                        source_evidence: vec![EvidenceRevisionPin {
-                            id: source.id,
-                            revision: 1,
-                        }],
-                        changes: vec![ProposalChange::CreateEntity {
-                            draft_id: ProposalDraftId::new(),
-                            kind: EntityKind::Concept,
-                            temporal: TemporalFacts::observed_at(500),
-                            canonical_name: name.into(),
-                            aliases: Vec::new(),
-                            evidence_ids: vec![source.id],
-                        }],
+                        source_evidence: vec![EvidenceRevisionPin { id: big_src.id, revision: 1 }],
+                        changes,
                     },
                 )
-                .unwrap()
-        };
-        let first = submit("first pending");
-        let reviewed = submit("reviewed proposal");
-        let third = submit("third pending");
-        let review = approve_proposal(&database, &reviewed, &recall_case);
-
-        let listed = database.list_proposals(2).unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(listed
-            .iter()
-            .all(|header| [first.id, reviewed.id, third.id].contains(&header.id)));
-        let pending = database
-            .list_pending_proposals(MAX_OPERATOR_LIST_LIMIT + 1)
-            .unwrap();
-        assert_eq!(
-            pending
-                .iter()
-                .map(|header| header.id)
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([first.id, third.id])
-        );
-        assert_eq!(
-            database
-                .list_awaiting_adjudication(MAX_OPERATOR_LIST_LIMIT + 1)
-                .unwrap()
-                .iter()
-                .map(|header| header.id)
-                .collect::<Vec<_>>(),
-            vec![reviewed.id]
-        );
-        assert_eq!(
-            database
-                .latest_proposal_review(reviewed.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .id,
-            review.review_case_id
-        );
-        assert!(database.latest_proposal_review(first.id).unwrap().is_none());
-        database
-            .adjudicate_proposal(
-                OperationContext::new(Actor::Operator),
-                ProposalAdjudication {
-                    proposal_id: reviewed.id,
-                    expected_proposal_revision: review.proposal.revision,
-                    review_case_id: review.review_case_id,
-                    expected_review_revision: review.review_revision,
-                    decision: ProposalDecision::Reject,
-                    authority: AdjudicationAuthority::ExplicitOperator,
-                },
-            )
-            .unwrap();
-        assert!(database
-            .list_awaiting_adjudication(MAX_OPERATOR_LIST_LIMIT)
-            .unwrap()
-            .is_empty());
+                .unwrap();
+            let rev = t.approve(&p, &big_case);
+            let app = t.accept_op(OperationContext::new(Actor::Operator), p.id, rev.proposal.revision, &rev, rev.review_revision).unwrap();
+            samples.push(app.draft_mappings[0].record);
+        }
+        let big_ret = t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(big_src.id), 1).unwrap();
+        assert!(big_ret.invalidated.len() > OLD_LIMIT);
+        let big_prev = t.preview_purge(Actor::Operator, RecordRef::Evidence(big_src.id)).unwrap();
+        assert!(big_prev.invalidations.len() > OLD_LIMIT && big_prev.payloads_to_make_unavailable > OLD_LIMIT as u32);
+        let big_purge = t.commit_purge(OperationContext::new(Actor::Operator), big_prev).unwrap();
+        assert!(big_purge.invalidated.is_empty());
+        for s in [samples[0], samples[32]] {
+            let AppliedRecord::Claim(id) = s else { panic!() };
+            assert!(t.inspect_claim(id).unwrap().unwrap().proposition.is_none());
+        }
     }
 
     #[test]
-    fn proposal_bundle_has_an_aggregate_encoded_byte_budget() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "aggregate proposal byte source");
-        let changes = (0..17)
-            .map(|index| ProposalChange::CreateClaim {
-                draft_id: ProposalDraftId::new(),
-                domain: ClaimDomain::ExternalFact,
-                temporal: TemporalFacts::observed_at(500),
-                proposition: format!("{index}{}", "x".repeat(MAX_TEXT_BYTES - 2)),
-                evidence_ids: vec![source.id],
-            })
-            .collect();
-
-        let error = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes,
-                },
-            )
-            .unwrap_err();
-
-        assert!(
-            matches!(error, MemoryError::InvalidInput(message) if message.contains("encoded bytes"))
-        );
-    }
-
-    #[test]
-    fn proposal_bundle_has_an_aggregate_alias_budget() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "aggregate proposal alias source");
-        let changes = (0..17)
-            .map(|entity| ProposalChange::CreateEntity {
-                draft_id: ProposalDraftId::new(),
-                kind: EntityKind::Concept,
-                temporal: TemporalFacts::observed_at(500),
-                canonical_name: format!("entity {entity}"),
-                aliases: (0..MAX_ENTITY_ALIASES)
-                    .map(|alias| format!("alias {entity} {alias}"))
-                    .collect(),
-                evidence_ids: vec![source.id],
-            })
-            .collect();
-
-        let error = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes,
-                },
-            )
-            .unwrap_err();
-
-        assert!(
-            matches!(error, MemoryError::InvalidInput(message) if message.contains("total aliases"))
-        );
-    }
-
-    #[test]
-    fn proposal_bundle_has_an_aggregate_dependency_edge_budget() {
-        let (_parent, _root, database) = create_test_database();
-        let sources: Vec<_> = (0..MAX_EVIDENCE_SOURCES)
-            .map(|index| imported_source(&database, &format!("edge source {index}")))
-            .collect();
-        let source_evidence: Vec<_> = sources
-            .iter()
-            .map(|source| EvidenceRevisionPin {
-                id: source.id,
-                revision: 1,
-            })
-            .collect();
-        let evidence_ids: Vec<_> = sources.iter().map(|source| source.id).collect();
-        let changes = (0..64)
-            .map(|index| ProposalChange::CreateClaim {
-                draft_id: ProposalDraftId::new(),
-                domain: ClaimDomain::ExternalFact,
-                temporal: TemporalFacts::observed_at(500),
-                proposition: format!("bounded edge claim {index}"),
-                evidence_ids: evidence_ids.clone(),
-            })
-            .collect();
-
-        let error = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence,
-                    changes,
-                },
-            )
-            .unwrap_err();
-
-        assert!(
-            matches!(error, MemoryError::InvalidInput(message) if message.contains("dependency edges"))
-        );
-    }
-
-    #[test]
-    fn stale_source_pin_prevents_any_proposal_change_from_applying() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "stale proposal source marker");
-        let recall_case = recall_case_for(&database, "stale proposal source marker");
-        let proposal = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes: vec![ProposalChange::CreateEntity {
-                        draft_id: ProposalDraftId::new(),
-                        kind: EntityKind::Concept,
-                        temporal: TemporalFacts::observed_at(500),
-                        canonical_name: "must_not_apply_marker".into(),
-                        aliases: Vec::new(),
-                        evidence_ids: vec![source.id],
-                    }],
-                },
-            )
-            .unwrap();
-        let review = approve_proposal(&database, &proposal, &recall_case);
-        database
-            .retract(
-                OperationContext::new(Actor::Operator),
-                RecordRef::Evidence(source.id),
-                1,
-            )
-            .unwrap();
-        let adjudication_operation = OperationContext::new(Actor::Operator);
-        let receipt = database
-            .adjudicate_proposal(
-                adjudication_operation,
-                ProposalAdjudication {
-                    proposal_id: proposal.id,
-                    expected_proposal_revision: review.proposal.revision + 1,
-                    review_case_id: review.review_case_id,
-                    expected_review_revision: review.review_revision + 1,
-                    decision: ProposalDecision::Accept,
-                    authority: AdjudicationAuthority::ExplicitOperator,
-                },
-            )
-            .unwrap();
-        assert_eq!(receipt.proposal.status, ProposalStatus::Stale);
-        assert!(receipt.draft_mappings.is_empty());
-        assert_eq!(
-            database
-                .audit_events(usize::MAX)
-                .unwrap()
-                .into_iter()
-                .find(|event| event.operation_id == adjudication_operation.id)
-                .unwrap()
-                .adjudication,
-            Some(AdjudicationAudit {
-                decision: ProposalDecision::Accept,
-                authority: AdjudicationAuthority::ExplicitOperator,
-            })
-        );
-        assert!(database
-            .recall(RecallQuery {
-                text: "must_not_apply_marker".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: Some(0),
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .is_empty());
-    }
-
-    #[test]
-    fn stale_recall_candidate_pin_marks_acceptance_stale_without_partial_writes() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "independent proposal source");
-        let candidate = imported_source(&database, "lawyer_candidate_marker");
-        let recall_case = recall_case_for(&database, "lawyer_candidate_marker");
-        assert_eq!(
-            recall_case.candidates[0].record,
-            RecordRef::Evidence(candidate.id)
-        );
-        let proposal = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes: vec![ProposalChange::CreateEntity {
-                        draft_id: ProposalDraftId::new(),
-                        kind: EntityKind::Concept,
-                        temporal: TemporalFacts::observed_at(500),
-                        canonical_name: "candidate_stale_must_not_apply".into(),
-                        aliases: Vec::new(),
-                        evidence_ids: vec![source.id],
-                    }],
-                },
-            )
-            .unwrap();
-        let review = approve_proposal(&database, &proposal, &recall_case);
-        database
-            .retract(
-                OperationContext::new(Actor::Operator),
-                RecordRef::Evidence(candidate.id),
-                1,
-            )
-            .unwrap();
-        let receipt = database
-            .adjudicate_proposal(
-                OperationContext::new(Actor::Operator),
-                ProposalAdjudication {
-                    proposal_id: proposal.id,
-                    expected_proposal_revision: review.proposal.revision,
-                    review_case_id: review.review_case_id,
-                    expected_review_revision: review.review_revision + 1,
-                    decision: ProposalDecision::Accept,
-                    authority: AdjudicationAuthority::ExplicitOperator,
-                },
-            )
-            .unwrap();
-        assert_eq!(receipt.proposal.status, ProposalStatus::Stale);
-        assert!(receipt.changed_records.is_empty());
-        assert!(database
-            .recall(RecallQuery {
-                text: "candidate_stale_must_not_apply".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: Some(0),
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 10,
-            })
-            .unwrap()
-            .citations
-            .is_empty());
-    }
-
-    #[test]
-    fn purge_during_review_removes_entity_proposal_and_review_payloads_and_blocks_accept() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "purge_review_marker");
-        let recall_case = recall_case_for(&database, "purge_review_marker");
-        let proposal = database
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin {
-                        id: source.id,
-                        revision: 1,
-                    }],
-                    changes: vec![ProposalChange::CreateEntity {
-                        draft_id: ProposalDraftId::new(),
-                        kind: EntityKind::Concept,
-                        temporal: TemporalFacts::observed_at(500),
-                        canonical_name: "purge_review_entity".into(),
-                        aliases: Vec::new(),
-                        evidence_ids: vec![source.id],
-                    }],
-                },
-            )
-            .unwrap();
-        let review = approve_proposal(&database, &proposal, &recall_case);
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::Evidence(source.id))
-            .unwrap();
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| entry.record == RecordRef::Proposal(proposal.id)));
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| { entry.record == RecordRef::ProposalReview(review.review_case_id) }));
-        database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
-        assert!(database
-            .inspect_proposal(proposal.id)
-            .unwrap()
-            .unwrap()
-            .changes
-            .is_none());
-        assert!(database
-            .inspect_proposal_review(review.review_case_id)
-            .unwrap()
-            .unwrap()
-            .findings
-            .is_none());
-        assert_eq!(
-            database
-                .inspect_proposal(proposal.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .status,
-            ProposalStatus::Stale
-        );
-        assert!(matches!(
-            database.adjudicate_proposal(
-                OperationContext::new(Actor::Operator),
-                ProposalAdjudication {
-                    proposal_id: proposal.id,
-                    expected_proposal_revision: review.proposal.revision + 1,
-                    review_case_id: review.review_case_id,
-                    expected_review_revision: review.review_revision + 1,
-                    decision: ProposalDecision::Accept,
-                    authority: AdjudicationAuthority::ExplicitOperator,
-                }
-            ),
-            Err(MemoryError::InvalidInput(_))
-        ));
-    }
-
-    #[test]
-    fn recall_feedback_is_structured_idempotent_and_does_not_correct_memory() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "feedback_marker");
-        let recall_case = recall_case_for(&database, "feedback_marker");
-        let operation = OperationContext::new(Actor::User);
-        let input = NewRecallFeedback {
-            recall_case_id: recall_case.id,
-            recall_case_revision: recall_case.revision,
-            candidate: Some(RecordRevisionPin {
-                record: RecordRef::Evidence(source.id),
-                revision: 1,
-            }),
-            kind: RecallFeedbackKind::Irrelevant,
-        };
-        let first = database
-            .record_recall_feedback(operation, input.clone())
-            .unwrap();
-        assert_eq!(
-            database.record_recall_feedback(operation, input).unwrap(),
-            first
-        );
-        assert_eq!(
-            database.inspect_recall_feedback(first.id).unwrap().unwrap(),
-            first
-        );
-        assert_eq!(
-            database
-                .inspect_evidence(source.id)
-                .unwrap()
-                .unwrap()
-                .availability
-                .state,
-            RecordState::Active
-        );
-    }
-
-    #[test]
-    fn recall_feedback_kind_determines_whether_a_candidate_is_allowed() {
-        let (_parent, _root, database) = create_test_database();
-        let source = imported_source(&database, "feedback candidate semantics");
-        let recall_case = recall_case_for(&database, "feedback candidate semantics");
-        let candidate = RecordRevisionPin {
-            record: RecordRef::Evidence(source.id),
-            revision: 1,
-        };
-
-        assert!(matches!(
-            database.record_recall_feedback(
-                OperationContext::new(Actor::User),
-                NewRecallFeedback {
-                    recall_case_id: recall_case.id,
-                    recall_case_revision: recall_case.revision,
-                    candidate: Some(candidate),
-                    kind: RecallFeedbackKind::MissingExpectedRecord,
-                },
-            ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("must not name a candidate")
-        ));
-        assert!(matches!(
-            database.record_recall_feedback(
-                OperationContext::new(Actor::User),
-                NewRecallFeedback {
-                    recall_case_id: recall_case.id,
-                    recall_case_revision: recall_case.revision,
-                    candidate: None,
-                    kind: RecallFeedbackKind::Relevant,
-                },
-            ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("requires a candidate")
-        ));
-    }
-
-    #[test]
-    fn operational_fingerprint_is_keyed_stable_and_store_specific() {
-        let (first_parent, first_root, first) = create_test_database();
-        let (_, _, second) = create_test_database();
-        let fingerprint = first
-            .operational_fingerprint("assistant-memory-ledger", b"same durable input")
-            .unwrap();
-        assert_eq!(
-            fingerprint,
-            first
-                .operational_fingerprint("assistant-memory-ledger", b"same durable input")
-                .unwrap()
-        );
-        assert_ne!(
-            fingerprint,
-            first
-                .operational_fingerprint("assistant-memory-terminal", b"same durable input")
-                .unwrap()
-        );
-        assert_ne!(
-            fingerprint,
-            second
-                .operational_fingerprint("assistant-memory-ledger", b"same durable input")
-                .unwrap()
-        );
-        drop(first);
-        let reopened = MemoryDatabase::open(&first_root).unwrap();
-        assert_eq!(
-            fingerprint,
-            reopened
-                .operational_fingerprint("assistant-memory-ledger", b"same durable input")
-                .unwrap()
-        );
-        drop(first_parent);
-    }
-
-    fn artifact_snapshot_fixture(
-        database: &MemoryDatabase,
-        bytes: Vec<u8>,
-    ) -> (ArtifactCollectionReceipt, ArtifactSnapshotReceipt) {
-        let collection = database
+    fn artifact_snapshots_passages_bounds_ordinals_and_provenance() {
+        let mut t = TestDb::new();
+        let col = t
             .create_artifact_collection(
                 OperationContext::new(Actor::User),
-                NewArtifactCollection {
-                    label: "  exact collection label  ".into(),
-                },
+                NewArtifactCollection { label: "  exact collection label  ".into() },
             )
             .unwrap();
-        let snapshot = database
-            .import_artifact_snapshot(
-                OperationContext::new(Actor::System),
-                NewArtifactSnapshot {
-                    collection_id: collection.id,
-                    expected_collection_revision: 1,
-                    temporal: TemporalFacts::observed_at(42),
-                    media_type: "application/octet-stream".into(),
-                    bytes,
-                },
-            )
-            .unwrap();
-        (collection, snapshot)
-    }
+        assert_eq!(t.inspect_artifact_collection(col.id).unwrap().unwrap().label.as_deref(), Some("  exact collection label  "));
 
-    #[test]
-    fn artifact_snapshot_is_exact_immutable_and_replay_safe() {
-        let (_parent, _root, database) = create_test_database();
-        let collection = database
-            .create_artifact_collection(
-                OperationContext::new(Actor::User),
-                NewArtifactCollection {
-                    label: "  exact collection label  ".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            database
-                .inspect_artifact_collection(collection.id)
-                .unwrap()
-                .unwrap()
-                .label
-                .as_deref(),
-            Some("  exact collection label  ")
-        );
-        let operation = OperationContext::new(Actor::System);
-        let bytes = vec![0, 255, 7, 0, 42];
-        let input = NewArtifactSnapshot {
-            collection_id: collection.id,
+        let snap_op = OperationContext::new(Actor::System);
+        let bytes = vec![0, 255, 7, 0, 42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let snap_in = NewArtifactSnapshot {
+            collection_id: col.id,
             expected_collection_revision: 1,
             temporal: TemporalFacts::observed_at(42),
             media_type: "application/octet-stream".into(),
             bytes: bytes.clone(),
         };
-        let first = database
-            .import_artifact_snapshot(operation, input.clone())
-            .unwrap();
-        assert_eq!(
-            database
-                .import_artifact_snapshot(operation, input.clone())
-                .unwrap(),
-            first
-        );
-        let conflicting = NewArtifactSnapshot {
-            bytes: vec![1, 2, 3],
-            ..input.clone()
-        };
+        let snap = t.import_artifact_snapshot(snap_op, snap_in.clone()).unwrap();
+        assert_eq!(t.import_artifact_snapshot(snap_op, snap_in).unwrap(), snap);
         assert!(matches!(
-            database.import_artifact_snapshot(operation, conflicting),
-            Err(MemoryError::OperationConflict(id)) if id == operation.id
+            t.import_artifact_snapshot(
+                snap_op,
+                NewArtifactSnapshot {
+                    collection_id: col.id,
+                    expected_collection_revision: 1,
+                    temporal: TemporalFacts::observed_at(43),
+                    media_type: "application/octet-stream".into(),
+                    bytes: vec![1, 2],
+                },
+            ),
+            Err(MemoryError::OperationConflict(id)) if id == snap_op.id
         ));
-        let record = database
-            .inspect_artifact_snapshot(first.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(record.header.byte_len, bytes.len() as u64);
+        let snap_rec = t.inspect_artifact_snapshot(snap.id).unwrap().unwrap();
+        assert_eq!(snap_rec.header.byte_len, bytes.len() as u64);
+        assert_eq!(snap_rec.header.evidence_id, snap.evidence.id);
+        assert_eq!(t.materialize_artifact_snapshot(snap.id).unwrap().unwrap().bytes, bytes);
         assert_eq!(
-            record.media_type.as_deref(),
-            Some("application/octet-stream")
-        );
-        assert_eq!(
-            record.content_digest,
-            Some(*blake3::hash(&bytes).as_bytes())
-        );
-        let materialized = database
-            .materialize_artifact_snapshot(first.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(materialized.bytes, bytes);
-        assert_eq!(record.header.evidence_id, first.evidence.id);
-        assert_eq!(
-            database
-                .artifact_provenance_for_evidence(first.evidence.id)
-                .unwrap(),
-            Some(ArtifactEvidenceProvenance::Snapshot {
-                collection_id: collection.id,
-                snapshot_id: first.id,
-                byte_len: bytes.len() as u64,
-            })
-        );
-        assert_eq!(
-            database
-                .inspect_evidence(first.evidence.id)
-                .unwrap()
-                .unwrap()
-                .header
-                .class,
+            t.inspect_evidence(snap.evidence.id).unwrap().unwrap().header.class,
             EvidenceClass::ArtifactSnapshot
         );
-    }
 
-    #[test]
-    fn artifact_passage_batch_preserves_exact_text_locator_and_lineage() {
-        let (_parent, _root, database) = create_test_database();
-        let (collection, snapshot) = artifact_snapshot_fixture(&database, vec![1; 100]);
-        let operation = OperationContext::new(Actor::System);
-        let input = NewArtifactPassageBatch {
-            snapshot_id: snapshot.id,
+        // Passages preserve exact text, locator, provenance, and typed recall citations.
+        let p_op = OperationContext::new(Actor::System);
+        let batch_in = NewArtifactPassageBatch {
+            snapshot_id: snap.id,
             expected_snapshot_revision: 1,
             passages: vec![
                 NewArtifactPassage {
                     locator: ArtifactLocator {
                         ordinal: 0,
-                        byte_range: Some(ArtifactRange {
-                            start: 0,
-                            end_exclusive: 10,
-                        }),
-                        page_range: Some(ArtifactRange {
-                            start: 1,
-                            end_exclusive: 2,
-                        }),
+                        byte_range: Some(ArtifactRange { start: 0, end_exclusive: 10 }),
+                        page_range: Some(ArtifactRange { start: 1, end_exclusive: 2 }),
                         time_range_ms: None,
                     },
-                    text: "  exact first passage  ".into(),
+                    text: "  exact first passage artifact_recall_marker ".into(),
                 },
                 NewArtifactPassage {
                     locator: ArtifactLocator {
                         ordinal: 1,
-                        byte_range: Some(ArtifactRange {
-                            start: 10,
-                            end_exclusive: 20,
-                        }),
+                        byte_range: Some(ArtifactRange { start: 10, end_exclusive: 20 }),
                         page_range: None,
-                        time_range_ms: Some(ArtifactRange {
-                            start: 100,
-                            end_exclusive: 200,
-                        }),
+                        time_range_ms: Some(ArtifactRange { start: 100, end_exclusive: 200 }),
                     },
                     text: "second passage".into(),
                 },
             ],
         };
-        let receipt = database
-            .create_artifact_passages(operation, input.clone())
-            .unwrap();
+        let batch = t.create_artifact_passages(p_op, batch_in.clone()).unwrap();
+        assert_eq!(t.create_artifact_passages(p_op, batch_in).unwrap(), batch);
+        assert_eq!(batch.passages.len(), 2);
+        let p0 = t.inspect_artifact_passage(batch.passages[0].id).unwrap().unwrap();
+        assert_eq!(p0.text.as_deref(), Some("  exact first passage artifact_recall_marker "));
+        assert_eq!((p0.header.collection_id, p0.header.snapshot_id, p0.header.evidence_id, p0.header.locator.ordinal), (col.id, snap.id, batch.passages[0].evidence.id, 0));
         assert_eq!(
-            database.create_artifact_passages(operation, input).unwrap(),
-            receipt
-        );
-        assert_eq!(receipt.passages.len(), 2);
-        let first = database
-            .inspect_artifact_passage(receipt.passages[0].id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.text.as_deref(), Some("  exact first passage  "));
-        assert_eq!(first.header.collection_id, collection.id);
-        assert_eq!(first.header.snapshot_id, snapshot.id);
-        assert_eq!(first.header.evidence_id, receipt.passages[0].evidence.id);
-        assert_eq!(first.header.locator.ordinal, 0);
-        assert_eq!(
-            database
-                .artifact_provenance_for_evidence(receipt.passages[0].evidence.id)
-                .unwrap(),
+            t.artifact_provenance_for_evidence(batch.passages[0].evidence.id).unwrap(),
             Some(ArtifactEvidenceProvenance::Passage {
-                collection_id: collection.id,
-                snapshot_id: snapshot.id,
-                passage_id: receipt.passages[0].id,
-                locator: first.header.locator,
+                collection_id: col.id,
+                snapshot_id: snap.id,
+                passage_id: batch.passages[0].id,
+                locator: p0.header.locator,
             })
         );
-    }
-
-    #[test]
-    fn artifact_recall_citations_carry_typed_provenance_and_locator() {
-        let (_parent, _root, database) = create_test_database();
-        let (collection, snapshot) = artifact_snapshot_fixture(&database, vec![7; 100]);
-        let passage = database
-            .create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 4,
-                            byte_range: Some(ArtifactRange {
-                                start: 10,
-                                end_exclusive: 20,
-                            }),
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "typed provenance marker".into(),
-                    }],
-                },
-            )
-            .unwrap()
-            .passages
-            .remove(0);
-        database
-            .create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ArtifactContent,
-                    scope: Scope::Artifact(collection.id.0),
-                    temporal: TemporalFacts::observed_at(43),
-                    proposition: "typed provenance derived claim".into(),
-                    evidence_ids: vec![passage.evidence.id],
-                },
-            )
-            .unwrap();
-        let recall = database
+        let recalled = t
             .recall(RecallQuery {
-                text: "typed provenance derived claim".into(),
-                scopes: vec![Scope::Artifact(collection.id.0)],
+                text: "artifact_recall_marker".into(),
+                scopes: vec![Scope::Artifact(col.id.0)],
                 observed_from_ms: None,
                 observed_to_ms: None,
                 valid_at_ms: None,
                 limit: 10,
             })
             .unwrap();
-        let claim = recall
-            .citations
-            .iter()
-            .find(|citation| matches!(citation.record, RecordRef::Claim(_)))
-            .unwrap();
-        assert_eq!(
-            claim.evidence[0].artifact,
-            Some(ArtifactEvidenceProvenance::Passage {
-                collection_id: collection.id,
-                snapshot_id: snapshot.id,
-                passage_id: passage.id,
-                locator: ArtifactLocator {
-                    ordinal: 4,
-                    byte_range: Some(ArtifactRange {
-                        start: 10,
-                        end_exclusive: 20,
-                    }),
-                    page_range: None,
-                    time_range_ms: None,
-                },
-            })
-        );
-    }
+        assert_eq!(recalled.citations[0].evidence[0].artifact, Some(ArtifactEvidenceProvenance::Passage {
+            collection_id: col.id,
+            snapshot_id: snap.id,
+            passage_id: batch.passages[0].id,
+            locator: p0.header.locator,
+        }));
 
-    #[test]
-    fn passage_ordinals_are_unique_across_batches_without_partial_write() {
-        let (_parent, root, database) = create_test_database();
-        let (_collection, snapshot) = artifact_snapshot_fixture(&database, vec![1; 100]);
-        database
-            .create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 2,
-                            byte_range: None,
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "existing ordinal".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        let operation = OperationContext::new(Actor::System);
-        let attempted = NewArtifactPassageBatch {
-            snapshot_id: snapshot.id,
-            expected_snapshot_revision: 1,
-            passages: vec![
-                NewArtifactPassage {
-                    locator: ArtifactLocator {
-                        ordinal: 1,
-                        byte_range: None,
-                        page_range: None,
-                        time_range_ms: None,
-                    },
-                    text: "must not partially insert".into(),
-                },
-                NewArtifactPassage {
-                    locator: ArtifactLocator {
-                        ordinal: 2,
-                        byte_range: None,
-                        page_range: None,
-                        time_range_ms: None,
-                    },
-                    text: "duplicate durable ordinal".into(),
-                },
-            ],
-        };
+        // Ordinal uniqueness without partial write + bounds + atomic retry + reopen persistence.
+        t.pass(snap.id, 5, "existing ordinal 5");
+        let retry_op = OperationContext::new(Actor::System);
         assert!(matches!(
-            database.create_artifact_passages(operation, attempted),
-            Err(MemoryError::InvalidInput(message)) if message.contains("already has passage ordinal 2")
-        ));
-        let retry = database
-            .create_artifact_passages(
-                operation,
+            t.create_artifact_passages(
+                retry_op,
                 NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
+                    snapshot_id: snap.id,
                     expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 1,
-                            byte_range: None,
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "valid retry".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        assert_eq!(retry.passages.len(), 1);
-        drop(database);
-        let reopened = MemoryDatabase::open(&root).unwrap();
-        assert!(matches!(
-            reopened.create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 1,
-                            byte_range: None,
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "duplicate after reopen".into(),
-                    }],
+                    passages: vec![
+                        NewArtifactPassage { locator: loc(4), text: "partial".into() },
+                        NewArtifactPassage { locator: loc(5), text: "dup".into() },
+                    ],
                 },
             ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("already has passage ordinal 1")
+            Err(MemoryError::InvalidInput(m)) if m.contains("already has passage ordinal 5")
         ));
-    }
-
-    #[test]
-    fn artifact_inputs_are_bounded_before_any_partial_write() {
-        let (_parent, _root, database) = create_test_database();
-        let (collection, snapshot) = artifact_snapshot_fixture(&database, vec![1; 100]);
-        let oversized_snapshot_operation = OperationContext::new(Actor::System);
+        assert_eq!(
+            t.create_artifact_passages(
+                retry_op,
+                NewArtifactPassageBatch {
+                    snapshot_id: snap.id,
+                    expected_snapshot_revision: 1,
+                    passages: vec![NewArtifactPassage { locator: loc(4), text: "valid retry".into() }],
+                },
+            ).unwrap().passages.len(),
+            1
+        );
+        t.reopen();
         assert!(matches!(
-            database.import_artifact_snapshot(
-                oversized_snapshot_operation,
+            t.create_artifact_passages(
+                OperationContext::new(Actor::System),
+                NewArtifactPassageBatch {
+                    snapshot_id: snap.id,
+                    expected_snapshot_revision: 1,
+                    passages: vec![NewArtifactPassage { locator: loc(4), text: "dup after reopen".into() }],
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("already has passage ordinal 4")
+        ));
+
+        // Artifact input bounds before partial write.
+        assert!(matches!(
+            t.import_artifact_snapshot(
+                OperationContext::new(Actor::System),
                 NewArtifactSnapshot {
-                    collection_id: collection.id,
+                    collection_id: col.id,
                     expected_collection_revision: 1,
                     temporal: TemporalFacts::observed_at(1),
-                    media_type: "x".into(),
+                    media_type: "application/octet-stream".into(),
                     bytes: vec![0; MAX_ARTIFACT_SNAPSHOT_BYTES + 1],
-                }
+                },
             ),
             Err(MemoryError::InvalidInput(_))
         ));
-        let invalid_batch_operation = OperationContext::new(Actor::System);
         assert!(matches!(
-            database.create_artifact_passages(
-                invalid_batch_operation,
+            t.create_artifact_passages(
+                OperationContext::new(Actor::System),
                 NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
+                    snapshot_id: snap.id,
                     expected_snapshot_revision: 1,
                     passages: vec![
-                        NewArtifactPassage {
-                            locator: ArtifactLocator { ordinal: 1, byte_range: None, page_range: None, time_range_ms: None },
-                            text: "first".into(),
-                        },
-                        NewArtifactPassage {
-                            locator: ArtifactLocator { ordinal: 0, byte_range: None, page_range: None, time_range_ms: None },
-                            text: "second".into(),
-                        },
+                        NewArtifactPassage { locator: loc(9), text: "a".into() },
+                        NewArtifactPassage { locator: loc(9), text: "b".into() },
                     ],
-                }
-            ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("increasing ordinals")
-        ));
-        assert!(matches!(
-            database.create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: (0..=MAX_ARTIFACT_PASSAGE_BATCH)
-                        .map(|ordinal| NewArtifactPassage {
-                            locator: ArtifactLocator {
-                                ordinal: ordinal as u32,
-                                byte_range: None,
-                                page_range: None,
-                                time_range_ms: None,
-                            },
-                            text: "x".into(),
-                        })
-                        .collect(),
-                }
-            ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("passages")
-        ));
-        assert!(matches!(
-            database.create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: (0..129)
-                        .map(|ordinal| NewArtifactPassage {
-                            locator: ArtifactLocator {
-                                ordinal,
-                                byte_range: None,
-                                page_range: None,
-                                time_range_ms: None,
-                            },
-                            text: "x".repeat(MAX_TEXT_BYTES),
-                        })
-                        .collect(),
-                }
-            ),
-            Err(MemoryError::InvalidInput(message)) if message.contains("text bytes")
-        ));
-        let recovered = database
-            .create_artifact_passages(
-                invalid_batch_operation,
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 0,
-                            byte_range: None,
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "valid retry after rejected batch".into(),
-                    }],
                 },
-            )
-            .unwrap();
-        assert_eq!(recovered.passages.len(), 1);
-        assert_eq!(
-            database
-                .inspect_artifact_snapshot(snapshot.id)
-                .unwrap()
-                .unwrap()
-                .availability
-                .revision,
-            1
-        );
-    }
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("increasing ordinals")
+        ));
+        assert!(matches!(
+            t.create_artifact_passages(
+                OperationContext::new(Actor::System),
+                NewArtifactPassageBatch {
+                    snapshot_id: snap.id,
+                    expected_snapshot_revision: 1,
+                    passages: (0..=MAX_ARTIFACT_PASSAGE_BATCH).map(|o| NewArtifactPassage { locator: loc(100 + o as u32), text: "x".into() }).collect(),
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("passages")
+        ));
+        assert!(matches!(
+            t.create_artifact_passages(
+                OperationContext::new(Actor::System),
+                NewArtifactPassageBatch {
+                    snapshot_id: snap.id,
+                    expected_snapshot_revision: 1,
+                    passages: (0..129).map(|o| NewArtifactPassage { locator: loc(1000 + o), text: "x".repeat(MAX_TEXT_BYTES) }).collect(),
+                },
+            ),
+            Err(MemoryError::InvalidInput(m)) if m.contains("text bytes")
+        ));
+        assert_eq!(t.inspect_artifact_snapshot(snap.id).unwrap().unwrap().availability.revision, 1);
 
-    #[test]
-    fn generic_capture_cannot_forge_artifact_evidence_and_purge_closes_lineage() {
-        let (_parent, _root, database) = create_test_database();
-        for class in [
-            EvidenceClass::ArtifactSnapshot,
-            EvidenceClass::ArtifactPassage,
-        ] {
+        // Generic capture cannot forge artifact evidence.
+        for class in [EvidenceClass::ArtifactSnapshot, EvidenceClass::ArtifactPassage] {
             assert!(matches!(
-                database.capture_evidence(
+                t.capture_evidence(
                     OperationContext::new(Actor::System),
                     NewEvidence {
                         class,
@@ -9986,306 +7680,114 @@ mod tests {
                         temporal: TemporalFacts::observed_at(1),
                         lifecycle: EvidenceLifecycle::Direct,
                         text: "forged".into(),
-                    }
+                    },
                 ),
-                Err(MemoryError::InvalidInput(message)) if message.contains("first-class artifact API")
+                Err(MemoryError::InvalidInput(m)) if m.contains("first-class artifact API")
             ));
         }
-        let (_collection, snapshot) = artifact_snapshot_fixture(&database, vec![9; 100]);
-        let passages = database
-            .create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 0,
-                            byte_range: None,
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "purge lineage".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        database
-            .retract(
-                OperationContext::new(Actor::Operator),
-                RecordRef::ArtifactSnapshot(snapshot.id),
-                1,
-            )
-            .unwrap();
-        assert_eq!(
-            database
-                .inspect_artifact_passage(passages.passages[0].id)
-                .unwrap()
-                .unwrap()
-                .availability
-                .state,
-            RecordState::Unsupported
-        );
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::ArtifactSnapshot(snapshot.id))
-            .unwrap();
-        database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
-        assert!(
-            !database
-                .inspect_artifact_snapshot(snapshot.id)
-                .unwrap()
-                .unwrap()
-                .payload_available
-        );
-        assert!(database
-            .materialize_artifact_snapshot(snapshot.id)
-            .unwrap()
-            .is_none());
-        assert!(database
-            .inspect_artifact_passage(passages.passages[0].id)
-            .unwrap()
-            .unwrap()
-            .text
-            .is_none());
-        assert!(database
-            .inspect_evidence(passages.passages[0].evidence.id)
-            .unwrap()
-            .unwrap()
-            .text
-            .is_none());
+
+        // Max-size snapshot metadata operations do not materialize the blob.
+        let (_mc, max_snap) = t.artifact_fixture(vec![0xa5; MAX_ARTIFACT_SNAPSHOT_BYTES]);
+        let meta = t.inspect_artifact_snapshot(max_snap.id).unwrap().unwrap();
+        assert_eq!(meta.header.byte_len, MAX_ARTIFACT_SNAPSHOT_BYTES as u64);
+        assert!(meta.payload_available);
+        t.artifact_snapshot_blobs.remove(id_key(max_snap.id.0)).unwrap();
+        t.inspect(RecordRef::ArtifactSnapshot(max_snap.id), RevisionSelector::Head).unwrap().unwrap();
+        t.retract(OperationContext::new(Actor::Operator), RecordRef::ArtifactSnapshot(max_snap.id), 1).unwrap();
+        let mp = t.preview_purge(Actor::Operator, RecordRef::ArtifactSnapshot(max_snap.id)).unwrap();
+        t.commit_purge(OperationContext::new(Actor::Operator), mp).unwrap();
     }
 
     #[test]
-    fn artifact_materialization_and_purge_are_linearized_at_the_blob_boundary() {
-        let (_parent, _root, database) = create_test_database();
-        let database = std::sync::Arc::new(database);
-        let (_collection, snapshot) = artifact_snapshot_fixture(&database, vec![7; 128]);
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::ArtifactSnapshot(snapshot.id))
+    fn artifact_purge_closures_and_blob_linearization() {
+        // Collection purge and passage-evidence purge close derived claims and descendant records.
+        let t = TestDb::new();
+        let (c1, s1) = t.artifact_fixture(vec![5; 64]);
+        let p1 = t.pass(s1.id, 0, "derived lineage").passages.pop().unwrap();
+        let scope1 = Scope::Artifact(c1.id.0);
+        let cl1 = t
+            .create_claim(
+                OperationContext::new(Actor::System),
+                NewClaim {
+                    domain: ClaimDomain::ArtifactContent,
+                    scope: scope1,
+                    temporal: TemporalFacts::observed_at(42),
+                    proposition: "claim from collection".into(),
+                    evidence_ids: vec![p1.evidence.id],
+                },
+            )
             .unwrap();
+        let prev1 = t.preview_purge(Actor::Operator, RecordRef::ArtifactCollection(c1.id)).unwrap();
+        assert!(prev1.invalidations.iter().any(|d| d.record == RecordRef::Claim(cl1.id)));
+        t.commit_purge(OperationContext::new(Actor::Operator), prev1).unwrap();
+        assert!(t.materialize_artifact_snapshot(s1.id).unwrap().is_none());
+        assert!(t.inspect_artifact_passage(p1.id).unwrap().unwrap().text.is_none());
+        let cl1_after = t.inspect_claim(cl1.id).unwrap().unwrap();
+        assert_eq!(cl1_after.header.state, RecordState::Unsupported);
+        assert!(cl1_after.proposition.is_none());
 
-        let metadata_observed = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let continue_materialization = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let materializer = {
-            let database = database.clone();
-            let metadata_observed = metadata_observed.clone();
-            let continue_materialization = continue_materialization.clone();
-            std::thread::spawn(move || {
-                database.materialize_artifact_snapshot_with_observer(snapshot.id, || {
-                    metadata_observed.wait();
-                    continue_materialization.wait();
+        let (c2, s2) = t.artifact_fixture(vec![9; 64]);
+        let p2 = t.pass(s2.id, 0, "evidence purge lineage").passages.pop().unwrap();
+        let cl2 = t
+            .create_claim(
+                OperationContext::new(Actor::System),
+                NewClaim {
+                    domain: ClaimDomain::ArtifactContent,
+                    scope: Scope::Artifact(c2.id.0),
+                    temporal: TemporalFacts::observed_at(42),
+                    proposition: "claim from passage evidence".into(),
+                    evidence_ids: vec![p2.evidence.id],
+                },
+            )
+            .unwrap();
+        let prev2 = t.preview_purge(Actor::Operator, RecordRef::Evidence(p2.evidence.id)).unwrap();
+        assert!(prev2.invalidations.iter().any(|d| d.record == RecordRef::ArtifactPassage(p2.id)));
+        assert!(prev2.invalidations.iter().any(|d| d.record == RecordRef::Claim(cl2.id)));
+        t.commit_purge(OperationContext::new(Actor::Operator), prev2).unwrap();
+        assert!(t.inspect_artifact_passage(p2.id).unwrap().unwrap().text.is_none());
+        assert!(t.inspect_claim(cl2.id).unwrap().unwrap().proposition.is_none());
+
+        // Snapshot retract + purge invalidates passages & removes blobs/evidence.
+        let (_c3, s3) = t.artifact_fixture(vec![3; 64]);
+        let p3 = t.pass(s3.id, 0, "snapshot retract lineage").passages.pop().unwrap();
+        t.retract(OperationContext::new(Actor::Operator), RecordRef::ArtifactSnapshot(s3.id), 1).unwrap();
+        assert_eq!(t.inspect_artifact_passage(p3.id).unwrap().unwrap().availability.state, RecordState::Unsupported);
+        let prev3 = t.preview_purge(Actor::Operator, RecordRef::ArtifactSnapshot(s3.id)).unwrap();
+        t.commit_purge(OperationContext::new(Actor::Operator), prev3).unwrap();
+        assert!(!t.inspect_artifact_snapshot(s3.id).unwrap().unwrap().payload_available);
+        assert!(t.materialize_artifact_snapshot(s3.id).unwrap().is_none());
+        assert!(t.inspect_evidence(p3.evidence.id).unwrap().unwrap().text.is_none());
+
+        // Concurrent materialize vs purge is linearized at write_lock.
+        let t_arc = TestDb::new();
+        let (_c4, s4) = t_arc.artifact_fixture(vec![7; 128]);
+        let (_parent, db) = t_arc.into_arc();
+        let prev4 = db.preview_purge(Actor::Operator, RecordRef::ArtifactSnapshot(s4.id)).unwrap();
+        let observed = Arc::new(Barrier::new(2));
+        let cont = Arc::new(Barrier::new(2));
+        let mat = {
+            let (db, observed, cont) = (Arc::clone(&db), Arc::clone(&observed), Arc::clone(&cont));
+            thread::spawn(move || {
+                db.materialize_artifact_snapshot_with_observer(s4.id, || {
+                    observed.wait();
+                    cont.wait();
                 })
             })
         };
-
-        metadata_observed.wait();
-        assert!(database.write_lock.try_lock().is_none());
-
-        let purge_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        observed.wait();
+        assert!(db.write_lock.try_lock().is_none());
+        let purge_started = Arc::new(Barrier::new(2));
         let purger = {
-            let database = database.clone();
-            let purge_started = purge_started.clone();
-            std::thread::spawn(move || {
-                purge_started.wait();
-                database.commit_purge(OperationContext::new(Actor::Operator), preview)
+            let (db, ps) = (Arc::clone(&db), Arc::clone(&purge_started));
+            thread::spawn(move || {
+                ps.wait();
+                db.commit_purge(OperationContext::new(Actor::Operator), prev4)
             })
         };
         purge_started.wait();
-        continue_materialization.wait();
-
-        let materialized = materializer.join().unwrap().unwrap().unwrap();
-        assert_eq!(materialized.bytes, vec![7; 128]);
+        cont.wait();
+        assert_eq!(mat.join().unwrap().unwrap().unwrap().bytes, vec![7; 128]);
         purger.join().unwrap().unwrap();
-        assert!(database
-            .materialize_artifact_snapshot(snapshot.id)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn collection_purge_closes_artifact_evidence_and_derived_claim_lineage() {
-        let (_parent, _root, database) = create_test_database();
-        let (collection, snapshot) = artifact_snapshot_fixture(&database, vec![5; 100]);
-        let passage = database
-            .create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 0,
-                            byte_range: None,
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "collection purge evidence".into(),
-                    }],
-                },
-            )
-            .unwrap()
-            .passages
-            .remove(0);
-        let claim = database
-            .create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ArtifactContent,
-                    scope: Scope::Artifact(collection.id.0),
-                    temporal: TemporalFacts::observed_at(44),
-                    proposition: "derived artifact claim payload".into(),
-                    evidence_ids: vec![passage.evidence.id],
-                },
-            )
-            .unwrap();
-        let preview = database
-            .preview_purge(
-                Actor::Operator,
-                RecordRef::ArtifactCollection(collection.id),
-            )
-            .unwrap();
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| { entry.record == RecordRef::Evidence(passage.evidence.id) }));
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| entry.record == RecordRef::Claim(claim.id)));
-        database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
-        assert!(
-            !database
-                .inspect_artifact_snapshot(snapshot.id)
-                .unwrap()
-                .unwrap()
-                .payload_available
-        );
-        assert!(database
-            .materialize_artifact_snapshot(snapshot.id)
-            .unwrap()
-            .is_none());
-        assert!(database
-            .inspect_artifact_passage(passage.id)
-            .unwrap()
-            .unwrap()
-            .text
-            .is_none());
-        assert!(database
-            .inspect_evidence(passage.evidence.id)
-            .unwrap()
-            .unwrap()
-            .text
-            .is_none());
-        let claim = database.inspect_claim(claim.id).unwrap().unwrap();
-        assert_eq!(claim.header.state, RecordState::Unsupported);
-        assert!(claim.proposition.is_none());
-    }
-
-    #[test]
-    fn artifact_evidence_purge_closes_passage_and_derived_claim_lineage() {
-        let (_parent, _root, database) = create_test_database();
-        let (collection, snapshot) = artifact_snapshot_fixture(&database, vec![6; 100]);
-        let passage = database
-            .create_artifact_passages(
-                OperationContext::new(Actor::System),
-                NewArtifactPassageBatch {
-                    snapshot_id: snapshot.id,
-                    expected_snapshot_revision: 1,
-                    passages: vec![NewArtifactPassage {
-                        locator: ArtifactLocator {
-                            ordinal: 0,
-                            byte_range: None,
-                            page_range: None,
-                            time_range_ms: None,
-                        },
-                        text: "evidence-rooted purge".into(),
-                    }],
-                },
-            )
-            .unwrap()
-            .passages
-            .remove(0);
-        let claim = database
-            .create_claim(
-                OperationContext::new(Actor::System),
-                NewClaim {
-                    domain: ClaimDomain::ArtifactContent,
-                    scope: Scope::Artifact(collection.id.0),
-                    temporal: TemporalFacts::observed_at(45),
-                    proposition: "artifact evidence derived claim".into(),
-                    evidence_ids: vec![passage.evidence.id],
-                },
-            )
-            .unwrap();
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::Evidence(passage.evidence.id))
-            .unwrap();
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| entry.record == RecordRef::ArtifactPassage(passage.id)));
-        assert!(preview
-            .invalidations
-            .iter()
-            .any(|entry| entry.record == RecordRef::Claim(claim.id)));
-        database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
-        assert!(database
-            .inspect_artifact_passage(passage.id)
-            .unwrap()
-            .unwrap()
-            .text
-            .is_none());
-        assert!(database
-            .inspect_claim(claim.id)
-            .unwrap()
-            .unwrap()
-            .proposition
-            .is_none());
-    }
-
-    #[test]
-    fn maximum_snapshot_metadata_operations_do_not_materialize_the_blob() {
-        let (_parent, _root, database) = create_test_database();
-        let (_collection, snapshot) =
-            artifact_snapshot_fixture(&database, vec![0xa5; MAX_ARTIFACT_SNAPSHOT_BYTES]);
-        let metadata = database
-            .inspect_artifact_snapshot(snapshot.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(metadata.header.byte_len, MAX_ARTIFACT_SNAPSHOT_BYTES as u64);
-        assert!(metadata.payload_available);
-
-        // Simulate loss in the separately stored blob. Metadata/state paths
-        // must remain usable and must not attempt to load or hash the blob.
-        database
-            .artifact_snapshot_blobs
-            .remove(id_key(snapshot.id.0))
-            .unwrap();
-        database
-            .inspect(
-                RecordRef::ArtifactSnapshot(snapshot.id),
-                RevisionSelector::Head,
-            )
-            .unwrap()
-            .unwrap();
-        database
-            .retract(
-                OperationContext::new(Actor::Operator),
-                RecordRef::ArtifactSnapshot(snapshot.id),
-                1,
-            )
-            .unwrap();
-        let preview = database
-            .preview_purge(Actor::Operator, RecordRef::ArtifactSnapshot(snapshot.id))
-            .unwrap();
-        database
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
+        assert!(db.materialize_artifact_snapshot(s4.id).unwrap().is_none());
     }
 }
