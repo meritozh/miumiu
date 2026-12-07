@@ -82,15 +82,15 @@ pub fn disambiguate_skill_invocations(packages: &mut [SkillPackage]) {
 fn load_package(root: &Path) -> anyhow::Result<SkillPackage> {
     let skill_md_path = root.join("SKILL.md");
     let raw = std::fs::read_to_string(&skill_md_path)?;
-    let metadata = parse_frontmatter(&raw);
+    let fm = parse_loose_frontmatter(&raw);
     let id = root
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("skill")
         .to_string();
-    let name = metadata.get("name").cloned().unwrap_or_else(|| id.clone());
-    let description = metadata.get("description").cloned().unwrap_or_default();
-    let scripts = load_scripts(root);
+    let name = fm.name.unwrap_or_else(|| id.clone());
+    let description = fm.description.unwrap_or_default();
+    let (scripts, _) = scan_scripts(root, None);
 
     Ok(SkillPackage {
         id,
@@ -137,7 +137,7 @@ pub fn load_agent_plugin_skill(
         );
     }
 
-    let (scripts, diagnostics) = load_contained_scripts(&root, plugin_root);
+    let (scripts, diagnostics) = scan_scripts(&root, Some(plugin_root));
     Ok((
         SkillPackage {
             id: format!("{instance_id}.{}", metadata.name),
@@ -158,77 +158,66 @@ struct AgentSkillMetadata {
     description: String,
 }
 
-fn parse_agent_skill_frontmatter(raw: &str) -> anyhow::Result<AgentSkillMetadata> {
-    let mut lines = raw.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
-        bail!("SKILL.md must start with YAML frontmatter");
-    }
+#[derive(serde::Deserialize)]
+struct RawSkillFrontmatter {
+    name: String,
+    description: String,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    compatibility: Option<String>,
+    #[serde(default, rename = "allowed-tools")]
+    _allowed_tools: Option<String>,
+    #[serde(default)]
+    _metadata: Option<HashMap<String, String>>,
+}
 
+#[derive(Default, serde::Deserialize)]
+struct LooseSkillFrontmatter {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+fn split_frontmatter(raw: &str) -> anyhow::Result<String> {
+    let mut lines = raw.lines();
+    anyhow::ensure!(
+        lines.next().map(str::trim_end) == Some("---"),
+        "SKILL.md must start with YAML frontmatter"
+    );
     let mut frontmatter = Vec::new();
-    let mut closed = false;
-    for line in lines.by_ref() {
+    for line in lines {
         if line.trim_end() == "---" {
-            closed = true;
-            break;
+            return Ok(frontmatter.join("\n"));
         }
         frontmatter.push(line);
     }
-    if !closed {
-        bail!("SKILL.md YAML frontmatter is not closed");
-    }
+    bail!("SKILL.md YAML frontmatter is not closed")
+}
 
-    let value: serde_yaml::Value = serde_yaml::from_str(&frontmatter.join("\n"))
-        .context("invalid SKILL.md YAML frontmatter")?;
-    let mapping = value
-        .as_mapping()
-        .context("SKILL.md frontmatter must be a YAML mapping")?;
-    let field = |name: &str| mapping.get(serde_yaml::Value::String(name.to_string()));
+fn parse_loose_frontmatter(raw: &str) -> LooseSkillFrontmatter {
+    split_frontmatter(raw)
+        .ok()
+        .and_then(|fm| serde_yaml::from_str(&fm).ok())
+        .unwrap_or_default()
+}
 
-    let name = field("name")
-        .and_then(serde_yaml::Value::as_str)
-        .context("Agent Skill `name` is required and must be a string")?;
-    validate_agent_skill_name(name)?;
-    let description = field("description")
-        .and_then(serde_yaml::Value::as_str)
-        .context("Agent Skill `description` is required and must be a string")?;
-    let description_len = description.chars().count();
-    if !(1..=1024).contains(&description_len) {
+fn parse_agent_skill_frontmatter(raw: &str) -> anyhow::Result<AgentSkillMetadata> {
+    let fm_text = split_frontmatter(raw)?;
+    let fm: RawSkillFrontmatter =
+        serde_yaml::from_str(&fm_text).context("invalid SKILL.md YAML frontmatter")?;
+    validate_agent_skill_name(&fm.name)?;
+    if !(1..=1024).contains(&fm.description.chars().count()) {
         bail!("Agent Skill `description` must contain 1-1024 characters");
     }
-
-    if let Some(value) = field("license") {
-        if value.as_str().is_none() {
-            bail!("Agent Skill `license` must be a string");
-        }
-    }
-    if let Some(value) = field("compatibility") {
-        let compatibility = value
-            .as_str()
-            .context("Agent Skill `compatibility` must be a string")?;
+    if let Some(compatibility) = &fm.compatibility {
         if !(1..=500).contains(&compatibility.chars().count()) {
             bail!("Agent Skill `compatibility` must contain 1-500 characters");
         }
     }
-    if let Some(value) = field("allowed-tools") {
-        if value.as_str().is_none() {
-            bail!("Agent Skill `allowed-tools` must be a string");
-        }
-    }
-    if let Some(value) = field("metadata") {
-        let metadata = value
-            .as_mapping()
-            .context("Agent Skill `metadata` must be a mapping")?;
-        if metadata
-            .iter()
-            .any(|(key, value)| key.as_str().is_none() || value.as_str().is_none())
-        {
-            bail!("Agent Skill `metadata` keys and values must be strings");
-        }
-    }
-
+    let _ = &fm.license;
     Ok(AgentSkillMetadata {
-        name: name.to_string(),
-        description: description.to_string(),
+        name: fm.name,
+        description: fm.description,
     })
 }
 
@@ -249,70 +238,79 @@ fn validate_agent_skill_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_contained_scripts(root: &Path, plugin_root: &Path) -> (Vec<SkillScript>, Vec<String>) {
+fn scan_scripts(root: &Path, plugin_root: Option<&Path>) -> (Vec<SkillScript>, Vec<String>) {
     let scripts_path = root.join("scripts");
-    let metadata = match std::fs::symlink_metadata(&scripts_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (Vec::new(), Vec::new());
+    if plugin_root.is_some() {
+        match std::fs::symlink_metadata(&scripts_path) {
+            Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => {
+                return (Vec::new(), vec!["scripts does not resolve to a directory".into()]);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
+            Err(error) => return (Vec::new(), vec![error.to_string()]),
         }
-        Err(error) => return (Vec::new(), vec![error.to_string()]),
-    };
-    if !metadata.is_dir() && !metadata.file_type().is_symlink() {
-        return (
-            Vec::new(),
-            vec!["scripts does not resolve to a directory".to_string()],
-        );
     }
-    let scripts_dir = match std::fs::canonicalize(&scripts_path) {
-        Ok(path) if path.starts_with(plugin_root) && path.is_dir() => path,
-        Ok(_) => {
-            return (
-                Vec::new(),
-                vec!["scripts directory resolves outside the plugin root".to_string()],
-            );
-        }
-        Err(error) => return (Vec::new(), vec![error.to_string()]),
+    let scripts_dir = match plugin_root {
+        Some(boundary) => match std::fs::canonicalize(&scripts_path) {
+            Ok(path) if path.starts_with(boundary) && path.is_dir() => path,
+            Ok(_) => {
+                return (
+                    Vec::new(),
+                    vec!["scripts directory resolves outside the plugin root".into()],
+                );
+            }
+            Err(error) => return (Vec::new(), vec![error.to_string()]),
+        },
+        None => scripts_path,
     };
-
     let entries = match std::fs::read_dir(&scripts_dir) {
         Ok(entries) => entries,
-        Err(error) => return (Vec::new(), vec![error.to_string()]),
+        Err(error) => {
+            return if plugin_root.is_some() {
+                (Vec::new(), vec![error.to_string()])
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        }
     };
     let mut scripts = Vec::new();
     let mut diagnostics = Vec::new();
     for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                diagnostics.push(error.to_string());
-                continue;
+        let Ok(entry) = entry else {
+            if let Err(error) = entry {
+                if plugin_root.is_some() {
+                    diagnostics.push(error.to_string());
+                }
             }
+            continue;
         };
         let source_path = entry.path();
-        let path = match std::fs::canonicalize(&source_path) {
-            Ok(path) if path.starts_with(plugin_root) && path.is_file() => path,
-            Ok(_) => {
-                diagnostics.push(format!(
-                    "script {} does not resolve to a regular file inside the plugin root",
-                    source_path.display()
-                ));
-                continue;
-            }
-            Err(error) => {
-                diagnostics.push(format!("{}: {error}", source_path.display()));
-                continue;
-            }
+        let path = match plugin_root {
+            Some(boundary) => match std::fs::canonicalize(&source_path) {
+                Ok(path) if path.starts_with(boundary) && path.is_file() => path,
+                Ok(_) => {
+                    diagnostics.push(format!(
+                        "script {} does not resolve to a regular file inside the plugin root",
+                        source_path.display()
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    diagnostics.push(format!("{}: {error}", source_path.display()));
+                    continue;
+                }
+            },
+            None if source_path.is_file() => source_path,
+            None => continue,
         };
         let Some(name) = path
             .file_stem()
             .and_then(|name| name.to_str())
             .map(ToString::to_string)
         else {
-            diagnostics.push(format!(
-                "script name is not valid UTF-8: {}",
-                path.display()
-            ));
+            if plugin_root.is_some() {
+                diagnostics.push(format!("script name is not valid UTF-8: {}", path.display()));
+            }
             continue;
         };
         scripts.push(SkillScript {
@@ -323,50 +321,6 @@ fn load_contained_scripts(root: &Path, plugin_root: &Path) -> (Vec<SkillScript>,
     }
     scripts.sort_by(|left, right| left.name.cmp(&right.name));
     (scripts, diagnostics)
-}
-
-fn parse_frontmatter(raw: &str) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    let mut lines = raw.lines();
-    if lines.next() != Some("---") {
-        return map;
-    }
-
-    for line in lines {
-        if line == "---" {
-            break;
-        }
-        if let Some((key, value)) = line.split_once(':') {
-            map.insert(
-                key.trim().to_string(),
-                value.trim().trim_matches('"').to_string(),
-            );
-        }
-    }
-    map
-}
-
-fn load_scripts(root: &Path) -> Vec<SkillScript> {
-    let scripts_dir = root.join("scripts");
-    let Ok(entries) = std::fs::read_dir(scripts_dir) else {
-        return Vec::new();
-    };
-
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_file() {
-                return None;
-            }
-            let name = path.file_stem()?.to_str()?.to_string();
-            Some(SkillScript {
-                name,
-                executable: is_executable(&path),
-                path: path.to_string_lossy().to_string(),
-            })
-        })
-        .collect()
 }
 
 #[cfg(unix)]
@@ -501,7 +455,7 @@ impl ToolHandler for SkillScriptHandler {
     }
 }
 
-fn revalidate_loaded_directory(
+pub(crate) fn revalidate_loaded_directory(
     original: &str,
     boundary: impl AsRef<Path>,
     label: &str,

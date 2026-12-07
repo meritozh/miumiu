@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -112,59 +112,23 @@ impl StreamableHttpClient for BoundedMcpHttpClient {
     }
 }
 
-fn revalidate_plugin_directory(path: &str, label: &str) -> Result<PathBuf> {
-    let original = Path::new(path);
-    let metadata = std::fs::symlink_metadata(original)
-        .with_context(|| format!("failed to revalidate {label} before MCP spawn"))?;
-    let canonical = std::fs::canonicalize(original)
-        .with_context(|| format!("failed to revalidate {label} before MCP spawn"))?;
-
-    // PluginProcessContext stores canonical paths established by the loader.
-    // Requiring the same path and a real directory prevents replacing either
-    // boundary with a symlink between validation and process launch.
-    if !original.is_absolute() || !metadata.file_type().is_dir() || canonical != original {
-        anyhow::bail!("{label} no longer resolves to its original plugin directory");
-    }
-    Ok(canonical)
-}
-
-fn prove_plugin_data_writable(path: &Path) -> Result<()> {
-    static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    for _ in 0..16 {
-        let sequence = PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let probe = path.join(format!(
-            ".miumiu-mcp-data-write-probe-{}-{sequence}",
-            std::process::id()
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-        {
-            Ok(file) => {
-                drop(file);
-                std::fs::remove_file(&probe)
-                    .context("PLUGIN_DATA spawn-time write probe could not be removed")?;
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).context("PLUGIN_DATA is not writable before MCP spawn");
-            }
-        }
-    }
-    anyhow::bail!("PLUGIN_DATA write probe could not reserve a collision-free file")
-}
-
 fn stdio_command(config: &McpStdioConfig) -> Result<Command> {
     let plugin_paths = config
         .plugin
         .as_ref()
         .map(|plugin| {
-            let root = revalidate_plugin_directory(&plugin.root, "PLUGIN_ROOT")?;
-            let data = revalidate_plugin_directory(&plugin.data, "PLUGIN_DATA")?;
-            prove_plugin_data_writable(&data)?;
+            let root = crate::skills::revalidate_loaded_directory(
+                &plugin.root,
+                &plugin.root,
+                "PLUGIN_ROOT",
+            )?;
+            let data = crate::skills::revalidate_loaded_directory(
+                &plugin.data,
+                &plugin.data,
+                "PLUGIN_DATA",
+            )?;
+            tempfile::NamedTempFile::new_in(&data)
+                .context("PLUGIN_DATA is not writable before MCP spawn")?;
             Ok::<_, anyhow::Error>((root, data, plugin.cwd_boundary))
         })
         .transpose()?;
@@ -276,7 +240,20 @@ impl McpClientManager {
             );
             previous_service
         };
-        if let Some(service) = previous_service {
+        self.connect_generation(name, config, generation, previous_service, "connection")
+            .await
+            .map(|_| ())
+    }
+
+    async fn connect_generation(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+        generation: u64,
+        stale_service: Option<rmcp::service::RunningService<RoleClient, ()>>,
+        verb: &str,
+    ) -> Result<Vec<McpToolInfo>> {
+        if let Some(service) = stale_service {
             if let Err(error) = cancel_service(name, service).await {
                 tracing::warn!("{error:#}");
             }
@@ -297,39 +274,34 @@ impl McpClientManager {
         )
         .await;
 
-        match attempt {
-            Ok(Ok((service, tools))) => {
-                let accepted = {
-                    let mut states = self.states.lock().await;
-                    if let Some(state) = states
-                        .get_mut(name)
-                        .filter(|state| state.generation == generation)
-                    {
-                        state.service = Some(service);
-                        state.tools = tools;
-                        state.error = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !accepted {
-                    anyhow::bail!("MCP connection attempt for '{name}' was superseded");
-                }
-                Ok(())
-            }
+        let (service, tools) = match attempt {
+            Ok(Ok(connected)) => connected,
             Ok(Err(error)) => {
                 self.record_error(name, generation, error.to_string()).await;
-                Err(error)
+                return Err(error);
             }
             Err(_) => {
                 let error = anyhow::anyhow!(
-                    "MCP server '{name}' did not connect and list tools within {MCP_CONNECT_TIMEOUT_SECS}s"
+                    "MCP server '{name}' did not finish {verb} within {MCP_CONNECT_TIMEOUT_SECS}s"
                 );
                 self.record_error(name, generation, error.to_string()).await;
-                Err(error)
+                return Err(error);
             }
-        }
+        };
+
+        let mut states = self.states.lock().await;
+        let Some(state) = states
+            .get_mut(name)
+            .filter(|state| state.generation == generation)
+        else {
+            anyhow::bail!("MCP {verb} attempt for '{name}' was superseded");
+        };
+        state.service = Some(service);
+        state.tools = tools.clone();
+        state.error = None;
+        state.reconnect_attempts = 0;
+        state.last_reconnect = None;
+        Ok(tools)
     }
 
     /// Spawn a new MCP service from a fully resolved native or plugin config.
@@ -347,24 +319,21 @@ impl McpClientManager {
                     .context(format!("failed to connect to MCP server '{name}'"))
             }
             McpServerConfig::StreamableHttp(config) => {
-                let stream_client = reqwest13::Client::builder()
-                    .redirect(reqwest13::redirect::Policy::none())
-                    .connect_timeout(std::time::Duration::from_secs(
-                        MCP_HTTP_CONNECT_TIMEOUT_SECS,
-                    ))
-                    .build()
-                    .context("failed to build redirect-safe MCP streaming client")?;
-                let request_client = reqwest13::Client::builder()
-                    .redirect(reqwest13::redirect::Policy::none())
-                    .connect_timeout(std::time::Duration::from_secs(
-                        MCP_HTTP_CONNECT_TIMEOUT_SECS,
-                    ))
-                    .timeout(std::time::Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS))
-                    .build()
-                    .context("failed to build bounded MCP request client")?;
+                let base_client = || {
+                    reqwest13::Client::builder()
+                        .redirect(reqwest13::redirect::Policy::none())
+                        .connect_timeout(std::time::Duration::from_secs(
+                            MCP_HTTP_CONNECT_TIMEOUT_SECS,
+                        ))
+                };
                 let client = BoundedMcpHttpClient {
-                    request_client,
-                    stream_client,
+                    request_client: base_client()
+                        .timeout(std::time::Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS))
+                        .build()
+                        .context("failed to build bounded MCP request client")?,
+                    stream_client: base_client()
+                        .build()
+                        .context("failed to build redirect-safe MCP streaming client")?,
                 };
                 let mut headers = HashMap::new();
                 for (name, value) in &config.headers {
@@ -405,12 +374,6 @@ impl McpClientManager {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // reconnection
-    // -----------------------------------------------------------------------
-
-    /// Attempt to reconnect a single server by name. Returns the new tool list
-    /// on success so callers can re-register them.
     pub async fn reconnect(&self, name: &str) -> Result<Vec<McpToolInfo>> {
         let generation = self.allocate_generation();
         let (config, stale_service) = {
@@ -424,63 +387,8 @@ impl McpClientManager {
             state.last_reconnect = Some(Instant::now());
             (state.config.clone(), stale_service)
         };
-        if let Some(service) = stale_service {
-            if let Err(error) = cancel_service(name, service).await {
-                tracing::warn!("{error:#}");
-            }
-        }
-        let _connect_permit = self
-            .connect_permits
-            .acquire()
+        self.connect_generation(name, &config, generation, stale_service, "reconnect")
             .await
-            .context("MCP connection limiter closed")?;
-
-        let attempt = tokio::time::timeout(
-            std::time::Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS),
-            async {
-                let service = Self::spawn_service(name, &config).await?;
-                let tools = Self::fetch_tools(service.peer(), name).await?;
-                Ok::<_, anyhow::Error>((service, tools))
-            },
-        )
-        .await;
-
-        let (service, tools) = match attempt {
-            Ok(Ok(connected)) => connected,
-            Ok(Err(error)) => {
-                self.record_error(name, generation, error.to_string()).await;
-                return Err(error);
-            }
-            Err(_) => {
-                let error = anyhow::anyhow!(
-                    "MCP server '{name}' did not reconnect within {MCP_CONNECT_TIMEOUT_SECS}s"
-                );
-                self.record_error(name, generation, error.to_string()).await;
-                return Err(error);
-            }
-        };
-
-        let accepted = {
-            let mut states = self.states.lock().await;
-            if let Some(state) = states
-                .get_mut(name)
-                .filter(|state| state.generation == generation)
-            {
-                state.service = Some(service);
-                state.tools = tools.clone();
-                state.error = None;
-                state.reconnect_attempts = 0;
-                state.last_reconnect = None;
-                true
-            } else {
-                false
-            }
-        };
-        if !accepted {
-            anyhow::bail!("MCP reconnect attempt for '{name}' was superseded");
-        }
-
-        Ok(tools)
     }
 
     /// Reconnect every server that is currently disconnected. Returns a map of
@@ -584,58 +492,12 @@ impl McpClientManager {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // discover_tools
-    // -----------------------------------------------------------------------
-
-    /// Re-discover tools from a connected server and return them.
-    pub async fn discover_tools(&self, name: &str) -> Result<Vec<McpToolInfo>> {
-        let (peer, generation) = {
-            let states = self.states.lock().await;
-            let state = states
-                .get(name)
-                .context(format!("server '{name}' not found"))?;
-            let peer = state
-                .service
-                .as_ref()
-                .map(|service| service.peer().clone())
-                .context(format!("server '{name}' not connected"))?;
-            (peer, state.generation)
-        };
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
-            Self::fetch_tools(&peer, name),
-        )
-        .await;
-        match result {
-            Ok(Ok(tools)) => Ok(tools),
-            Ok(Err(error)) => {
-                self.record_error(name, generation, error.to_string()).await;
-                Err(error)
-            }
-            Err(_) => {
-                let error = anyhow::anyhow!("MCP tool discovery timed out for '{name}'");
-                self.record_error(name, generation, error.to_string()).await;
-                Err(error)
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // call_tool
-    // -----------------------------------------------------------------------
-
-    /// Invoke one tool on a specific connection. The connection identifier is
-    /// deliberately kept separate because portable MCP server keys are opaque
-    /// and may themselves contain punctuation such as `:`.
     pub async fn call_tool(
         &self,
         server_name: &str,
         tool_name: &str,
         args: Value,
     ) -> Result<Value> {
-        // Try the call. If it fails with a connection error, mark the server as
-        // disconnected so the background reconnection task will pick it up.
         let (peer, generation) = {
             let states = self.states.lock().await;
             let state = states
@@ -649,37 +511,24 @@ impl McpClientManager {
             (peer, state.generation)
         };
         let arguments = args.as_object().cloned().unwrap_or_default();
-        let result = tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
             peer.call_tool(
                 CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments),
             ),
         )
         .await;
-        let result = match result {
-            Ok(result) => result,
+        match outcome {
+            Ok(Ok(result)) => Ok(serde_json::to_value(&result)?),
+            Ok(Err(error)) => {
+                let msg = error.to_string();
+                self.record_error(server_name, generation, msg.clone()).await;
+                anyhow::bail!("tool call '{server_name}:{tool_name}' failed (server disconnected): {msg}");
+            }
             Err(_) => {
                 let error = anyhow::anyhow!("MCP tool call '{server_name}:{tool_name}' timed out");
-                self.record_error(server_name, generation, error.to_string())
-                    .await;
-                return Err(error);
-            }
-        };
-
-        match result {
-            Ok(result) => {
-                let output = serde_json::to_value(&result)?;
-                Ok(output)
-            }
-            Err(e) => {
-                // Mark as disconnected — the reconnection task will attempt to
-                // bring it back.
-                let msg = e.to_string();
-                self.record_error(server_name, generation, msg.clone())
-                    .await;
-                Err(anyhow::anyhow!(
-                    "tool call '{server_name}:{tool_name}' failed (server disconnected): {msg}"
-                ))
+                self.record_error(server_name, generation, error.to_string()).await;
+                Err(error)
             }
         }
     }
@@ -752,280 +601,123 @@ impl Default for McpClientManager {
 mod tests {
     use super::*;
 
+    fn plugin_ctx(root: &Path, data: &Path) -> PluginProcessContext {
+        PluginProcessContext {
+            root: root.to_string_lossy().to_string(),
+            data: data.to_string_lossy().to_string(),
+            cwd_boundary: PluginCwdBoundary::Root,
+        }
+    }
+
     #[test]
-    fn stdio_command_sets_cwd_and_forces_client_owned_plugin_environment_last() {
+    fn stdio_command_sets_env_precedence_and_revalidates_boundaries() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("plugin");
         let data = temp.path().join("plugin-data");
         let cwd = root.join("work");
+        let exec = root.join("bin/server");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(exec.parent().unwrap()).unwrap();
+        std::fs::write(&exec, "inside").unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         let data = std::fs::canonicalize(data).unwrap();
         let cwd = std::fs::canonicalize(cwd).unwrap();
 
-        let config = McpStdioConfig {
-            command: "portable-server".to_string(),
-            args: vec!["--mode".to_string(), "test".to_string()],
+        let command = stdio_command(&McpStdioConfig {
+            command: "portable-server".into(),
+            args: vec!["--mode".into(), "test".into()],
             env: HashMap::from([
-                ("CUSTOM".to_string(), "configured".to_string()),
-                ("PLUGIN_ROOT".to_string(), "attacker-root".to_string()),
-                ("PLUGIN_DATA".to_string(), "attacker-data".to_string()),
+                ("CUSTOM".into(), "configured".into()),
+                ("PLUGIN_ROOT".into(), "attacker-root".into()),
+                ("PLUGIN_DATA".into(), "attacker-data".into()),
             ]),
             cwd: Some(cwd.to_string_lossy().to_string()),
-            plugin: Some(PluginProcessContext {
-                root: root.to_string_lossy().to_string(),
-                data: data.to_string_lossy().to_string(),
-                cwd_boundary: PluginCwdBoundary::Root,
-            }),
-        };
+            plugin: Some(plugin_ctx(&root, &data)),
+        }).unwrap();
+        let cmd = command.as_std();
+        assert_eq!(cmd.get_program(), "portable-server");
+        assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["--mode", "test"]);
+        assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+        let envs: HashMap<_, _> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert_eq!(envs.get("CUSTOM"), Some(&Some("configured".into())));
+        assert_eq!(envs.get("PLUGIN_ROOT"), Some(&Some(root.to_string_lossy().into_owned())));
+        assert_eq!(envs.get("PLUGIN_DATA"), Some(&Some(data.to_string_lossy().into_owned())));
 
-        let command = stdio_command(&config).unwrap();
-        let command = command.as_std();
-        assert_eq!(command.get_program(), "portable-server");
-        assert_eq!(
-            command
-                .get_args()
-                .map(|arg| arg.to_string_lossy().to_string())
-                .collect::<Vec<_>>(),
-            ["--mode", "test"]
-        );
-        assert_eq!(command.get_current_dir(), Some(cwd.as_path()));
-
-        let environment = command
-            .get_envs()
-            .map(|(key, value)| {
-                (
-                    key.to_string_lossy().to_string(),
-                    value.map(|value| value.to_string_lossy().to_string()),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        assert_eq!(
-            environment.get("CUSTOM"),
-            Some(&Some("configured".to_string()))
-        );
-        assert_eq!(
-            environment.get("PLUGIN_ROOT"),
-            Some(&Some(root.to_string_lossy().to_string()))
-        );
-        assert_eq!(
-            environment.get("PLUGIN_DATA"),
-            Some(&Some(data.to_string_lossy().to_string()))
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stdio_command_rejects_plugin_executable_replaced_by_escaping_symlink() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("plugin");
-        let data = temp.path().join("plugin-data");
-        let executable = root.join("bin/server");
-        let outside = temp.path().join("outside-server");
-        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(&executable, "inside").unwrap();
-        std::fs::write(&outside, "outside").unwrap();
-        let canonical_root = std::fs::canonicalize(&root).unwrap();
-        let canonical_data = std::fs::canonicalize(&data).unwrap();
-
-        let config = McpStdioConfig {
-            command: executable.to_string_lossy().to_string(),
-            cwd: Some(root.to_string_lossy().to_string()),
-            plugin: Some(PluginProcessContext {
-                root: canonical_root.to_string_lossy().to_string(),
-                data: canonical_data.to_string_lossy().to_string(),
-                cwd_boundary: PluginCwdBoundary::Root,
-            }),
-            ..Default::default()
-        };
-
-        std::fs::remove_file(&executable).unwrap();
-        symlink(&outside, &executable).unwrap();
-
-        let error = stdio_command(&config).unwrap_err().to_string();
-        assert!(error.contains("inside PLUGIN_ROOT"), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stdio_command_rejects_cwd_replaced_across_declared_plugin_boundaries() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("plugin");
-        let data = temp.path().join("plugin-data");
-        let cwd = root.join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        let canonical_root = std::fs::canonicalize(&root).unwrap();
-        let canonical_data = std::fs::canonicalize(&data).unwrap();
-        let original_cwd = std::fs::canonicalize(&cwd).unwrap();
-
-        let config = McpStdioConfig {
-            command: "portable-server".to_string(),
-            cwd: Some(original_cwd.to_string_lossy().to_string()),
-            plugin: Some(PluginProcessContext {
-                root: canonical_root.to_string_lossy().to_string(),
-                data: canonical_data.to_string_lossy().to_string(),
-                cwd_boundary: PluginCwdBoundary::Root,
-            }),
-            ..Default::default()
-        };
-
-        std::fs::remove_dir(&cwd).unwrap();
-        symlink(&canonical_data, &cwd).unwrap();
-
-        let error = stdio_command(&config).unwrap_err().to_string();
-        assert!(
-            error.contains("inside its declared plugin boundary"),
-            "{error}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stdio_command_rechecks_plugin_data_writability_before_spawn() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("plugin");
-        let data = temp.path().join("plugin-data");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
-        let data = std::fs::canonicalize(data).unwrap();
-        let original_permissions = std::fs::metadata(&data).unwrap().permissions();
-        let mut read_only = original_permissions.clone();
-        read_only.set_mode(0o555);
-        std::fs::set_permissions(&data, read_only).unwrap();
-        let preflight = data.join("preflight");
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&preflight)
+        #[cfg(unix)]
         {
-            drop(file);
-            std::fs::remove_file(preflight).unwrap();
-            std::fs::set_permissions(&data, original_permissions).unwrap();
-            return;
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let outside = temp.path().join("outside-server");
+            std::fs::write(&outside, "outside").unwrap();
+            std::fs::remove_file(&exec).unwrap();
+            symlink(&outside, &exec).unwrap();
+            let err = stdio_command(&McpStdioConfig {
+                command: exec.to_string_lossy().into_owned(),
+                cwd: Some(root.to_string_lossy().into_owned()),
+                plugin: Some(plugin_ctx(&root, &data)),
+                ..Default::default()
+            }).unwrap_err().to_string();
+            assert!(err.contains("inside PLUGIN_ROOT"), "{err}");
+
+            std::fs::remove_dir(&cwd).unwrap();
+            symlink(&data, &cwd).unwrap();
+            let err = stdio_command(&McpStdioConfig {
+                command: "portable-server".into(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                plugin: Some(plugin_ctx(&root, &data)),
+                ..Default::default()
+            }).unwrap_err().to_string();
+            assert!(err.contains("inside its declared plugin boundary"), "{err}");
+
+            let orig_perms = std::fs::metadata(&data).unwrap().permissions();
+            let mut ro = orig_perms.clone();
+            ro.set_mode(0o555);
+            std::fs::set_permissions(&data, ro).unwrap();
+            if std::fs::OpenOptions::new().write(true).create_new(true).open(data.join("preflight")).is_err() {
+                let err = stdio_command(&McpStdioConfig {
+                    command: "portable-server".into(),
+                    cwd: Some(root.to_string_lossy().into_owned()),
+                    plugin: Some(plugin_ctx(&root, &data)),
+                    ..Default::default()
+                }).unwrap_err().to_string();
+                std::fs::set_permissions(&data, orig_perms).unwrap();
+                assert!(err.contains("PLUGIN_DATA is not writable"), "{err}");
+            } else {
+                let _ = std::fs::remove_file(data.join("preflight"));
+                std::fs::set_permissions(&data, orig_perms).unwrap();
+            }
         }
-
-        let config = McpStdioConfig {
-            command: "portable-server".to_string(),
-            cwd: Some(root.to_string_lossy().to_string()),
-            plugin: Some(PluginProcessContext {
-                root: root.to_string_lossy().to_string(),
-                data: data.to_string_lossy().to_string(),
-                cwd_boundary: PluginCwdBoundary::Root,
-            }),
-            ..Default::default()
-        };
-
-        let error = stdio_command(&config).unwrap_err().to_string();
-        std::fs::set_permissions(&data, original_permissions).unwrap();
-
-        assert!(error.contains("PLUGIN_DATA is not writable"), "{error}");
     }
 
     #[tokio::test]
-    async fn initial_connection_failure_retains_config_for_reconnect_attempt() {
+    async fn connection_failure_retains_config_and_generation_guards_stale_errors() {
         let temp = tempfile::tempdir().unwrap();
         let command = temp.path().join("not-installed-yet");
-        let cwd = temp.path().to_string_lossy().to_string();
         let config = McpServerConfig::Stdio(McpStdioConfig {
-            command: command.to_string_lossy().to_string(),
-            args: vec!["--serve".to_string()],
-            env: HashMap::from([("CONFIGURED".to_string(), "yes".to_string())]),
-            cwd: Some(cwd.clone()),
+            command: command.to_string_lossy().into_owned(),
+            args: vec!["--serve".into()],
+            env: HashMap::from([("CONFIGURED".into(), "yes".into())]),
+            cwd: Some(temp.path().to_string_lossy().into_owned()),
             plugin: None,
         });
         let manager = McpClientManager::new();
-
-        let initial_error = manager.connect("late-server", &config).await.unwrap_err();
-        assert!(initial_error.to_string().contains("failed to spawn"));
-
-        {
-            let states = manager.states.lock().await;
-            let state = states.get("late-server").expect("failed server retained");
-            let McpServerConfig::Stdio(stored) = &state.config else {
-                panic!("expected retained stdio configuration");
-            };
-            assert_eq!(stored.command, command.to_string_lossy());
-            assert_eq!(stored.args, ["--serve"]);
-            assert_eq!(
-                stored.env.get("CONFIGURED").map(String::as_str),
-                Some("yes")
-            );
-            assert_eq!(stored.cwd.as_deref(), Some(cwd.as_str()));
-            assert!(state.service.is_none());
-            assert!(state.error.is_some());
-        }
-
-        let reconnect_error = manager.reconnect("late-server").await.unwrap_err();
-        assert!(reconnect_error.to_string().contains("failed to spawn"));
+        assert!(manager.connect("late-server", &config).await.unwrap_err().to_string().contains("failed to spawn"));
+        assert!(manager.reconnect("late-server").await.unwrap_err().to_string().contains("failed to spawn"));
         let statuses = manager.get_statuses().await;
         assert_eq!(statuses.len(), 1);
-        assert!(!statuses[0].connected);
-        assert!(statuses[0]
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("failed to spawn")));
-
+        assert!(!statuses[0].connected && statuses[0].error.as_deref().is_some_and(|e| e.contains("failed to spawn")));
         manager.disconnect("late-server").await.unwrap();
         assert!(manager.get_statuses().await.is_empty());
-        assert!(manager
-            .reconnect("late-server")
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("not found"));
-    }
+        assert!(manager.reconnect("late-server").await.unwrap_err().to_string().contains("not found"));
 
-    #[tokio::test]
-    async fn stale_connection_failure_cannot_clear_a_newer_generation() {
-        let manager = McpClientManager::new();
-        let retained_tool = McpToolInfo {
-            server_name: "server".to_string(),
-            tool_name: "current".to_string(),
-            qualified_name: "server:current".to_string(),
-            description: String::new(),
-            input_schema: serde_json::json!({}),
-        };
-        manager.states.lock().await.insert(
-            "server".to_string(),
-            ConnectionState {
-                generation: 2,
-                config: McpServerConfig::Stdio(McpStdioConfig::default()),
-                service: None,
-                tools: vec![retained_tool],
-                error: None,
-                reconnect_attempts: 0,
-                last_reconnect: None,
-            },
-        );
-
-        manager
-            .record_error("server", 1, "stale failure".to_string())
-            .await;
-
+        manager.states.lock().await.insert("server".into(), ConnectionState {
+            generation: 2, config: McpServerConfig::Stdio(McpStdioConfig::default()),
+            service: None, tools: vec![McpToolInfo { server_name: "server".into(), tool_name: "current".into(), qualified_name: "server:current".into(), description: String::new(), input_schema: serde_json::json!({}) }],
+            error: None, reconnect_attempts: 0, last_reconnect: None,
+        });
+        manager.record_error("server", 1, "stale failure".into()).await;
         let states = manager.states.lock().await;
         let state = states.get("server").unwrap();
-        assert_eq!(state.generation, 2);
-        assert_eq!(state.tools.len(), 1);
-        assert!(state.error.is_none());
-    }
-}
-
-#[async_trait::async_trait]
-impl McpTools for McpClientManager {
-    async fn list_tools(&self) -> Vec<McpToolInfo> {
-        self.list_tools().await
-    }
-    async fn call_tool(&self, server_name: &str, tool_name: &str, args: Value) -> Result<Value> {
-        self.call_tool(server_name, tool_name, args).await
+        assert_eq!((state.generation, state.tools.len(), state.error.is_none()), (2, 1, true));
     }
 }

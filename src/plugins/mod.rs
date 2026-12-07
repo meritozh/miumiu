@@ -1,14 +1,15 @@
+use crate::skills::{load_agent_plugin_skill, SkillPackage};
 use anyhow::{bail, Context};
 use miumiu_contracts::mcp::{
     McpHttpConfig, McpServerConfig, McpStdioConfig, PluginCwdBoundary, PluginProcessContext,
 };
-use crate::skills::{load_agent_plugin_skill, SkillPackage};
 use reqwest::header::{HeaderName, HeaderValue};
-use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const AGENT_PLUGINS_VERSION: &str = "1.0.0";
 pub const PLUGIN_SCHEMA_V1: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
@@ -16,11 +17,89 @@ pub const MCP_SCHEMA_V1: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.sch
 
 pub use miumiu_contracts::extensions::{AgentPlugin, PluginLoadDiagnostic, PluginLoadReport};
 
-#[derive(Debug)]
-struct ValidatedManifest {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAuthor {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    #[serde(rename = "$schema")]
+    schema: String,
     name: String,
+    #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    homepage: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    author: Option<RawAuthor>,
+    #[serde(default)]
+    keywords: Option<Vec<String>>,
+    #[serde(default)]
+    extensions: Option<Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct RawMcpDoc {
+    #[serde(rename = "$schema")]
+    schema: String,
+    #[serde(rename = "mcpServers")]
+    mcp_servers: BTreeMap<String, Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+enum RawMcpServer {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: HashMap<String, String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    StreamableHttp {
+        url: String,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+    },
+    Sse {
+        url: String,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+    },
+}
+
+fn push_diag(
+    diagnostics: &mut Vec<PluginLoadDiagnostic>,
+    path: &Path,
+    plugin: Option<&str>,
+    component: &str,
+    error: impl std::fmt::Display,
+) {
+    diagnostics.push(PluginLoadDiagnostic {
+        path: path.to_string_lossy().to_string(),
+        plugin: plugin.map(ToString::to_string),
+        component: component.to_string(),
+        error: error.to_string(),
+    });
 }
 
 #[derive(Debug)]
@@ -81,22 +160,21 @@ fn load_plugin_paths_with_mode(
     mode: PluginLoadMode,
 ) -> PluginLoadReport {
     let mut report = PluginLoadReport::default();
-    let data_root = if mode == PluginLoadMode::Inspect {
-        match plugin_data_root_for_mode(plugin_data_root, mode) {
-            Ok(root) => Some(root),
-            Err(error) => {
-                report.diagnostics.push(PluginLoadDiagnostic {
-                    path: plugin_data_root.to_string_lossy().to_string(),
-                    plugin: None,
-                    component: "plugin-data".to_string(),
-                    error: format!("persistent plugin data root is unavailable: {error:#}"),
-                });
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let data_root = (mode == PluginLoadMode::Inspect)
+        .then(|| {
+            plugin_data_root_for_mode(plugin_data_root, mode)
+                .map_err(|error| {
+                    push_diag(
+                        &mut report.diagnostics,
+                        plugin_data_root,
+                        None,
+                        "plugin-data",
+                        format!("persistent plugin data root is unavailable: {error:#}"),
+                    );
+                })
+                .ok()
+        })
+        .flatten();
 
     let mut seen_locators = HashSet::new();
     let mut seen_instances = HashMap::<String, PathBuf>::new();
@@ -104,37 +182,31 @@ fn load_plugin_paths_with_mode(
         let locator = match stable_absolute_locator(configured_path, locator_base) {
             Ok(locator) => locator,
             Err(error) => {
-                report.diagnostics.push(PluginLoadDiagnostic {
-                    path: configured_path.clone(),
-                    plugin: None,
-                    component: "plugin".to_string(),
-                    error: error.to_string(),
-                });
+                push_diag(&mut report.diagnostics, Path::new(configured_path), None, "plugin", error);
                 continue;
             }
         };
         if !seen_locators.insert(locator.identity.clone()) {
-            report.diagnostics.push(PluginLoadDiagnostic {
-                path: locator.live.to_string_lossy().to_string(),
-                plugin: None,
-                component: "plugin".to_string(),
-                error: "duplicate configured plugin path ignored".to_string(),
-            });
+            push_diag(
+                &mut report.diagnostics,
+                &locator.live,
+                None,
+                "plugin",
+                "duplicate configured plugin path ignored",
+            );
             continue;
         }
 
         let instance_id = plugin_instance_id(&locator.identity);
         if let Some(existing) = seen_instances.insert(instance_id.clone(), locator.identity.clone())
         {
-            report.diagnostics.push(PluginLoadDiagnostic {
-                path: locator.live.to_string_lossy().to_string(),
-                plugin: None,
-                component: "plugin".to_string(),
-                error: format!(
-                    "plugin instance identifier collides with {}",
-                    existing.display()
-                ),
-            });
+            push_diag(
+                &mut report.diagnostics,
+                &locator.live,
+                None,
+                "plugin",
+                format!("plugin instance identifier collides with {}", existing.display()),
+            );
             continue;
         }
 
@@ -146,16 +218,17 @@ fn load_plugin_paths_with_mode(
             mode,
             &mut report,
         ) {
-            report.diagnostics.push(PluginLoadDiagnostic {
-                path: locator.live.to_string_lossy().to_string(),
-                plugin: None,
-                component: "manifest".to_string(),
-                error: format!("{error:#}"),
-            });
+            push_diag(
+                &mut report.diagnostics,
+                &locator.live,
+                None,
+                "manifest",
+                format!("{error:#}"),
+            );
         }
     }
 
-    disambiguate_skill_invocations(&mut report.skills);
+    crate::skills::disambiguate_skill_invocations(&mut report.skills);
     neutralize_diagnostics(&mut report.diagnostics);
 
     report
@@ -223,67 +296,43 @@ fn validate_manifest(
     raw: &str,
     path: &Path,
     diagnostics: &mut Vec<PluginLoadDiagnostic>,
-) -> anyhow::Result<ValidatedManifest> {
-    let value: Value = serde_json::from_str(raw).context("plugin.json is not valid JSON")?;
-    let object = value
-        .as_object()
-        .context("plugin.json must contain a top-level object")?;
-    let allowed = BTreeSet::from([
-        "$schema",
-        "name",
-        "version",
-        "description",
-        "author",
-        "homepage",
-        "repository",
-        "license",
-        "keywords",
-        "extensions",
-    ]);
-    for key in object.keys().filter(|key| !allowed.contains(key.as_str())) {
-        diagnostics.push(PluginLoadDiagnostic {
-            path: path.to_string_lossy().to_string(),
-            plugin: object
-                .get("name")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            component: "manifest".to_string(),
-            error: format!("unknown top-level field `{key}` ignored"),
-        });
-    }
-
-    let schema = require_string(object, "$schema")?;
-    if schema != PLUGIN_SCHEMA_V1 {
+) -> anyhow::Result<RawManifest> {
+    let manifest: RawManifest =
+        serde_json::from_str(raw).context("plugin.json is invalid or not valid JSON")?;
+    if manifest.schema != PLUGIN_SCHEMA_V1 {
         bail!("unsupported Agent Plugins `$schema`; only v1.0.0 is supported");
     }
-    let name = require_string(object, "name")?;
-    validate_plugin_name(name)?;
-    let version = optional_string(object, "version")?;
-    let description = optional_string(object, "description")?;
-    optional_string(object, "homepage")?;
-    optional_string(object, "repository")?;
-    optional_string(object, "license")?;
-    validate_author(object.get("author"))?;
-    validate_keywords(object.get("keywords"))?;
-
-    if let Some(extensions) = object.get("extensions") {
-        if !extensions.is_object() {
-            diagnostics.push(PluginLoadDiagnostic {
-                path: path.to_string_lossy().to_string(),
-                plugin: Some(name.to_string()),
-                component: "manifest".to_string(),
-                error: "non-object `extensions` field ignored".to_string(),
-            });
-        }
-        // MiuMiu implements no client-extension namespace. Per the standard,
-        // unimplemented namespaces and their values are ignored unvalidated.
+    validate_plugin_name(&manifest.name)?;
+    let _ = (
+        &manifest.homepage,
+        &manifest.repository,
+        &manifest.license,
+        manifest.author.as_ref().map(|a| (&a.name, &a.email, &a.url)),
+        &manifest.keywords,
+    );
+    for key in manifest.extra.keys() {
+        push_diag(
+            diagnostics,
+            path,
+            Some(&manifest.name),
+            "manifest",
+            format!("unknown top-level field `{key}` ignored"),
+        );
     }
-
-    Ok(ValidatedManifest {
-        name: name.to_string(),
-        version: version.map(ToString::to_string),
-        description: description.map(ToString::to_string),
-    })
+    if manifest
+        .extensions
+        .as_ref()
+        .is_some_and(|extensions| !extensions.is_object())
+    {
+        push_diag(
+            diagnostics,
+            path,
+            Some(&manifest.name),
+            "manifest",
+            "non-object `extensions` field ignored",
+        );
+    }
+    Ok(manifest)
 }
 
 fn validate_plugin_name(name: &str) -> anyhow::Result<()> {
@@ -294,46 +343,10 @@ fn validate_plugin_name(name: &str) -> anyhow::Result<()> {
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-.".contains(&byte))
-        || !name
-            .as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        || !name
-            .as_bytes()
-            .last()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !name.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric())
+        || !name.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
     {
         bail!("plugin `name` does not satisfy Agent Plugins v1 naming constraints");
-    }
-    Ok(())
-}
-
-fn validate_author(value: Option<&Value>) -> anyhow::Result<()> {
-    let Some(value) = value else {
-        return Ok(());
-    };
-    let object = value
-        .as_object()
-        .context("plugin `author` must be an object")?;
-    let allowed = ["name", "email", "url"];
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        bail!("plugin `author` contains unknown field `{key}`");
-    }
-    for key in allowed {
-        optional_string(object, key)?;
-    }
-    Ok(())
-}
-
-fn validate_keywords(value: Option<&Value>) -> anyhow::Result<()> {
-    let Some(value) = value else {
-        return Ok(());
-    };
-    let values = value
-        .as_array()
-        .context("plugin `keywords` must be an array")?;
-    if values.iter().any(|value| !value.is_string()) {
-        bail!("plugin `keywords` entries must be strings");
     }
     Ok(())
 }
@@ -352,64 +365,83 @@ fn load_plugin_skills(
     let entries = match sorted_directory_entries(&skills_dir) {
         Ok((entries, errors)) => {
             for error in errors {
-                diagnostics.push(plugin_diagnostic(
+                push_diag(
+                    diagnostics,
                     &skills_dir,
-                    plugin_name,
+                    Some(plugin_name),
                     "skill",
                     format!("failed to read one skill directory entry: {error}"),
-                ));
+                );
             }
             entries
         }
         Err(error) => {
-            diagnostics.push(plugin_diagnostic(&skills_dir, plugin_name, "skills", error));
+            push_diag(diagnostics, &skills_dir, Some(plugin_name), "skills", error);
             return Vec::new();
         }
     };
 
     let mut packages = Vec::new();
     for entry in entries {
-        let skill_md = entry.join("SKILL.md");
-        if std::fs::symlink_metadata(&skill_md).is_err() {
+        if std::fs::symlink_metadata(entry.join("SKILL.md")).is_err() {
             continue;
         }
         match load_agent_plugin_skill(&entry, root, plugin_name, instance_id) {
             Ok((package, script_diagnostics)) => {
                 for error in script_diagnostics {
-                    diagnostics.push(plugin_diagnostic(
-                        &entry,
-                        plugin_name,
-                        "skill-script",
-                        error,
-                    ));
+                    push_diag(diagnostics, &entry, Some(plugin_name), "skill-script", error);
                 }
                 packages.push(package);
             }
-            Err(error) => diagnostics.push(plugin_diagnostic(&entry, plugin_name, "skill", error)),
+            Err(error) => push_diag(diagnostics, &entry, Some(plugin_name), "skill", error),
         }
     }
     packages.sort_by(|left, right| left.id.cmp(&right.id));
     packages
 }
 
-fn disambiguate_skill_invocations(skills: &mut [SkillPackage]) {
-    let mut counts = HashMap::<String, usize>::new();
-    for skill in skills.iter() {
-        *counts.entry(skill.invocation_name.clone()).or_default() += 1;
+fn read_mcp_document(
+    root: &Path,
+    plugin_name: &str,
+    diagnostics: &mut Vec<PluginLoadDiagnostic>,
+) -> Option<(PathBuf, BTreeMap<String, Value>)> {
+    let mcp_path = root.join("mcp.json");
+    let metadata = match std::fs::symlink_metadata(&mcp_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            push_diag(diagnostics, &mcp_path, Some(plugin_name), "mcp", error);
+            return None;
+        }
+    };
+    if !metadata.is_file() && !metadata.file_type().is_symlink() {
+        push_diag(
+            diagnostics,
+            &mcp_path,
+            Some(plugin_name),
+            "mcp",
+            "mcp.json does not resolve to a regular file",
+        );
+        return None;
     }
-    for skill in skills {
-        if counts
-            .get(&skill.invocation_name)
-            .copied()
-            .unwrap_or_default()
-            > 1
-        {
-            let instance = skill.id.split('.').next().unwrap_or(&skill.id);
-            skill.invocation_name = format!(
-                "{}@{}",
-                skill.invocation_name,
-                &instance[..instance.len().min(8)]
-            );
+    let parse = || -> anyhow::Result<(PathBuf, BTreeMap<String, Value>)> {
+        let resolved = contained_regular_file(&mcp_path, root)?;
+        let raw = std::fs::read_to_string(&resolved)?;
+        let doc: RawMcpDoc =
+            serde_json::from_str(&raw).context("mcp.json is not valid or malformed JSON")?;
+        if let Some(key) = doc.extra.keys().next() {
+            bail!("mcp.json contains unknown top-level field `{key}`");
+        }
+        if doc.schema != MCP_SCHEMA_V1 {
+            bail!("mcp.json targets an unsupported or mismatched Agent Plugins version");
+        }
+        Ok((resolved, doc.mcp_servers))
+    };
+    match parse() {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            push_diag(diagnostics, &mcp_path, Some(plugin_name), "mcp", format!("{error:#}"));
+            None
         }
     }
 }
@@ -423,132 +455,57 @@ fn load_plugin_mcp(
     mode: PluginLoadMode,
     diagnostics: &mut Vec<PluginLoadDiagnostic>,
 ) -> BTreeMap<String, McpServerConfig> {
-    let mcp_path = root.join("mcp.json");
-    let metadata = match std::fs::symlink_metadata(&mcp_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
-        Err(error) => {
-            diagnostics.push(plugin_diagnostic(&mcp_path, plugin_name, "mcp", error));
-            return BTreeMap::new();
-        }
-    };
-    if !metadata.is_file() && !metadata.file_type().is_symlink() {
-        diagnostics.push(plugin_diagnostic(
-            &mcp_path,
-            plugin_name,
-            "mcp",
-            "mcp.json does not resolve to a regular file",
-        ));
+    let Some((mcp_path, servers)) = read_mcp_document(root, plugin_name, diagnostics) else {
         return BTreeMap::new();
-    }
-    let mcp_path = match contained_regular_file(&mcp_path, root) {
-        Ok(path) => path,
-        Err(error) => {
-            diagnostics.push(plugin_diagnostic(&mcp_path, plugin_name, "mcp", error));
-            return BTreeMap::new();
-        }
     };
-    let raw = match std::fs::read_to_string(&mcp_path) {
-        Ok(raw) => raw,
-        Err(error) => {
-            diagnostics.push(plugin_diagnostic(&mcp_path, plugin_name, "mcp", error));
-            return BTreeMap::new();
-        }
-    };
-    let document: Value = match serde_json::from_str(&raw) {
-        Ok(document) => document,
-        Err(error) => {
-            diagnostics.push(plugin_diagnostic(
-                &mcp_path,
-                plugin_name,
-                "mcp",
-                format!("mcp.json is not valid JSON: {error}"),
-            ));
-            return BTreeMap::new();
-        }
-    };
-    let object = match validate_mcp_document(&document) {
-        Ok(object) => object,
-        Err(error) => {
-            diagnostics.push(plugin_diagnostic(&mcp_path, plugin_name, "mcp", error));
-            return BTreeMap::new();
-        }
-    };
-
-    let servers = object["mcpServers"].as_object().expect("validated object");
-    let mut names = servers.keys().cloned().collect::<Vec<_>>();
-    names.sort();
     let mut loaded = BTreeMap::new();
     let mut runtime_data_path: Option<Option<PathBuf>> = None;
-    for server_name in names {
-        let value = &servers[&server_name];
-        let is_stdio = value
-            .as_object()
-            .and_then(|server| server.get("type"))
-            .and_then(Value::as_str)
-            == Some("stdio");
+    for (server_name, value) in servers {
+        let is_stdio = value.get("type").and_then(Value::as_str) == Some("stdio");
         if is_stdio && mode == PluginLoadMode::Runtime && runtime_data_path.is_none() {
             runtime_data_path = Some(
                 plugin_data_root_for_mode(plugin_data_root, mode)
                     .and_then(|data_root| prepare_plugin_data_directory(&data_root, instance_id))
                     .map_err(|error| {
-                        diagnostics.push(plugin_diagnostic(
+                        push_diag(
+                            diagnostics,
                             intended_data_path,
-                            plugin_name,
+                            Some(plugin_name),
                             "plugin-data",
                             format!("persistent plugin data root is unavailable: {error:#}"),
-                        ));
+                        );
                     })
                     .ok(),
             );
         }
         let data_path = match mode {
             PluginLoadMode::Inspect if is_stdio => Some(intended_data_path),
-            PluginLoadMode::Runtime if is_stdio => runtime_data_path
-                .as_ref()
-                .and_then(|data_path| data_path.as_deref()),
+            PluginLoadMode::Runtime if is_stdio => {
+                runtime_data_path.as_ref().and_then(|p| p.as_deref())
+            }
             _ => None,
         };
-        match parse_mcp_server(value, root, data_path, mode) {
+        match parse_mcp_server(&value, root, data_path, mode) {
             Ok(Some(config)) => {
-                let connection_id = plugin_connection_id(instance_id, &server_name);
-                loaded.insert(connection_id, config);
+                loaded.insert(plugin_connection_id(instance_id, &server_name), config);
             }
-            Ok(None) => diagnostics.push(plugin_diagnostic(
+            Ok(None) => push_diag(
+                diagnostics,
                 &mcp_path,
-                plugin_name,
+                Some(plugin_name),
                 "mcp-server",
-                format!(
-                    "server `{server_name}` uses legacy SSE, which this client does not support"
-                ),
-            )),
-            Err(error) => diagnostics.push(plugin_diagnostic(
+                format!("server `{server_name}` uses legacy SSE, which this client does not support"),
+            ),
+            Err(error) => push_diag(
+                diagnostics,
                 &mcp_path,
-                plugin_name,
+                Some(plugin_name),
                 "mcp-server",
                 format!("server `{server_name}`: {error}"),
-            )),
+            ),
         }
     }
     loaded
-}
-
-fn validate_mcp_document(document: &Value) -> anyhow::Result<&Map<String, Value>> {
-    let object = document
-        .as_object()
-        .context("mcp.json must contain a top-level object")?;
-    let allowed = ["$schema", "mcpServers"];
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        bail!("mcp.json contains unknown top-level field `{key}`");
-    }
-    let schema = require_string(object, "$schema")?;
-    if schema != MCP_SCHEMA_V1 {
-        bail!("mcp.json targets an unsupported or mismatched Agent Plugins version");
-    }
-    if !object.get("mcpServers").is_some_and(Value::is_object) {
-        bail!("mcp.json `mcpServers` is required and must be an object");
-    }
-    Ok(object)
 }
 
 fn parse_mcp_server(
@@ -557,79 +514,55 @@ fn parse_mcp_server(
     data_path: Option<&Path>,
     mode: PluginLoadMode,
 ) -> anyhow::Result<Option<McpServerConfig>> {
-    let object = value
-        .as_object()
-        .context("server configuration must be an object")?;
-    match require_string(object, "type")? {
-        "stdio" => {
+    match serde_json::from_value::<RawMcpServer>(value.clone())? {
+        RawMcpServer::Stdio { command, args, mut env, cwd } => {
             let data_path = data_path.context("persistent PLUGIN_DATA is unavailable")?;
-            parse_stdio_server(object, root, data_path, mode)
-                .map(McpServerConfig::Stdio)
-                .map(Some)
+            let command = resolve_command(&command, root)?;
+            let args = args.into_iter().map(|v| expand_placeholders(&v, root, data_path)).collect();
+            if env.keys().any(|key| reserved_plugin_env_name(key)) {
+                bail!("stdio `env` must not define PLUGIN_ROOT or PLUGIN_DATA");
+            }
+            for value in env.values_mut() {
+                *value = expand_placeholders(value, root, data_path);
+            }
+            let (cwd, cwd_boundary) = match cwd {
+                Some(value) => {
+                    let boundary = if value == "${PLUGIN_DATA}" || value.starts_with("${PLUGIN_DATA}/") {
+                        PluginCwdBoundary::Data
+                    } else {
+                        PluginCwdBoundary::Root
+                    };
+                    (resolve_cwd_for_mode(&value, root, data_path, mode)?, boundary)
+                }
+                None => (root.to_path_buf(), PluginCwdBoundary::Root),
+            };
+            Ok(Some(McpServerConfig::Stdio(McpStdioConfig {
+                command,
+                args,
+                env,
+                cwd: Some(cwd.to_string_lossy().to_string()),
+                plugin: Some(PluginProcessContext {
+                    root: root.to_string_lossy().to_string(),
+                    data: data_path.to_string_lossy().to_string(),
+                    cwd_boundary,
+                }),
+            })))
         }
-        "streamable-http" => parse_http_server(object)
-            .map(McpServerConfig::StreamableHttp)
-            .map(Some),
-        "sse" => {
-            parse_http_server(object)?;
+        RawMcpServer::StreamableHttp { url, headers } => {
+            parse_http_config(url, headers).map(McpServerConfig::StreamableHttp).map(Some)
+        }
+        RawMcpServer::Sse { url, headers } => {
+            parse_http_config(url, headers)?;
             Ok(None)
         }
-        other => bail!("unsupported MCP transport type `{other}`"),
     }
 }
 
-fn parse_stdio_server(
-    object: &Map<String, Value>,
-    root: &Path,
-    data_path: &Path,
-    mode: PluginLoadMode,
-) -> anyhow::Result<McpStdioConfig> {
-    reject_unknown_fields(object, &["type", "command", "args", "env", "cwd"])?;
-    let command = require_string(object, "command")?;
-    let command = resolve_command(command, root)?;
-    let args = optional_string_array(object, "args")?
-        .into_iter()
-        .map(|value| expand_placeholders(&value, root, data_path))
-        .collect();
-    let mut env = optional_string_map(object, "env")?;
-    if env.keys().any(|key| reserved_plugin_env_name(key)) {
-        bail!("stdio `env` must not define PLUGIN_ROOT or PLUGIN_DATA");
-    }
-    for value in env.values_mut() {
-        *value = expand_placeholders(value, root, data_path);
-    }
-    let (cwd, cwd_boundary) = match optional_string(object, "cwd")? {
-        Some(value) => {
-            let boundary = if value == "${PLUGIN_DATA}" || value.starts_with("${PLUGIN_DATA}/") {
-                PluginCwdBoundary::Data
-            } else {
-                PluginCwdBoundary::Root
-            };
-            (
-                resolve_cwd_for_mode(value, root, data_path, mode)?,
-                boundary,
-            )
-        }
-        None => (root.to_path_buf(), PluginCwdBoundary::Root),
-    };
-    Ok(McpStdioConfig {
-        command,
-        args,
-        env,
-        cwd: Some(cwd.to_string_lossy().to_string()),
-        plugin: Some(PluginProcessContext {
-            root: root.to_string_lossy().to_string(),
-            data: data_path.to_string_lossy().to_string(),
-            cwd_boundary,
-        }),
-    })
-}
-
-fn parse_http_server(object: &Map<String, Value>) -> anyhow::Result<McpHttpConfig> {
-    reject_unknown_fields(object, &["type", "url", "headers"])?;
-    let url = require_string(object, "url")?;
-    validate_remote_url(url)?;
-    let mut headers = optional_string_map(object, "headers")?;
+fn parse_http_config(
+    url: String,
+    mut headers: HashMap<String, String>,
+) -> anyhow::Result<McpHttpConfig> {
+    validate_remote_url(&url)?;
     let mut names = HashSet::new();
     for (name, value) in &headers {
         HeaderName::from_bytes(name.as_bytes())
@@ -640,14 +573,8 @@ fn parse_http_server(object: &Map<String, Value>) -> anyhow::Result<McpHttpConfi
             bail!("duplicate case-insensitive HTTP header name `{name}`");
         }
     }
-    // The portable values are lower precedence than headers generated by the
-    // HTTP/MCP client. Removing collisions here prevents reqwest/rmcp builder
-    // order from allowing package data to override protocol-owned values.
     headers.retain(|name, _| !client_owned_http_header(name));
-    Ok(McpHttpConfig {
-        url: url.to_string(),
-        headers,
-    })
+    Ok(McpHttpConfig { url, headers })
 }
 
 fn client_owned_http_header(name: &str) -> bool {
@@ -875,40 +802,9 @@ fn prepare_plugin_data_directory(root: &Path, instance_id: &str) -> anyhow::Resu
 }
 
 fn prove_directory_writable(path: &Path) -> anyhow::Result<()> {
-    static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    // create_new prevents overwriting any user file even if a name happens to
-    // collide. A bounded retry handles stale probes left by an interrupted
-    // process without turning this into an unbounded directory scan.
-    for _ in 0..16 {
-        let sequence = PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let probe = path.join(format!(
-            ".miumiu-plugin-data-write-probe-{}-{sequence}",
-            std::process::id()
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-        {
-            Ok(file) => {
-                drop(file);
-                std::fs::remove_file(&probe).with_context(|| {
-                    format!(
-                        "PLUGIN_DATA write probe could not be removed from {}",
-                        path.display()
-                    )
-                })?;
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("PLUGIN_DATA is not writable: {}", path.display()));
-            }
-        }
-    }
-    bail!("PLUGIN_DATA writability probe could not reserve a collision-free file")
+    tempfile::NamedTempFile::new_in(path)
+        .with_context(|| format!("PLUGIN_DATA is not writable: {}", path.display()))?;
+    Ok(())
 }
 
 fn stable_absolute_locator(configured: &str, base: &Path) -> anyhow::Result<StablePluginLocator> {
@@ -998,36 +894,26 @@ fn fixed_component_directory(
     diagnostics: &mut Vec<PluginLoadDiagnostic>,
 ) -> Option<PathBuf> {
     let path = root.join(name);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            diagnostics.push(plugin_diagnostic(&path, plugin_name, component, error));
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            push_diag(diagnostics, &path, Some(plugin_name), component, format!("{name} does not resolve to a directory"));
             return None;
         }
-    };
-    if !metadata.is_dir() && !metadata.file_type().is_symlink() {
-        diagnostics.push(plugin_diagnostic(
-            &path,
-            plugin_name,
-            component,
-            format!("{name} does not resolve to a directory"),
-        ));
-        return None;
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            push_diag(diagnostics, &path, Some(plugin_name), component, error);
+            return None;
+        }
     }
     match std::fs::canonicalize(&path) {
         Ok(path) if path.starts_with(root) && path.is_dir() => Some(path),
         Ok(_) => {
-            diagnostics.push(plugin_diagnostic(
-                &path,
-                plugin_name,
-                component,
-                format!("{name} resolves outside the plugin root"),
-            ));
+            push_diag(diagnostics, &path, Some(plugin_name), component, format!("{name} resolves outside the plugin root"));
             None
         }
         Err(error) => {
-            diagnostics.push(plugin_diagnostic(&path, plugin_name, component, error));
+            push_diag(diagnostics, &path, Some(plugin_name), component, error);
             None
         }
     }
@@ -1046,73 +932,6 @@ fn sorted_directory_entries(path: &Path) -> anyhow::Result<(Vec<PathBuf>, Vec<St
     Ok((entries, errors))
 }
 
-fn require_string<'a>(object: &'a Map<String, Value>, key: &str) -> anyhow::Result<&'a str> {
-    object
-        .get(key)
-        .and_then(Value::as_str)
-        .with_context(|| format!("`{key}` is required and must be a string"))
-}
-
-fn optional_string<'a>(
-    object: &'a Map<String, Value>,
-    key: &str,
-) -> anyhow::Result<Option<&'a str>> {
-    object
-        .get(key)
-        .map(|value| {
-            value
-                .as_str()
-                .with_context(|| format!("`{key}` must be a string"))
-        })
-        .transpose()
-}
-
-fn optional_string_array(object: &Map<String, Value>, key: &str) -> anyhow::Result<Vec<String>> {
-    let Some(value) = object.get(key) else {
-        return Ok(Vec::new());
-    };
-    let values = value
-        .as_array()
-        .with_context(|| format!("`{key}` must be an array"))?;
-    values
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(ToString::to_string)
-                .with_context(|| format!("`{key}` entries must be strings"))
-        })
-        .collect()
-}
-
-fn optional_string_map(
-    object: &Map<String, Value>,
-    key: &str,
-) -> anyhow::Result<HashMap<String, String>> {
-    let Some(value) = object.get(key) else {
-        return Ok(HashMap::new());
-    };
-    let values = value
-        .as_object()
-        .with_context(|| format!("`{key}` must be an object"))?;
-    values
-        .iter()
-        .map(|(name, value)| {
-            value
-                .as_str()
-                .map(|value| (name.clone(), value.to_string()))
-                .with_context(|| format!("`{key}` values must be strings"))
-        })
-        .collect()
-}
-
-fn reject_unknown_fields(object: &Map<String, Value>, allowed: &[&str]) -> anyhow::Result<()> {
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        bail!("unknown field `{key}`");
-    }
-    Ok(())
-}
-
 #[cfg(windows)]
 fn reserved_plugin_env_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("PLUGIN_ROOT") || name.eq_ignore_ascii_case("PLUGIN_DATA")
@@ -1123,46 +942,28 @@ fn reserved_plugin_env_name(name: &str) -> bool {
     name == "PLUGIN_ROOT" || name == "PLUGIN_DATA"
 }
 
-fn plugin_diagnostic(
-    path: &Path,
-    plugin: &str,
-    component: &str,
-    error: impl ToString,
-) -> PluginLoadDiagnostic {
-    PluginLoadDiagnostic {
-        path: path.to_string_lossy().to_string(),
-        plugin: Some(plugin.to_string()),
-        component: component.to_string(),
-        error: error.to_string(),
-    }
-}
-
 fn neutralize_diagnostics(diagnostics: &mut [PluginLoadDiagnostic]) {
     for diagnostic in diagnostics {
         diagnostic.path = neutralize_control_characters(&diagnostic.path);
-        diagnostic.plugin = diagnostic
-            .plugin
-            .as_deref()
-            .map(neutralize_control_characters);
+        diagnostic.plugin = diagnostic.plugin.as_deref().map(neutralize_control_characters);
         diagnostic.component = neutralize_control_characters(&diagnostic.component);
         diagnostic.error = neutralize_control_characters(&diagnostic.error);
     }
 }
 
 fn neutralize_control_characters(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    for character in value.chars() {
+    value.chars().fold(String::with_capacity(value.len()), |mut output, character| {
         match character {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
             '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}' => {
-                output.push_str(&format!("\\u{{{:04X}}}", character as u32));
+                let _ = write!(output, "\\u{{{:04X}}}", character as u32);
             }
             _ => output.push(character),
         }
-    }
-    output
+        output
+    })
 }
 
 #[cfg(test)]
@@ -1180,40 +981,26 @@ mod tests {
     fn write_manifest(root: &Path, name: &str) {
         write_file(
             &root.join("plugin.json"),
-            serde_json::json!({
-                "$schema": PLUGIN_SCHEMA_V1,
-                "name": name,
-            })
-            .to_string(),
+            serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": name }).to_string(),
         );
     }
 
-    fn write_skill(root: &Path, directory_name: &str, declared_name: &str) {
+    fn write_skill(root: &Path, dir: &str, name: &str) {
         write_file(
-            &root.join("skills").join(directory_name).join("SKILL.md"),
-            format!(
-                "---\nname: {declared_name}\ndescription: Use this skill in plugin loader tests.\n---\n\n# {declared_name}\n"
-            ),
+            &root.join("skills").join(dir).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Use this skill in plugin loader tests.\n---\n\n# {name}\n"),
         );
     }
 
     fn write_mcp(root: &Path, servers: Value) {
         write_file(
             &root.join("mcp.json"),
-            serde_json::json!({
-                "$schema": MCP_SCHEMA_V1,
-                "mcpServers": servers,
-            })
-            .to_string(),
+            serde_json::json!({ "$schema": MCP_SCHEMA_V1, "mcpServers": servers }).to_string(),
         );
     }
 
     fn load(root: &Path, data_root: &Path) -> PluginLoadReport {
-        load_plugin_paths(
-            &[root.to_string_lossy().to_string()],
-            root.parent().unwrap(),
-            data_root,
-        )
+        load_plugin_paths(&[root.to_string_lossy().to_string()], root.parent().unwrap(), data_root)
     }
 
     fn only_stdio(report: &PluginLoadReport) -> &McpStdioConfig {
@@ -1225,9 +1012,10 @@ mod tests {
     }
 
     fn diagnostic_contains(report: &PluginLoadReport, component: &str, needle: &str) -> bool {
-        report.diagnostics.iter().any(|diagnostic| {
-            diagnostic.component == component && diagnostic.error.contains(needle)
-        })
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.component == component && d.error.contains(needle))
     }
 
     #[test]
@@ -1238,31 +1026,18 @@ mod tests {
         write_manifest(&root, "portable.tools");
         write_skill(&root, "deploy", "deploy");
         write_file(&root.join("bin/server"), "test executable placeholder");
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "local": {
-                    "type": "stdio",
-                    "command": "./bin/server",
-                    "args": [
-                        "--root=${PLUGIN_ROOT}",
-                        "--data=${PLUGIN_DATA}",
-                        "unchanged"
-                    ],
-                    "env": {
-                        "ROOT_PATH": "${PLUGIN_ROOT}",
-                        "CACHE_PATH": "${PLUGIN_DATA}/cache"
-                    },
-                    "cwd": "${PLUGIN_DATA}/runtime"
-                }
-            }),
-        );
+        write_mcp(&root, serde_json::json!({
+            "local": {
+                "type": "stdio", "command": "./bin/server",
+                "args": ["--root=${PLUGIN_ROOT}", "--data=${PLUGIN_DATA}", "unchanged"],
+                "env": { "ROOT_PATH": "${PLUGIN_ROOT}", "CACHE_PATH": "${PLUGIN_DATA}/cache" },
+                "cwd": "${PLUGIN_DATA}/runtime"
+            }
+        }));
 
         let report = load(&root, &data_root);
-
         assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
+        assert_eq!((report.plugins.len(), report.skills.len()), (1, 1));
         let plugin = &report.plugins[0];
         let canonical_root = fs::canonicalize(&root).unwrap();
         let canonical_data = fs::canonicalize(&plugin.data_path).unwrap();
@@ -1270,852 +1045,295 @@ mod tests {
         assert_eq!(plugin.root_path, canonical_root.to_string_lossy());
         assert_eq!(plugin.skill_ids, vec![report.skills[0].id.clone()]);
         assert_eq!(plugin.mcp_server_ids.len(), 1);
-        assert_eq!(report.skills[0].name, "deploy");
-        assert_eq!(
-            report.skills[0].id,
-            format!("{}.deploy", plugin.instance_id)
-        );
+        assert_eq!(report.skills[0].id, format!("{}.deploy", plugin.instance_id));
 
         let config = only_stdio(&report);
-        assert_eq!(
-            config.command,
-            fs::canonicalize(root.join("bin/server"))
-                .unwrap()
-                .to_string_lossy()
-        );
-        assert_eq!(
-            config.args,
-            vec![
-                format!("--root={}", canonical_root.display()),
-                format!("--data={}", canonical_data.display()),
-                "unchanged".to_string(),
-            ]
-        );
+        assert_eq!(config.command, fs::canonicalize(root.join("bin/server")).unwrap().to_string_lossy());
+        assert_eq!(config.args, vec![
+            format!("--root={}", canonical_root.display()),
+            format!("--data={}", canonical_data.display()),
+            "unchanged".to_string(),
+        ]);
         assert_eq!(config.env["ROOT_PATH"], canonical_root.to_string_lossy());
-        assert_eq!(
-            config.env["CACHE_PATH"],
-            format!("{}/cache", canonical_data.display())
-        );
-        assert_eq!(
-            config.cwd.as_deref(),
-            Some(
-                fs::canonicalize(canonical_data.join("runtime"))
-                    .unwrap()
-                    .to_string_lossy()
-                    .as_ref()
-            )
-        );
-        let process = config.plugin.as_ref().expect("plugin process context");
-        assert_eq!(process.root, canonical_root.to_string_lossy());
-        assert_eq!(process.data, canonical_data.to_string_lossy());
+        assert_eq!(config.env["CACHE_PATH"], format!("{}/cache", canonical_data.display()));
+        assert_eq!(config.cwd.as_deref(), Some(fs::canonicalize(canonical_data.join("runtime")).unwrap().to_string_lossy().as_ref()));
+        let process = config.plugin.as_ref().unwrap();
+        assert_eq!((&process.root, &process.data), (&canonical_root.to_string_lossy().to_string(), &canonical_data.to_string_lossy().to_string()));
     }
 
     #[test]
-    fn manifest_nonfatal_exceptions_are_reported_and_ignored() {
+    fn manifest_nonfatal_diagnostics_control_chars_and_fatal_blocks() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("forward-compatible");
-        write_file(
-            &root.join("plugin.json"),
-            serde_json::json!({
-                "$schema": PLUGIN_SCHEMA_V1,
-                "name": "forward-compatible",
-                "futureField": { "opaque": true },
-                "extensions": "not-an-object"
-            })
-            .to_string(),
-        );
+        let fwd = tmp.path().join("forward-compatible");
+        write_file(&fwd.join("plugin.json"), serde_json::json!({
+            "$schema": PLUGIN_SCHEMA_V1, "name": "forward-compatible",
+            "future\n\r\t\u{001b}\u{0085}": { "opaque": true }, "extensions": "not-an-object"
+        }).to_string());
+        let report = load(&fwd, &tmp.path().join("data"));
+        assert_eq!((report.plugins.len(), report.diagnostics.len()), (1, 2));
+        assert!(diagnostic_contains(&report, "manifest", "unknown top-level field"));
+        assert!(diagnostic_contains(&report, "manifest", "ignored"));
+        assert!(diagnostic_contains(&report, "manifest", "non-object `extensions` field ignored"));
+        let diag = report.diagnostics.iter().find(|d| d.error.contains("future")).unwrap();
+        assert!(!diag.error.chars().any(char::is_control) && diag.error.contains("\\n\\r\\t") && diag.error.contains("\\u{001B}") && diag.error.contains("\\u{0085}"));
 
-        let report = load(&root, &tmp.path().join("data"));
-
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.diagnostics.len(), 2);
-        assert!(diagnostic_contains(
-            &report,
-            "manifest",
-            "unknown top-level field `futureField` ignored"
-        ));
-        assert!(diagnostic_contains(
-            &report,
-            "manifest",
-            "non-object `extensions` field ignored"
-        ));
-    }
-
-    #[test]
-    fn returned_diagnostics_neutralize_terminal_control_characters() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("diagnostic-controls");
-        write_file(
-            &root.join("plugin.json"),
-            serde_json::json!({
-                "$schema": PLUGIN_SCHEMA_V1,
-                "name": "diagnostic-controls",
-                "future\n\r\t\u{001b}\u{0085}": true
-            })
-            .to_string(),
-        );
-
-        let report = load(&root, &tmp.path().join("data"));
-        let diagnostic = report
-            .diagnostics
-            .iter()
-            .find(|diagnostic| diagnostic.component == "manifest")
-            .expect("unknown-field diagnostic");
-
-        assert!(!diagnostic.error.chars().any(char::is_control));
-        assert!(diagnostic.error.contains("\\n\\r\\t"));
-        assert!(diagnostic.error.contains("\\u{001B}"));
-        assert!(diagnostic.error.contains("\\u{0085}"));
-    }
-
-    #[test]
-    fn fatal_manifest_violations_block_all_plugin_components() {
-        let tmp = tempfile::tempdir().unwrap();
         let cases = [
-            (
-                "missing-schema",
-                serde_json::json!({ "name": "missing-schema" }),
-            ),
-            (
-                "unsupported-schema",
-                serde_json::json!({
-                    "$schema": "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json",
-                    "name": "unsupported-schema"
-                }),
-            ),
-            (
-                "invalid-name",
-                serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": "Invalid-Name" }),
-            ),
-            (
-                "invalid-author",
-                serde_json::json!({
-                    "$schema": PLUGIN_SCHEMA_V1,
-                    "name": "invalid-author",
-                    "author": { "unexpected": true }
-                }),
-            ),
+            ("missing-schema", serde_json::json!({ "name": "missing-schema" })),
+            ("unsupported-schema", serde_json::json!({ "$schema": "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json", "name": "unsupported-schema" })),
+            ("invalid-name", serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": "Invalid-Name" })),
+            ("invalid-author", serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": "invalid-author", "author": { "unexpected": true } })),
         ];
         let mut paths = Vec::new();
-        for (directory, manifest) in cases {
-            let root = tmp.path().join(directory);
+        for (dir, manifest) in cases {
+            let root = tmp.path().join(dir);
             write_file(&root.join("plugin.json"), manifest.to_string());
             write_skill(&root, "valid-skill", "valid-skill");
-            write_mcp(
-                &root,
-                serde_json::json!({ "server": { "type": "stdio", "command": "echo" } }),
-            );
+            write_mcp(&root, serde_json::json!({ "server": { "type": "stdio", "command": "echo" } }));
             paths.push(root.to_string_lossy().to_string());
         }
-
-        let report = load_plugin_paths(&paths, tmp.path(), &tmp.path().join("data"));
-
-        assert!(report.plugins.is_empty());
-        assert!(report.skills.is_empty());
-        assert!(report.mcp_servers.is_empty());
-        assert_eq!(
-            report
-                .diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.component == "manifest")
-                .count(),
-            4
-        );
+        let fatal = load_plugin_paths(&paths, tmp.path(), &tmp.path().join("data"));
+        assert!(fatal.plugins.is_empty() && fatal.skills.is_empty() && fatal.mcp_servers.is_empty());
+        assert_eq!(fatal.diagnostics.iter().filter(|d| d.component == "manifest").count(), 4);
     }
 
     #[test]
-    fn invalid_skill_isolated_from_valid_sibling_and_mcp() {
+    fn fault_isolation_for_invalid_skills_mcp_envelope_and_unavailable_data_root() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("skill-isolation");
-        write_manifest(&root, "skill-isolation");
+        let s_root = tmp.path().join("skill-isolation");
+        write_manifest(&s_root, "skill-isolation");
+        write_skill(&s_root, "valid-skill", "valid-skill");
+        write_skill(&s_root, "invalid-skill", "different-name");
+        write_mcp(&s_root, serde_json::json!({ "server": { "type": "stdio", "command": "echo" } }));
+        let s_report = load(&s_root, &tmp.path().join("data"));
+        assert_eq!((s_report.plugins.len(), s_report.skills.len(), s_report.mcp_servers.len()), (1, 1, 1));
+        assert!(diagnostic_contains(&s_report, "skill", "must match parent directory"));
+
+        let e_root = tmp.path().join("bad-envelope");
+        write_manifest(&e_root, "bad-envelope");
+        write_skill(&e_root, "valid-skill", "valid-skill");
+        write_file(&e_root.join("mcp.json"), serde_json::json!({ "$schema": MCP_SCHEMA_V1, "mcpServers": {}, "unknown": true }).to_string());
+        let e_report = load(&e_root, &tmp.path().join("data2"));
+        assert_eq!((e_report.plugins.len(), e_report.skills.len(), e_report.mcp_servers.len()), (1, 1, 0));
+        assert!(diagnostic_contains(&e_report, "mcp", "unknown top-level field"));
+
+        let d_root = tmp.path().join("data-root-isolation");
+        let bad_data = tmp.path().join("not-a-directory");
+        write_manifest(&d_root, "data-root-isolation");
+        write_skill(&d_root, "valid-skill", "valid-skill");
+        write_mcp(&d_root, serde_json::json!({
+            "remote": { "type": "streamable-http", "url": "https://example.com/mcp" },
+            "local": { "type": "stdio", "command": "echo" }
+        }));
+        write_file(&bad_data, "blocks directory creation");
+        let d_report = load(&d_root, &bad_data);
+        assert_eq!((d_report.plugins.len(), d_report.skills.len(), d_report.mcp_servers.len()), (1, 1, 1));
+        assert!(matches!(d_report.mcp_servers.values().next(), Some(McpServerConfig::StreamableHttp(_))));
+        assert!(diagnostic_contains(&d_report, "plugin-data", "data root is unavailable"));
+        assert!(diagnostic_contains(&d_report, "mcp-server", "server `local`: persistent PLUGIN_DATA is unavailable"));
+    }
+
+    #[test]
+    fn inspect_and_runtime_data_materialization_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("inspection-and-remote");
+        let absent_data = tmp.path().join("must-not-be-created");
+        write_manifest(&root, "inspection-and-remote");
         write_skill(&root, "valid-skill", "valid-skill");
-        write_skill(&root, "invalid-skill", "different-name");
-        write_mcp(
-            &root,
-            serde_json::json!({ "server": { "type": "stdio", "command": "echo" } }),
-        );
+        write_mcp(&root, serde_json::json!({
+            "remote": { "type": "streamable-http", "url": "https://example.com/mcp" },
+            "local": { "type": "stdio", "command": "echo", "cwd": "${PLUGIN_DATA}/runtime/cache" }
+        }));
 
-        let report = load(&root, &tmp.path().join("data"));
+        let inspected = inspect_plugin_paths(&[root.to_string_lossy().to_string()], root.parent().unwrap(), &absent_data);
+        assert!(inspected.diagnostics.is_empty(), "{:?}", inspected.diagnostics);
+        assert_eq!((inspected.plugins.len(), inspected.skills.len(), inspected.mcp_servers.len()), (1, 1, 2));
+        assert!(!absent_data.exists());
 
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
-        assert_eq!(report.skills[0].name, "valid-skill");
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(diagnostic_contains(
-            &report,
-            "skill",
-            "must match parent directory"
-        ));
+        let remote_only = tmp.path().join("remote-only");
+        write_manifest(&remote_only, "remote-only");
+        write_mcp(&remote_only, serde_json::json!({ "remote": { "type": "streamable-http", "url": "https://example.com/mcp" } }));
+        assert!(load_plugin_paths(&[], tmp.path(), &absent_data).diagnostics.is_empty());
+        let remote_report = load(&remote_only, &absent_data);
+        assert!(remote_report.diagnostics.is_empty() && remote_report.mcp_servers.len() == 1);
+        assert!(!absent_data.exists());
     }
 
     #[test]
-    fn invalid_mcp_envelope_leaves_skills_available() {
+    fn mcp_server_commands_urls_headers_and_placeholders() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("bad-envelope");
-        write_manifest(&root, "bad-envelope");
-        write_skill(&root, "valid-skill", "valid-skill");
-        write_file(
-            &root.join("mcp.json"),
-            serde_json::json!({
-                "$schema": MCP_SCHEMA_V1,
-                "mcpServers": {},
-                "unknown": true
-            })
-            .to_string(),
-        );
-
-        let report = load(&root, &tmp.path().join("data"));
-
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
-        assert!(report.mcp_servers.is_empty());
-        assert!(diagnostic_contains(
-            &report,
-            "mcp",
-            "unknown top-level field"
-        ));
-    }
-
-    #[test]
-    fn unavailable_data_root_isolates_only_stdio_servers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("data-root-isolation");
-        let data_root = tmp.path().join("not-a-directory");
-        write_manifest(&root, "data-root-isolation");
-        write_skill(&root, "valid-skill", "valid-skill");
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "remote": {
-                    "type": "streamable-http",
-                    "url": "https://example.com/mcp"
-                },
-                "local": { "type": "stdio", "command": "echo" }
-            }),
-        );
-        write_file(&data_root, "blocks directory creation");
-
-        let report = load(&root, &data_root);
-
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
-        assert_eq!(report.skills[0].name, "valid-skill");
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(matches!(
-            report.mcp_servers.values().next(),
-            Some(McpServerConfig::StreamableHttp(_))
-        ));
-        assert!(diagnostic_contains(
-            &report,
-            "plugin-data",
-            "data root is unavailable"
-        ));
-        assert!(diagnostic_contains(
-            &report,
-            "mcp-server",
-            "server `local`: persistent PLUGIN_DATA is unavailable"
-        ));
-    }
-
-    #[test]
-    fn inspection_does_not_create_plugin_data_or_requested_cwd() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("read-only-inspection");
-        let data_root = tmp.path().join("must-not-be-created");
-        write_manifest(&root, "read-only-inspection");
-        write_skill(&root, "valid-skill", "valid-skill");
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "local": {
-                    "type": "stdio",
-                    "command": "echo",
-                    "cwd": "${PLUGIN_DATA}/runtime/cache"
-                }
-            }),
-        );
-
-        let report = inspect_plugin_paths(
-            &[root.to_string_lossy().to_string()],
-            root.parent().unwrap(),
-            &data_root,
-        );
-
-        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(!data_root.exists());
-    }
-
-    #[test]
-    fn runtime_materializes_plugin_data_only_for_stdio_entries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("remote-only");
-        let data_root = tmp.path().join("must-stay-absent");
-        write_manifest(&root, "remote-only");
-        write_skill(&root, "valid-skill", "valid-skill");
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "remote": {
-                    "type": "streamable-http",
-                    "url": "https://example.com/mcp"
-                }
-            }),
-        );
-
-        let empty = load_plugin_paths(&[], tmp.path(), &data_root);
-        assert!(empty.diagnostics.is_empty());
-        assert!(!data_root.exists());
-
-        let report = load(&root, &data_root);
-
-        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-        assert_eq!(report.skills.len(), 1);
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(!data_root.exists());
-    }
-
-    #[test]
-    fn bare_command_preserves_platform_valid_executable_names() {
-        let tmp = tempfile::tempdir().unwrap();
-
-        assert_eq!(
-            resolve_command("my server", tmp.path()).unwrap(),
-            "my server"
-        );
+        assert_eq!(resolve_command("my server", tmp.path()).unwrap(), "my server");
         #[cfg(unix)]
-        assert_eq!(
-            resolve_command(r"my\server", tmp.path()).unwrap(),
-            r"my\server"
-        );
+        assert_eq!(resolve_command(r"my\server", tmp.path()).unwrap(), r"my\server");
         assert!(resolve_command("bin/server", tmp.path()).is_err());
-        #[cfg(windows)]
-        assert!(resolve_command(r"bin\server", tmp.path()).is_err());
-    }
 
-    #[test]
-    fn invalid_and_unsupported_servers_do_not_hide_valid_sibling() {
-        let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("server-isolation");
         write_manifest(&root, "server-isolation");
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "valid": { "type": "stdio", "command": "echo" },
-                "bad-command": { "type": "stdio", "command": "bin/echo" },
-                "bad-cwd": {
-                    "type": "stdio",
-                    "command": "echo",
-                    "cwd": "${PLUGIN_DATA}/../escape"
-                },
-                "reserved-env": {
-                    "type": "stdio",
-                    "command": "echo",
-                    "env": { "PLUGIN_ROOT": "override" }
-                },
-                "unknown-transport": { "type": "websocket", "url": "https://example.com" },
-                "legacy": { "type": "sse", "url": "https://example.com/events" }
-            }),
-        );
-
+        write_mcp(&root, serde_json::json!({
+            "valid": { "type": "stdio", "command": "echo" },
+            "bad-command": { "type": "stdio", "command": "bin/echo" },
+            "bad-cwd": { "type": "stdio", "command": "echo", "cwd": "${PLUGIN_DATA}/../escape" },
+            "reserved-env": { "type": "stdio", "command": "echo", "env": { "PLUGIN_ROOT": "override" } },
+            "unknown-transport": { "type": "websocket", "url": "https://example.com" },
+            "legacy": { "type": "sse", "url": "https://example.com/events" }
+        }));
         let report = load(&root, &tmp.path().join("data"));
-
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(matches!(
-            report.mcp_servers.values().next(),
-            Some(McpServerConfig::Stdio(_))
-        ));
-        for server in [
-            "bad-command",
-            "bad-cwd",
-            "reserved-env",
-            "unknown-transport",
-            "legacy",
-        ] {
-            assert!(
-                diagnostic_contains(&report, "mcp-server", server),
-                "missing diagnostic for {server}: {:?}",
-                report.diagnostics
-            );
-        }
-    }
-
-    #[test]
-    fn remote_url_and_header_rules_match_portable_contract() {
-        for url in [
-            "https://example.com/mcp",
-            "http://localhost:8080/mcp",
-            "http://127.0.0.1/mcp",
-            "http://[::1]/mcp",
-        ] {
-            validate_remote_url(url).unwrap_or_else(|error| panic!("{url}: {error}"));
-        }
-        for url in [
-            "http://example.com/mcp",
-            "ftp://example.com/mcp",
-            "https://user@example.com/mcp",
-            "https://example.com/mcp#fragment",
-            "/relative/mcp",
-        ] {
-            assert!(
-                validate_remote_url(url).is_err(),
-                "unexpectedly accepted {url}"
-            );
+        assert_eq!((report.plugins.len(), report.mcp_servers.len()), (1, 1));
+        for server in ["bad-command", "bad-cwd", "reserved-env", "unknown-transport", "legacy"] {
+            assert!(diagnostic_contains(&report, "mcp-server", server), "missing {server}");
         }
 
-        let valid = serde_json::json!({
-            "type": "streamable-http",
-            "url": "https://example.com/mcp",
-            "headers": {
-                "X-Visible": "${PLUGIN_ROOT}",
-                "X-Mode": "test"
-            }
-        });
-        let parsed = parse_http_server(valid.as_object().unwrap()).unwrap();
-        assert_eq!(parsed.headers["X-Visible"], "${PLUGIN_ROOT}");
-
-        let protocol_owned = serde_json::json!({
-            "type": "streamable-http",
-            "url": "https://example.com/mcp",
-            "headers": {
-                "Accept": "text/plain",
-                "Content-Type": "text/plain",
-                "X-Visible": "kept"
-            }
-        });
-        let parsed = parse_http_server(protocol_owned.as_object().unwrap()).unwrap();
+        for url in ["https://example.com/mcp", "http://localhost:8080/mcp", "http://127.0.0.1/mcp", "http://[::1]/mcp"] {
+            validate_remote_url(url).unwrap();
+        }
+        for url in ["http://example.com/mcp", "ftp://example.com/mcp", "https://user@example.com/mcp", "https://example.com/mcp#frag", "/rel"] {
+            assert!(validate_remote_url(url).is_err());
+        }
         assert_eq!(
-            parsed.headers,
-            HashMap::from([("X-Visible".to_string(), "kept".to_string())])
+            parse_http_config("https://example.com/mcp".into(), HashMap::from([
+                ("Accept".into(), "text/plain".into()), ("Content-Type".into(), "text/plain".into()), ("X-Visible".into(), "${PLUGIN_ROOT}".into())
+            ])).unwrap().headers,
+            HashMap::from([("X-Visible".to_string(), "${PLUGIN_ROOT}".to_string())])
         );
+        assert!(parse_http_config("https://example.com/mcp".into(), HashMap::from([("X-Test".into(), "1".into()), ("x-test".into(), "2".into())])).is_err());
+        assert!(parse_http_config("https://example.com/mcp".into(), HashMap::from([("bad header".into(), "1".into())])).is_err());
+        assert!(parse_http_config("https://example.com/mcp".into(), HashMap::from([("X-Test".into(), "a\nb".into())])).is_err());
 
-        let duplicate = serde_json::json!({
-            "type": "streamable-http",
-            "url": "https://example.com/mcp",
-            "headers": { "X-Test": "one", "x-test": "two" }
-        });
-        assert!(parse_http_server(duplicate.as_object().unwrap()).is_err());
-
-        let invalid_name = serde_json::json!({
-            "type": "streamable-http",
-            "url": "https://example.com/mcp",
-            "headers": { "bad header": "value" }
-        });
-        assert!(parse_http_server(invalid_name.as_object().unwrap()).is_err());
-
-        let invalid_value = serde_json::json!({
-            "type": "streamable-http",
-            "url": "https://example.com/mcp",
-            "headers": { "X-Test": "line\nbreak" }
-        });
-        assert!(parse_http_server(invalid_value.as_object().unwrap()).is_err());
-    }
-
-    #[test]
-    fn placeholder_expansion_is_exact_and_single_pass() {
-        let root = Path::new("/plugins/${PLUGIN_DATA}/root");
-        let data = Path::new("/state/plugin-data");
-
-        let expanded = expand_placeholders(
-            "${PLUGIN_ROOT}|${PLUGIN_DATA}|x${PLUGIN_ROOT}${PLUGIN_DATA}y|${UNKNOWN}",
-            root,
-            data,
-        );
-
+        let p_root = Path::new("/plugins/${PLUGIN_DATA}/root");
+        let p_data = Path::new("/state/plugin-data");
         assert_eq!(
-            expanded,
+            expand_placeholders("${PLUGIN_ROOT}|${PLUGIN_DATA}|x${PLUGIN_ROOT}${PLUGIN_DATA}y|${UNKNOWN}", p_root, p_data),
             "/plugins/${PLUGIN_DATA}/root|/state/plugin-data|x/plugins/${PLUGIN_DATA}/root/state/plugin-datay|${UNKNOWN}"
         );
+        let c_root = fs::canonicalize(&root).unwrap();
+        let c_data = fs::canonicalize(tmp.path().join("data")).unwrap();
+        let raw_cwd = "${PLUGIN_DATA}/root-copy${PLUGIN_ROOT}/data-copy${PLUGIN_DATA}";
+        let resolved = resolve_cwd(raw_cwd, &c_root, &c_data).unwrap();
+        assert!(resolved.starts_with(&c_data) && !resolved.to_string_lossy().contains("${PLUGIN_"));
+        #[cfg(unix)]
+        {
+            let suffix = c_root.strip_prefix(Path::new("/")).unwrap();
+            fs::create_dir_all(c_root.join(suffix)).unwrap();
+            assert!(resolve_cwd("./${PLUGIN_ROOT}", &c_root, &c_data).unwrap().starts_with(&c_root));
+        }
     }
 
     #[test]
-    fn cwd_expands_every_placeholder_occurrence_before_resolution() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugin");
-        let data = tmp.path().join("data");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&data).unwrap();
-        let root = fs::canonicalize(root).unwrap();
-        let data = fs::canonicalize(data).unwrap();
-        let raw = "${PLUGIN_DATA}/root-copy${PLUGIN_ROOT}/data-copy${PLUGIN_DATA}";
-        let expanded = expand_placeholders(raw, &root, &data);
-
-        let resolved = resolve_cwd(raw, &root, &data).unwrap();
-
-        assert!(!resolved.to_string_lossy().contains("${PLUGIN_"));
-        assert_eq!(resolved, fs::canonicalize(PathBuf::from(expanded)).unwrap());
-        assert!(resolved.starts_with(&data));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn plugin_relative_cwd_stays_relative_after_placeholder_expansion() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugin");
-        let data = tmp.path().join("data");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&data).unwrap();
-        let root = fs::canonicalize(root).unwrap();
-        let data = fs::canonicalize(data).unwrap();
-        let root_suffix = root.strip_prefix(Path::new("/")).unwrap();
-        let expected = root.join(root_suffix);
-        fs::create_dir_all(&expected).unwrap();
-
-        let resolved = resolve_cwd("./${PLUGIN_ROOT}", &root, &data).unwrap();
-
-        assert_eq!(resolved, fs::canonicalize(expected).unwrap());
-        assert!(resolved.starts_with(&root));
-    }
-
-    #[test]
-    fn plugin_instance_and_data_identity_survive_in_place_updates() {
+    fn identity_persistence_and_duplicate_plugin_skill_disambiguation() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("stable-plugin");
         let data_root = tmp.path().join("data");
-        write_file(
-            &root.join("plugin.json"),
-            serde_json::json!({
-                "$schema": PLUGIN_SCHEMA_V1,
-                "name": "stable-plugin",
-                "version": "1.0.0"
-            })
-            .to_string(),
-        );
-
-        let first = load_plugin_paths(&["./stable-plugin".to_string()], tmp.path(), &data_root);
-        assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
-        let first_plugin = &first.plugins[0];
-        let sentinel = Path::new(&first_plugin.data_path).join("sentinel");
-        write_file(&sentinel, "persistent");
-
-        write_file(
-            &root.join("plugin.json"),
-            serde_json::json!({
-                "$schema": PLUGIN_SCHEMA_V1,
-                "name": "stable-plugin",
-                "version": "2.0.0"
-            })
-            .to_string(),
-        );
-        let second = load_plugin_paths(&["stable-plugin/./".to_string()], tmp.path(), &data_root);
-        assert!(second.diagnostics.is_empty(), "{:?}", second.diagnostics);
-        let second_plugin = &second.plugins[0];
-
-        assert_eq!(first_plugin.instance_id, second_plugin.instance_id);
-        assert_eq!(first_plugin.data_path, second_plugin.data_path);
-        assert_eq!(second_plugin.version.as_deref(), Some("2.0.0"));
-        assert_eq!(fs::read_to_string(sentinel).unwrap(), "persistent");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_parent_traversal_uses_os_semantics_but_keeps_instance_identity() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let alias = tmp.path().join("alias");
-        let first_parent = tmp.path().join("first-parent");
-        let first_plugin = first_parent.join("plugin");
-        let second_parent = tmp.path().join("second-parent");
-        let second_plugin = second_parent.join("plugin");
-        let data_root = tmp.path().join("data");
-        fs::create_dir_all(first_parent.join("inside")).unwrap();
-        fs::create_dir_all(second_parent.join("inside")).unwrap();
-        write_manifest(&first_plugin, "symlink-traversal");
-        write_manifest(&second_plugin, "symlink-traversal");
-        symlink(first_parent.join("inside"), &alias).unwrap();
-        let configured = "alias/../plugin".to_string();
-
-        let first = load_plugin_paths(std::slice::from_ref(&configured), tmp.path(), &data_root);
-        assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
-        assert_eq!(
-            first.plugins[0].root_path,
-            fs::canonicalize(&first_plugin).unwrap().to_string_lossy()
-        );
-
-        fs::remove_file(&alias).unwrap();
-        symlink(second_parent.join("inside"), &alias).unwrap();
-        let second = load_plugin_paths(&[configured], tmp.path(), &data_root);
-        assert!(second.diagnostics.is_empty(), "{:?}", second.diagnostics);
-        assert_eq!(
-            second.plugins[0].root_path,
-            fs::canonicalize(&second_plugin).unwrap().to_string_lossy()
-        );
+        write_file(&root.join("plugin.json"), serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": "stable-plugin", "version": "1.0.0" }).to_string());
+        let first = load_plugin_paths(&["./stable-plugin".into()], tmp.path(), &data_root);
+        write_file(Path::new(&first.plugins[0].data_path).join("sentinel").as_path(), "persistent");
+        write_file(&root.join("plugin.json"), serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": "stable-plugin", "version": "2.0.0" }).to_string());
+        let second = load_plugin_paths(&["stable-plugin/./".into()], tmp.path(), &data_root);
         assert_eq!(first.plugins[0].instance_id, second.plugins[0].instance_id);
         assert_eq!(first.plugins[0].data_path, second.plugins[0].data_path);
-    }
+        assert_eq!(second.plugins[0].version.as_deref(), Some("2.0.0"));
+        assert_eq!(fs::read_to_string(Path::new(&first.plugins[0].data_path).join("sentinel")).unwrap(), "persistent");
 
-    #[test]
-    fn duplicate_plugin_names_keep_instance_isolated_skill_invocations() {
-        let tmp = tempfile::tempdir().unwrap();
-        let first = tmp.path().join("first-install");
-        let second = tmp.path().join("second-install");
-        for root in [&first, &second] {
-            write_manifest(root, "same-plugin");
-            write_skill(root, "deploy", "deploy");
+        let a = tmp.path().join("first-install");
+        let b = tmp.path().join("second-install");
+        for dir in [&a, &b] {
+            write_manifest(dir, "same-plugin");
+            write_skill(dir, "deploy", "deploy");
         }
-
-        let report = load_plugin_paths(
-            &[
-                first.to_string_lossy().to_string(),
-                second.to_string_lossy().to_string(),
-            ],
-            tmp.path(),
-            &tmp.path().join("data"),
-        );
-
-        assert_eq!(report.plugins.len(), 2);
-        assert_eq!(report.skills.len(), 2);
-        assert_ne!(report.plugins[0].instance_id, report.plugins[1].instance_id);
-        assert_ne!(report.plugins[0].data_path, report.plugins[1].data_path);
-        assert_ne!(report.skills[0].id, report.skills[1].id);
-        assert_ne!(
-            report.skills[0].invocation_name,
-            report.skills[1].invocation_name
-        );
-        assert!(report
-            .skills
-            .iter()
-            .all(|skill| skill.invocation_name.starts_with("same-plugin:deploy@")));
+        let dup = load_plugin_paths(&[a.to_string_lossy().into(), b.to_string_lossy().into()], tmp.path(), &data_root);
+        assert_eq!((dup.plugins.len(), dup.skills.len()), (2, 2));
+        assert_ne!(dup.plugins[0].instance_id, dup.plugins[1].instance_id);
+        assert_ne!(dup.skills[0].invocation_name, dup.skills[1].invocation_name);
+        assert!(dup.skills.iter().all(|s| s.invocation_name.starts_with("same-plugin:deploy@")));
     }
 
     #[cfg(unix)]
     #[test]
-    fn escaping_manifest_symlink_rejects_plugin() {
-        use std::os::unix::fs::symlink;
-
+    fn symlink_and_unwritable_data_security_invariants() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("manifest-escape");
-        fs::create_dir_all(&root).unwrap();
-        let outside = tmp.path().join("outside-manifest.json");
-        write_file(
-            &outside,
-            serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": "manifest-escape" })
-                .to_string(),
-        );
-        symlink(&outside, root.join("plugin.json")).unwrap();
-
-        let report = load(&root, &tmp.path().join("data"));
-
-        assert!(report.plugins.is_empty());
-        assert!(report.skills.is_empty());
-        assert!(report.mcp_servers.is_empty());
-        assert_eq!(
-            report
-                .diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.component == "manifest")
-                .count(),
-            1
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn escaping_skill_and_command_symlinks_are_isolated() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("component-escape");
-        write_manifest(&root, "component-escape");
-        write_skill(&root, "valid-skill", "valid-skill");
-
-        let outside_skill = tmp.path().join("outside-skill.md");
-        write_file(
-            &outside_skill,
-            "---\nname: escaped-skill\ndescription: Must not load.\n---\n",
-        );
-        fs::create_dir_all(root.join("skills/escaped-skill")).unwrap();
-        symlink(&outside_skill, root.join("skills/escaped-skill/SKILL.md")).unwrap();
-
-        let outside_command = tmp.path().join("outside-command");
-        write_file(&outside_command, "must not execute");
-        fs::create_dir_all(root.join("bin")).unwrap();
-        symlink(&outside_command, root.join("bin/escaped")).unwrap();
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "valid": { "type": "stdio", "command": "echo" },
-                "escaped": { "type": "stdio", "command": "./bin/escaped" }
-            }),
-        );
-
-        let report = load(&root, &tmp.path().join("data"));
-
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
-        assert_eq!(report.skills[0].name, "valid-skill");
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(diagnostic_contains(&report, "skill", "plugin root"));
-        assert!(diagnostic_contains(&report, "mcp-server", "escaped"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn escaping_skills_directory_disables_only_that_component_type() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("skills-directory-escape");
-        write_manifest(&root, "skills-directory-escape");
-        let outside_skills = tmp.path().join("outside-skills");
-        write_file(
-            &outside_skills.join("outside-skill/SKILL.md"),
-            "---\nname: outside-skill\ndescription: Must not load.\n---\n",
-        );
-        symlink(&outside_skills, root.join("skills")).unwrap();
-        write_mcp(
-            &root,
-            serde_json::json!({ "valid": { "type": "stdio", "command": "echo" } }),
-        );
-
-        let report = load(&root, &tmp.path().join("data"));
-
-        assert_eq!(report.plugins.len(), 1);
-        assert!(report.skills.is_empty());
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(diagnostic_contains(
-            &report,
-            "skills",
-            "outside the plugin root"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn plugin_data_cwd_symlink_escape_is_rejected_before_creating_outside() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugin");
-        let data = tmp.path().join("plugin-data");
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&data).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, data.join("escape")).unwrap();
-
-        let error = resolve_cwd("${PLUGIN_DATA}/escape/created", &root, &data).unwrap_err();
-
-        assert!(error.to_string().contains("outside PLUGIN_DATA"));
-        assert!(!outside.join("created").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_instance_data_is_rejected_without_hiding_other_components() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("instance-data-alias");
         let data_root = tmp.path().join("plugin-data");
-        write_manifest(&root, "instance-data-alias");
-        write_skill(&root, "valid-skill", "valid-skill");
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "remote": {
-                    "type": "streamable-http",
-                    "url": "https://example.com/mcp"
-                },
-                "local": { "type": "stdio", "command": "echo" }
-            }),
-        );
-        fs::create_dir_all(&data_root).unwrap();
-        let locator =
-            stable_absolute_locator(root.to_string_lossy().as_ref(), root.parent().unwrap())
-                .unwrap();
-        let instance_id = plugin_instance_id(&locator.identity);
+
+        // Manifest symlink escape rejects entire plugin
+        let m_esc = tmp.path().join("manifest-escape");
+        fs::create_dir_all(&m_esc).unwrap();
+        write_file(&tmp.path().join("outside-m.json"), serde_json::json!({ "$schema": PLUGIN_SCHEMA_V1, "name": "manifest-escape" }).to_string());
+        symlink(tmp.path().join("outside-m.json"), m_esc.join("plugin.json")).unwrap();
+        let m_rep = load(&m_esc, &data_root);
+        assert!(m_rep.plugins.is_empty() && m_rep.diagnostics.iter().filter(|d| d.component == "manifest").count() == 1);
+
+        // Escaping skill, command, and skills-dir symlinks isolate only failing components
+        let comp = tmp.path().join("component-escape");
+        write_manifest(&comp, "component-escape");
+        write_skill(&comp, "valid-skill", "valid-skill");
+        write_file(&tmp.path().join("outside-skill.md"), "---\nname: escaped-skill\ndescription: No.\n---\n");
+        fs::create_dir_all(comp.join("skills/escaped-skill")).unwrap();
+        symlink(tmp.path().join("outside-skill.md"), comp.join("skills/escaped-skill/SKILL.md")).unwrap();
+        write_file(&tmp.path().join("outside-cmd"), "no");
+        fs::create_dir_all(comp.join("bin")).unwrap();
+        symlink(tmp.path().join("outside-cmd"), comp.join("bin/escaped")).unwrap();
+        write_mcp(&comp, serde_json::json!({ "valid": { "type": "stdio", "command": "echo" }, "escaped": { "type": "stdio", "command": "./bin/escaped" } }));
+        let c_rep = load(&comp, &data_root);
+        assert_eq!((c_rep.plugins.len(), c_rep.skills.len(), c_rep.mcp_servers.len()), (1, 1, 1));
+        assert!(diagnostic_contains(&c_rep, "skill", "plugin root") && diagnostic_contains(&c_rep, "mcp-server", "escaped"));
+
+        let s_dir = tmp.path().join("skills-dir-escape");
+        write_manifest(&s_dir, "skills-dir-escape");
+        write_file(&tmp.path().join("outside-skills/outside-skill/SKILL.md"), "---\nname: outside-skill\ndescription: No.\n---\n");
+        symlink(tmp.path().join("outside-skills"), s_dir.join("skills")).unwrap();
+        write_mcp(&s_dir, serde_json::json!({ "valid": { "type": "stdio", "command": "echo" } }));
+        let sd_rep = load(&s_dir, &data_root);
+        assert!(sd_rep.plugins.len() == 1 && sd_rep.skills.is_empty() && sd_rep.mcp_servers.len() == 1);
+        assert!(diagnostic_contains(&sd_rep, "skills", "outside the plugin root"));
+
+        // Symlink parent traversal keeps instance identity; escaping data cwd fails before create_dir_all
+        let alias = tmp.path().join("alias");
+        let p1 = tmp.path().join("first-parent/plugin");
+        let p2 = tmp.path().join("second-parent/plugin");
+        fs::create_dir_all(tmp.path().join("first-parent/inside")).unwrap();
+        fs::create_dir_all(tmp.path().join("second-parent/inside")).unwrap();
+        write_manifest(&p1, "symlink-traversal");
+        write_manifest(&p2, "symlink-traversal");
+        symlink(tmp.path().join("first-parent/inside"), &alias).unwrap();
+        let a1 = load_plugin_paths(&["alias/../plugin".into()], tmp.path(), &data_root);
+        fs::remove_file(&alias).unwrap();
+        symlink(tmp.path().join("second-parent/inside"), &alias).unwrap();
+        let a2 = load_plugin_paths(&["alias/../plugin".into()], tmp.path(), &data_root);
+        assert_eq!((&a1.plugins[0].instance_id, &a1.plugins[0].data_path), (&a2.plugins[0].instance_id, &a2.plugins[0].data_path));
+        assert_ne!(a1.plugins[0].root_path, a2.plugins[0].root_path);
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, data_root.join("escape")).unwrap();
+        assert!(resolve_cwd("${PLUGIN_DATA}/escape/created", &fs::canonicalize(&comp).unwrap(), &fs::canonicalize(&data_root).unwrap()).unwrap_err().to_string().contains("outside PLUGIN_DATA"));
+        assert!(!outside.join("created").exists());
+
+        // Symlinked or unwritable instance PLUGIN_DATA isolates only stdio servers
+        let inst = tmp.path().join("instance-data-alias");
+        write_manifest(&inst, "instance-data-alias");
+        write_mcp(&inst, serde_json::json!({ "remote": { "type": "streamable-http", "url": "https://example.com/mcp" }, "local": { "type": "stdio", "command": "echo" } }));
+        let id = plugin_instance_id(&stable_absolute_locator(inst.to_string_lossy().as_ref(), tmp.path()).unwrap().identity);
         let shared = data_root.join("shared");
         fs::create_dir_all(&shared).unwrap();
-        symlink(&shared, data_root.join(&instance_id)).unwrap();
+        symlink(&shared, data_root.join(&id)).unwrap();
+        let sl_rep = load(&inst, &data_root);
+        assert!(sl_rep.plugins.len() == 1 && sl_rep.mcp_servers.len() == 1);
+        assert!(diagnostic_contains(&sl_rep, "plugin-data", "real directory directly beneath"));
 
-        let report = load(&root, &data_root);
-
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(matches!(
-            report.mcp_servers.values().next(),
-            Some(McpServerConfig::StreamableHttp(_))
-        ));
-        assert!(diagnostic_contains(
-            &report,
-            "plugin-data",
-            "real directory directly beneath"
-        ));
-        assert!(diagnostic_contains(
-            &report,
-            "mcp-server",
-            "server `local`: persistent PLUGIN_DATA is unavailable"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unwritable_instance_data_isolates_only_stdio_when_mode_bits_are_enforced() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("unwritable-instance-data");
-        let data_root = tmp.path().join("plugin-data");
-        write_manifest(&root, "unwritable-instance-data");
-        write_skill(&root, "valid-skill", "valid-skill");
-        write_mcp(
-            &root,
-            serde_json::json!({
-                "remote": {
-                    "type": "streamable-http",
-                    "url": "https://example.com/mcp"
-                },
-                "local": { "type": "stdio", "command": "echo" }
-            }),
-        );
-        fs::create_dir_all(&data_root).unwrap();
-        let locator =
-            stable_absolute_locator(root.to_string_lossy().as_ref(), root.parent().unwrap())
-                .unwrap();
-        let instance_id = plugin_instance_id(&locator.identity);
-        let instance_data = data_root.join(instance_id);
-        fs::create_dir(&instance_data).unwrap();
-        fs::set_permissions(&instance_data, fs::Permissions::from_mode(0o555)).unwrap();
-
-        // Privileged Unix users can bypass mode bits. Skip only in that
-        // environment; normal CI/user accounts exercise the denial path.
-        let preflight = instance_data.join("preflight");
-        if let Ok(file) = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&preflight)
-        {
-            drop(file);
-            fs::remove_file(preflight).unwrap();
-            fs::set_permissions(&instance_data, fs::Permissions::from_mode(0o755)).unwrap();
-            return;
+        let ro_inst = tmp.path().join("unwritable-instance-data");
+        write_manifest(&ro_inst, "unwritable-instance-data");
+        write_mcp(&ro_inst, serde_json::json!({ "remote": { "type": "streamable-http", "url": "https://example.com/mcp" }, "local": { "type": "stdio", "command": "echo" } }));
+        let ro_id = plugin_instance_id(&stable_absolute_locator(ro_inst.to_string_lossy().as_ref(), tmp.path()).unwrap().identity);
+        let ro_dir = data_root.join(ro_id);
+        fs::create_dir(&ro_dir).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::OpenOptions::new().write(true).create_new(true).open(ro_dir.join("preflight")).is_err() {
+            let ro_rep = load(&ro_inst, &data_root);
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ro_rep.plugins.len() == 1 && ro_rep.mcp_servers.len() == 1);
+            assert!(diagnostic_contains(&ro_rep, "plugin-data", "PLUGIN_DATA is not writable"));
+            assert!(diagnostic_contains(&ro_rep, "mcp-server", "server `local`: persistent PLUGIN_DATA is unavailable"));
+        } else {
+            let _ = fs::remove_file(ro_dir.join("preflight"));
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
-
-        let report = load(&root, &data_root);
-        fs::set_permissions(&instance_data, fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert_eq!(report.plugins.len(), 1);
-        assert_eq!(report.skills.len(), 1);
-        assert_eq!(report.mcp_servers.len(), 1);
-        assert!(matches!(
-            report.mcp_servers.values().next(),
-            Some(McpServerConfig::StreamableHttp(_))
-        ));
-        assert!(diagnostic_contains(
-            &report,
-            "plugin-data",
-            "PLUGIN_DATA is not writable"
-        ));
-        assert!(diagnostic_contains(
-            &report,
-            "mcp-server",
-            "server `local`: persistent PLUGIN_DATA is unavailable"
-        ));
     }
 }

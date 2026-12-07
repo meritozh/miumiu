@@ -28,6 +28,7 @@ struct ScriptExecution {
     owner: crate::runtime::blocking::Attempt,
     deadline: std::time::Instant,
     runtime: tokio::runtime::Handle,
+    context: Option<ScriptContext>,
 }
 thread_local! {static SCRIPT: std::cell::RefCell<Option<ScriptExecution>> = const { std::cell::RefCell::new(None) };}
 impl ScriptExecution {
@@ -77,10 +78,6 @@ impl ScriptContext {
 /// Holds the Rhai engine and shared dependencies.
 pub struct RhaiWorkflowEngine {
     engine: Arc<Engine>,
-    memory: RuntimeMemoryHandle,
-    registry: Arc<ToolRegistry>,
-    router: Arc<LlmRouter>,
-    feature_scope: FeatureScopeId,
     feature_snapshot: Arc<FeatureSnapshot>,
     coordinator: Option<Arc<ContextCoordinator>>,
 }
@@ -100,24 +97,6 @@ impl RhaiWorkflowEngine {
         feature_scope: FeatureScopeId,
         feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
-        Self::build(
-            memory,
-            registry,
-            router,
-            feature_scope,
-            feature_snapshot,
-            None,
-        )
-    }
-
-    fn build(
-        memory: RuntimeMemoryHandle,
-        registry: Arc<ToolRegistry>,
-        router: Arc<LlmRouter>,
-        feature_scope: FeatureScopeId,
-        feature_snapshot: Arc<FeatureSnapshot>,
-        context: Option<ScriptContext>,
-    ) -> Self {
         let agent_feature_snapshot = Arc::new(
             feature_snapshot
                 .attenuate("workflow-worker", &[WORKSPACE_READ, WORKSPACE_WRITE])
@@ -132,33 +111,27 @@ impl RhaiWorkflowEngine {
         });
 
         // ── agent(prompt) ────────────────────────────────────────────
-        // Enforces MAX_AGENT_RECURSION to prevent unbounded agent nesting.
         {
             let registry = registry.clone();
-            let router = router.clone();
             let feature_snapshot = agent_feature_snapshot;
             let max_depth = Self::MAX_AGENT_RECURSION;
-            let context = context.clone();
             engine.register_fn(
                 "agent",
                 move |prompt: String| -> Result<Dynamic, Box<EvalAltResult>> {
-                    // Track recursion depth via thread-local counter.
                     thread_local! {
                         static AGENT_DEPTH: std::cell::Cell<u32> =
                             const { std::cell::Cell::new(0) };
                     }
                     let current_depth = AGENT_DEPTH.with(|c| c.get());
                     if current_depth >= max_depth {
-                        let err: Box<EvalAltResult> =
-                            format!("agent() recursion depth limit ({max_depth}) reached").into();
-                        return Err(err);
+                        return Err(format!("agent() recursion depth limit ({max_depth}) reached").into());
                     }
                     AGENT_DEPTH.with(|c| c.set(current_depth + 1));
 
                     let rt = ScriptExecution::current();
+                    let context = rt.context.clone();
                     let registry = registry.clone();
                     let router = router.clone();
-                    let context = context.clone();
                     let feature_snapshot = feature_snapshot.clone();
                     let result = rt.block_on(async move {
                         run_agent_turn(
@@ -172,26 +145,22 @@ impl RhaiWorkflowEngine {
                         .await
                     });
 
-                    // Restore depth on return.
                     AGENT_DEPTH.with(|c| c.set(current_depth));
-
                     result.map_err(|e| format!("agent() failed: {e}").into())
                 },
             );
         }
 
         // Rhai reserves call() for FnPtr invocation; use a distinct tool name.
-        // ── tool_call(tool, args) ────────────────────────────────────────
         {
             let registry = registry.clone();
-            let context = context.clone();
             let feature_snapshot = feature_snapshot.clone();
             engine.register_fn(
                 "tool_call",
                 move |tool: String, args: Map| -> Result<Dynamic, Box<EvalAltResult>> {
                     let rt = ScriptExecution::current();
+                    let context = rt.context.clone();
                     let registry = registry.clone();
-                    let context = context.clone();
                     let feature_snapshot = feature_snapshot.clone();
                     rt.block_on(async move {
                         run_tool_call(
@@ -211,9 +180,6 @@ impl RhaiWorkflowEngine {
 
         // ── memory_search(query, limit) ──────────────────────────────
         {
-            let memory = memory.clone();
-            let context = context.clone();
-            let registry = registry.clone();
             let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             let feature_snapshot = feature_snapshot.clone();
             engine.register_fn(
@@ -225,8 +191,8 @@ impl RhaiWorkflowEngine {
                         );
                     }
                     let rt = ScriptExecution::current();
+                    let context = rt.context.clone();
                     let memory = memory.clone();
-                    let context = context.clone();
                     let registry = registry.clone();
                     let feature_snapshot = feature_snapshot.clone();
                     rt.block_on(async move {
@@ -245,27 +211,24 @@ impl RhaiWorkflowEngine {
 
         // ── memory_write(content, kind) ──────────────────────────────
         {
-            let memory = memory.clone();
             let memory_enabled = feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
             engine.register_fn(
                 "memory_write",
-                move |content: String, kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
+                move |_content: String, _kind: String| -> Result<Dynamic, Box<EvalAltResult>> {
                     if !memory_enabled {
                         return Err(
                             "knowledge/memory is not available in this feature scope".into()
                         );
                     }
-                    let rt = ScriptExecution::current();
-                    let memory = memory.clone();
-                    rt.block_on(async move { run_memory_put(memory, &content, &kind).await })
-                        .map_err(|e| format!("memory_write() failed: {e}").into())
+                    Err(
+                        "memory_write() failed: runtime.record_external_evidence is not available: native external evidence does not yet retain the caller's source identifier"
+                            .into(),
+                    )
                 },
             );
         }
 
         // ── sleep(seconds) ───────────────────────────────────────────
-        // Capped at MAX_SLEEP_SECS to prevent scripts from blocking the
-        // thread pool for too long.
         engine.register_fn("sleep", |seconds: i64| -> Result<(), Box<EvalAltResult>> {
             let capped = seconds.max(0).min(Self::MAX_SLEEP_SECS as i64);
             if capped != seconds {
@@ -286,36 +249,22 @@ impl RhaiWorkflowEngine {
             Ok(())
         });
 
-        // ── trigger(id, data) ───────────────────────────────────────
         engine.register_fn(
             "trigger",
             |id: String, data: Map| -> Result<(), Box<EvalAltResult>> {
-                let json_data = rhai_map_to_json(&data);
-                tracing::info!("[workflow] trigger {id}: {json_data}");
+                tracing::info!("[workflow] trigger {id}: {}", rhai_map_to_json(&data));
                 Ok(())
             },
         );
-
-        // ── emit(data) ──────────────────────────────────────────────
         engine.register_fn("emit", |_data: Dynamic| -> Result<(), Box<EvalAltResult>> {
             tracing::info!("[workflow] emit event");
             Ok(())
         });
-
-        // ── log(msg) ────────────────────────────────────────────────
-        engine.register_fn("log", |msg: String| {
-            tracing::info!("[workflow] {msg}");
-        });
-        engine.register_fn("log", |msg: Dynamic| {
-            tracing::info!("[workflow] {msg:?}");
-        });
+        engine.register_fn("log", |msg: String| tracing::info!("[workflow] {msg}"));
+        engine.register_fn("log", |msg: Dynamic| tracing::info!("[workflow] {msg:?}"));
 
         Self {
             engine: Arc::new(engine),
-            memory,
-            registry,
-            router,
-            feature_scope,
             feature_snapshot,
             coordinator: None,
         }
@@ -335,20 +284,17 @@ impl RhaiWorkflowEngine {
         run: RunContext,
     ) -> anyhow::Result<crate::tools::types::DerivedToolOutput> {
         let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let value = Self::build(
-            self.memory.clone(),
-            self.registry.clone(),
-            self.router.clone(),
-            self.feature_scope,
-            self.feature_snapshot.clone(),
-            Some(ScriptContext {
-                context,
-                run,
-                sources: sources.clone(),
-            }),
-        )
-        .execute_script_unbound(script, name)
-        .await?;
+        let value = self
+            .eval_script(
+                script,
+                name,
+                Some(ScriptContext {
+                    context,
+                    run,
+                    sources: sources.clone(),
+                }),
+            )
+            .await?;
         let sources = sources
             .lock()
             .map_err(|_| anyhow::anyhow!("script source collector failed"))?
@@ -369,13 +315,14 @@ impl RhaiWorkflowEngine {
                 .await?
                 .value);
         }
-        self.execute_script_unbound(script, script_name).await
+        self.eval_script(script, script_name, None).await
     }
 
-    async fn execute_script_unbound(
+    async fn eval_script(
         &self,
         script: &str,
         script_name: &str,
+        context: Option<ScriptContext>,
     ) -> anyhow::Result<Value> {
         let script = script.to_string();
         let name = script_name.to_string();
@@ -390,6 +337,7 @@ impl RhaiWorkflowEngine {
             runtime: tokio::runtime::Handle::current(),
             deadline: std::time::Instant::now()
                 + std::time::Duration::from_secs(Self::MAX_EXECUTION_SECS),
+            context,
         };
         let _stop_on_drop = scope.owner.stop.clone().drop_guard();
         let result = parent
@@ -635,16 +583,6 @@ fn rhai_memory_search_result_json(record: crate::memory::system::MemoryCitation)
         "exactMatch": record.exact_match,
         "matchedTermCount": record.matched_term_count,
     })
-}
-
-async fn run_memory_put(
-    _memory: RuntimeMemoryHandle,
-    _content: &str,
-    _kind: &str,
-) -> anyhow::Result<Dynamic> {
-    anyhow::bail!(
-        "runtime.record_external_evidence is not available: native external evidence does not yet retain the caller's source identifier"
-    )
 }
 
 // ── Conversion helpers ──────────────────────────────────────────────────
@@ -929,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_search_output_preserves_native_identity_and_evidence() {
+    fn conversion_and_memory_citation_helpers() {
         let claim_id = ClaimId::new();
         let evidence_id = EvidenceId::new();
         let result = dynamic_to_json(json_to_dynamic(&rhai_memory_search_result_json(
@@ -940,41 +878,24 @@ mod tests {
                 temporal: TemporalFacts::observed_at(20),
                 evidence_ids: vec![evidence_id],
                 evidence: Vec::new(),
-                text: "Alice".to_string(),
+                text: "Alice".into(),
                 exact_match: false,
                 matched_term_count: 1,
             },
         )));
-
-        assert_eq!(result["id"], format!("claim:{claim_id}"));
-        assert_eq!(result["revision"], 4);
+        assert_eq!((result["id"].as_str(), result["revision"].as_i64(), result["text"].as_str()), (Some(format!("claim:{claim_id}").as_str()), Some(4), Some("Alice")));
         assert_eq!(result["evidenceIds"], json!([evidence_id]));
-        assert_eq!(result["text"], "Alice");
-    }
 
-    #[test]
-    fn json_dynamic_roundtrip() {
         let original = json!({
-            "name": "test",
-            "count": 42,
-            "ratio": 3.125,
-            "active": true,
-            "tags": ["a", "b"],
-            "nested": { "key": "value" },
-            "nothing": null,
+            "name": "test", "count": 42, "ratio": 3.125, "active": true,
+            "tags": ["a", "b"], "nested": { "key": "value" }, "nothing": null,
         });
-        let d = json_to_dynamic(&original);
-        let back = dynamic_to_json(d);
-        assert_eq!(original, back);
-    }
+        assert_eq!(original, dynamic_to_json(json_to_dynamic(&original)));
 
-    #[test]
-    fn rhai_map_conversion() {
         let mut map = Map::new();
         map.insert("hello".into(), Dynamic::from("world"));
         map.insert("num".into(), Dynamic::from(42_i64));
         let v = rhai_map_to_json(&map);
-        assert_eq!(v["hello"], "world");
-        assert_eq!(v["num"], 42);
+        assert_eq!((v["hello"].as_str(), v["num"].as_i64()), (Some("world"), Some(42)));
     }
 }
