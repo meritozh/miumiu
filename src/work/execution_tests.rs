@@ -13,19 +13,12 @@ fn create(f: &Fixture, budget: WorkBudget) -> WorkId {
     user.features = crate::features::standard_snapshot();
     let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);
     spec.mandate.budget = budget;
-    f.engine
-        .create(
-            &user,
-            CreateWork {
-                operation_id: OperationId::new(),
-                spec,
-                related_work: None,
-            },
-        )
+    f.work
+        .create_work(&user, OperationId::new(), spec, None)
         .unwrap()
         .work_id
 }
-fn reservation(f: &Fixture, id: WorkId) -> InternalCommand {
+fn reservation(f: &Fixture, id: WorkId) -> (WorkId, u64, OperationId, InternalAction) {
     if f.view(id).assignment.is_none() {
         f.internal(
             id,
@@ -36,11 +29,11 @@ fn reservation(f: &Fixture, id: WorkId) -> InternalCommand {
         )
         .unwrap();
     }
-    InternalCommand {
-        operation_id: OperationId::new(),
-        work_id: id,
-        expected_revision: f.view(id).revision,
-        action: InternalAction::ReserveRound {
+    (
+        id,
+        f.view(id).revision,
+        OperationId::new(),
+        InternalAction::ReserveRound {
             binding: f.view(id).assignment.unwrap(),
             run_id: uuid::Uuid::new_v4().to_string(),
             inputs: f
@@ -50,11 +43,12 @@ fn reservation(f: &Fixture, id: WorkId) -> InternalCommand {
                 .map(|i| i.sequence)
                 .collect(),
         },
-    }
+    )
 }
 pub(super) fn reserve(f: &Fixture, id: WorkId) -> ExecutionInput {
-    f.engine
-        .reserve_execution(&RunEngine::new(f.runtime.clone()), reservation(f, id))
+    let (id, rev, op, action) = reservation(f, id);
+    f.work
+        .reserve_execution(&RunEngine::new(f.runtime.clone()), id, rev, op, action)
         .unwrap()
 }
 pub(super) fn claim(
@@ -63,7 +57,7 @@ pub(super) fn claim(
     input: ExecutionInput,
     tools: Vec<ExecutionTool>,
 ) -> crate::work::execution::WorkExecutionStart {
-    f.engine
+    f.work
         .claim_execution(&RunEngine::new(f.runtime.clone()), registry, input, tools)
         .unwrap()
         .unwrap()
@@ -91,42 +85,44 @@ pub(super) async fn deliver(
 fn reservation_replay_and_competing_claims_have_one_start_owner() {
     let f = Fixture::new();
     let id = create(&f, WorkBudget::default());
-    let command = reservation(&f, id);
+    let (id, rev, op, action) = reservation(&f, id);
     let runs = RunEngine::new(f.runtime.clone());
-    let input = f.engine.reserve_execution(&runs, command.clone()).unwrap();
+    let input = f
+        .work
+        .reserve_execution(&runs, id, rev, op, action.clone())
+        .unwrap();
     assert_eq!(
         input,
-        f.engine.reserve_execution(&runs, command.clone()).unwrap()
+        f.work
+            .reserve_execution(&runs, id, rev, op, action.clone())
+            .unwrap()
     );
     assert_eq!(
         runs.get_run(&input.run.run_id).unwrap().unwrap().kind,
         RunKind::Work
     );
-    let mut changed = command;
-    changed.expected_revision += 1;
     assert!(matches!(
-        f.engine.reserve_execution(&runs, changed),
+        f.work.reserve_execution(&runs, id, rev + 1, op, action),
         Err(WorkError::IdempotencyConflict)
     ));
     let barrier = Arc::new(Barrier::new(3));
     let threads = (0..2)
         .map(|_| {
-            let (engine, runtime, input, barrier) = (
-                f.engine.clone(),
+            let (work, runtime, input, barrier) = (
+                f.work.clone(),
                 f.runtime.clone(),
                 input.clone(),
                 barrier.clone(),
             );
             std::thread::spawn(move || {
                 barrier.wait();
-                engine
-                    .claim_execution(
-                        &RunEngine::new(runtime),
-                        &ToolRegistry::new(),
-                        input,
-                        vec![],
-                    )
-                    .unwrap()
+                work.claim_execution(
+                    &RunEngine::new(runtime),
+                    &ToolRegistry::new(),
+                    input,
+                    vec![],
+                )
+                .unwrap()
             })
         })
         .collect::<Vec<_>>();
@@ -144,13 +140,13 @@ fn reservation_replay_and_competing_claims_have_one_start_owner() {
 fn run_reservation_rejects_another_store_without_partial_work_commit() {
     let f = Fixture::new();
     let id = create(&f, WorkBudget::default());
-    let command = reservation(&f, id);
+    let (id, rev, op, action) = reservation(&f, id);
     let before = f.view(id);
     let other = tempfile::tempdir().unwrap();
     let other_runtime = Arc::new(RuntimeStore::open(other.path()).unwrap());
     assert!(f
-        .engine
-        .reserve_execution(&RunEngine::new(other_runtime), command)
+        .work
+        .reserve_execution(&RunEngine::new(other_runtime), id, rev, op, action)
         .is_err());
     assert_eq!(f.view(id).revision, before.revision);
     assert!(f.view(id).active_run.is_none());
@@ -165,7 +161,7 @@ async fn input_notice_recovers_lost_delivery_ack_and_remains_non_authoritative()
     let start = claim(&f, &registry, input.clone(), vec![]);
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
     let turn = crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap();
-    f.engine.store.fail_commit_ack.store(true, Ordering::SeqCst);
+    f.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
     assert!(context
         .begin_execution(&input, &start.scope.handle(), turn.clone(), None)
         .await
@@ -176,7 +172,7 @@ async fn input_notice_recovers_lost_delivery_ack_and_remains_non_authoritative()
         .scope
         .handle()
         .inputs_delivered(
-            f.engine
+            f.work
                 .store
                 .require::<ExecutionRound>(&super::super::store::round_key(id, &input.run.run_id))
                 .unwrap()
@@ -197,14 +193,13 @@ async fn input_notice_recovers_lost_delivery_ack_and_remains_non_authoritative()
         crate::features::standard_snapshot(),
     );
     assert!(matches!(
-        f.engine.command(
+        f.work.command_work(
             &worker_user,
-            WorkCommand {
-                operation_id: OperationId::new(),
-                work_id: id,
-                expected_revision: f.view(id).revision,
-                action: UserAction::Pause
-            }
+            id,
+            f.view(id).revision,
+            OperationId::new(),
+            &WorkUserAction::Pause,
+            None,
         ),
         Err(WorkError::Unauthorized)
     ));
@@ -252,7 +247,7 @@ async fn input_notice_recovers_lost_delivery_ack_and_remains_non_authoritative()
     );
     assert_eq!(f.view(id).usage.active_ms, 12);
     assert_eq!(
-        f.engine.active_segments(id, None, 10).unwrap().items[0].elapsed_ms,
+        f.work.active_segments(id, None, 10).unwrap().items[0].elapsed_ms,
         Some(12)
     );
 }
@@ -321,7 +316,7 @@ async fn old_snapshot_requires_authority_and_cannot_dispatch_after_pause() {
         .model_call(1, ModelCallKind::Task, 5, 50)
         .await
         .unwrap();
-    f.command(id, UserAction::Pause).unwrap();
+    f.command(id, WorkUserAction::Pause).unwrap();
     // A real response remains accountable after the stop, but no new action is admitted.
     permit
         .settle(Some(TokenUsage {
@@ -397,17 +392,18 @@ async fn missing_usage_and_open_active_time_are_retained_across_reopen() {
     drop(start);
     drop(delivered);
     let f = f.reopen();
-    f.command(id, UserAction::Retry).unwrap();
+    f.command(id, WorkUserAction::Retry).unwrap();
     let view = f.view(id);
     assert!(view.recovery.contains(&RecoveryReason::UsageUncertain));
     assert_eq!(view.usage.open_segments, 1);
     assert_eq!(view.usage.reserved_tokens, 110);
-    let calls = f.engine.usage_calls(id, None, 10).unwrap().items;
+    let calls = f.work.usage_calls(id, None, 10).unwrap().items;
     assert_eq!(calls.len(), 1);
 
+    let (rid, rrev, rop, raction) = reservation(&f, id);
     assert!(matches!(
-        f.engine
-            .reserve_execution(&RunEngine::new(f.runtime.clone()), reservation(&f, id)),
+        f.work
+            .reserve_execution(&RunEngine::new(f.runtime.clone()), rid, rrev, rop, raction),
         Err(WorkError::UsageUncertain)
     ));
 }
@@ -627,10 +623,11 @@ async fn session_worker_and_checkpoint_share_cumulative_budget_and_restore_as_wo
     )
     .unwrap();
     assert!(f.view(id).recovery.contains(&RecoveryReason::MissingReport));
-    f.command(id, UserAction::Retry).unwrap();
+    f.command(id, WorkUserAction::Retry).unwrap();
+    let (rid, rrev, rop, raction) = reservation(&f, id);
     assert!(matches!(
-        f.engine
-            .reserve_execution(&RunEngine::new(f.runtime.clone()), reservation(&f, id)),
+        f.work
+            .reserve_execution(&RunEngine::new(f.runtime.clone()), rid, rrev, rop, raction),
         Err(WorkError::BudgetExhausted)
     ));
     assert_eq!(model.request_count(), 2);
@@ -668,7 +665,7 @@ async fn session_worker_and_checkpoint_share_cumulative_budget_and_restore_as_wo
 }
 
 struct PauseThenNested {
-    engine: Arc<WorkEngine>,
+    work: Arc<WorkRuntime>,
     user: UserAuthority,
     id: WorkId,
 }
@@ -679,15 +676,14 @@ impl ToolHandler for PauseThenNested {
         input: &serde_json::Value,
         invocation: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
-        let state = self.engine.store.work(self.id)?;
-        self.engine.command(
+        let state = self.work.store.work(self.id)?;
+        self.work.command_work(
             &self.user,
-            WorkCommand {
-                operation_id: OperationId::new(),
-                work_id: self.id,
-                expected_revision: state.revision,
-                action: UserAction::Pause,
-            },
+            self.id,
+            state.revision,
+            OperationId::new(),
+            &WorkUserAction::Pause,
+            None,
         )?;
         let nested = invocation
             .tool_snapshot()
@@ -709,7 +705,7 @@ async fn nested_dispatch_and_context_operations_use_the_same_restricted_grant() 
         ExecutionTool::read_only(read_tool(
             "nested",
             Arc::new(PauseThenNested {
-                engine: f.engine.clone(),
+                work: f.work.clone(),
                 user: f.user("pause nested operation"),
                 id,
             }),
@@ -762,34 +758,38 @@ async fn nested_dispatch_and_context_operations_use_the_same_restricted_grant() 
 async fn uncertain_reservation_and_invalid_grants_cannot_start_a_model() {
     let f = Fixture::new();
     let id = create(&f, WorkBudget::default());
-    let command = reservation(&f, id);
-    let run_id = match &command.action {
+    let (cid, crev, cop, caction) = reservation(&f, id);
+    let run_id = match &caction {
         InternalAction::ReserveRound { run_id, .. } => run_id.clone(),
         _ => unreachable!(),
     };
     let runs = RunEngine::new(f.runtime.clone());
-    f.engine.store.fail_commit_ack.store(true, Ordering::SeqCst);
+    f.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
     assert!(matches!(
-        f.engine.reserve_execution(&runs, command.clone()),
+        f.work
+            .reserve_execution(&runs, cid, crev, cop, caction.clone()),
         Err(WorkError::CommitUnknown { .. })
     ));
     let visible = runs.reserved_input(&run_id).unwrap();
     let registry = ToolRegistry::new();
     assert!(f
-        .engine
+        .work
         .claim_execution(&runs, &registry, visible.clone(), vec![])
         .is_err());
-    let input = f.engine.reserve_execution(&runs, command).unwrap();
+    let input = f
+        .work
+        .reserve_execution(&runs, cid, crev, cop, caction)
+        .unwrap();
     let mut changed = input.clone();
     changed.control_revision += 1;
     assert!(f
-        .engine
+        .work
         .claim_execution(&runs, &registry, changed, vec![])
         .is_err());
     let mut unsafe_tool = read_tool("read", Arc::new(Count(Arc::new(AtomicUsize::new(0)))));
     unsafe_tool.effect = ToolEffectContract::default();
     assert!(f
-        .engine
+        .work
         .claim_execution(
             &runs,
             &registry,
@@ -833,19 +833,22 @@ async fn uncertain_reservation_and_invalid_grants_cannot_start_a_model() {
 #[tokio::test]
 async fn effective_defaults_and_cumulative_usage_survive_delivery_reopen_and_new_assignment() {
     let mut f = Fixture::new();
-    f.engine = Arc::new(
-        WorkEngine::with_budget(
-            f.runtime.clone(),
-            f.db.clone(),
-            "local-user",
-            WorkBudget {
-                max_model_calls: Some(2),
-                max_tokens: Some(99999),
-                max_active_ms: Some(30000),
-            },
-        )
-        .unwrap(),
-    );
+    let sandbox =
+        crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
+    f.work = WorkRuntime::with_options(
+        f.runtime.clone(),
+        f.db.clone(),
+        "local-user",
+        WorkBudget {
+            max_model_calls: Some(2),
+            max_tokens: Some(99999),
+            max_active_ms: Some(30000),
+        },
+        sandbox,
+        f.dir.path().join(".test-work-environments"),
+        None,
+    )
+    .unwrap();
     let id = create(
         &f,
         WorkBudget {
@@ -901,16 +904,17 @@ async fn effective_defaults_and_cumulative_usage_survive_delivery_reopen_and_new
         assert_eq!(f.view(id).usage.model_calls, cycle);
         let mut user = f.user("continue this completed work");
         user.features = crate::features::standard_snapshot();
-        f.command_as(id, &user, UserAction::Reopen { spec: None })
+        f.command_as(id, &user, WorkUserAction::Reopen { spec: None })
             .unwrap();
         assert_eq!(f.view(id).cycle_no, cycle + 1);
         drop(context);
     }
     assert_eq!(f.view(id).usage.total_tokens, 80);
     assert_eq!(f.view(id).usage.active_ms, 10);
+    let (rid, rrev, rop, raction) = reservation(&f, id);
     assert!(matches!(
-        f.engine
-            .reserve_execution(&RunEngine::new(f.runtime.clone()), reservation(&f, id)),
+        f.work
+            .reserve_execution(&RunEngine::new(f.runtime.clone()), rid, rrev, rop, raction),
         Err(WorkError::BudgetExhausted)
     ));
 }
@@ -919,7 +923,7 @@ async fn effective_defaults_and_cumulative_usage_survive_delivery_reopen_and_new
 fn chat_and_work_compete_for_one_durable_session_owner() {
     let f = Fixture::new();
     let id = create(&f, WorkBudget::default());
-    let command = reservation(&f, id);
+    let (cid, crev, cop, caction) = reservation(&f, id);
     let session = format!("worker-{id}");
     let barrier = Arc::new(Barrier::new(3));
     let chat = {
@@ -930,11 +934,10 @@ fn chat_and_work_compete_for_one_durable_session_owner() {
         })
     };
     let work = {
-        let (engine, runtime, barrier) = (f.engine.clone(), f.runtime.clone(), barrier.clone());
+        let (work, runtime, barrier) = (f.work.clone(), f.runtime.clone(), barrier.clone());
         std::thread::spawn(move || {
             barrier.wait();
-            engine
-                .reserve_execution(&RunEngine::new(runtime), command)
+            work.reserve_execution(&RunEngine::new(runtime), cid, crev, cop, caction)
                 .is_ok()
         })
     };
@@ -1030,7 +1033,7 @@ async fn child_lease_shares_limits_and_revocation_with_only_the_requested_tools(
         .is_err());
     assert_eq!(f.view(id).usage.model_calls, 1);
     assert_eq!(f.view(id).usage.unsettled_calls, 1);
-    f.command(id, UserAction::Pause).unwrap();
+    f.command(id, WorkUserAction::Pause).unwrap();
     assert!(
         !tools
             .execute("project_read", &serde_json::json!({}), &call)
@@ -1046,15 +1049,8 @@ fn authorized_graph_work(f: &Fixture) -> WorkId {
     user.features = crate::features::standard_snapshot();
     let mut spec = f.spec(&user, CompletionPolicy::HumanReview);
     spec.mandate.orchestration.insert(WorkOrchestration::Graph);
-    f.engine
-        .create(
-            &user,
-            CreateWork {
-                operation_id: OperationId::new(),
-                spec,
-                related_work: None,
-            },
-        )
+    f.work
+        .create_work(&user, OperationId::new(), spec, None)
         .unwrap()
         .work_id
 }

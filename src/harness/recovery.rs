@@ -104,7 +104,6 @@ impl AttemptCoordinator {
                 let proposal = if let (Some(runtime), Some(owner)) = (work, record.work) {
                     let frame = runs.reserved_input(&record.key.run_id)?;
                     let spec = runtime
-                        .engine
                         .store
                         .spec(owner.work_id, frame.spec_revision)?;
                     let review = crate::work::harness::WorkReview::new(

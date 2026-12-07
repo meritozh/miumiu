@@ -1,6 +1,5 @@
 use miumiu_core::{FeatureSnapshot, WorkBinding, WorkId};
 use mmdb::context::RecordPin;
-use mmdb::native_memory::OperationId;
 use serde::{Deserialize, Serialize};
 
 pub use miumiu_contracts::work::{
@@ -31,8 +30,8 @@ pub(crate) fn orchestration_compiled(mode: WorkOrchestration) -> bool {
     }
 }
 pub use miumiu_contracts::work::{
-    CreateWork, InputPurpose, Mandate, Page, RecoveryReason, SpecDraft, UserAction, WorkCommand,
-    WorkPhase, WorkReceipt,
+    InputPurpose, Mandate, Page, RecoveryReason, SpecDraft, WorkPhase, WorkReceipt,
+    WorkUserAction,
 };
 #[derive(Debug, Clone)]
 pub enum WorkQuery {
@@ -93,15 +92,12 @@ pub enum WorkQueryResult {
 
 // These contracts are runtime-only and deliberately have no Deserialize.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct InternalCommand {
-    pub operation_id: OperationId,
-    pub work_id: WorkId,
-    pub expected_revision: u64,
-    pub action: InternalAction,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub(crate) enum InternalAction {
+    DeliverScheduled {
+        due_ms: u64,
+        observed_at_ms: u64,
+        running_since_ms: u64,
+    },
     RetireUnclaimed {
         binding: WorkBinding,
         run_id: String,

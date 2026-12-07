@@ -6,8 +6,7 @@ mod context;
 mod contracts;
 mod goal;
 pub use goal::{
-    GoalPlan, GoalPlanInput, GoalSchedule, GoalState, GoalTodo, MissedTrigger, PlanReview,
-    SessionGoal,
+    GoalPlan, GoalSchedule, GoalState, GoalTodo, MissedTrigger, PlanReview, SessionGoal,
 };
 mod environment;
 mod environment_files;
@@ -28,8 +27,6 @@ pub use runtime::{
 mod engine;
 pub(crate) mod execution;
 mod model;
-mod text;
-pub use text::WorkText;
 mod settlement;
 mod store;
 pub(crate) use store::{harness_dispatch_guard, harness_result_guard, validate_existing_storage};
@@ -39,7 +36,6 @@ pub use usage::WorkUsage;
 pub(crate) use usage::{reserve_harness_usage, settle_harness_usage};
 
 pub use contracts::*;
-pub use engine::WorkEngine;
 pub use model::{
     Acceptance, Attention, AttentionStatus, Completion, ControlFact, CycleOutcome, Delivery,
     InputStatus, WorkCycle, WorkEvent, WorkEventKind, WorkInput, WorkSpec, WorkView,

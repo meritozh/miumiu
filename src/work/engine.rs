@@ -1,27 +1,10 @@
-use super::execution::WorkControl;
 use super::{contracts::*, model::*, store::*, transition};
-use crate::runtime::store::RuntimeStore;
 use base64::Engine as _;
 use miumiu_core::WorkId;
-use mmdb::context::{ContextAccess, HistoryKind, InformationKind, RecordPin, MAX_CONTEXT_SOURCES};
-use mmdb::native_memory::{Actor, MemoryDatabase, OperationId};
+use mmdb::context::{HistoryKind, InformationKind, RecordPin, MAX_CONTEXT_SOURCES};
+use mmdb::native_memory::{Actor, OperationId};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex},
-};
-
-/// Synchronous work commands and bounded queries. Call from a blocking thread
-/// when used by an async transport. Only this module writes work records.
-pub struct WorkEngine {
-    pub(crate) store: WorkStore,
-    pub(super) runtime: Arc<RuntimeStore>,
-    pub(super) context: Arc<MemoryDatabase>,
-    pub(super) access: ContextAccess,
-    pub(super) control: Mutex<std::collections::HashMap<WorkId, Arc<Mutex<WorkControl>>>>,
-    defaults: WorkBudget,
-    pub(super) activity: Arc<crate::runtime::blocking::BlockingTasks>,
-}
+use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize)]
 struct ListCursor {
@@ -29,73 +12,89 @@ struct ListCursor {
     key: String,
 }
 
-impl WorkEngine {
-    pub fn new(
-        runtime: Arc<RuntimeStore>,
-        context: Arc<MemoryDatabase>,
-        owner: &str,
-    ) -> WorkResult<Self> {
-        Self::with_budget(runtime, context, owner, WorkBudget::default())
-    }
-
-    pub fn with_budget(
-        runtime: Arc<RuntimeStore>,
-        context: Arc<MemoryDatabase>,
-        owner: &str,
-        defaults: WorkBudget,
-    ) -> WorkResult<Self> {
-        let access = ContextAccess::new(owner, Actor::System);
-        context
-            .context(access.clone())
-            .map_err(WorkError::SourceUnavailable)?;
-        let store = WorkStore::open(runtime.shared_state(), owner)?;
-        Ok(Self {
-            store,
-            runtime,
-            context,
-            access,
-            control: Mutex::new(Default::default()),
-            defaults,
-            activity: Arc::default(),
-        })
-    }
-
-    pub fn create(&self, user: &UserAuthority, request: CreateWork) -> WorkResult<WorkReceipt> {
-        let digest = digest(&("create", &user.source, &request))?;
-        if let Some(receipt) = self.store.replay(request.operation_id, &digest)? {
+impl super::WorkRuntime {
+    pub(super) fn create_work_with_digest(
+        &self,
+        user: &UserAuthority,
+        operation_id: OperationId,
+        mut spec: SpecDraft,
+        related_work: Option<WorkId>,
+        digest: &str,
+    ) -> WorkResult<WorkReceipt> {
+        if let Some(receipt) = self.store.replay(operation_id, digest)? {
             return Ok(receipt);
         }
         self.verify_user(user)?;
-        if let Some(related) = request.related_work {
+        if let Some(related) = related_work {
             self.store.work(related)?;
         }
-        let mut request = request;
-        request.spec.mandate.budget.inherit(&self.defaults);
-        let change = transition::create(&request, user, now_ms())?;
-        self.commit(None, &change, request.operation_id, &digest)
+        spec.mandate.budget.inherit(&self.defaults);
+        let change = transition::create(&spec, related_work, user, now_ms())?;
+        self.commit(None, &change, operation_id, digest)
     }
 
-    pub fn command(&self, user: &UserAuthority, request: WorkCommand) -> WorkResult<WorkReceipt> {
-        let gate = self.gate(request.work_id);
+    #[cfg(test)]
+    pub(super) fn create_work(
+        &self,
+        user: &UserAuthority,
+        operation_id: OperationId,
+        spec: SpecDraft,
+        related_work: Option<WorkId>,
+    ) -> WorkResult<WorkReceipt> {
+        let digest = digest(&("create", &user.source, related_work, &spec))?;
+        self.create_work_with_digest(user, operation_id, spec, related_work, &digest)
+    }
+
+    #[cfg(test)]
+    pub(super) fn command_work(
+        &self,
+        user: &UserAuthority,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: &WorkUserAction,
+        spec: Option<&SpecDraft>,
+    ) -> WorkResult<WorkReceipt> {
+        let digest = digest(&(
+            "user_command",
+            &user.source,
+            work_id,
+            expected_revision,
+            action,
+            spec,
+        ))?;
+        let gate = self.gate(work_id);
         let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let operation = request.operation_id;
-        let result = self.command_locked(user, request);
-        self.refresh_control(&mut control, operation, &result);
+        let result = self.command_work_locked(
+            user,
+            work_id,
+            expected_revision,
+            operation_id,
+            action,
+            spec,
+            &digest,
+        );
+        self.refresh_control(&mut control, operation_id, &result);
         result
     }
 
-    fn command_locked(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn command_work_locked(
         &self,
         user: &UserAuthority,
-        request: WorkCommand,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: &WorkUserAction,
+        spec: Option<&SpecDraft>,
+        digest: &str,
     ) -> WorkResult<WorkReceipt> {
-        let digest = digest(&("user_command", &user.source, &request))?;
-        if let Some(receipt) = self.store.replay(request.operation_id, &digest)? {
+        if let Some(receipt) = self.store.replay(operation_id, digest)? {
             return Ok(receipt);
         }
         self.verify_user(user)?;
-        let snapshot = self.snapshot(request.work_id, request.expected_revision)?;
-        let mut change = transition::user(&snapshot, &request.action, user, now_ms())?;
+        let snapshot = self.snapshot(work_id, expected_revision)?;
+        let mut change = transition::user(&snapshot, action, spec, user, now_ms())?;
         let mut reconciliation = None;
         for record in &mut change.records {
             if let RecordChange::Attention(attention) = record {
@@ -120,7 +119,7 @@ impl WorkEngine {
             }
         }
         if change.state.spec_revision != snapshot.state.spec_revision
-            || matches!(request.action, UserAction::Cancel)
+            || matches!(action, WorkUserAction::Cancel)
         {
             self.retire_withdrawn_children(&mut change)?;
         }
@@ -148,53 +147,60 @@ impl WorkEngine {
                     .remove(&RecoveryReason::UnknownEffects);
             }
         }
-        if matches!(request.action, UserAction::Accept { .. })
+        if matches!(action, WorkUserAction::Accept { .. })
             && super::CodingProject::from_resources(&snapshot.spec.definition.mandate.resources)
                 .is_some()
         {
             let delivery = snapshot.delivery.as_ref().ok_or(WorkError::NotFound)?;
-            super::coding_tools::check_delivery(&self.store, request.work_id, &delivery.artifacts)?;
+            super::coding_tools::check_delivery(&self.store, work_id, &delivery.artifacts)?;
         }
-        self.commit(
-            Some(&snapshot.state),
-            &change,
-            request.operation_id,
-            &digest,
-        )
+        self.commit(Some(&snapshot.state), &change, operation_id, digest)
     }
 
     /// Runtime facts, never a user/model-deserializable command surface. The
     /// execution adapter must supply the durable owning binding; A2 connects
     /// the corresponding non-serializable dispatch authority.
-    pub(crate) fn internal(&self, request: InternalCommand) -> WorkResult<WorkReceipt> {
-        let gate = self.gate(request.work_id);
+    pub(crate) fn internal(
+        &self,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: InternalAction,
+    ) -> WorkResult<WorkReceipt> {
+        let gate = self.gate(work_id);
         let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let operation = request.operation_id;
-        let result = self.internal_locked(request);
-        self.refresh_control(&mut control, operation, &result);
+        let result = self.internal_locked(work_id, expected_revision, operation_id, action);
+        self.refresh_control(&mut control, operation_id, &result);
         result
     }
 
-    pub(super) fn internal_locked(&self, request: InternalCommand) -> WorkResult<WorkReceipt> {
-        let digest = if matches!(request.action, InternalAction::Report { .. }) {
+    pub(super) fn internal_locked(
+        &self,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: InternalAction,
+    ) -> WorkResult<WorkReceipt> {
+        let digest = if matches!(action, InternalAction::Report { .. }) {
             // A report's stable invocation owns its content. A retry may read
             // a later work revision after the original acknowledgement was lost.
-            digest(&(
-                "runtime_report",
-                request.operation_id,
-                request.work_id,
-                &request.action,
-            ))?
+            digest(&("runtime_report", operation_id, work_id, &action))?
         } else {
-            digest(&("runtime_fact", &request))?
+            digest(&(
+                "runtime_fact",
+                work_id,
+                expected_revision,
+                operation_id,
+                &action,
+            ))?
         };
-        if let Some(receipt) = self.store.replay(request.operation_id, &digest)? {
+        if let Some(receipt) = self.store.replay(operation_id, &digest)? {
             return Ok(receipt);
         }
-        let mut snapshot = self.snapshot(request.work_id, request.expected_revision)?;
-        self.load_execution(&mut snapshot, &request.action)?;
-        self.verify_execution_sources(&snapshot, &request.action)?;
-        if matches!(&request.action,InternalAction::Report{proposal,..} if !matches!(proposal.next,ReportNext::NeedDecision{child:Some(_),..}))
+        let mut snapshot = self.snapshot(work_id, expected_revision)?;
+        self.load_execution(&mut snapshot, &action)?;
+        self.verify_execution_sources(&snapshot, &action)?;
+        if matches!(&action, InternalAction::Report { proposal, .. } if !matches!(proposal.next, ReportNext::NeedDecision { child: Some(_), .. }))
         {
             self.check_child_settlement(&snapshot.state)?;
         }
@@ -202,21 +208,21 @@ impl WorkEngine {
         if super::CodingProject::from_resources(&snapshot.spec.definition.mandate.resources)
             .is_some()
         {
-            if let InternalAction::Report { proposal, .. } = &request.action {
+            if let InternalAction::Report { proposal, .. } = &action {
                 if matches!(proposal.next, ReportNext::Deliver) {
                     super::coding_tools::check_delivery(
                         &self.store,
-                        request.work_id,
+                        work_id,
                         &proposal.artifacts,
                     )?;
                 }
             }
-            if matches!(&request.action, InternalAction::FinishRound { .. }) {
+            if matches!(&action, InternalAction::FinishRound { .. }) {
                 if let Some(report) = &snapshot.report {
                     if matches!(report.draft.next, ReportNext::Deliver) {
                         current = super::coding_tools::check_delivery(
                             &self.store,
-                            request.work_id,
+                            work_id,
                             &report.draft.artifacts,
                         )
                         .is_ok();
@@ -224,8 +230,8 @@ impl WorkEngine {
                 }
             }
         }
-        let mut change = transition::internal(&snapshot, &request.action, now_ms(), current)?;
-        if matches!(request.action, InternalAction::FinishRound { .. }) {
+        let mut change = transition::internal(&snapshot, &action, now_ms(), current)?;
+        if matches!(action, InternalAction::FinishRound { .. }) {
             self.retire_withdrawn_children(&mut change)?;
         }
         if !current
@@ -239,27 +245,17 @@ impl WorkEngine {
                 .recovery
                 .insert(RecoveryReason::EnvironmentChanged);
         }
-        let result = self.commit(
-            Some(&snapshot.state),
-            &change,
-            request.operation_id,
-            &digest,
-        );
+        let result = self.commit(Some(&snapshot.state), &change, operation_id, &digest);
         // Actual termination remains a fact if a source was withdrawn after
         // report submission. Settle the round without publishing its delivery.
-        if matches!(request.action, InternalAction::FinishRound { .. })
+        if matches!(action, InternalAction::FinishRound { .. })
             && matches!(
                 result,
                 Err(WorkError::SourceUnavailable(_) | WorkError::LimitExceeded)
             )
         {
-            let change = transition::internal(&snapshot, &request.action, now_ms(), false)?;
-            return self.commit(
-                Some(&snapshot.state),
-                &change,
-                request.operation_id,
-                &digest,
-            );
+            let change = transition::internal(&snapshot, &action, now_ms(), false)?;
+            return self.commit(Some(&snapshot.state), &change, operation_id, &digest);
         }
         result
     }
@@ -502,9 +498,9 @@ impl WorkEngine {
         Ok(())
     }
 
-    fn verify_user(&self, user: &UserAuthority) -> WorkResult<()> {
+    pub(super) fn verify_user(&self, user: &UserAuthority) -> WorkResult<()> {
         let context = self
-            .context
+            .database
             .context(self.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
         let header = context
@@ -532,7 +528,7 @@ impl WorkEngine {
         action: &InternalAction,
     ) -> WorkResult<()> {
         let context = self
-            .context
+            .database
             .context(self.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
         match action {
@@ -621,7 +617,7 @@ impl WorkEngine {
             // Never hold a state write lock while entering context. All payload
             // inspection happened before this short guarded transaction.
             let context = self
-                .context
+                .database
                 .context(self.access.clone())
                 .map_err(WorkError::SourceUnavailable)?;
             let guard = context
@@ -681,7 +677,7 @@ impl WorkEngine {
             }
         }
         let context = self
-            .context
+            .database
             .context(self.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
         match context.validate_current(&sources.into_iter().collect::<Vec<_>>(), None) {

@@ -64,7 +64,7 @@ pub enum CompletionPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRequirement {
     pub key: String,
-    pub description: RecordPin,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,18 +121,13 @@ pub struct SpecDraft {
     pub harness: crate::harness::HarnessSelection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_goal: Option<GoalPlan>,
-    pub goal: RecordPin,
-    pub constraints: Vec<RecordPin>,
+    pub goal: String,
+    pub constraints: Vec<String>,
     pub requirements: Vec<DeliveryRequirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_artifacts: Vec<RecordPin>,
     pub completion: CompletionPolicy,
     pub mandate: Mandate,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateWork {
-    pub operation_id: OperationId,
-    pub spec: SpecDraft,
-    pub related_work: Option<WorkId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,56 +136,6 @@ pub enum InputPurpose {
     Instruction,
     Material,
     Answer,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkCommand {
-    pub operation_id: OperationId,
-    pub work_id: WorkId,
-    pub expected_revision: u64,
-    pub action: UserAction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum UserAction {
-    ReviewPlan {
-        approved: bool,
-    },
-    DeliverScheduled {
-        due_ms: u64,
-        observed_at_ms: u64,
-        running_since_ms: u64,
-    },
-    FollowUp {
-        spec: Option<Box<SpecDraft>>,
-        purpose: InputPurpose,
-        resume: bool,
-        answer: Option<AttentionVersion>,
-    },
-    AppendInput {
-        source: RecordPin,
-        purpose: InputPurpose,
-    },
-    Revise {
-        spec: Box<SpecDraft>,
-    },
-    Pause,
-    Resume,
-    Cancel,
-    Answer {
-        attention: u64,
-        expected_attention_revision: u64,
-    },
-    Accept {
-        cycle_no: u64,
-        spec_revision: u64,
-        delivery_version: u64,
-    },
-    Reopen {
-        spec: Option<Box<SpecDraft>>,
-    },
-    Retry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -264,7 +209,7 @@ pub struct ChildDecision {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GoalPlanInput {
+pub struct GoalPlan {
     pub session: String,
     pub plan: String,
     pub max_rounds: u64,
@@ -288,22 +233,7 @@ pub enum MissedTrigger {
     Latest,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalPlan {
-    pub session: String,
-    pub plan: RecordPin,
-    pub max_rounds: u64,
-    pub schedule: Option<GoalSchedule>,
-}
-impl GoalPlanInput {
-    pub fn pinned(&self, plan: RecordPin) -> GoalPlan {
-        GoalPlan {
-            session: self.session.clone(),
-            plan,
-            max_rounds: self.max_rounds,
-            schedule: self.schedule.clone(),
-        }
-    }
+impl GoalPlan {
     pub fn validate(&self) -> WorkResult<()> {
         if self.session.trim().is_empty()
             || self.session.len() > 128
@@ -378,8 +308,8 @@ impl CodingProject {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TextAmendment {
     Add { text: String },
-    Replace { reference: RecordPin, text: String },
-    Remove { reference: RecordPin },
+    Replace { target: String, text: String },
+    Remove { target: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -404,7 +334,7 @@ impl BudgetAmendment {
 #[serde(deny_unknown_fields)]
 pub struct SpecAmendment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personal_goal: Option<GoalPlanInput>,
+    pub personal_goal: Option<GoalPlan>,
     pub base_spec_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<bool>,
@@ -448,7 +378,7 @@ pub struct ResearchSpec {
     )]
     pub harness: crate::harness::HarnessSelection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personal_goal: Option<GoalPlanInput>,
+    pub personal_goal: Option<GoalPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<CodingProject>,
     pub goal: String,

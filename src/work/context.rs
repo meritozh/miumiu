@@ -1,15 +1,15 @@
-//! Original text lives in MMDB. This journal only retains bounded replay
-//! material until the exact MMDB receipt and ownership index are durable.
-use super::{contracts::*, engine::now_ms, WorkEngine};
+//! Original text and artifacts live in MMDB; this module indexes receipts and work ownership.
+use super::{contracts::*, engine::now_ms, store::WorkStore};
+use crate::runtime::store::RuntimeStore;
 use miumiu_core::{WorkBinding, WorkId};
 use mmdb::{
     context::*,
-    native_memory::{Actor, EraId, OperationId, Scope},
+    native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts},
     StateMutation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const BODY_PAGE_BYTES: usize = 64 * 1024;
@@ -45,19 +45,6 @@ pub struct ContentRecord {
     pub saved_at_ms: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct ContentIntent {
-    era: EraId,
-    digest: String,
-    operation: OperationId,
-    access: ContextAccess,
-    input: HistoryInput,
-    work_id: Option<WorkId>,
-    binding: Option<WorkBinding>,
-    kind: ContentKind,
-    body: String,
-}
-
 #[derive(Serialize, Deserialize)]
 struct ContentReceipt {
     digest: String,
@@ -75,25 +62,33 @@ pub(crate) struct SaveContent {
 }
 
 pub(crate) struct WorkContext {
-    pub engine: Arc<WorkEngine>,
+    pub store: WorkStore,
+    runtime: Arc<RuntimeStore>,
+    database: Arc<MemoryDatabase>,
+    access: ContextAccess,
+    note_type: OnceLock<RecordPin>,
     write: Mutex<()>,
-    #[cfg(test)]
-    pub fail_after_mmdb: std::sync::atomic::AtomicBool,
 }
 
 impl WorkContext {
-    pub fn new(engine: Arc<WorkEngine>) -> Self {
+    pub fn new(
+        store: WorkStore,
+        runtime: Arc<RuntimeStore>,
+        database: Arc<MemoryDatabase>,
+        access: ContextAccess,
+    ) -> Self {
         Self {
-            engine,
+            store,
+            runtime,
+            database,
+            access,
+            note_type: OnceLock::new(),
             write: Mutex::new(()),
-            #[cfg(test)]
-            fail_after_mmdb: false.into(),
         }
     }
 
     pub(super) fn matches_receipt(&self, identity: &str, pin: &RecordPin) -> WorkResult<bool> {
         let Some(entry) = self
-            .engine
             .store
             .state
             .get(NS, format!("receipt/{}", operation(identity)))
@@ -103,6 +98,26 @@ impl WorkContext {
         };
         let receipt: ContentReceipt = serde_json::from_value(entry.value)?;
         Ok(receipt.record.pin == *pin)
+    }
+
+    fn note_type_pin(&self) -> WorkResult<RecordPin> {
+        if let Some(pin) = self.note_type.get() {
+            return Ok(pin.clone());
+        }
+        let mut definition = TypeDefinition::note(Scope::Personal);
+        definition.name = "miumiu.work.note".into();
+        let pin = self
+            .database
+            .context(self.access.clone())
+            .map_err(WorkError::SourceUnavailable)?
+            .define_type(
+                operation(&format!("type/v2/{}", definition.name)),
+                definition,
+            )
+            .map_err(WorkError::SourceUnavailable)?
+            .pin;
+        let _ = self.note_type.set(pin.clone());
+        Ok(pin)
     }
 
     pub fn save(&self, request: SaveContent) -> WorkResult<ContentRecord> {
@@ -126,37 +141,19 @@ impl WorkContext {
             &request.sources,
         ))?);
         let key = format!("receipt/{operation}");
-        if let Some(entry) = self
-            .engine
-            .store
-            .state
-            .get(NS, &key)
-            .map_err(WorkError::Storage)?
-        {
+        if let Some(entry) = self.store.state.get(NS, &key).map_err(WorkError::Storage)? {
             let receipt: ContentReceipt = serde_json::from_value(entry.value)?;
             if receipt.digest != digest {
                 return Err(WorkError::IdempotencyConflict);
             }
-            self.engine
-                .store
+            self.store
                 .state
                 .confirm_durable()
                 .map_err(|_| WorkError::CommitUnknown { operation })?;
             self.validate(&receipt.record.pin)?;
             return Ok(receipt.record);
         }
-        if self
-            .engine
-            .store
-            .state
-            .get(NS, format!("invalid/{operation}"))
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            return Err(WorkError::Blocked(
-                "content belongs to a cleared context era",
-            ));
-        }
+        let mut head_write = None;
         if let (
             Some(id),
             ContentKind::Artifact {
@@ -167,7 +164,6 @@ impl WorkContext {
         ) = (request.work_id, &request.kind)
         {
             if self
-                .engine
                 .store
                 .state
                 .get(NS, artifact_key(id, artifact_id, *version)?)
@@ -176,201 +172,117 @@ impl WorkContext {
             {
                 return Err(WorkError::Invalid("artifact version already exists"));
             }
-        }
-        let pending_key = format!("pending/{operation}");
-        let pending = self
-            .engine
-            .store
-            .state
-            .get(NS, &pending_key)
-            .map_err(WorkError::Storage)?;
-        let (intent, revision) = if let Some(pending) = pending {
-            let intent: ContentIntent = serde_json::from_value(pending.value)?;
-            if intent.digest != digest {
-                return Err(WorkError::IdempotencyConflict);
-            }
-            (intent, pending.revision)
-        } else {
-            let mut access = self.engine.access.clone();
-            access.actor = if request.kind == ContentKind::Input {
-                Actor::User
-            } else {
-                Actor::System
-            };
-            access.run = request.run_id;
-            // Content originals have their own history, separate from the
-            // worker conversation. They cannot manufacture tool/run receipts.
-            let session = self
-                .engine
-                .runtime
-                .internal_session(session_purpose(request.work_id))
-                .map_err(|error| WorkError::Corrupt(error.to_string()))?;
-            access.session = Some(session.clone());
-            let intent = ContentIntent {
-                era: self.engine.context.era_id(),
-                digest,
-                operation,
-                access,
-                input: HistoryInput {
-                    sources: request.sources,
-                    session,
-                    event_id: operation.to_string(),
-                    scope: Scope::Personal,
-                    kind: if request.kind == ContentKind::Input {
-                        HistoryKind::UserMessage
-                    } else {
-                        HistoryKind::Notice
-                    },
-                    media_type: "text/plain; charset=utf-8".into(),
-                    occurred_at_ms: now_ms() as i64,
-                    expected_sequence: None,
-                },
-                work_id: request.work_id,
-                binding: request.binding,
-                kind: request.kind,
-                body: request.body,
-            };
-            let mut writes = vec![put(pending_key.clone(), &intent, 0)?];
-            if let (
-                Some(id),
-                ContentKind::Artifact {
-                    artifact_id,
-                    version,
-                    ..
-                },
-            ) = (intent.work_id, &intent.kind)
-            {
-                let key = format!("artifact-head/{id}/{artifact_id}");
-                let head = self
-                    .engine
-                    .store
-                    .state
-                    .get(NS, &key)
-                    .map_err(WorkError::Storage)?;
-                if let Some(head) = &head {
-                    let previous: u64 = serde_json::from_value(head.value.clone())?;
-                    if *version <= previous {
-                        return Err(WorkError::Invalid("artifact version must increase"));
-                    }
-                }
-                writes.push(put(key, version, head.map_or(0, |h| h.revision))?);
-            }
-            self.engine
+            let head_key = format!("artifact-head/{id}/{artifact_id}");
+            let head = self
                 .store
                 .state
-                .apply(NS, writes)
-                .map_err(|_| WorkError::CommitUnknown { operation })?;
-            (intent, 1)
-        };
-        self.finish(&intent, revision)
-    }
-
-    fn finish(&self, intent: &ContentIntent, revision: u64) -> WorkResult<ContentRecord> {
-        if intent.era != self.engine.context.era_id() {
-            return Err(WorkError::Blocked(
-                "content belongs to a cleared context era",
-            ));
+                .get(NS, &head_key)
+                .map_err(WorkError::Storage)?;
+            if let Some(head) = &head {
+                let previous: u64 = serde_json::from_value(head.value.clone())?;
+                if *version <= previous {
+                    return Err(WorkError::Invalid("artifact version must increase"));
+                }
+            }
+            head_write = Some(put(head_key, version, head.map_or(0, |h| h.revision))?);
         }
-        self.engine
+        let mut access = self.access.clone();
+        access.actor = if request.kind == ContentKind::Input {
+            Actor::User
+        } else {
+            Actor::System
+        };
+        access.run = request.run_id.clone();
+        let purpose = session_purpose(request.work_id);
+        let session = self
             .runtime
-            .claim_internal_session(&intent.input.session, session_purpose(intent.work_id))
+            .internal_session(purpose.clone())
             .map_err(|error| WorkError::Corrupt(error.to_string()))?;
+        self.runtime
+            .claim_internal_session(&session, purpose)
+            .map_err(|error| WorkError::Corrupt(error.to_string()))?;
+        access.session = Some(session.clone());
+        let occurred_at_ms = now_ms() as i64;
         let context = self
-            .engine
-            .context
-            .context(intent.access.clone())
+            .database
+            .context(access)
             .map_err(WorkError::SourceUnavailable)?;
-        let receipt = match &intent.kind {
+        let receipt = match &request.kind {
             ContentKind::Note => {
-                let mut definition = TypeDefinition::note(Scope::Personal);
-                definition.name = "miumiu.work.note".into();
-                // Type registration belongs to the application, not the run
-                // writing this inference. MMDB includes provenance in its
-                // idempotency digest, so a global type operation must have
-                // stable provenance across different root and worker runs.
-                let catalog = self
-                    .engine
-                    .context
-                    .context(self.engine.access.clone())
-                    .map_err(WorkError::SourceUnavailable)?;
-                let type_pin = catalog
-                    .define_type(
-                        operation(&format!("type/v2/{}", definition.name)),
-                        definition,
-                    )
-                    .map_err(WorkError::SourceUnavailable)?
-                    .pin;
+                let type_pin = self.note_type_pin()?;
                 let properties = [(
                     "text".into(),
-                    serde_json::Value::String(intent.body.clone()),
+                    serde_json::Value::String(request.body.clone()),
                 )]
                 .into_iter()
                 .collect();
-                let temporal =
-                    mmdb::native_memory::TemporalFacts::observed_at(intent.input.occurred_at_ms);
                 context
                     .save_object(
-                        intent.operation,
+                        operation,
                         ObjectInput {
                             type_pin,
                             scope: Scope::Personal,
                             properties,
-                            sources: intent.input.sources.clone(),
+                            sources: request.sources.clone(),
                             information: InformationKind::Inference,
-                            temporal,
+                            temporal: TemporalFacts::observed_at(occurred_at_ms),
                         },
                     )
                     .map_err(WorkError::SourceUnavailable)?
             }
             _ => context
                 .append_history(
-                    intent.operation,
-                    intent.input.clone(),
-                    intent.body.as_bytes(),
+                    operation,
+                    HistoryInput {
+                        sources: request.sources.clone(),
+                        session,
+                        event_id: operation.to_string(),
+                        scope: Scope::Personal,
+                        kind: if request.kind == ContentKind::Input {
+                            HistoryKind::UserMessage
+                        } else {
+                            HistoryKind::Notice
+                        },
+                        media_type: "text/plain; charset=utf-8".into(),
+                        occurred_at_ms,
+                        expected_sequence: None,
+                    },
+                    request.body.as_bytes(),
                 )
                 .map_err(WorkError::SourceUnavailable)?,
         };
-        #[cfg(test)]
-        if self
-            .fail_after_mmdb
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(WorkError::CommitUnknown {
-                operation: intent.operation,
-            });
-        }
-        let payload = match intent.kind {
-            ContentKind::Note => serde_json::to_vec(&serde_json::json!({"text":intent.body}))?,
-            _ => intent.body.as_bytes().to_vec(),
+        let payload = match request.kind {
+            ContentKind::Note => serde_json::to_vec(&serde_json::json!({"text": request.body}))?,
+            _ => request.body.as_bytes().to_vec(),
         };
         let record = ContentRecord {
             pin: receipt.pin,
-            work_id: intent.work_id,
-            binding: intent.binding,
-            run_id: intent.access.run.clone(),
-            kind: intent.kind.clone(),
+            work_id: request.work_id,
+            binding: request.binding,
+            run_id: request.run_id,
+            kind: request.kind,
             sha256: hash(&payload),
             bytes: payload.len(),
-            sources: intent.input.sources.clone(),
-            saved_at_ms: intent.input.occurred_at_ms as u64,
+            sources: request.sources,
+            saved_at_ms: occurred_at_ms as u64,
         };
-        let mut writes = vec![
-            put(
-                format!("receipt/{}", intent.operation),
-                &ContentReceipt {
-                    digest: intent.digest.clone(),
-                    record: record.clone(),
-                },
-                0,
-            )?,
-            put(pin_key(&record.pin)?, &record, 0)?,
-            StateMutation::Delete {
-                key: format!("pending/{}", intent.operation).into_bytes(),
-                expected_revision: Some(revision),
+        let mut writes = vec![put(
+            key,
+            &ContentReceipt {
+                digest,
+                record: record.clone(),
             },
-        ];
+            0,
+        )?];
         if let Some(id) = record.work_id {
-            writes.push(put(owner_key(id, &record.pin)?, &record.pin, 0)?);
+            let owner = owner_key(id, &record.pin)?;
+            let rev = self
+                .store
+                .state
+                .get(NS, &owner)
+                .map_err(WorkError::Storage)?
+                .map_or(0, |e| e.revision);
+            writes.push(put(owner, &record, rev)?);
         }
         if let (
             Some(id),
@@ -386,88 +298,61 @@ impl WorkContext {
                 &record.pin,
                 0,
             )?);
+            if let Some(head) = head_write {
+                writes.push(head);
+            }
         }
         let _guard = context
             .validate_current_guard(std::slice::from_ref(&record.pin), None, None)
             .map_err(WorkError::SourceUnavailable)?;
-        self.engine
-            .store
+        self.store
             .state
             .apply(NS, writes)
-            .map_err(|_| WorkError::CommitUnknown {
-                operation: intent.operation,
-            })?;
+            .map_err(|_| WorkError::CommitUnknown { operation })?;
         Ok(record)
     }
 
-    /// Recovery only restores saved text and ownership, never executes a model
-    /// or interprets a saved report as a successful execution.
-    pub fn recover(&self) -> WorkResult<()> {
-        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        let mut after = None;
-        loop {
-            let page = self
-                .engine
-                .store
-                .state
-                .scan_page_after(NS, "pending/", after.as_deref(), 50, 200)
-                .map_err(WorkError::Storage)?;
-            for entry in page.entries {
-                let intent: ContentIntent = serde_json::from_value(entry.value)?;
-                if intent.era == self.engine.context.era_id() {
-                    self.finish(&intent, entry.revision)?;
-                } else {
-                    // Keep the digest as an invalidation receipt, but erase the
-                    // old replay payload so reset can never resurrect it.
-                    self.engine
-                        .store
-                        .state
-                        .apply(
-                            NS,
-                            vec![
-                                put(format!("invalid/{}", intent.operation), &intent.digest, 0)?,
-                                StateMutation::Delete {
-                                    key: entry.key,
-                                    expected_revision: Some(entry.revision),
-                                },
-                            ],
-                        )
-                        .map_err(WorkError::Storage)?;
-                }
-            }
-            after = page.next_after;
-            if after.is_none() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Index an existing canonical human record without copying or relabeling
-    /// its history. Work reads retain that exact original and its withdrawal.
-    pub(super) fn adopt_input(&self, pin: &RecordPin) -> WorkResult<()> {
-        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        self.validate(pin)?;
-        let key = pin_key(pin)?;
+    /// Associate a previously saved record (e.g., an intake original or a related
+    /// work's artifact) with this Work's ownership index.
+    pub(super) fn associate_record(&self, work: WorkId, record: &ContentRecord) -> WorkResult<()> {
+        self.store.work(work)?;
+        self.validate(&record.pin)?;
+        let key = owner_key(work, &record.pin)?;
         if self
-            .engine
             .store
             .state
             .get(NS, &key)
             .map_err(WorkError::Storage)?
             .is_some()
         {
-            return self
-                .engine
-                .store
-                .state
-                .confirm_durable()
-                .map_err(WorkError::Storage);
+            return self.store.state.confirm_durable().map_err(WorkError::Storage);
+        }
+        let mut owned = record.clone();
+        owned.work_id = Some(work);
+        self.store
+            .state
+            .apply(NS, vec![put(key, &owned, 0)?])
+            .map_err(WorkError::Storage)
+    }
+
+    /// Index an existing canonical human record without copying or relabeling
+    /// its history. Work reads retain that exact original and its withdrawal.
+    pub(super) fn adopt_input(&self, work: WorkId, pin: &RecordPin) -> WorkResult<()> {
+        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        self.validate(pin)?;
+        let key = owner_key(work, pin)?;
+        if self
+            .store
+            .state
+            .get(NS, &key)
+            .map_err(WorkError::Storage)?
+            .is_some()
+        {
+            return self.store.state.confirm_durable().map_err(WorkError::Storage);
         }
         let context = self
-            .engine
-            .context
-            .context(self.engine.access.clone())
+            .database
+            .context(self.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
         let header = context
             .inspect_header(pin)
@@ -496,7 +381,7 @@ impl WorkContext {
         }
         let record = ContentRecord {
             pin: pin.clone(),
-            work_id: None,
+            work_id: Some(work),
             binding: None,
             run_id: header.provenance.run,
             kind: ContentKind::Input,
@@ -508,64 +393,25 @@ impl WorkContext {
         let _valid = context
             .validate_current_guard(std::slice::from_ref(pin), None, None)
             .map_err(WorkError::SourceUnavailable)?;
-        self.engine
-            .store
+        self.store
             .state
             .apply(NS, vec![put(key, &record, 0)?])
             .map_err(WorkError::Storage)
     }
 
-    pub fn associate(&self, work: WorkId, pin: &RecordPin) -> WorkResult<()> {
-        self.engine.store.work(work)?;
-        self.validate(pin)?;
-        let key = owner_key(work, pin)?;
-        if self
-            .engine
-            .store
-            .state
-            .get(NS, &key)
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            return self
-                .engine
-                .store
-                .state
-                .confirm_durable()
-                .map_err(WorkError::Storage);
-        }
-        self.engine
-            .store
-            .state
-            .apply(NS, vec![put(key, pin, 0)?])
-            .map_err(WorkError::Storage)
-    }
-
     pub fn owned(&self, work: WorkId, pin: &RecordPin) -> WorkResult<ContentRecord> {
-        if self
-            .engine
+        let entry = self
             .store
             .state
             .get(NS, owner_key(work, pin)?)
             .map_err(WorkError::Storage)?
-            .is_none()
-        {
-            return Err(WorkError::Unauthorized);
-        }
+            .ok_or(WorkError::Unauthorized)?;
         self.validate(pin)?;
-        let entry = self
-            .engine
-            .store
-            .state
-            .get(NS, pin_key(pin)?)
-            .map_err(WorkError::Storage)?
-            .ok_or(WorkError::NotFound)?;
         Ok(serde_json::from_value(entry.value)?)
     }
 
     pub fn artifact(&self, work: WorkId, id: &str, version: u64) -> WorkResult<ContentRecord> {
         let entry = self
-            .engine
             .store
             .state
             .get(NS, artifact_key(work, id, version)?)
@@ -585,9 +431,8 @@ impl WorkContext {
             return Err(WorkError::LimitExceeded);
         }
         self.owned(work, pin)?;
-        self.engine
-            .context
-            .context(self.engine.access.clone())
+        self.database
+            .context(self.access.clone())
             .map_err(WorkError::SourceUnavailable)?
             .read_payload(pin, offset, limit)
             .map_err(WorkError::SourceUnavailable)
@@ -599,7 +444,11 @@ impl WorkContext {
         after: Option<&str>,
         limit: usize,
     ) -> WorkResult<Page<ContentRecord>> {
-        self.list_index(work, &format!("owner/{work}/"), after, limit)
+        self.list_index(&format!("owner/{work}/"), after, limit, |value| {
+            let record: ContentRecord = serde_json::from_value(value)?;
+            self.validate(&record.pin)?;
+            Ok(record)
+        })
     }
 
     pub fn artifacts(
@@ -608,16 +457,18 @@ impl WorkContext {
         after: Option<&str>,
         limit: usize,
     ) -> WorkResult<Page<ContentRecord>> {
-        self.engine.store.work(work)?;
-        self.list_index(work, &format!("artifact/{work}/"), after, limit)
+        self.store.work(work)?;
+        self.list_index(&format!("artifact/{work}/"), after, limit, |value| {
+            self.owned(work, &serde_json::from_value(value)?)
+        })
     }
 
     fn list_index(
         &self,
-        work: WorkId,
         prefix: &str,
         after: Option<&str>,
         limit: usize,
+        mut load: impl FnMut(serde_json::Value) -> WorkResult<ContentRecord>,
     ) -> WorkResult<Page<ContentRecord>> {
         let limit = if limit == 0 { DEFAULT_PAGE_SIZE } else { limit };
         if limit > MAX_PAGE_SIZE {
@@ -627,15 +478,13 @@ impl WorkContext {
             return Err(WorkError::Invalid("invalid content cursor"));
         }
         let page = self
-            .engine
             .store
             .state
             .scan_page_after(NS, prefix, after.map(str::as_bytes), limit, 512)
             .map_err(WorkError::Storage)?;
         let mut items = Vec::new();
         for entry in page.entries {
-            let pin = serde_json::from_value(entry.value)?;
-            match self.owned(work, &pin) {
+            match load(entry.value) {
                 Ok(record) => items.push(record),
                 Err(WorkError::SourceUnavailable(_)) => {}
                 Err(error) => return Err(error),
@@ -650,9 +499,8 @@ impl WorkContext {
     }
 
     pub(super) fn validate(&self, pin: &RecordPin) -> WorkResult<()> {
-        self.engine
-            .context
-            .context(self.engine.access.clone())
+        self.database
+            .context(self.access.clone())
             .map_err(WorkError::SourceUnavailable)?
             .validate_current(std::slice::from_ref(pin), None)
             .map_err(WorkError::SourceUnavailable)
@@ -667,9 +515,6 @@ pub(super) fn operation(identity: &str) -> OperationId {
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-fn pin_key(pin: &RecordPin) -> WorkResult<String> {
-    Ok(format!("pin/{}", hash(&serde_json::to_vec(pin)?)))
 }
 fn owner_key(work: WorkId, pin: &RecordPin) -> WorkResult<String> {
     Ok(format!("owner/{work}/{}", hash(&serde_json::to_vec(pin)?)))

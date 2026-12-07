@@ -4,12 +4,17 @@ use miumiu_core::{AssignmentId, WorkId};
 use mmdb::context::RecordPin;
 use std::collections::BTreeSet;
 
-pub(crate) fn create(request: &CreateWork, user: &UserAuthority, now: u64) -> WorkResult<Change> {
-    validate_spec(&request.spec, user)?;
+pub(crate) fn create(
+    spec: &SpecDraft,
+    related_work: Option<WorkId>,
+    user: &UserAuthority,
+    now: u64,
+) -> WorkResult<Change> {
+    validate_spec(spec, user)?;
     let id = WorkId::new();
     let spec = WorkSpec {
         revision: 1,
-        definition: request.spec.clone(),
+        definition: spec.clone(),
         authorization_source: user.source.clone(),
     };
     let state = WorkState {
@@ -46,7 +51,7 @@ pub(crate) fn create(request: &CreateWork, user: &UserAuthority, now: u64) -> Wo
         resume_interrupted: false,
         continue_after_round: None,
         last_progress: None,
-        related_work: request.related_work,
+        related_work,
         origin: user.source.clone(),
         created_at_ms: now,
         updated_at_ms: now,
@@ -70,12 +75,13 @@ pub(crate) fn create(request: &CreateWork, user: &UserAuthority, now: u64) -> Wo
 
 pub(crate) fn user(
     snapshot: &Snapshot,
-    action: &UserAction,
+    action: &WorkUserAction,
+    spec: Option<&SpecDraft>,
     user: &UserAuthority,
     now: u64,
 ) -> WorkResult<Change> {
-    if let UserAction::FollowUp {
-        spec,
+    if let WorkUserAction::FollowUp {
+        amendment,
         purpose,
         resume,
         answer,
@@ -90,33 +96,48 @@ pub(crate) fn user(
             if answer.is_some() {
                 return Err(WorkError::Invalid("completed work has no pending answer"));
             }
-            return self::user(
-                snapshot,
-                &UserAction::Reopen { spec: spec.clone() },
-                user,
-                now,
-            );
+            return reopen_work(snapshot, spec, user, now);
         }
         require_open(&snapshot.state)?;
-        if spec.is_some() && answer.is_some() {
+        if amendment.is_some() && answer.is_some() {
             return Err(WorkError::Invalid(
                 "revise the question's specification or answer its old version, not both",
             ));
         }
-        let base = if let Some(spec) = spec {
-            UserAction::Revise { spec: spec.clone() }
+        let mut change = if amendment.is_some() {
+            let revised = spec.ok_or(WorkError::Invalid("missing revised specification"))?;
+            let mut change = start(
+                snapshot,
+                WorkEventKind::SpecRevised,
+                Some(user.source.clone()),
+                now,
+            )?;
+            validate_spec(revised, user)?;
+            replace_spec(&mut change, revised, &snapshot.spec, user)?;
+            supersede_attention(snapshot, &mut change)?;
+            append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
+            request_stop(&mut change)?;
+            change
         } else if let Some(answer) = answer {
-            UserAction::Answer {
-                attention: answer.attention,
-                expected_attention_revision: answer.revision,
-            }
+            self::user(
+                snapshot,
+                &WorkUserAction::Answer {
+                    attention: answer.attention,
+                    expected_attention_revision: answer.revision,
+                },
+                None,
+                user,
+                now,
+            )?
         } else {
-            UserAction::AppendInput {
-                source: user.source.clone(),
-                purpose: *purpose,
-            }
+            self::user(
+                snapshot,
+                &WorkUserAction::Append { purpose: *purpose },
+                None,
+                user,
+                now,
+            )?
         };
-        let mut change = self::user(snapshot, &base, user, now)?;
         if *resume {
             resume_work(&mut change, snapshot)?;
             if let Some(run_id) = &change.state.active_run {
@@ -133,17 +154,18 @@ pub(crate) fn user(
         }
         return Ok(change);
     }
+    if matches!(action, WorkUserAction::Reopen { .. }) {
+        return reopen_work(snapshot, spec, user, now);
+    }
     let mut change = start(
         snapshot,
         WorkEventKind::InputReceived,
         Some(user.source.clone()),
         now,
     )?;
-    if !matches!(action, UserAction::Reopen { .. }) {
-        require_open(&change.state)?;
-    }
+    require_open(&change.state)?;
     match action {
-        UserAction::ReviewPlan { approved } => {
+        WorkUserAction::ReviewPlan { approved } => {
             snapshot
                 .spec
                 .definition
@@ -169,75 +191,25 @@ pub(crate) fn user(
                 request_stop(&mut change)?;
             }
         }
-        UserAction::DeliverScheduled {
-            due_ms,
-            observed_at_ms,
-            running_since_ms,
-        } => {
-            if change.state.scheduled_at() != Some(*due_ms) || *observed_at_ms > now {
-                return Err(WorkError::Blocked(
-                    "scheduled occurrence is no longer authorized",
-                ));
-            }
-            let plan = snapshot
-                .spec
-                .definition
-                .personal_goal
-                .as_ref()
-                .ok_or(WorkError::Invalid("missing plan"))?;
-            let schedule = plan
-                .schedule
-                .as_ref()
-                .ok_or(WorkError::Invalid("missing schedule"))?;
-            let goal = change
-                .state
-                .personal_goal
-                .as_mut()
-                .ok_or(WorkError::Invalid("missing goal"))?;
-            if goal.review_source.as_ref() != Some(&user.source) {
+        WorkUserAction::FollowUp { .. } | WorkUserAction::Reopen { .. } => {
+            unreachable!("handled above")
+        }
+        WorkUserAction::Append { purpose } => {
+            if *purpose == InputPurpose::Answer {
                 return Err(WorkError::Unauthorized);
             }
-            snapshot
-                .spec
-                .definition
-                .mandate
-                .features
-                .ensure_attenuates(&user.features)
-                .map_err(|_| WorkError::Unauthorized)?;
-            let (occurrence, next, deliver) = schedule.occurrence(
-                *due_ms,
-                *observed_at_ms,
-                goal.eligible_since_ms.max(*running_since_ms),
-            )?;
-            goal.last_trigger_ms = Some(occurrence);
-            goal.next_trigger_ms = next;
-            change.required_sources.extend(snapshot.spec.sources());
-            if deliver {
-                goal.waiting_for_trigger = false;
-                append_input(&mut change, plan.plan.clone(), InputPurpose::Material)?;
-                change.event = WorkEventKind::ScheduledInput;
-            } else {
-                change.event = WorkEventKind::ScheduledOccurrenceSkipped;
-            }
+            append_input(&mut change, user.source.clone(), *purpose)?;
         }
-        UserAction::FollowUp { .. } => unreachable!("handled above"),
-        UserAction::AppendInput { source, purpose } => {
-            if *purpose == InputPurpose::Answer
-                || (*purpose == InputPurpose::Instruction && *source != user.source)
-            {
-                return Err(WorkError::Unauthorized);
-            }
-            append_input(&mut change, source.clone(), *purpose)?;
-        }
-        UserAction::Revise { spec } => {
-            validate_spec(spec, user)?;
+        WorkUserAction::Revise { .. } => {
+            let revised = spec.ok_or(WorkError::Invalid("missing revised specification"))?;
+            validate_spec(revised, user)?;
             change.event = WorkEventKind::SpecRevised;
-            replace_spec(&mut change, spec, &snapshot.spec, user)?;
+            replace_spec(&mut change, revised, &snapshot.spec, user)?;
             supersede_attention(snapshot, &mut change)?;
             append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
             request_stop(&mut change)?;
         }
-        UserAction::Pause => {
+        WorkUserAction::Pause => {
             change.event = WorkEventKind::Paused;
             change.state.pause = Some(ControlFact {
                 source: user.source.clone(),
@@ -245,11 +217,11 @@ pub(crate) fn user(
             });
             request_stop(&mut change)?;
         }
-        UserAction::Resume => {
+        WorkUserAction::Resume => {
             change.event = WorkEventKind::Resumed;
             resume_work(&mut change, snapshot)?;
         }
-        UserAction::Cancel => {
+        WorkUserAction::Cancel => {
             change.event = WorkEventKind::Cancelled;
             let outcome = CycleOutcome::Cancelled {
                 source: user.source.clone(),
@@ -264,7 +236,7 @@ pub(crate) fn user(
             change.records.push(RecordChange::Cycle(cycle));
             request_stop(&mut change)?;
         }
-        UserAction::Answer {
+        WorkUserAction::Answer {
             attention,
             expected_attention_revision,
         } => {
@@ -293,7 +265,7 @@ pub(crate) fn user(
             change.state.attention = None;
             change.records.push(RecordChange::Attention(pending));
         }
-        UserAction::Accept {
+        WorkUserAction::Accept {
             cycle_no,
             spec_revision,
             delivery_version,
@@ -327,73 +299,85 @@ pub(crate) fn user(
                 Some(user.source.clone()),
             );
         }
-        UserAction::Reopen { spec } => {
-            if !matches!(change.state.outcome, Some(CycleOutcome::Completed { .. }))
-                || change.state.active_run.is_some()
-            {
-                return Err(WorkError::Blocked("only a completed work can be reopened"));
-            }
-            change.event = WorkEventKind::Reopened;
-            change.state.cycle_no = next(change.state.cycle_no)?;
-            change.state.control_revision = next(change.state.control_revision)?;
-            change.state.assignment = None;
-            change.state.first_dispatch = None;
-            change.state.continuation = None;
-            change.state.outcome = None;
-            change.state.pause = None;
-            if change
-                .state
-                .recovery
-                .contains(&RecoveryReason::AwaitingResume)
-                && change.state.resume_interrupted
-            {
-                change.state.recovery.remove(&RecoveryReason::Interrupted);
-            }
-            change.state.resume_interrupted = false;
-            change.state.recovery.clear();
-            change.state.continue_after_round = None;
-            change.state.current_delivery = None;
-            change.state.execution_sealed = false;
-            change.state.stop_requested = false;
-            change.state.last_progress = None;
-            if let Some(plan) = &snapshot.spec.definition.personal_goal {
-                change.state.personal_goal = Some(super::GoalState::pending(
-                    plan,
-                    change.state.personal_goal.as_ref(),
-                ));
-            }
-            if let Some(spec) = spec {
-                validate_spec(spec, user)?;
-                replace_spec(&mut change, spec, &snapshot.spec, user)?;
-            } else {
-                // Completion and control are renewed; the agreed mandate and
-                // budget are retained when no replacement was requested.
-                snapshot
-                    .spec
-                    .definition
-                    .mandate
-                    .features
-                    .ensure_attenuates(&user.features)
-                    .map_err(|_| WorkError::Unauthorized)?;
-                change.required_sources.extend(snapshot.spec.sources());
-            }
-            change.records.push(RecordChange::Cycle(Stored {
-                revision: 0,
-                value: WorkCycle {
-                    number: change.state.cycle_no,
-                    initial_spec_revision: change.state.spec_revision,
-                    started_at_ms: now,
-                    outcome: None,
-                    acceptance: None,
-                },
-            }));
-            append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
-        }
-        UserAction::Retry => {
+        WorkUserAction::Retry => {
             change.event = WorkEventKind::RetryRequested;
             retry_settled_work(&mut change, snapshot)?;
         }
     }
+    Ok(change)
+}
+
+fn reopen_work(
+    snapshot: &Snapshot,
+    spec: Option<&SpecDraft>,
+    user: &UserAuthority,
+    now: u64,
+) -> WorkResult<Change> {
+    let mut change = start(
+        snapshot,
+        WorkEventKind::Reopened,
+        Some(user.source.clone()),
+        now,
+    )?;
+    if !matches!(change.state.outcome, Some(CycleOutcome::Completed { .. }))
+        || change.state.active_run.is_some()
+    {
+        return Err(WorkError::Blocked("only a completed work can be reopened"));
+    }
+    change.state.cycle_no = next(change.state.cycle_no)?;
+    change.state.control_revision = next(change.state.control_revision)?;
+    change.state.assignment = None;
+    change.state.first_dispatch = None;
+    change.state.continuation = None;
+    change.state.outcome = None;
+    change.state.pause = None;
+    if change
+        .state
+        .recovery
+        .contains(&RecoveryReason::AwaitingResume)
+        && change.state.resume_interrupted
+    {
+        change.state.recovery.remove(&RecoveryReason::Interrupted);
+    }
+    change.state.resume_interrupted = false;
+    change.state.recovery.clear();
+    change.state.continue_after_round = None;
+    change.state.current_delivery = None;
+    change.state.execution_sealed = false;
+    change.state.stop_requested = false;
+    change.state.last_progress = None;
+    if let Some(plan) = &snapshot.spec.definition.personal_goal {
+        change.state.personal_goal = Some(super::GoalState::pending(
+            plan,
+            change.state.personal_goal.as_ref(),
+        ));
+    }
+    if let Some(spec) = spec {
+        validate_spec(spec, user)?;
+        replace_spec(&mut change, spec, &snapshot.spec, user)?;
+    } else {
+        // Completion and control are renewed; the agreed mandate and
+        // budget are retained when no replacement was requested.
+        snapshot
+            .spec
+            .definition
+            .mandate
+            .features
+            .ensure_attenuates(&user.features)
+            .map_err(|_| WorkError::Unauthorized)?;
+        change.required_sources.extend(snapshot.spec.sources());
+    }
+    change.records.push(RecordChange::Cycle(Stored {
+        revision: 0,
+        value: WorkCycle {
+            number: change.state.cycle_no,
+            initial_spec_revision: change.state.spec_revision,
+            started_at_ms: now,
+            outcome: None,
+            acceptance: None,
+        },
+    }));
+    append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
     Ok(change)
 }
 
@@ -520,7 +504,7 @@ pub(crate) fn internal(
             binding: *binding,
             control_revision: state.control_revision,
             spec_revision: state.spec_revision,
-            next_action: snapshot.spec.definition.goal.clone(),
+            next_action: snapshot.spec.authorization_source.clone(),
             child: Some(child.clone()),
             recovered: None,
         });
@@ -549,6 +533,50 @@ pub(crate) fn internal(
         _ => None,
     };
     match action {
+        InternalAction::DeliverScheduled {
+            due_ms,
+            observed_at_ms,
+            running_since_ms,
+        } => {
+            if change.state.scheduled_at() != Some(*due_ms) || *observed_at_ms > now {
+                return Err(WorkError::Blocked(
+                    "scheduled occurrence is no longer authorized",
+                ));
+            }
+            let plan = snapshot
+                .spec
+                .definition
+                .personal_goal
+                .as_ref()
+                .ok_or(WorkError::Invalid("missing plan"))?;
+            let schedule = plan
+                .schedule
+                .as_ref()
+                .ok_or(WorkError::Invalid("missing schedule"))?;
+            let goal = change
+                .state
+                .personal_goal
+                .as_mut()
+                .ok_or(WorkError::Invalid("missing goal"))?;
+            let grant = goal.review_source.clone().ok_or(WorkError::Unauthorized)?;
+            let (occurrence, next, deliver) = schedule.occurrence(
+                *due_ms,
+                *observed_at_ms,
+                goal.eligible_since_ms.max(*running_since_ms),
+            )?;
+            goal.last_trigger_ms = Some(occurrence);
+            goal.next_trigger_ms = next;
+            change.required_sources.insert(grant.clone());
+            change.required_sources.extend(snapshot.spec.sources());
+            change.source = Some(grant.clone());
+            if deliver {
+                goal.waiting_for_trigger = false;
+                append_input(&mut change, grant, InputPurpose::Material)?;
+                change.event = WorkEventKind::ScheduledInput;
+            } else {
+                change.event = WorkEventKind::ScheduledOccurrenceSkipped;
+            }
+        }
         InternalAction::RecoverContinuation {
             prior,
             run_id,
@@ -975,24 +1003,26 @@ pub(super) fn report_requirement_keys(
 
 fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
     if let Some(g) = &spec.personal_goal {
-        if g.session.trim().is_empty()
-            || g.session.len() > 128
-            || g.session.chars().any(char::is_control)
-            || g.max_rounds == 0
-            || g.schedule
-                .as_ref()
-                .is_some_and(|s| s.interval_seconds == Some(0) || s.first_at.timestamp_millis() < 0)
-        {
-            return Err(WorkError::Invalid("invalid personal goal"));
-        }
+        g.validate()?;
+    }
+    if spec.goal.trim().is_empty() || spec.goal.len() > 32 * 1024 {
+        return Err(WorkError::Invalid("invalid goal"));
     }
     if spec.requirements.is_empty()
         || spec.requirements.len() > MAX_DELIVERABLES
-        || spec.constraints.len() > 32
+        || spec.constraints.len() > 64
+        || spec.related_artifacts.len() > MAX_DELIVERABLES
         || spec.mandate.resources.len() > 32
         || spec.mandate.features.grants.len() > 64
     {
         return Err(WorkError::LimitExceeded);
+    }
+    if spec
+        .constraints
+        .iter()
+        .any(|c| c.trim().is_empty() || c.len() > 32 * 1024)
+    {
+        return Err(WorkError::Invalid("invalid constraint"));
     }
     spec.mandate
         .features
@@ -1028,6 +1058,9 @@ fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
     let mut requirements = BTreeSet::new();
     for requirement in &spec.requirements {
         valid_identity(&requirement.key)?;
+        if requirement.description.trim().is_empty() || requirement.description.len() > 32 * 1024 {
+            return Err(WorkError::Invalid("invalid requirement description"));
+        }
         if !requirements.insert(&requirement.key) {
             return Err(WorkError::Invalid("duplicate delivery requirement"));
         }

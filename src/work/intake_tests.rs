@@ -45,7 +45,7 @@ fn success(outcome: &IntakeOutcome) -> WorkReceipt {
 }
 fn total(f: &Fixture) -> usize {
     match f
-        .engine
+        .work
         .query(WorkQuery::List {
             phase: None,
             after: None,
@@ -118,17 +118,16 @@ async fn one_message_freezes_partial_receipts_and_preserves_canonical_authority(
     let view = f.view(alpha.work_id);
     assert_eq!(view.spec.authorization_source, *handle.original());
     assert_eq!(f.inputs(alpha.work_id)[0].source, *handle.original());
+    assert!(!view.spec.definition.goal.trim().is_empty());
     let header =
         f.db.context(ContextAccess::new("local-user", Actor::System))
             .unwrap()
-            .inspect_header(&view.spec.definition.goal)
+            .inspect_header(&view.spec.authorization_source)
             .unwrap();
-    assert_eq!(
-        header.information,
-        mmdb::context::InformationKind::Inference
-    );
-    assert!(header.history.is_none());
-    assert_eq!(header.sources, vec![handle.original().clone()]);
+    assert!(header
+        .history
+        .as_ref()
+        .is_some_and(|h| h.kind == HistoryKind::UserMessage));
     let history = context.history("front", 0, 100).await.unwrap();
     assert_eq!(
         history
@@ -392,10 +391,10 @@ async fn freshly_queried_delivery_cannot_upgrade_an_old_acceptance_and_completio
         .await
         .unwrap();
     drop(h);
-    f.command(
+    f.command_as(
         id,
-        UserAction::AppendInput {
-            source: f.user("new instruction").source,
+        &f.user("new instruction"),
+        WorkUserAction::Append {
             purpose: InputPurpose::Material,
         },
     )
@@ -621,10 +620,10 @@ async fn a_versioned_answer_records_the_human_reply_without_unpausing_the_work()
     );
     f.propose(&round, report).unwrap();
     f.finish(&round, RoundOutcome::Succeeded).unwrap();
-    f.command(id, UserAction::Pause).unwrap();
+    f.command(id, WorkUserAction::Pause).unwrap();
     let before = f.view(id);
     let version = match f
-        .engine
+        .work
         .query(WorkQuery::Attention {
             work_id: id,
             after: 0,

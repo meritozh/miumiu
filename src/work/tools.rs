@@ -652,19 +652,18 @@ impl ToolHandler for ReportTool {
                 let run_id = owner.input.run.run_id.clone();
                 let round: ExecutionRound = owner
                     .runtime
-                    .engine
                     .store
                     .require::<ExecutionRound>(&round_key(binding.work_id, &run_id))?
                     .value;
                 // The report is tied to the original round; a concurrent user
                 // update may only make it historical, never silently rebind it.
                 anyhow::ensure!(round.binding == binding, "report round identity changed");
-                let state = owner.runtime.engine.store.work(binding.work_id)?;
-                let receipt = owner.runtime.engine.internal(InternalCommand {
-                    operation_id: operation(&identity),
-                    work_id: binding.work_id,
-                    expected_revision: state.revision,
-                    action: InternalAction::Report {
+                let state = owner.runtime.store.work(binding.work_id)?;
+                let receipt = owner.runtime.internal(
+                    binding.work_id,
+                    state.revision,
+                    operation(&identity),
+                    InternalAction::Report {
                         binding,
                         run_id,
                         proposal: ReportDraft {
@@ -675,7 +674,7 @@ impl ToolHandler for ReportTool {
                             next,
                         },
                     },
-                })?;
+                )?;
                 owner.runtime.wake.notify_one();
                 Ok::<_, anyhow::Error>(json!({"receipt":receipt,"execution_ended":true}))
             })

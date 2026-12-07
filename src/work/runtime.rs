@@ -2,29 +2,31 @@
 //! trusted authority, durable originals and domain commands are coordinated here.
 use super::environment::ResolveCodingProject;
 use super::{
-    context::{operation, put, SaveContent, WorkContext},
+    context::{SaveContent, WorkContext},
+    execution::WorkControl,
+    store::WorkStore,
     *,
 };
-use crate::tools::sandbox::Sandbox;
+use crate::{runtime::store::RuntimeStore, tools::sandbox::Sandbox};
 use miumiu_core::{FeatureSnapshot, WorkId};
 use mmdb::{
-    native_memory::{EraId, OperationId},
-    StateMutation,
+    context::{ContextAccess, RecordPin},
+    native_memory::{Actor, MemoryDatabase, OperationId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, RwLock,
     },
 };
-
-const NS: &str = "runtime.work_intake_v1";
 
 pub use miumiu_contracts::work::{
     ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkUserAction,
 };
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum IntakeRequest {
     Create(WorkCreateRequest),
@@ -38,77 +40,24 @@ impl IntakeRequest {
         }
     }
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FrontInput {
-    source: mmdb::context::RecordPin,
+    source: RecordPin,
     run_id: String,
     message_id: String,
 }
-#[derive(Serialize, Deserialize)]
-struct IntakeIntent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    origin: Option<FrontInput>,
-    era: EraId,
-    digest: String,
-    features: FeatureSnapshot,
-    request: IntakeRequest,
-}
-#[derive(Serialize, Deserialize)]
-struct IntakeReceipt {
-    digest: String,
-    receipt: WorkReceipt,
-}
-#[derive(Serialize, Deserialize)]
-struct RejectedIntake {
-    digest: String,
-    error: IntakeRejection,
-}
 
-#[derive(Serialize, Deserialize)]
-enum IntakeRejection {
-    Revision { expected: u64, actual: u64 },
-    Unauthorized,
-    NotFound,
-    Rejected(String),
-}
-impl IntakeRejection {
-    fn from_error(error: &WorkError) -> Option<Self> {
-        Some(match error {
-            WorkError::RevisionConflict { expected, actual } => Self::Revision {
-                expected: *expected,
-                actual: *actual,
-            },
-            WorkError::Unauthorized => Self::Unauthorized,
-            WorkError::NotFound => Self::NotFound,
-            WorkError::Invalid(_)
-            | WorkError::Blocked(_)
-            | WorkError::SourceUnavailable(_)
-            | WorkError::StaleExecution => Self::Rejected(error.to_string()),
-            _ => return None,
-        })
-    }
-    fn into_error(self) -> WorkError {
-        match self {
-            Self::Revision { expected, actual } => WorkError::RevisionConflict { expected, actual },
-            Self::Unauthorized => WorkError::Unauthorized,
-            Self::NotFound => WorkError::NotFound,
-            Self::Rejected(message) => WorkError::Rejected(message),
-        }
-    }
-}
-
-/// Submission locks are short-lived and keyed by operation and work. Creation
-/// takes the exclusive admission barrier because the domain chooses its work ID.
 #[derive(Default)]
 pub(super) struct IntakeGates {
     pub barrier: RwLock<()>,
-    keyed: Mutex<std::collections::HashMap<String, Weak<Mutex<()>>>>,
+    keyed: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 impl IntakeGates {
     pub fn named(&self, key: String) -> Arc<Mutex<()>> {
         let mut gates = self.keyed.lock().unwrap_or_else(|e| e.into_inner());
         gates.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(g) = gates.get(&key).and_then(Weak::upgrade) {
+        if let Some(g) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
             return g;
         }
         let g = Arc::new(Mutex::new(()));
@@ -116,9 +65,16 @@ impl IntakeGates {
         g
     }
 }
+
 pub struct WorkRuntime {
     pub(super) graph_services: std::sync::OnceLock<super::graphs::GraphServices>,
-    pub(crate) engine: Arc<WorkEngine>,
+    pub(crate) store: WorkStore,
+    pub(crate) runtime: Arc<RuntimeStore>,
+    pub(crate) database: Arc<MemoryDatabase>,
+    pub(crate) access: ContextAccess,
+    pub(super) control: Mutex<HashMap<WorkId, Arc<Mutex<WorkControl>>>>,
+    pub(super) defaults: WorkBudget,
+    pub(super) activity: Arc<crate::runtime::blocking::BlockingTasks>,
     pub(crate) context: Arc<WorkContext>,
     sandbox: Arc<Sandbox>,
     pub(super) environment_root: PathBuf,
@@ -130,46 +86,82 @@ pub struct WorkRuntime {
 
 impl WorkRuntime {
     #[cfg(test)]
-    pub(crate) fn new(engine: Arc<WorkEngine>, sandbox: Arc<Sandbox>) -> Arc<Self> {
+    pub(crate) fn new(
+        runtime: Arc<RuntimeStore>,
+        database: Arc<MemoryDatabase>,
+        owner: &str,
+        sandbox: Arc<Sandbox>,
+    ) -> WorkResult<Arc<Self>> {
         let root = sandbox.root().join(".test-work-environments");
-        Self::with_environment_root(engine, sandbox, root, None)
+        Self::with_options(
+            runtime,
+            database,
+            owner,
+            WorkBudget::default(),
+            sandbox,
+            root,
+            None,
+        )
     }
-    pub(crate) fn with_environment_root(
-        engine: Arc<WorkEngine>,
+
+    pub fn with_options(
+        runtime: Arc<RuntimeStore>,
+        database: Arc<MemoryDatabase>,
+        owner: &str,
+        defaults: WorkBudget,
         sandbox: Arc<Sandbox>,
         environment_root: PathBuf,
         host_features: Option<FeatureSnapshot>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> WorkResult<Arc<Self>> {
+        let access = ContextAccess::new(owner, Actor::System);
+        database
+            .context(access.clone())
+            .map_err(WorkError::SourceUnavailable)?;
+        let store = WorkStore::open(runtime.shared_state(), owner)?;
+        let context = Arc::new(WorkContext::new(
+            store.clone(),
+            runtime.clone(),
+            database.clone(),
+            access.clone(),
+        ));
+        Ok(Arc::new(Self {
             graph_services: Default::default(),
-            context: Arc::new(WorkContext::new(engine.clone())),
-            engine,
+            store,
+            runtime,
+            database,
+            access,
+            control: Mutex::new(Default::default()),
+            defaults,
+            activity: Arc::default(),
+            context,
             sandbox,
             environment_root,
             host_features,
             intake: IntakeGates::default(),
             accepting: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
-        })
+        }))
     }
 
     pub(crate) async fn blocking<T: Send + 'static>(
         &self,
         call: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        self.engine.blocking(call).await
+        self.activity.run(call).await?
     }
+
     pub(crate) async fn quiesce(&self) {
         if let Some(services) = self.graph_services.get() {
             services.tasks.wait().await;
         }
-        self.engine.quiesce().await;
+        self.activity.drain().await;
     }
 
     pub(crate) fn open_admission(&self) {
         self.accepting.store(true, Ordering::Release);
         self.wake.notify_one();
     }
+
     pub(crate) fn close_admission(&self) {
         self.accepting.store(false, Ordering::Release);
         let _settled = self
@@ -178,6 +170,7 @@ impl WorkRuntime {
             .write()
             .unwrap_or_else(|e| e.into_inner());
     }
+
     pub(crate) fn sandbox(&self) -> &Arc<Sandbox> {
         &self.sandbox
     }
@@ -187,41 +180,22 @@ impl WorkRuntime {
         features: FeatureSnapshot,
         request: WorkCreateRequest,
     ) -> WorkResult<WorkReceipt> {
-        self.submit(features, IntakeRequest::Create(request), None)
+        self.create_with_origin(features, request, None)
     }
+
     pub fn command(
         &self,
         features: FeatureSnapshot,
         work: WorkId,
         request: WorkCommandRequest,
     ) -> WorkResult<WorkReceipt> {
-        self.submit(features, IntakeRequest::Command(work, request), None)
+        self.command_with_origin(features, work, request, None)
     }
-    pub(super) fn accepted_receipt(
-        &self,
-        operation: OperationId,
-    ) -> WorkResult<Option<WorkReceipt>> {
-        let Some(entry) = self
-            .engine
-            .store
-            .state
-            .get(NS, format!("receipt/{operation}"))
-            .map_err(WorkError::Storage)?
-        else {
-            return Ok(None);
-        };
-        self.engine
-            .store
-            .state
-            .confirm_durable()
-            .map_err(|_| WorkError::CommitUnknown { operation })?;
-        Ok(Some(
-            serde_json::from_value::<IntakeReceipt>(entry.value)?.receipt,
-        ))
+
+    pub(super) fn accepted_receipt(&self, operation: OperationId) -> WorkResult<Option<WorkReceipt>> {
+        self.store.receipt(operation)
     }
-    pub fn query(&self, query: WorkQuery) -> WorkResult<WorkQueryResult> {
-        self.engine.query(query)
-    }
+
     pub fn artifacts(
         &self,
         work: WorkId,
@@ -230,20 +204,19 @@ impl WorkRuntime {
     ) -> WorkResult<Page<ContentRecord>> {
         self.context.artifacts(work, after, limit)
     }
+
     pub fn artifact(&self, work: WorkId, id: &str, version: u64) -> WorkResult<ContentRecord> {
         self.context.artifact(work, id, version)
     }
-    pub fn content_record(
-        &self,
-        work: WorkId,
-        pin: &mmdb::context::RecordPin,
-    ) -> WorkResult<ContentRecord> {
+
+    pub fn content_record(&self, work: WorkId, pin: &RecordPin) -> WorkResult<ContentRecord> {
         self.context.owned(work, pin)
     }
+
     pub fn read(
         &self,
         work: WorkId,
-        pin: &mmdb::context::RecordPin,
+        pin: &RecordPin,
         offset: u64,
         limit: usize,
     ) -> WorkResult<mmdb::context::PayloadPage> {
@@ -260,52 +233,18 @@ impl WorkRuntime {
             return Err(WorkError::Unauthorized);
         }
         self.context.validate(handle.original())?;
-        self.submit(
-            features,
-            request,
-            Some(FrontInput {
-                source: handle.original().clone(),
-                run_id: handle.run().run_id.clone(),
-                message_id: handle.message_id().into(),
-            }),
-        )
+        let origin = Some(FrontInput {
+            source: handle.original().clone(),
+            run_id: handle.run().run_id.clone(),
+            message_id: handle.message_id().into(),
+        });
+        match request {
+            IntakeRequest::Create(req) => self.create_with_origin(features, req, origin),
+            IntakeRequest::Command(id, req) => self.command_with_origin(features, id, req, origin),
+        }
     }
 
-    fn submit(
-        &self,
-        features: FeatureSnapshot,
-        request: IntakeRequest,
-        origin: Option<FrontInput>,
-    ) -> WorkResult<WorkReceipt> {
-        let (_shared, _exclusive) = match &request {
-            IntakeRequest::Create(_) => (
-                None,
-                Some(
-                    self.intake
-                        .barrier
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-            ),
-            IntakeRequest::Command(..) => (
-                Some(
-                    self.intake
-                        .barrier
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                None,
-            ),
-        };
-        let op_gate = self.intake.named(format!("op/{}", request.operation()));
-        let _op = op_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let work_gate = match &request {
-            IntakeRequest::Command(id, _) => Some(self.intake.named(format!("work/{id}"))),
-            _ => None,
-        };
-        let _work = work_gate
-            .as_ref()
-            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+    fn ensure_admitting(&self, features: &FeatureSnapshot) -> WorkResult<()> {
         if !self.accepting.load(Ordering::Acquire) {
             return Err(WorkError::Blocked("work admission is closed"));
         }
@@ -314,88 +253,186 @@ impl WorkRuntime {
         {
             return Err(WorkError::FeatureUnavailable);
         }
-        let op = request.operation();
-        // Hash exactly what the client sent; normalization never changes the
-        // identity of a retry when configuration or filesystem state changes.
-        let bytes = match &origin {
-            Some(source) => serde_json::to_vec(&(&request, source))?,
-            None => serde_json::to_vec(&request)?,
+        Ok(())
+    }
+
+    fn create_with_origin(
+        &self,
+        features: FeatureSnapshot,
+        mut request: WorkCreateRequest,
+        origin: Option<FrontInput>,
+    ) -> WorkResult<WorkReceipt> {
+        let _exclusive = self
+            .intake
+            .barrier
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ensure_admitting(&features)?;
+        let raw_len = match &origin {
+            Some(source) => serde_json::to_vec(&(&request, source))?.len(),
+            None => serde_json::to_vec(&request)?.len(),
         };
-        if bytes.len() > MAX_COMMAND_BYTES {
+        if raw_len > MAX_COMMAND_BYTES {
             return Err(WorkError::LimitExceeded);
         }
-        let digest = blake3::hash(&bytes).to_hex().to_string();
-        if let Some(entry) = self
-            .engine
-            .store
-            .state
-            .get(NS, format!("receipt/{op}"))
-            .map_err(WorkError::Storage)?
-        {
-            let receipt: IntakeReceipt = serde_json::from_value(entry.value)?;
-            if receipt.digest != digest {
-                return Err(WorkError::IdempotencyConflict);
+        let op = request.operation_id;
+        let (original_pin, saved_original) = match &origin {
+            Some(o) => (o.source.clone(), None),
+            None => {
+                let record = self.context.save(SaveContent {
+                    identity: format!("intake/{op}/original"),
+                    work_id: None,
+                    binding: None,
+                    run_id: None,
+                    kind: ContentKind::Input,
+                    body: serde_json::to_string(&request)?,
+                    sources: vec![],
+                })?;
+                let pin = record.pin.clone();
+                (pin, Some(record))
             }
-            self.engine
-                .store
-                .state
-                .confirm_durable()
-                .map_err(|_| WorkError::CommitUnknown { operation: op })?;
-            return Ok(receipt.receipt);
-        }
-        if self
-            .engine
-            .store
-            .state
-            .get(NS, format!("invalid/{op}"))
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            return Err(WorkError::Blocked(
-                "request belongs to a cleared context era",
-            ));
-        }
-        if let Some(rejected) = self
-            .engine
-            .store
-            .state
-            .get(NS, format!("rejected/{op}"))
-            .map_err(WorkError::Storage)?
-        {
-            let rejected: RejectedIntake = serde_json::from_value(rejected.value)?;
-            if rejected.digest != digest {
-                return Err(WorkError::IdempotencyConflict);
-            }
-            return Err(rejected.error.into_error());
-        }
-        let pending = self
-            .engine
-            .store
-            .state
-            .get(NS, format!("pending/{op}"))
-            .map_err(WorkError::Storage)?;
-        let (intent, revision) = if let Some(entry) = pending {
-            let intent: IntakeIntent = serde_json::from_value(entry.value)?;
-            if intent.digest != digest {
-                return Err(WorkError::IdempotencyConflict);
-            }
-            (intent, entry.revision)
-        } else {
-            let request = self.normalize(request, &features)?;
-            let intent = IntakeIntent {
-                origin,
-                era: self.engine.context.era_id(),
-                digest,
-                features,
-                request,
-            };
-            self.engine
-                .store
-                .persist_intent(NS, vec![put(format!("pending/{op}"), &intent, 0)?])
-                .map_err(|_| WorkError::CommitUnknown { operation: op })?;
-            (intent, 1)
         };
-        self.finish(&intent, revision)
+        let digest = engine::digest(&("create", &original_pin, &request))?;
+        let associate_all =
+            |work_id: WorkId, related_records: &[ContentRecord]| -> WorkResult<()> {
+                if let Some(o) = &origin {
+                    self.context.adopt_input(work_id, &o.source)?;
+                } else if let Some(rec) = &saved_original {
+                    self.context.associate_record(work_id, rec)?;
+                }
+                for rec in related_records {
+                    self.context.associate_record(work_id, rec)?;
+                }
+                Ok(())
+            };
+        if let Some(receipt) = self.store.replay(op, &digest)? {
+            let related_records = request
+                .related_work
+                .map(|related| {
+                    request
+                        .related_artifacts
+                        .iter()
+                        .map(|pin| self.context.owned(related, pin))
+                        .collect::<WorkResult<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            associate_all(receipt.work_id, &related_records)?;
+            return Ok(receipt);
+        }
+        let user = UserAuthority::from_local_input(original_pin, features);
+        self.verify_user(&user)?;
+        if request.related_artifacts.len() > MAX_DELIVERABLES {
+            return Err(WorkError::LimitExceeded);
+        }
+        let mut related_records = Vec::new();
+        if let Some(related) = request.related_work {
+            self.store.work(related)?;
+            for pin in &request.related_artifacts {
+                let record = self.context.owned(related, pin)?;
+                if !matches!(record.kind, ContentKind::Artifact { .. }) {
+                    return Err(WorkError::Invalid(
+                        "related material must name an exact prior artifact",
+                    ));
+                }
+                related_records.push(record);
+            }
+        } else if !request.related_artifacts.is_empty() {
+            return Err(WorkError::Invalid("related artifacts need related work"));
+        }
+        request.spec = self.normalize_spec(request.spec, &user.features)?;
+        let spec = self.build_spec(&request.spec, request.related_artifacts, &user.features)?;
+        let receipt = self.create_work_with_digest(&user, op, spec, request.related_work, &digest)?;
+        associate_all(receipt.work_id, &related_records)?;
+        self.wake.notify_one();
+        Ok(receipt)
+    }
+
+    fn command_with_origin(
+        &self,
+        features: FeatureSnapshot,
+        work: WorkId,
+        mut request: WorkCommandRequest,
+        origin: Option<FrontInput>,
+    ) -> WorkResult<WorkReceipt> {
+        if request.text.trim().is_empty() {
+            return Err(WorkError::Invalid("command text is required"));
+        }
+        let _shared = self
+            .intake
+            .barrier
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ensure_admitting(&features)?;
+        let raw_len = match &origin {
+            Some(source) => serde_json::to_vec(&(&work, &request, source))?.len(),
+            None => serde_json::to_vec(&(&work, &request))?.len(),
+        };
+        if raw_len > MAX_COMMAND_BYTES {
+            return Err(WorkError::LimitExceeded);
+        }
+        let op = request.operation_id;
+        let gate = self.gate(work);
+        let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let original_pin = match &origin {
+            Some(o) => o.source.clone(),
+            None => {
+                if self.store.receipt(op)?.is_none() {
+                    self.store.work(work)?;
+                }
+                self.context
+                    .save(SaveContent {
+                        identity: format!("intake/{op}/original"),
+                        work_id: Some(work),
+                        binding: None,
+                        run_id: None,
+                        kind: ContentKind::Input,
+                        body: serde_json::to_string(&request)?,
+                        sources: vec![],
+                    })?
+                    .pin
+            }
+        };
+        let digest = engine::digest(&("user_command", &original_pin, work, &request))?;
+        if let Some(receipt) = self.store.replay(op, &digest)? {
+            self.refresh_control(&mut control, op, &Ok(receipt.clone()));
+            if let Some(o) = &origin {
+                self.context.adopt_input(receipt.work_id, &o.source)?;
+            }
+            return Ok(receipt);
+        }
+        let user = UserAuthority::from_local_input(original_pin, features);
+        let resolved_spec = match &mut request.action {
+            WorkUserAction::FollowUp {
+                amendment: Some(patch),
+                ..
+            } => Some(self.apply_amendment(work, patch.clone(), &user.features)?),
+            WorkUserAction::Revise { spec } => {
+                let normalized = self.normalize_spec(spec.clone(), &user.features)?;
+                Some(self.build_spec(&normalized, vec![], &user.features)?)
+            }
+            WorkUserAction::Reopen { spec: Some(spec) } => {
+                let normalized = self.normalize_spec(spec.clone(), &user.features)?;
+                Some(self.build_spec(&normalized, vec![], &user.features)?)
+            }
+            _ => None,
+        };
+        let result = self.command_work_locked(
+            &user,
+            work,
+            request.expected_revision,
+            op,
+            &request.action,
+            resolved_spec.as_ref(),
+            &digest,
+        );
+        self.refresh_control(&mut control, op, &result);
+        let receipt = result?;
+        if let Some(o) = &origin {
+            self.context.adopt_input(receipt.work_id, &o.source)?;
+        }
+        self.wake.notify_one();
+        Ok(receipt)
     }
 
     pub(super) fn normalize(
@@ -403,101 +440,6 @@ impl WorkRuntime {
         request: IntakeRequest,
         features: &FeatureSnapshot,
     ) -> WorkResult<IntakeRequest> {
-        let normalize_spec = |mut spec: ResearchSpec| -> WorkResult<ResearchSpec> {
-            if let Some(plan) = &spec.personal_goal {
-                plan.validate()?;
-                self.engine
-                    .runtime
-                    .assert_chat_session(&plan.session)
-                    .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))?;
-            }
-            if spec.goal.trim().is_empty()
-                || spec.requirements.is_empty()
-                || spec.requirements.len() > MAX_DELIVERABLES
-                || spec.requirements.iter().any(|r| r.trim().is_empty())
-                || spec.constraints.len() > 32
-                || spec.constraints.iter().any(|r| r.trim().is_empty())
-                || spec.directories.len() + spec.web_origins.len() > 32
-                || spec.coding.is_none()
-                    && spec.directories.is_empty()
-                    && spec.web_origins.is_empty()
-            {
-                return Err(WorkError::Invalid(
-                    "a goal, delivery requirements and bounded sources are required",
-                ));
-            }
-            if !features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
-                || !spec.directories.is_empty()
-                    && !features.contains_feature_id(crate::features::WORKSPACE_READ)
-                || !spec.web_origins.is_empty()
-                    && !features.contains_feature_id(crate::features::NETWORK_WEB)
-            {
-                return Err(WorkError::Unauthorized);
-            }
-            if spec.coding.is_some() && spec.harness.read_only {
-                return Err(WorkError::Invalid(
-                    "a coding Work requires a mutation-capable execution profile",
-                ));
-            }
-            if let Some(project) = &mut spec.coding {
-                if !features.contains_feature_id(crate::features::WORKSPACE_READ)
-                    || !features.contains_feature_id(crate::features::WORKSPACE_WRITE)
-                    || project.shell
-                        && !features.contains_feature_id(crate::features::PROCESS_SHELL)
-                {
-                    return Err(WorkError::Unauthorized);
-                }
-                project
-                    .resolve(&self.sandbox)
-                    .map_err(|e| WorkError::Rejected(e.to_string()))?;
-            }
-            for directory in &mut spec.directories {
-                *directory = self
-                    .sandbox
-                    .jail(
-                        directory
-                            .to_str()
-                            .ok_or(WorkError::Invalid("directory is not UTF-8"))?,
-                    )
-                    .map_err(|_| WorkError::Invalid("directory is outside daemon sandbox"))?;
-                if !directory.is_dir() {
-                    return Err(WorkError::Invalid("source directory does not exist"));
-                }
-            }
-            spec.directories.sort();
-            spec.directories.dedup();
-            if let Some(root) = &mut spec.harness.workspace {
-                let path = self
-                    .sandbox
-                    .jail(
-                        root.to_str()
-                            .ok_or(WorkError::Invalid("checkout is not UTF-8"))?,
-                    )
-                    .map_err(|_| WorkError::Invalid("checkout is outside daemon sandbox"))?;
-                if !spec.directories.contains(&path)
-                    && !spec.coding.as_ref().is_some_and(|p| p.repository == path)
-                {
-                    return Err(WorkError::Invalid(
-                        "checkout requires an exact work directory grant",
-                    ));
-                }
-                *root = path;
-            }
-            if spec.harness.disclose_history
-                || spec.harness.disclose_preferences
-                || !spec.harness.preference_sources.is_empty()
-            {
-                return Err(WorkError::Invalid(
-                    "Work cannot disclose personal chat history or preferences",
-                ));
-            }
-            for origin in &mut spec.web_origins {
-                *origin = exact_origin(origin)?;
-            }
-            spec.web_origins.sort();
-            spec.web_origins.dedup();
-            Ok(spec)
-        };
         Ok(match request {
             IntakeRequest::Create(mut v) => {
                 if v.related_artifacts.len() > MAX_DELIVERABLES {
@@ -517,264 +459,171 @@ impl WorkRuntime {
                 } else if !v.related_artifacts.is_empty() {
                     return Err(WorkError::Invalid("related artifacts need related work"));
                 }
-                v.spec = normalize_spec(v.spec)?;
+                v.spec = self.normalize_spec(v.spec, features)?;
                 IntakeRequest::Create(v)
             }
             IntakeRequest::Command(id, mut v) => {
                 if v.text.trim().is_empty() {
                     return Err(WorkError::Invalid("command text is required"));
                 }
+                self.store.work(id)?;
                 v.action = match v.action {
                     WorkUserAction::FollowUp {
                         amendment,
                         purpose,
                         resume,
                         answer,
-                    } => WorkUserAction::FollowUp {
-                        amendment: amendment
-                            .map(|a| self.normalize_amendment(id, a, features))
-                            .transpose()?,
-                        purpose,
-                        resume,
-                        answer,
-                    },
+                    } => {
+                        if let Some(patch) = &amendment {
+                            self.apply_amendment(id, patch.clone(), features)?;
+                        }
+                        WorkUserAction::FollowUp {
+                            amendment,
+                            purpose,
+                            resume,
+                            answer,
+                        }
+                    }
                     WorkUserAction::Revise { spec } => WorkUserAction::Revise {
-                        spec: normalize_spec(spec)?,
+                        spec: self.normalize_spec(spec, features)?,
                     },
                     WorkUserAction::Reopen { spec } => WorkUserAction::Reopen {
-                        spec: spec.map(normalize_spec).transpose()?,
+                        spec: spec
+                            .map(|s| self.normalize_spec(s, features))
+                            .transpose()?,
                     },
                     action => action,
                 };
-                self.engine.store.work(id)?;
                 IntakeRequest::Command(id, v)
             }
         })
     }
 
-    fn finish(&self, intent: &IntakeIntent, revision: u64) -> WorkResult<WorkReceipt> {
-        if intent.era != self.engine.context.era_id() {
-            return Err(WorkError::Blocked(
-                "request belongs to a cleared context era",
+    fn normalize_spec(
+        &self,
+        mut spec: ResearchSpec,
+        features: &FeatureSnapshot,
+    ) -> WorkResult<ResearchSpec> {
+        if let Some(plan) = &spec.personal_goal {
+            plan.validate()?;
+            self.runtime
+                .assert_chat_session(&plan.session)
+                .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))?;
+        }
+        if spec.goal.trim().is_empty()
+            || spec.goal.len() > 32 * 1024
+            || spec.requirements.is_empty()
+            || spec.requirements.len() > MAX_DELIVERABLES
+            || spec
+                .requirements
+                .iter()
+                .any(|r| r.trim().is_empty() || r.len() > 32 * 1024)
+            || spec.constraints.len() > 32
+            || spec
+                .constraints
+                .iter()
+                .any(|r| r.trim().is_empty() || r.len() > 32 * 1024)
+            || spec.directories.len() + spec.web_origins.len() > 32
+            || spec.coding.is_none() && spec.directories.is_empty() && spec.web_origins.is_empty()
+        {
+            return Err(WorkError::Invalid(
+                "a goal, delivery requirements and bounded sources are required",
             ));
         }
-        let op = intent.request.operation();
-        let work = match &intent.request {
-            IntakeRequest::Command(id, _) => Some(*id),
-            _ => None,
-        };
-        let original = if let Some(origin) = &intent.origin {
-            self.context.adopt_input(&origin.source)?;
-            origin.source.clone()
-        } else {
-            self.context
-                .save(SaveContent {
-                    identity: format!("intake/{op}/original"),
-                    work_id: work,
-                    binding: None,
-                    run_id: None,
-                    kind: ContentKind::Input,
-                    body: serde_json::to_string(&intent.request)?,
-                    sources: vec![],
-                })?
-                .pin
-        };
-        let user = UserAuthority::from_local_input(original.clone(), intent.features.clone());
-        let mut linked = vec![original.clone()];
-        if let Some(origin) = &intent.origin {
-            linked.push(
-                self.context
-                    .save(SaveContent {
-                        identity: format!("intake/{op}/interpretation"),
-                        work_id: work,
-                        binding: None,
-                        run_id: Some(origin.run_id.clone()),
-                        kind: ContentKind::Note,
-                        body: serde_json::to_string(&intent.request)?,
-                        sources: vec![original.clone()],
-                    })?
-                    .pin,
-            );
+        if !features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
+            || !spec.directories.is_empty()
+                && !features.contains_feature_id(crate::features::WORKSPACE_READ)
+            || !spec.web_origins.is_empty()
+                && !features.contains_feature_id(crate::features::NETWORK_WEB)
+        {
+            return Err(WorkError::Unauthorized);
         }
-        let result = match &intent.request {
-            IntakeRequest::Create(v) => {
-                let mut spec = self.spec(op, &v.spec, &user, work, &mut linked)?;
-                if !v.related_artifacts.is_empty() {
-                    let mut sources = vec![user.source.clone()];
-                    sources.extend(v.related_artifacts.iter().cloned());
-                    let material=self.context.save(SaveContent {identity:format!("intake/{op}/related-material"),work_id:None,binding:None,run_id:None,
-                        kind:ContentKind::Note,body:format!("Prior artifacts are reference material only; use the current goal and mandate. Exact sources: {}",serde_json::to_string(&v.related_artifacts)?),sources})?;
-                    spec.constraints.push(material.pin.clone());
-                    linked.push(material.pin);
-                    linked.extend(v.related_artifacts.iter().cloned());
-                }
-                self.engine.create(
-                    &user,
-                    CreateWork {
-                        operation_id: command_operation(op),
-                        spec,
-                        related_work: v.related_work,
-                    },
-                )
-            }
-            IntakeRequest::Command(id, v) => {
-                let action = match &v.action {
-                    WorkUserAction::FollowUp {
-                        amendment,
-                        purpose,
-                        resume,
-                        answer,
-                    } => UserAction::FollowUp {
-                        spec: amendment
-                            .as_ref()
-                            .map(|a| self.amend_spec(op, *id, a, &user, &mut linked).map(Box::new))
-                            .transpose()?,
-                        purpose: *purpose,
-                        resume: *resume,
-                        answer: answer.clone(),
-                    },
-                    WorkUserAction::Append { purpose } => UserAction::AppendInput {
-                        source: original.clone(),
-                        purpose: *purpose,
-                    },
-                    WorkUserAction::Revise { spec } => UserAction::Revise {
-                        spec: Box::new(self.spec(op, spec, &user, work, &mut linked)?),
-                    },
-                    WorkUserAction::ReviewPlan { approved } => UserAction::ReviewPlan {
-                        approved: *approved,
-                    },
-                    WorkUserAction::Pause => UserAction::Pause,
-                    WorkUserAction::Resume => UserAction::Resume,
-                    WorkUserAction::Cancel => UserAction::Cancel,
-                    WorkUserAction::Retry => UserAction::Retry,
-                    WorkUserAction::Answer {
-                        attention,
-                        expected_attention_revision,
-                    } => UserAction::Answer {
-                        attention: *attention,
-                        expected_attention_revision: *expected_attention_revision,
-                    },
-                    WorkUserAction::Accept {
-                        cycle_no,
-                        spec_revision,
-                        delivery_version,
-                    } => UserAction::Accept {
-                        cycle_no: *cycle_no,
-                        spec_revision: *spec_revision,
-                        delivery_version: *delivery_version,
-                    },
-                    WorkUserAction::Reopen { spec } => UserAction::Reopen {
-                        spec: spec
-                            .as_ref()
-                            .map(|s| self.spec(op, s, &user, work, &mut linked).map(Box::new))
-                            .transpose()?,
-                    },
-                };
-                self.engine.command(
-                    &user,
-                    WorkCommand {
-                        operation_id: command_operation(op),
-                        work_id: *id,
-                        expected_revision: v.expected_revision,
-                        action,
-                    },
-                )
-            }
-        };
-        let mut receipt = match result {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                if let Some(rejection) = IntakeRejection::from_error(&error) {
-                    self.engine
-                        .store
-                        .state
-                        .apply(
-                            NS,
-                            vec![
-                                put(
-                                    format!("rejected/{op}"),
-                                    &RejectedIntake {
-                                        digest: intent.digest.clone(),
-                                        error: rejection,
-                                    },
-                                    0,
-                                )?,
-                                StateMutation::Delete {
-                                    key: format!("pending/{op}").into_bytes(),
-                                    expected_revision: Some(revision),
-                                },
-                            ],
-                        )
-                        .map_err(|_| WorkError::CommitUnknown { operation: op })?;
-                }
-                return Err(error);
-            }
-        };
-        for pin in linked {
-            self.context.associate(receipt.work_id, &pin)?;
+        if spec.coding.is_some() && spec.harness.read_only {
+            return Err(WorkError::Invalid(
+                "a coding Work requires a mutation-capable execution profile",
+            ));
         }
-        receipt.operation_id = op;
-        self.engine
-            .store
-            .state
-            .apply(
-                NS,
-                vec![
-                    put(
-                        format!("receipt/{op}"),
-                        &IntakeReceipt {
-                            digest: intent.digest.clone(),
-                            receipt: receipt.clone(),
-                        },
-                        0,
-                    )?,
-                    StateMutation::Delete {
-                        key: format!("pending/{op}").into_bytes(),
-                        expected_revision: Some(revision),
-                    },
-                ],
-            )
-            .map_err(|_| WorkError::CommitUnknown { operation: op })?;
-        self.wake.notify_one();
-        Ok(receipt)
+        if let Some(project) = &mut spec.coding {
+            if !features.contains_feature_id(crate::features::WORKSPACE_READ)
+                || !features.contains_feature_id(crate::features::WORKSPACE_WRITE)
+                || project.shell
+                    && !features.contains_feature_id(crate::features::PROCESS_SHELL)
+            {
+                return Err(WorkError::Unauthorized);
+            }
+            project
+                .resolve(&self.sandbox)
+                .map_err(|e| WorkError::Rejected(e.to_string()))?;
+        }
+        for directory in &mut spec.directories {
+            *directory = self
+                .sandbox
+                .jail(
+                    directory
+                        .to_str()
+                        .ok_or(WorkError::Invalid("directory is not UTF-8"))?,
+                )
+                .map_err(|_| WorkError::Invalid("directory is outside daemon sandbox"))?;
+            if !directory.is_dir() {
+                return Err(WorkError::Invalid("source directory does not exist"));
+            }
+        }
+        spec.directories.sort();
+        spec.directories.dedup();
+        if let Some(root) = &mut spec.harness.workspace {
+            let path = self
+                .sandbox
+                .jail(
+                    root.to_str()
+                        .ok_or(WorkError::Invalid("checkout is not UTF-8"))?,
+                )
+                .map_err(|_| WorkError::Invalid("checkout is outside daemon sandbox"))?;
+            if !spec.directories.contains(&path)
+                && !spec.coding.as_ref().is_some_and(|p| p.repository == path)
+            {
+                return Err(WorkError::Invalid(
+                    "checkout requires an exact work directory grant",
+                ));
+            }
+            *root = path;
+        }
+        if spec.harness.disclose_history
+            || spec.harness.disclose_preferences
+            || !spec.harness.preference_sources.is_empty()
+        {
+            return Err(WorkError::Invalid(
+                "Work cannot disclose personal chat history or preferences",
+            ));
+        }
+        for origin in &mut spec.web_origins {
+            *origin = exact_origin(origin)?;
+        }
+        spec.web_origins.sort();
+        spec.web_origins.dedup();
+        Ok(spec)
     }
 
-    fn spec(
+    fn build_spec(
         &self,
-        operation: OperationId,
         spec: &ResearchSpec,
-        user: &UserAuthority,
-        work: Option<WorkId>,
-        linked: &mut Vec<mmdb::context::RecordPin>,
+        related_artifacts: Vec<RecordPin>,
+        features: &FeatureSnapshot,
     ) -> WorkResult<SpecDraft> {
-        let save = |key: &str, body: &str| -> WorkResult<mmdb::context::RecordPin> {
-            Ok(self
-                .context
-                .save(SaveContent {
-                    identity: format!("intake/{operation}/{key}"),
-                    work_id: work,
-                    binding: None,
-                    run_id: None,
-                    kind: ContentKind::Note,
-                    body: body.into(),
-                    sources: vec![user.source.clone()],
-                })?
-                .pin)
-        };
-        let goal = save("goal", &spec.goal)?;
-        linked.push(goal.clone());
-        let mut requirements = Vec::new();
-        for (index, body) in spec.requirements.iter().enumerate() {
-            let key = format!("requirement-{}", index + 1);
-            let description = save(&key, body)?;
-            linked.push(description.clone());
-            requirements.push(DeliveryRequirement { key, description });
-        }
-        let mut constraints = Vec::new();
-        for (index, body) in spec.constraints.iter().enumerate() {
-            let pin = save(&format!("constraint-{index}"), body)?;
-            linked.push(pin.clone());
-            constraints.push(pin);
+        let requirements = spec
+            .requirements
+            .iter()
+            .enumerate()
+            .map(|(index, description)| DeliveryRequirement {
+                key: format!("requirement-{}", index + 1),
+                description: description.clone(),
+            })
+            .collect();
+        let mut constraints = spec.constraints.clone();
+        if !related_artifacts.is_empty() {
+            constraints.push(format!(
+                "Prior artifacts are reference material only; use the current goal and mandate. Exact sources: {}",
+                serde_json::to_string(&related_artifacts)?
+            ));
         }
         let mut resources = vec![WorkResource::WorkArtifacts];
         resources.extend(spec.directories.iter().map(|p| WorkResource::Directory {
@@ -786,8 +635,7 @@ impl WorkRuntime {
                 .iter()
                 .map(|o| WorkResource::WebOrigin { origin: o.clone() }),
         );
-        let mut actions =
-            std::collections::BTreeSet::from([WorkAction::Read, WorkAction::SaveArtifact]);
+        let mut actions = BTreeSet::from([WorkAction::Read, WorkAction::SaveArtifact]);
         if let Some(project) = &spec.coding {
             resources.push(WorkResource::CodingProject(project.clone()));
             actions.insert(WorkAction::ModifyFiles);
@@ -795,21 +643,13 @@ impl WorkRuntime {
                 actions.insert(WorkAction::ExecuteShell);
             }
         }
-        let personal_goal = spec
-            .personal_goal
-            .as_ref()
-            .map(|g| -> WorkResult<super::GoalPlan> {
-                let plan = save("goal-plan", &g.plan)?;
-                linked.push(plan.clone());
-                Ok(g.pinned(plan))
-            })
-            .transpose()?;
         Ok(SpecDraft {
-            personal_goal,
+            personal_goal: spec.personal_goal.clone(),
             harness: spec.harness.clone(),
-            goal,
-            requirements,
+            goal: spec.goal.clone(),
             constraints,
+            requirements,
+            related_artifacts,
             completion: spec.completion,
             mandate: Mandate {
                 orchestration: [WorkOrchestration::Graph, WorkOrchestration::Delegate]
@@ -817,63 +657,15 @@ impl WorkRuntime {
                     .filter(|way| {
                         self.graph_services.get().is_some()
                             && crate::work::contracts::orchestration_compiled(*way)
-                            && user.features.contains_feature_id(way.feature())
+                            && features.contains_feature_id(way.feature())
                     })
                     .collect(),
                 resources,
                 actions,
-                features: user.features.clone(),
+                features: features.clone(),
                 budget: spec.budget.clone(),
             },
         })
-    }
-
-    pub(crate) fn recover_intake(&self) -> WorkResult<()> {
-        let _write = self
-            .intake
-            .barrier
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        self.context.recover()?;
-        let mut after = None;
-        loop {
-            let page = self
-                .engine
-                .store
-                .state
-                .scan_page_after(NS, "pending/", after.as_deref(), 50, 200)
-                .map_err(WorkError::Storage)?;
-            for entry in page.entries {
-                let intent: IntakeIntent = serde_json::from_value(entry.value)?;
-                let op = intent.request.operation();
-                if intent.era != self.engine.context.era_id() {
-                    self.engine
-                        .store
-                        .state
-                        .apply(
-                            NS,
-                            vec![
-                                put(format!("invalid/{op}"), &intent.digest, 0)?,
-                                StateMutation::Delete {
-                                    key: entry.key,
-                                    expected_revision: Some(entry.revision),
-                                },
-                            ],
-                        )
-                        .map_err(WorkError::Storage)?;
-                    continue;
-                }
-                match self.finish(&intent, entry.revision) {
-                    Ok(_) => {}
-                    Err(error) if IntakeRejection::from_error(&error).is_some() => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            after = page.next_after;
-            if after.is_none() {
-                return Ok(());
-            }
-        }
     }
 }
 
@@ -886,8 +678,4 @@ pub(crate) fn exact_origin(value: &str) -> WorkResult<String> {
     }
     crate::tools::implementations::search_tools::web_origin(&url)
         .map_err(|_| WorkError::Invalid("invalid HTTP origin"))
-}
-
-fn command_operation(intake: OperationId) -> OperationId {
-    operation(&format!("intake/{intake}/command"))
 }

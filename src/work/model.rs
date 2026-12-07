@@ -15,18 +15,8 @@ pub struct WorkSpec {
 
 impl WorkSpec {
     pub(crate) fn sources(&self) -> BTreeSet<RecordPin> {
-        let mut pins = BTreeSet::from([
-            self.definition.goal.clone(),
-            self.authorization_source.clone(),
-        ]);
-        pins.extend(self.definition.constraints.iter().cloned());
-        pins.extend(self.definition.personal_goal.iter().map(|g| g.plan.clone()));
-        pins.extend(
-            self.definition
-                .requirements
-                .iter()
-                .map(|r| r.description.clone()),
-        );
+        let mut pins = BTreeSet::from([self.authorization_source.clone()]);
+        pins.extend(self.definition.related_artifacts.iter().cloned());
         pins
     }
 }

@@ -286,7 +286,7 @@ fn put(key: String, value: &impl Serialize, revision: u64) -> WorkResult<Namespa
 }
 
 #[cfg(test)]
-impl super::WorkEngine {
+impl super::WorkRuntime {
     pub(crate) fn usage_calls(
         &self,
         id: WorkId,

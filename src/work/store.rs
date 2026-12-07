@@ -83,10 +83,11 @@ pub(crate) enum CommitResult {
     OperationConflict,
 }
 
+#[derive(Clone)]
 pub(crate) struct WorkStore {
     pub(super) state: Arc<StateStore>,
     #[cfg(test)]
-    pub fail_commit_ack: std::sync::atomic::AtomicBool,
+    pub fail_commit_ack: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkStore {
@@ -124,7 +125,7 @@ impl WorkStore {
         Ok(Self {
             state,
             #[cfg(test)]
-            fail_commit_ack: std::sync::atomic::AtomicBool::new(false),
+            fail_commit_ack: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -187,6 +188,16 @@ impl WorkStore {
         }
         // A prior commit may have made the receipt visible but failed its
         // durability acknowledgement. Do not turn that read into success.
+        self.state
+            .confirm_durable()
+            .map_err(|_| WorkError::CommitUnknown { operation })?;
+        Ok(Some(stored.value.receipt))
+    }
+
+    pub(super) fn receipt(&self, operation: OperationId) -> WorkResult<Option<WorkReceipt>> {
+        let Some(stored) = self.get::<OperationRecord>(&operation_key(operation))? else {
+            return Ok(None);
+        };
         self.state
             .confirm_durable()
             .map_err(|_| WorkError::CommitUnknown { operation })?;
@@ -508,15 +519,6 @@ fn index_keys(work: &WorkState) -> Vec<String> {
         work.work_id
     );
     let mut keys = vec![format!("list/all/{suffix}")];
-    if let Some(g) = &work.personal_goal {
-        keys.push(format!(
-            "{}{suffix}",
-            super::goal::session_prefix(&g.session)
-        ));
-    }
-    if let Some(due) = work.scheduled_at() {
-        keys.push(format!("goals/due/{due:020}/{suffix}"));
-    }
     if work.active_run.is_some() {
         keys.push(format!("active/{suffix}"));
     }

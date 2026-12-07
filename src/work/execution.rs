@@ -2,8 +2,9 @@
 //! take the same short control lock. No lock is held while awaiting effects.
 use super::{
     contracts::*,
-    engine::{digest, now_ms, WorkEngine},
+    engine::{digest, now_ms},
     model::*,
+    runtime::WorkRuntime,
     store::round_key,
     transition,
 };
@@ -38,19 +39,7 @@ pub(crate) struct WorkExecutionStart {
     pub started_at: Instant,
 }
 
-impl WorkEngine {
-    /// All work-owned blocking jobs retain a lease even if their caller is
-    /// cancelled. The driver drains these jobs after joining async execution.
-    pub(super) async fn blocking<T: Send + 'static>(
-        &self,
-        call: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        self.activity.run(call).await?
-    }
-    pub(super) async fn quiesce(&self) {
-        self.activity.drain().await;
-    }
-
+impl WorkRuntime {
     pub(super) fn gate(&self, id: WorkId) -> Arc<Mutex<WorkControl>> {
         let mut gates = self.control.lock().unwrap_or_else(|e| e.into_inner());
         // Keep active owners and uncertain commits. Idle, settled gates can be
@@ -92,19 +81,22 @@ impl WorkEngine {
     pub(crate) fn reserve_execution(
         &self,
         runs: &RunEngine,
-        request: InternalCommand,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: InternalAction,
     ) -> WorkResult<ExecutionInput> {
         let InternalAction::ReserveRound {
             binding, run_id, ..
-        } = &request.action
+        } = &action
         else {
             return Err(WorkError::Invalid("expected a round reservation"));
         };
-        let id = request.work_id;
+        let id = work_id;
         let gate = self.gate(id);
         let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let op = request.operation_id;
-        let hash = digest(&("execution_reservation", &request))?;
+        let op = operation_id;
+        let hash = digest(&("execution_reservation", work_id, expected_revision, op, &action))?;
         if let Some(receipt) = self.store.replay(op, &hash)? {
             let result = Ok(receipt);
             self.refresh_control(&mut control, op, &result);
@@ -115,9 +107,9 @@ impl WorkEngine {
         if control.uncertain.is_some() {
             return Err(WorkError::Blocked("control commit requires reconciliation"));
         }
-        let mut snapshot = self.snapshot(id, request.expected_revision)?;
-        self.load_execution(&mut snapshot, &request.action)?;
-        self.verify_execution_sources(&snapshot, &request.action)?;
+        let mut snapshot = self.snapshot(id, expected_revision)?;
+        self.load_execution(&mut snapshot, &action)?;
+        self.verify_execution_sources(&snapshot, &action)?;
         let assignment: Assignment = self
             .store
             .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?
@@ -128,7 +120,7 @@ impl WorkEngine {
             .is_none()
         {
             let context = self
-                .context
+                .database
                 .context(self.access.clone())
                 .map_err(WorkError::SourceUnavailable)?;
             if context
@@ -146,7 +138,7 @@ impl WorkEngine {
         run.kind = RunKind::Work;
         run.run_id = run_id.clone();
         run.work = Some(*binding);
-        let continuation_sources = match snapshot.state.current_continuation() {
+        let mut continuation_sources: Vec<RecordPin> = match snapshot.state.current_continuation() {
             Some(cp) if cp.child.is_none() => {
                 let report: ReportProposal = self
                     .store
@@ -158,6 +150,11 @@ impl WorkEngine {
             }
             _ => Vec::new(),
         };
+        continuation_sources.extend(snapshot.spec.definition.related_artifacts.iter().cloned());
+        let mut constraints = snapshot.spec.definition.constraints.clone();
+        if let Some(plan) = &snapshot.spec.definition.personal_goal {
+            constraints.push(plan.plan.clone());
+        }
         let input = ExecutionInput {
             plan_grant: snapshot
                 .state
@@ -179,22 +176,9 @@ impl WorkEngine {
             run,
             spec_revision: snapshot.state.spec_revision,
             control_revision: snapshot.state.control_revision,
+            authorization_source: snapshot.spec.authorization_source.clone(),
             goal: snapshot.spec.definition.goal.clone(),
-            constraints: snapshot
-                .spec
-                .definition
-                .constraints
-                .iter()
-                .cloned()
-                .chain(
-                    snapshot
-                        .spec
-                        .definition
-                        .personal_goal
-                        .iter()
-                        .map(|p| p.plan.clone()),
-                )
-                .collect(),
+            constraints,
             requirements: snapshot
                 .spec
                 .definition
@@ -224,7 +208,7 @@ impl WorkEngine {
         let reservation = runs
             .reserve_work(&input)
             .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        let change = transition::internal(&snapshot, &request.action, now_ms(), true)?;
+        let change = transition::internal(&snapshot, &action, now_ms(), true)?;
         let result = self.commit_reserved(
             Some(&snapshot.state),
             &change,
@@ -270,7 +254,7 @@ impl WorkEngine {
             control.uncertain.is_none(),
             "control commit requires reconciliation"
         );
-        let context = self.context.context(self.access.clone())?;
+        let context = self.database.context(self.access.clone())?;
         let sources = spec
             .sources()
             .into_iter()
@@ -467,7 +451,7 @@ fn validate(state: &WorkState, input: &ExecutionInput) -> WorkResult<()> {
 
 #[derive(Clone)]
 struct WorkAuthority {
-    engine: Arc<WorkEngine>,
+    engine: Arc<WorkRuntime>,
     gate: Arc<Mutex<WorkControl>>,
     input: ExecutionInput,
     started_at: Instant,
@@ -623,7 +607,7 @@ impl WorkAuthority {
             call.run_id == self.input.run.run_id,
             "model call belongs to another run"
         );
-        let context = self.engine.context.context(self.engine.access.clone())?;
+        let context = self.engine.database.context(self.engine.access.clone())?;
         let sources = spec
             .sources()
             .into_iter()
@@ -666,7 +650,7 @@ impl WorkAuthority {
     fn admit_tool_sync(&self) -> anyhow::Result<()> {
         let control = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let spec = self.check(&control)?;
-        let context = self.engine.context.context(self.engine.access.clone())?;
+        let context = self.engine.database.context(self.engine.access.clone())?;
         context
             .validate_current(
                 &spec
@@ -698,16 +682,16 @@ impl WorkAuthority {
         }
         let state = self.engine.store.work(id)?;
         let operation_id = self.delivered_operation();
-        let result = self.engine.internal_locked(InternalCommand {
+        let result = self.engine.internal_locked(
+            id,
+            state.revision,
             operation_id,
-            work_id: id,
-            expected_revision: state.revision,
-            action: InternalAction::DeliverInputs {
+            InternalAction::DeliverInputs {
                 binding: self.input.run.work.expect("binding"),
                 run_id: self.input.run.run_id.clone(),
                 history,
             },
-        });
+        );
         self.engine
             .refresh_control(&mut control, operation_id, &result);
         result?;

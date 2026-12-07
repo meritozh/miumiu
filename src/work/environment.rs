@@ -265,13 +265,12 @@ impl EnvironmentRecord {
 impl WorkRuntime {
     pub fn environment(&self, work: WorkId) -> WorkResult<Option<EnvironmentRecord>> {
         Ok(self
-            .engine
             .store
             .get(&format!("environment/{work}"))?
             .map(|s| s.value))
     }
     fn save_environment(&self, record: &EnvironmentRecord, revision: u64) -> WorkResult<()> {
-        self.engine.store.persist_intent(
+        self.store.persist_intent(
             NAMESPACE,
             vec![put(
                 format!("environment/{}", record.work),
@@ -301,7 +300,7 @@ impl WorkRuntime {
             "bound repository identity has changed"
         );
         let key = format!("environment/{work}");
-        let existing = self.engine.store.get::<EnvironmentRecord>(&key)?;
+        let existing = self.store.get::<EnvironmentRecord>(&key)?;
         let (mut record, rev) = match existing {
             Some(s) => {
                 anyhow::ensure!(

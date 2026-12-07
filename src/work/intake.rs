@@ -129,7 +129,7 @@ impl WorkIntake {
         );
         let digest = blake3::hash(&encoded).to_hex().to_string();
         let key = message_key(handle.session_id(), handle.message_id());
-        let state = self.runtime.engine.store.state.clone();
+        let state = self.runtime.store.state.clone();
         let old = state.get(NS, &key)?;
         let (mut frozen, mut revision) = if let Some(entry) = old {
             let frozen: FrozenProposal = serde_json::from_value(entry.value)?;
@@ -285,7 +285,7 @@ impl WorkIntake {
             if messages.len() > 32 {
                 messages.drain(..messages.len() - 32);
             }
-            self.runtime.engine.store.persist_intent(
+            self.runtime.store.persist_intent(
                 NS,
                 vec![
                     put(key.clone(), &frozen, 0)?,
@@ -386,7 +386,7 @@ impl WorkIntake {
     /// advanced by reconnect, startup, or ordinary conversation reads.
     pub(crate) async fn repair_session(&self, session: &str) -> anyhow::Result<()> {
         let _gate = self.gate.lock().await;
-        let state = &self.runtime.engine.store.state;
+        let state = &self.runtime.store.state;
         let messages: Vec<String> = state
             .get(NS, session_index(session))?
             .map(|e| serde_json::from_value(e.value))
@@ -400,7 +400,7 @@ impl WorkIntake {
     }
 
     async fn repair_frozen(&self, key: &str) -> anyhow::Result<Vec<IntakeOutcome>> {
-        let state = &self.runtime.engine.store.state;
+        let state = &self.runtime.store.state;
         let Some(entry) = state.get(NS, key)? else {
             return Ok(vec![]);
         };
@@ -484,18 +484,13 @@ impl WorkIntake {
         view: &WorkView,
         receipt: &WorkReceipt,
     ) -> WorkResult<String> {
-        let goal = self
-            .read_text(view.work_id, &view.spec.definition.goal)
-            .unwrap_or_else(|_| "原目标文本暂不可读".into());
+        let goal = view.spec.definition.goal.as_str();
         let requirements = view
             .spec
             .definition
             .requirements
             .iter()
-            .map(|r| {
-                self.read_text(view.work_id, &r.description)
-                    .unwrap_or_else(|_| "交付要求原文暂不可读".into())
-            })
+            .map(|r| r.description.as_str())
             .collect::<Vec<_>>();
         let resources = view
             .spec
@@ -533,7 +528,17 @@ impl WorkIntake {
         work: WorkId,
         pin: &mmdb::context::RecordPin,
     ) -> WorkResult<String> {
-        let page = self.runtime.read_text(work, pin, 0, 32 * 1024)?;
+        let page = self.runtime.read(work, pin, 0, 32 * 1024)?;
+        if matches!(
+            self.runtime.content_record(work, pin)?.kind,
+            ContentKind::Note
+        ) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&page.bytes) {
+                if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
+                    return Ok(text.to_string());
+                }
+            }
+        }
         String::from_utf8(page.bytes).map_err(|_| WorkError::Invalid("work text is not UTF-8"))
     }
 }

@@ -303,10 +303,9 @@ impl WorkRuntime {
         let operation_id = operation(&format!("harness/{attempt}/submit"));
         // The same report may be replayed after it was accepted. An existing
         // receipt is exact even if later user commands changed Work revision.
-        let state = self.engine.store.work(binding.work_id)?;
+        let state = self.store.work(binding.work_id)?;
         if let Some(row) =
-            self.engine
-                .store
+            self.store
                 .get::<super::model::ReportProposal>(&super::store::report_key(
                     binding.work_id,
                     &frame.run.run_id,
@@ -318,16 +317,16 @@ impl WorkRuntime {
             );
             return Ok(());
         }
-        self.engine.internal(InternalCommand {
+        self.internal(
+            binding.work_id,
+            state.revision,
             operation_id,
-            work_id: binding.work_id,
-            expected_revision: state.revision,
-            action: InternalAction::Report {
+            InternalAction::Report {
                 binding,
                 run_id: frame.run.run_id.clone(),
                 proposal,
             },
-        })?;
+        )?;
         self.wake.notify_one();
         Ok(())
     }
@@ -342,7 +341,7 @@ impl WorkRuntime {
             .and_then(|r| r.get("work_proposal"))
             .filter(|v| !v.is_null())
         {
-            let runs = crate::runtime::run::RunEngine::new(self.engine.runtime.clone());
+            let runs = crate::runtime::run::RunEngine::new(self.runtime.clone());
             let frame = runs.reserved_input(&attempt.key.run_id)?;
             anyhow::ensure!(
                 frame.run.thread_id == attempt.session_id,

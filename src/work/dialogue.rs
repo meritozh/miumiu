@@ -49,7 +49,7 @@ pub(super) struct DialogueBasis {
 
 impl super::intake::WorkIntake {
     pub(super) fn basis(&self, handle: &UserTurnHandle) -> WorkResult<DialogueBasis> {
-        let state = &self.runtime.engine.store.state;
+        let state = &self.runtime.store.state;
         let key = format!(
             "basis/{}",
             operation(
@@ -115,7 +115,7 @@ impl super::intake::WorkIntake {
             #[serde(default)]
             millisecond_timestamps: bool,
         }
-        let state = &self.runtime.engine.store.state;
+        let state = &self.runtime.store.state;
         let key = format!("query/{identity}");
         let saved = if let Some(entry) = state.get(NS, &key)? {
             serde_json::from_value::<Saved>(entry.value)?
@@ -199,7 +199,7 @@ impl super::intake::WorkIntake {
             .context
             .present_receipt(&turn, vec![original.clone()])
             .await?;
-        let state = &self.runtime.engine.store.state;
+        let state = &self.runtime.store.state;
         let key = session_key(session);
         let old = state.get(NS, &key)?;
         let mut entries: Vec<DialogueEntry> = old

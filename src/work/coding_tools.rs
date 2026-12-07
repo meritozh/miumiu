@@ -128,14 +128,13 @@ struct Call {
 }
 impl Bound {
     fn apply(&self, writes: Vec<mmdb::StateMutation>) -> anyhow::Result<()> {
-        self.runtime.engine.store.state.apply(NAMESPACE, writes)?;
+        self.runtime.store.state.apply(NAMESPACE, writes)?;
         Ok(())
     }
     fn save_validation(&self, result: &Value) -> anyhow::Result<()> {
         let key = format!("validation/{}", self.env.work);
         let rev = self
             .runtime
-            .engine
             .store
             .get::<Value>(&key)?
             .map_or(0, |s| s.revision);
@@ -275,7 +274,7 @@ impl Bound {
         let op = super::context::operation(&format!("{}:{invocation}", self.input.run.run_id));
         let key = format!("environment-call/{}/{op}", self.env.work);
         let digest = super::engine::digest(&(name, &self.env.id, &input))?;
-        if let Some(old) = self.runtime.engine.store.get::<Call>(&key)? {
+        if let Some(old) = self.runtime.store.get::<Call>(&key)? {
             anyhow::ensure!(
                 old.value.digest == digest,
                 "invocation reused with different inputs"
@@ -301,7 +300,6 @@ impl Bound {
         let env_key = format!("environment/{}", self.env.work);
         let mut stored = self
             .runtime
-            .engine
             .store
             .require::<EnvironmentRecord>(&env_key)?;
         stored.value.check_confirmed().map_err(NoToolEffect::new)?;
@@ -449,11 +447,10 @@ impl Bound {
         let version = env.version().map_err(NoToolEffect::new)?;
         let spec = self
             .runtime
-            .engine
             .store
             .spec(self.env.work, self.input.spec_revision)?;
         let validation = current_validation(
-            &self.runtime.engine.store,
+            &self.runtime.store,
             self.env.work,
             &spec.definition.mandate.actions,
             self.input.spec_revision,
@@ -473,7 +470,7 @@ impl Bound {
                     version: 1,
                     title: "代码改动与验证".into(),
                 },
-                sources: vec![self.input.goal.clone()],
+                sources: vec![self.input.authorization_source.clone()],
                 body: serde_json::to_string_pretty(
                     &json!({"version":version,"validation":validation}),
                 )?,
@@ -488,9 +485,9 @@ impl Bound {
             ),
             0,
         )?])?;
-        let artifacts=self.input.requirements.keys().map(|requirement|json!({"requirement":requirement,"artifact":pin,"evidence":[self.input.goal]})).collect::<Vec<_>>();
+        let artifacts=self.input.requirements.keys().map(|requirement|json!({"requirement":requirement,"artifact":pin,"evidence":[self.input.authorization_source]})).collect::<Vec<_>>();
         Ok(
-            json!({"artifact":pin,"digest":version.digest,"sources":[self.input.goal],"report_artifacts":artifacts}),
+            json!({"artifact":pin,"digest":version.digest,"sources":[self.input.authorization_source],"report_artifacts":artifacts}),
         )
     }
 }

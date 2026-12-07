@@ -80,7 +80,7 @@ impl WorkDriver {
         let recovery = (|| -> WorkResult<()> {
             let mut after = None;
             loop {
-                let page = self.runtime.engine.store.unfinished(after.as_deref(), 50)?;
+                let page = self.runtime.store.unfinished(after.as_deref(), 50)?;
                 for work in page.items {
                     // A sealed report forbids further dispatch; permit its
                     // actual receipt to settle without adding a stop condition.
@@ -127,9 +127,8 @@ impl WorkDriver {
     }
 
     async fn recover(&self) -> anyhow::Result<()> {
-        self.runtime.recover_intake()?;
         let ledger =
-            crate::harness::ledger::AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+            crate::harness::ledger::AttemptLedger::new(self.runtime.runtime.shared_state());
         for record in ledger
             .pending_projections()?
             .into_iter()
@@ -141,7 +140,7 @@ impl WorkDriver {
         }
         let mut after = None;
         loop {
-            let page = self.runtime.engine.store.unfinished(after.as_deref(), 50)?;
+            let page = self.runtime.store.unfinished(after.as_deref(), 50)?;
             for work in page.items {
                 if let Some(run_id) = work.active_run.as_ref() {
                     if ledger
@@ -167,7 +166,7 @@ impl WorkDriver {
     fn visit_ready(&self, mut check: impl FnMut(WorkState) -> WorkResult<()>) -> WorkResult<()> {
         let mut after = None;
         loop {
-            let page = self.runtime.engine.store.ready(after.as_deref(), 50)?;
+            let page = self.runtime.store.ready(after.as_deref(), 50)?;
             for work in page.items {
                 check(work)?;
             }
@@ -180,16 +179,16 @@ impl WorkDriver {
 
     fn require_recovery(&self, id: WorkId, reason: RecoveryReason) -> WorkResult<()> {
         for _ in 0..8 {
-            let state = self.runtime.engine.store.work(id)?;
+            let state = self.runtime.store.work(id)?;
             if state.outcome.is_some() || state.recovery.contains(&reason) {
                 return Ok(());
             }
-            match self.runtime.engine.internal(InternalCommand {
-                operation_id: operation(&format!("recovery/{id}/{}/{reason:?}", state.revision)),
-                work_id: id,
-                expected_revision: state.revision,
-                action: InternalAction::RequireRecovery { reason },
-            }) {
+            match self.runtime.internal(
+                id,
+                state.revision,
+                operation(&format!("recovery/{id}/{}/{reason:?}", state.revision)),
+                InternalAction::RequireRecovery { reason },
+            ) {
                 Err(WorkError::RevisionConflict { .. }) => continue,
                 result => return result.map(|_| ()),
             }
@@ -207,12 +206,12 @@ impl WorkDriver {
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             let _work = work_gate.lock().unwrap_or_else(|e| e.into_inner());
-            self.runtime.engine.store.work(id)?
+            self.runtime.store.work(id)?
         };
         if self.stopping.load(Ordering::Acquire) || !initial.can_run() {
             return Ok(None);
         }
-        let spec = self.runtime.engine.store.spec(id, initial.spec_revision)?;
+        let spec = self.runtime.store.spec(id, initial.spec_revision)?;
         self.validate_dispatch(&initial, &spec)?;
         let environment = CodingProject::from_resources(&spec.definition.mandate.resources)
             .map(|project| self.runtime.prepare_environment(id, project))
@@ -225,7 +224,7 @@ impl WorkDriver {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let _work = work_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let mut work = self.runtime.engine.store.work(id)?;
+        let mut work = self.runtime.store.work(id)?;
         if self.stopping.load(Ordering::Acquire)
             || !work.can_run()
             || work.revision != initial.revision
@@ -233,21 +232,21 @@ impl WorkDriver {
             return Ok(None);
         }
         if work.assignment.is_none() {
-            self.runtime.engine.internal(InternalCommand {
-                operation_id: operation(&format!("assign/{}/{}", work.work_id, work.revision)),
-                work_id: work.work_id,
-                expected_revision: work.revision,
-                action: InternalAction::Assign {
+            self.runtime.internal(
+                work.work_id,
+                work.revision,
+                operation(&format!("assign/{}/{}", work.work_id, work.revision)),
+                InternalAction::Assign {
                     session_id: format!("work-{}-{}", work.work_id, work.cycle_no),
                     environment_id: environment.as_ref().map(|e| e.id.clone()),
                 },
-            })?;
-            work = self.runtime.engine.store.work(work.work_id)?;
+            )?;
+            work = self.runtime.store.work(work.work_id)?;
         }
         let mut inputs = Vec::new();
         let mut after = None;
         loop {
-            let page: Page<WorkInput> = self.runtime.engine.store.page(
+            let page: Page<WorkInput> = self.runtime.store.page(
                 &format!("pending_input/{}/{:020}/", work.work_id, work.cycle_no),
                 after.as_deref(),
                 50,
@@ -267,23 +266,20 @@ impl WorkDriver {
         }
         let continuation = work.current_continuation().map(|cp| format!("Predecessor run {}. Use its durable checkpoint and original history. Read the referenced work source at {}.", cp.run_id, serde_json::to_string(&cp.next_action).expect("record pin"))).unwrap_or_default();
         let run_id = uuid::Uuid::new_v4().to_string();
-        let input = self.runtime.engine.reserve_execution(
+        let input = self.runtime.reserve_execution(
             &self.runs,
-            InternalCommand {
-                operation_id: operation(&format!("reserve/{run_id}")),
-                work_id: work.work_id,
-                expected_revision: work.revision,
-                action: InternalAction::ReserveRound {
-                    binding: work.binding().expect("assignment"),
-                    run_id,
-                    inputs,
-                },
+            work.work_id,
+            work.revision,
+            operation(&format!("reserve/{run_id}")),
+            InternalAction::ReserveRound {
+                binding: work.binding().expect("assignment"),
+                run_id,
+                inputs,
             },
         )?;
         let mut start = super::tools::assemble(&self.runtime, &input, &spec.definition)
             .and_then(|tools| {
                 self.runtime
-                    .engine
                     .claim_execution(&self.runs, &self.tools, input.clone(), tools)
             })
             .map_err(|e| {
@@ -342,7 +338,7 @@ impl WorkDriver {
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
         use crate::harness::ledger::{AttemptLedger, AttemptPhase};
-        let ledger = AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+        let ledger = AttemptLedger::new(self.runtime.runtime.shared_state());
         let current = ledger
             .current(&attempt.key.run_id)?
             .ok_or_else(|| anyhow::anyhow!("attempt missing"))?;
@@ -353,7 +349,7 @@ impl WorkDriver {
         let binding = current
             .work
             .ok_or_else(|| anyhow::anyhow!("not a Work attempt"))?;
-        let scoped = self.runtime.engine.store.work(binding.work_id)?;
+        let scoped = self.runtime.store.work(binding.work_id)?;
         if scoped.active_run.as_deref() != Some(&attempt.key.run_id) {
             // A later revision or round has already consumed the old outcome.
             return ledger.ack_projection(&current.key);
@@ -382,15 +378,14 @@ impl WorkDriver {
 
     fn settle(&self, id: WorkId) -> anyhow::Result<()> {
         let ledger =
-            crate::harness::ledger::AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+            crate::harness::ledger::AttemptLedger::new(self.runtime.runtime.shared_state());
         for _ in 0..8 {
-            let work = self.runtime.engine.store.work(id)?;
+            let work = self.runtime.store.work(id)?;
             let Some(run_id) = work.active_run.as_ref() else {
                 return Ok(());
             };
             let round: ExecutionRound = self
                 .runtime
-                .engine
                 .store
                 .require::<ExecutionRound>(&round_key(id, run_id))?
                 .value;
@@ -455,7 +450,6 @@ impl WorkDriver {
             }
             let report = self
                 .runtime
-                .engine
                 .store
                 .get::<super::model::ReportProposal>(&super::store::report_key(id, run_id))?;
             let mut report_succeeded =
@@ -517,16 +511,16 @@ impl WorkDriver {
                 Some(RunStatus::Failed) => RoundOutcome::Failed,
                 _ => RoundOutcome::Interrupted,
             };
-            match self.runtime.engine.internal(InternalCommand {
-                operation_id: operation(&format!("settle/{run_id}/{}", work.revision)),
-                work_id: id,
-                expected_revision: work.revision,
-                action: InternalAction::FinishRound {
+            match self.runtime.internal(
+                id,
+                work.revision,
+                operation(&format!("settle/{run_id}/{}", work.revision)),
+                InternalAction::FinishRound {
                     binding: round.binding,
                     run_id: run_id.clone(),
                     outcome,
                 },
-            }) {
+            ) {
                 Err(WorkError::RevisionConflict { .. }) => continue,
                 result => {
                     result?;

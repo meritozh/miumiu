@@ -345,7 +345,7 @@ impl AttemptCoordinator {
                     .get()
                     .and_then(|w| w.upgrade())
                     .context("Work budget authority unavailable")?;
-                Ok(authority.engine.store.usage(b.work_id)?)
+                Ok(authority.store.usage(b.work_id)?)
             })
             .transpose()
     }

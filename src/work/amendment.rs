@@ -1,44 +1,39 @@
 //! Incremental specifications preserve every field the human did not change.
-use super::context::SaveContent;
 use super::*;
-use mmdb::{context::RecordPin, native_memory::OperationId};
 use std::collections::BTreeSet;
 
 pub use miumiu_contracts::work::{AttentionVersion, BudgetAmendment, SpecAmendment, TextAmendment};
+
 impl WorkRuntime {
-    /// Validate all references and resource changes before freezing an intent.
-    pub(super) fn normalize_amendment(
+    pub(super) fn apply_amendment(
         &self,
         work: miumiu_core::WorkId,
         mut patch: SpecAmendment,
         features: &miumiu_core::FeatureSnapshot,
-    ) -> WorkResult<SpecAmendment> {
-        let base = self.engine.store.spec(work, patch.base_spec_revision)?;
-        let state = self.engine.store.work(work)?;
-        if let Some(plan) = &patch.personal_goal {
-            plan.validate()?;
-            self.engine
-                .runtime
-                .assert_chat_session(&plan.session)
-                .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))?;
-        }
+    ) -> WorkResult<SpecDraft> {
+        let mut spec = self.store.spec(work, patch.base_spec_revision)?.definition;
+        let state = self.store.work(work)?;
         if state.spec_revision != patch.base_spec_revision {
             return Err(WorkError::RevisionConflict {
                 expected: patch.base_spec_revision,
                 actual: state.spec_revision,
             });
         }
-        if patch.goal.as_ref().is_some_and(|s| s.trim().is_empty())
+        if let Some(plan) = &patch.personal_goal {
+            plan.validate()?;
+            self.runtime
+                .assert_chat_session(&plan.session)
+                .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))?;
+        }
+        if patch
+            .goal
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 32 * 1024)
             || patch.requirements.len() > 32
             || patch.constraints.len() > 64
         {
             return Err(WorkError::Invalid("empty goal or too many text amendments"));
         }
-        validate_text_changes(
-            &patch.requirements,
-            base.definition.requirements.iter().map(|r| &r.description),
-        )?;
-        validate_text_changes(&patch.constraints, base.definition.constraints.iter())?;
         if patch.add_directories.len()
             + patch.remove_directories.len()
             + patch.add_web_origins.len()
@@ -47,10 +42,17 @@ impl WorkRuntime {
         {
             return Err(WorkError::LimitExceeded);
         }
+        validate_amendment_targets(
+            &patch.requirements,
+            &spec.requirements,
+            |r, target| r.key == target || r.description == target,
+        )?;
+        validate_amendment_targets(&patch.constraints, &spec.constraints, |c, target| {
+            c == target
+        })?;
         for path in &mut patch.add_directories {
             if !features.contains_feature_id(crate::features::WORKSPACE_READ)
-                || !base
-                    .definition
+                || !spec
                     .mandate
                     .features
                     .contains_feature_id(crate::features::WORKSPACE_READ)
@@ -70,8 +72,7 @@ impl WorkRuntime {
         }
         for origin in &mut patch.add_web_origins {
             if !features.contains_feature_id(crate::features::NETWORK_WEB)
-                || !base
-                    .definition
+                || !spec
                     .mandate
                     .features
                     .contains_feature_id(crate::features::NETWORK_WEB)
@@ -84,12 +85,11 @@ impl WorkRuntime {
             *origin = super::runtime::exact_origin(origin)?;
         }
         for path in &patch.remove_directories {
-            if !base
-                .definition
+            if !spec
                 .mandate
                 .resources
                 .iter()
-                .any(|r| matches!(r, WorkResource::Directory {path: p, ..} if p == path))
+                .any(|r| matches!(r, WorkResource::Directory { path: p, .. } if p == path))
             {
                 return Err(WorkError::Invalid(
                     "removed directory does not name an existing grant",
@@ -97,117 +97,76 @@ impl WorkRuntime {
             }
         }
         for origin in &patch.remove_web_origins {
-            if !base
-                .definition
+            if !spec
                 .mandate
                 .resources
                 .iter()
-                .any(|r| matches!(r, WorkResource::WebOrigin {origin: o} if o == origin))
+                .any(|r| matches!(r, WorkResource::WebOrigin { origin: o } if o == origin))
             {
                 return Err(WorkError::Invalid(
                     "removed origin does not name an existing grant",
                 ));
             }
         }
-        let retained_requirements = base.definition.requirements.len()
-            + patch
-                .requirements
-                .iter()
-                .filter(|v| matches!(v, TextAmendment::Add { .. }))
-                .count()
-            - patch
-                .requirements
-                .iter()
-                .filter(|v| matches!(v, TextAmendment::Remove { .. }))
-                .count();
-        if retained_requirements == 0 || retained_requirements > MAX_DELIVERABLES {
+        if let Some(plan) = patch.personal_goal {
+            spec.personal_goal = Some(plan);
+        }
+        if let Some(goal) = patch.goal {
+            spec.goal = goal;
+        }
+        let mut next_requirement_id = spec.requirements.len() + 1;
+        for change in patch.requirements {
+            match change {
+                TextAmendment::Add { text } => {
+                    while spec
+                        .requirements
+                        .iter()
+                        .any(|r| r.key == format!("requirement-{next_requirement_id}"))
+                    {
+                        next_requirement_id += 1;
+                    }
+                    let key = format!("requirement-{next_requirement_id}");
+                    next_requirement_id += 1;
+                    spec.requirements.push(DeliveryRequirement {
+                        key,
+                        description: text,
+                    });
+                }
+                TextAmendment::Replace { target, text } => {
+                    let item = spec
+                        .requirements
+                        .iter_mut()
+                        .find(|r| r.key == target || r.description == target)
+                        .ok_or(WorkError::Invalid("requirement target not found"))?;
+                    item.description = text;
+                }
+                TextAmendment::Remove { target } => {
+                    spec.requirements
+                        .retain(|r| r.key != target && r.description != target);
+                }
+            }
+        }
+        if spec.requirements.is_empty() || spec.requirements.len() > MAX_DELIVERABLES {
             return Err(WorkError::Invalid(
                 "a bounded delivery agreement must remain",
             ));
         }
-        Ok(patch)
-    }
-
-    pub(super) fn amend_spec(
-        &self,
-        operation: OperationId,
-        work: miumiu_core::WorkId,
-        patch: &SpecAmendment,
-        user: &UserAuthority,
-        linked: &mut Vec<RecordPin>,
-    ) -> WorkResult<SpecDraft> {
-        let mut spec = self
-            .engine
-            .store
-            .spec(work, patch.base_spec_revision)?
-            .definition;
-        let save = |key: &str, text: &str| -> WorkResult<RecordPin> {
-            Ok(self
-                .context
-                .save(SaveContent {
-                    identity: format!("intake/{operation}/amend/{key}"),
-                    work_id: Some(work),
-                    binding: None,
-                    run_id: None,
-                    kind: ContentKind::Note,
-                    body: text.into(),
-                    sources: vec![user.source.clone()],
-                })?
-                .pin)
-        };
-        if let Some(plan) = &patch.personal_goal {
-            let pin = save("goal-plan", &plan.plan)?;
-            linked.push(pin.clone());
-            spec.personal_goal = Some(plan.pinned(pin));
-        }
-        if let Some(goal) = &patch.goal {
-            spec.goal = save("goal", goal)?;
-            linked.push(spec.goal.clone());
-        }
-        for (index, change) in patch.requirements.iter().enumerate() {
-            let key = format!("requirement-{operation}-{index}");
+        for change in patch.constraints {
             match change {
-                TextAmendment::Add { text } => {
-                    let pin = save(&key, text)?;
-                    linked.push(pin.clone());
-                    spec.requirements.push(DeliveryRequirement {
-                        key,
-                        description: pin,
-                    });
-                }
-                TextAmendment::Replace { reference, text } => {
+                TextAmendment::Add { text } => spec.constraints.push(text),
+                TextAmendment::Replace { target, text } => {
                     let item = spec
-                        .requirements
-                        .iter_mut()
-                        .find(|r| &r.description == reference)
-                        .ok_or(WorkError::Invalid("requirement reference changed"))?;
-                    item.description = save(&key, text)?;
-                    linked.push(item.description.clone());
-                }
-                TextAmendment::Remove { reference } => {
-                    spec.requirements.retain(|r| &r.description != reference)
-                }
-            }
-        }
-        for (index, change) in patch.constraints.iter().enumerate() {
-            let key = format!("constraint-{index}");
-            match change {
-                TextAmendment::Add { text } => {
-                    let pin = save(&key, text)?;
-                    linked.push(pin.clone());
-                    spec.constraints.push(pin);
-                }
-                TextAmendment::Replace { reference, text } => {
-                    let pin = spec
                         .constraints
                         .iter_mut()
-                        .find(|r| *r == reference)
-                        .ok_or(WorkError::Invalid("constraint reference changed"))?;
-                    *pin = save(&key, text)?;
-                    linked.push(pin.clone());
+                        .find(|c| **c == target)
+                        .ok_or(WorkError::Invalid("constraint target not found"))?;
+                    *item = text;
                 }
-                TextAmendment::Remove { reference } => spec.constraints.retain(|r| r != reference),
+                TextAmendment::Remove { target } => spec.constraints.retain(|c| c != &target),
             }
+        }
+        if spec.constraints.len() > 64 {
+            return Err(WorkError::Invalid("too many constraints"));
         }
         spec.mandate.resources.retain(|r| match r {
             WorkResource::Directory { path, .. } => !patch.remove_directories.contains(path),
@@ -216,16 +175,16 @@ impl WorkRuntime {
         });
         for resource in patch
             .add_directories
-            .iter()
+            .into_iter()
             .map(|p| WorkResource::Directory {
-                path: p.clone(),
+                path: p,
                 writable: false,
             })
             .chain(
                 patch
                     .add_web_origins
-                    .iter()
-                    .map(|o| WorkResource::WebOrigin { origin: o.clone() }),
+                    .into_iter()
+                    .map(|o| WorkResource::WebOrigin { origin: o }),
             )
         {
             if !spec.mandate.resources.contains(&resource) {
@@ -253,9 +212,7 @@ impl WorkRuntime {
                 })
                 .ok_or(WorkError::Invalid("no coding environment"))?;
             if shell
-                && (!user
-                    .features
-                    .contains_feature_id(crate::features::PROCESS_SHELL)
+                && (!features.contains_feature_id(crate::features::PROCESS_SHELL)
                     || !spec
                         .mandate
                         .features
@@ -284,23 +241,28 @@ impl WorkRuntime {
     }
 }
 
-fn validate_text_changes<'a>(
+fn validate_amendment_targets<T>(
     changes: &[TextAmendment],
-    original: impl Iterator<Item = &'a RecordPin>,
+    existing: &[T],
+    matches: impl Fn(&T, &str) -> bool,
 ) -> WorkResult<()> {
-    let existing: BTreeSet<_> = original.collect();
     let mut edited = BTreeSet::new();
     for change in changes {
-        let (reference, text) = match change {
+        let (target, text) = match change {
             TextAmendment::Add { text } => (None, Some(text)),
-            TextAmendment::Replace { reference, text } => (Some(reference), Some(text)),
-            TextAmendment::Remove { reference } => (Some(reference), None),
+            TextAmendment::Replace { target, text } => (Some(target), Some(text)),
+            TextAmendment::Remove { target } => (Some(target), None),
         };
         if text.is_some_and(|s| s.trim().is_empty() || s.len() > 32 * 1024) {
             return Err(WorkError::Invalid("invalid amendment text"));
         }
-        if let Some(pin) = reference {
-            if !existing.contains(pin) || !edited.insert(pin) {
+        if let Some(target) = target {
+            let Some(index) = existing.iter().position(|item| matches(item, target)) else {
+                return Err(WorkError::Invalid(
+                    "amendment needs a unique exact prior reference",
+                ));
+            };
+            if !edited.insert(index) {
                 return Err(WorkError::Invalid(
                     "amendment needs a unique exact prior reference",
                 ));

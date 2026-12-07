@@ -35,17 +35,16 @@ pub struct ExecutionInput {
     pub run: RunContext,
     pub spec_revision: u64,
     pub control_revision: u64,
-    pub goal: RecordPin,
-    pub constraints: Vec<RecordPin>,
-    pub requirements: BTreeMap<String, RecordPin>,
+    pub authorization_source: RecordPin,
+    pub goal: String,
+    pub constraints: Vec<String>,
+    pub requirements: BTreeMap<String, String>,
     pub inputs: Vec<ExecutionSource>,
 }
 impl ExecutionInput {
     pub fn sources(&self) -> Vec<RecordPin> {
-        let mut sources = BTreeSet::from([self.goal.clone()]);
-        sources.extend(self.constraints.iter().cloned());
+        let mut sources = BTreeSet::from([self.authorization_source.clone()]);
         sources.extend(self.continuation_sources.iter().cloned());
-        sources.extend(self.requirements.values().cloned());
         sources.extend(self.inputs.iter().map(|input| input.source.clone()));
         sources.into_iter().collect()
     }

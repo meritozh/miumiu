@@ -321,7 +321,7 @@ impl ChildTool {
         invocation: &str,
     ) -> anyhow::Result<Value> {
         let binding = self.input.run.work.expect("work input");
-        let store = GraphStore::new(self.runtime.engine.runtime.clone());
+        let store = GraphStore::new(self.runtime.runtime.clone());
         let run = store
             .get_run(id)?
             .ok_or_else(|| anyhow::anyhow!("unknown child"))?
@@ -367,12 +367,11 @@ impl ChildTool {
         ));
         let engine = self.engine(owner, child, snap, planner);
         if let Some(decision) = pending_decision(&run) {
-            let state = self.runtime.engine.store.work(binding.work_id)?;
+            let state = self.runtime.store.work(binding.work_id)?;
             let key =
                 super::store::numbered(binding.work_id, "attention", state.attention_sequence);
             let answered = self
                 .runtime
-                .engine
                 .store
                 .get::<super::Attention>(&key)?
                 .and_then(|row| {
@@ -418,7 +417,7 @@ impl ChildTool {
             .get()
             .expect("work graph services");
         GraphEngine::new(
-            GraphStore::new(self.runtime.engine.runtime.clone()),
+            GraphStore::new(self.runtime.runtime.clone()),
             Arc::new(WorkNodeExecutor {
                 context: services.context.clone(),
                 sources: self.input.guard_sources(),
@@ -526,12 +525,12 @@ impl WorkRuntime {
             "body",
             format!("子执行 {} 正在等待人工核对。", child.execution_id),
         )?;
-        let state = self.engine.store.work(binding.work_id)?;
-        self.engine.internal(InternalCommand {
-            operation_id: super::context::operation(&identity),
-            work_id: binding.work_id,
-            expected_revision: state.revision,
-            action: InternalAction::Report {
+        let state = self.store.work(binding.work_id)?;
+        self.internal(
+            binding.work_id,
+            state.revision,
+            super::context::operation(&identity),
+            InternalAction::Report {
                 binding,
                 run_id: input.run.run_id.clone(),
                 proposal: ReportDraft {
@@ -546,7 +545,7 @@ impl WorkRuntime {
                     },
                 },
             },
-        })?;
+        )?;
         self.wake.notify_one();
         Ok(child_result(run))
     }
@@ -645,20 +644,30 @@ fn linear_graph(steps: Vec<(NodeKind, EffectClass, Vec<NodeInputBinding>)>) -> G
 }
 
 pub(super) fn read_decision(
-    engine: &super::WorkEngine,
+    runtime: &super::WorkRuntime,
     source: &mmdb::context::RecordPin,
     child: &ChildDecision,
 ) -> WorkResult<bool> {
-    let page = super::text::text_page(engine, source, 0, 64 * 1024)?;
+    let page = runtime
+        .database
+        .context(runtime.access.clone())
+        .map_err(WorkError::SourceUnavailable)?
+        .read_payload(source, 0, 64 * 1024)
+        .map_err(WorkError::SourceUnavailable)?;
     if page.next_offset.is_some() {
         return Err(WorkError::LimitExceeded);
     }
     let raw = String::from_utf8(page.bytes)
         .map_err(|_| WorkError::Invalid("invalid decision encoding"))?;
-    let answer = match serde_json::from_str::<super::runtime::IntakeRequest>(&raw) {
-        Ok(super::runtime::IntakeRequest::Command(_, cmd)) => cmd.text,
-        _ => raw,
-    };
+    let answer = serde_json::from_str::<super::WorkCommandRequest>(&raw)
+        .map(|cmd| cmd.text)
+        .or_else(|_| {
+            serde_json::from_str::<super::runtime::IntakeRequest>(&raw).map(|req| match req {
+                super::runtime::IntakeRequest::Command(_, cmd) => cmd.text,
+                super::runtime::IntakeRequest::Create(v) => v.spec.goal,
+            })
+        })
+        .unwrap_or(raw);
     match (child.reason, answer.trim()) {
         (GraphSuspensionReason::Approval, "批准")
         | (GraphSuspensionReason::EffectUnknown, "确认已发生") => Ok(true),
@@ -667,7 +676,7 @@ pub(super) fn read_decision(
         _ => Err(WorkError::Invalid("请使用此节点列出的确切选项回答")),
     }
 }
-impl super::WorkEngine {
+impl super::WorkRuntime {
     pub(super) fn retire_withdrawn_children(
         &self,
         change: &mut super::model::Change,
@@ -777,7 +786,7 @@ impl super::WorkEngine {
 }
 impl WorkRuntime {
     pub(super) fn graph_guidance(&self, id: miumiu_core::WorkId, cycle: u64) -> WorkResult<String> {
-        let children = GraphStore::new(self.engine.runtime.clone())
+        let children = GraphStore::new(self.runtime.clone())
             .work_children(id, cycle)
             .map_err(|e| WorkError::Corrupt(e.to_string()))?;
         let pending = children.iter().find(|g| {

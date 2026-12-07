@@ -46,7 +46,7 @@ fn coding(runtime: &WorkRuntime, f: &Fixture, repo: &Path, shell: bool) -> (Work
         .create(crate::features::standard_snapshot(), r)
         .unwrap()
         .work_id;
-    let spec = runtime.engine.store.spec(id, 1).unwrap();
+    let spec = runtime.store.spec(id, 1).unwrap();
     (
         id,
         CodingProject::from_resources(&spec.definition.mandate.resources)
@@ -149,7 +149,6 @@ fn b1_intent_reconciles_checkout_and_stops_on_replacement() {
     let repo = repository(&f);
     let (work, project) = coding(&runtime, &f, &repo, false);
     let header = runtime
-        .engine
         .store
         .state
         .get(NAMESPACE, "meta/schema")
@@ -161,7 +160,6 @@ fn b1_intent_reconciles_checkout_and_stops_on_replacement() {
     // The checkout exists and is registered; the successful preparation receipt is missing.
     env.status = EnvironmentStatus::Preparing;
     runtime
-        .engine
         .store
         .state
         .apply(NAMESPACE, vec![put(key.clone(), &env, 2).unwrap()])
@@ -177,7 +175,6 @@ fn b1_intent_reconciles_checkout_and_stops_on_replacement() {
     assert_eq!(fs::read(env.directory.join("private")).unwrap(), b"keep");
     assert_eq!(
         runtime
-            .engine
             .store
             .require::<EnvironmentRecord>(&key)
             .unwrap()
@@ -270,7 +267,7 @@ async fn renamed_child_write_and_ignored_input_govern_delivery_acceptance() {
     let artifacts =
         serde_json::from_value::<Vec<ArtifactEvidence>>(frozen["report_artifacts"].clone())
             .unwrap();
-    crate::work::coding_tools::check_delivery(&f.engine.store, id, &artifacts).unwrap();
+    crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).unwrap();
     fs::write(env.directory.join("local.conf"), "fail").unwrap();
-    assert!(crate::work::coding_tools::check_delivery(&f.engine.store, id, &artifacts).is_err());
+    assert!(crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).is_err());
 }

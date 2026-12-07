@@ -71,26 +71,16 @@ fn ready_work_keeps_commit_order_when_wall_clock_moves_backwards() {
     let mut expected = Vec::new();
     for at_ms in [2000, 1000] {
         let user = f.user("queue this work");
-        let request = CreateWork {
-            operation_id: OperationId::new(),
-            spec: f.spec(&user, CompletionPolicy::HumanReview),
-            related_work: None,
-        };
-        let change = crate::work::transition::create(&request, &user, at_ms).unwrap();
+        let spec = f.spec(&user, CompletionPolicy::HumanReview);
+        let change = crate::work::transition::create(&spec, None, &user, at_ms).unwrap();
         let receipt = f
-            .engine
-            .commit_reserved(
-                None,
-                &change,
-                request.operation_id,
-                "queue order fixture",
-                None,
-            )
+            .work
+            .commit_reserved(None, &change, OperationId::new(), "queue order fixture", None)
             .unwrap();
         expected.push(receipt.work_id);
     }
     let f = f.reopen();
-    let ready = f.engine.store.ordinary_ready(None, 2).unwrap();
+    let ready = f.work.store.ordinary_ready(None, 2).unwrap();
     assert_eq!(
         ready
             .items
@@ -102,18 +92,16 @@ fn ready_work_keeps_commit_order_when_wall_clock_moves_backwards() {
 }
 
 #[test]
-fn content_ack_loss_reopens_exact_original_and_cleared_era_never_replays() {
+fn work_context_enforces_idempotency_ownership_and_source_withdrawal() {
     let f = Fixture::new();
-    let content = WorkContext::new(f.engine.clone());
-    content.fail_after_mmdb.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        content.save(source("original")),
-        Err(WorkError::CommitUnknown { .. })
-    ));
-    drop(content);
-    let f = f.reopen();
-    let content = WorkContext::new(f.engine.clone());
-    content.recover().unwrap();
+    let id = f.create(CompletionPolicy::HumanReview);
+    let other = f.create(CompletionPolicy::HumanReview);
+    let content = WorkContext::new(
+        f.work.store.clone(),
+        f.runtime.clone(),
+        f.db.clone(),
+        f.work.access.clone(),
+    );
     let first = content.save(source("original")).unwrap();
     let repeated = content.save(source("original")).unwrap();
     assert_eq!(first.pin, repeated.pin);
@@ -123,25 +111,37 @@ fn content_ack_loss_reopens_exact_original_and_cleared_era_never_replays() {
         content.save(conflict),
         Err(WorkError::IdempotencyConflict)
     ));
-    content.fail_after_mmdb.store(true, Ordering::SeqCst);
-    assert!(content.save(source("pending-before-reset")).is_err());
+    assert!(matches!(
+        content.owned(id, &first.pin),
+        Err(WorkError::Unauthorized)
+    ));
+    content.associate_record(id, &first).unwrap();
+    content.associate_record(id, &first).unwrap();
+    assert_eq!(content.owned(id, &first.pin).unwrap().pin, first.pin);
+    assert!(matches!(
+        content.owned(other, &first.pin),
+        Err(WorkError::Unauthorized)
+    ));
     drop(content);
-    // A fresh context era with the existing state journal is the reset boundary.
+
+    let f = f.reopen();
+    let content = WorkContext::new(
+        f.work.store.clone(),
+        f.runtime.clone(),
+        f.db.clone(),
+        f.work.access.clone(),
+    );
+    assert_eq!(content.owned(id, &first.pin).unwrap().pin, first.pin);
     let replacement =
         Arc::new(MemoryDatabase::create_context(f.dir.path().join("new-era")).unwrap());
-    let engine =
-        Arc::new(WorkEngine::new(f.runtime.clone(), replacement.clone(), "local-user").unwrap());
-    let content = WorkContext::new(engine);
-    content.recover().unwrap();
-    assert!(content.save(source("pending-before-reset")).is_err());
-    assert_eq!(
-        replacement
-            .context(ContextAccess::new("local-user", Actor::System))
-            .unwrap()
-            .history_position("work-intake")
-            .unwrap(),
-        0
-    );
+    let sandbox =
+        crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
+    let work = WorkRuntime::new(f.runtime.clone(), replacement.clone(), "local-user", sandbox)
+        .unwrap();
+    assert!(matches!(
+        work.context.owned(id, &first.pin),
+        Err(WorkError::SourceUnavailable(_))
+    ));
 }
 
 #[test]
@@ -162,13 +162,15 @@ fn intake_retries_preserve_originals_and_cas_without_rebasing() {
     ));
     let id = first.work_id;
     let initial = f.view(id);
-    let read = runtime
-        .read(id, &initial.spec.definition.goal, 0, 65536)
-        .unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&read.bytes).unwrap()["text"],
+        initial.spec.definition.goal,
         "Compare the supplied source and save an evidence-linked report"
     );
+    let read = runtime
+        .read(id, &initial.spec.authorization_source, 0, 65536)
+        .unwrap();
+    let raw_text = String::from_utf8(read.bytes).unwrap();
+    assert!(raw_text.contains("Compare the supplied source and save an evidence-linked report"));
     let pause = WorkCommandRequest {
         operation_id: OperationId::new(),
         expected_revision: initial.revision,
@@ -186,15 +188,17 @@ fn intake_retries_preserve_originals_and_cas_without_rebasing() {
         matches!(runtime.command(features(), id, stale.clone()), Err(WorkError::RevisionConflict { actual, .. }) if actual == receipt.revision)
     );
     command(&runtime, &f, id, WorkUserAction::Resume);
-    assert!(
-        matches!(runtime.command(features(), id, stale), Err(WorkError::RevisionConflict { actual, .. }) if actual == receipt.revision)
-    );
+    assert!(matches!(
+        runtime.command(features(), id, stale),
+        Err(WorkError::RevisionConflict { expected, actual })
+            if expected == initial.revision && actual > receipt.revision
+    ));
     let other = runtime
         .create(features(), create_request(&f))
         .unwrap()
         .work_id;
     assert!(matches!(
-        runtime.read(other, &initial.spec.definition.goal, 0, 1024),
+        runtime.read(other, &initial.spec.authorization_source, 0, 1024),
         Err(WorkError::Unauthorized)
     ));
     let mut outside = create_request(&f);
@@ -235,7 +239,7 @@ async fn driver_reports_waits_resumes_and_delivers_only_after_terminal_receipts(
     )
     .unwrap();
     let view = f.view(id);
-    let goal = view.spec.definition.goal.clone();
+    let goal = view.spec.authorization_source.clone();
     let artifact = runtime
         .context
         .save(SaveContent {
@@ -411,7 +415,7 @@ async fn recovery_requires_a_matching_report_tool_receipt_even_with_completed_ru
         .handler
         .clone();
     let mut start = f
-        .engine
+        .work
         .claim_execution(&runs, &registry, input.clone(), grants)
         .unwrap()
         .unwrap();
@@ -810,7 +814,7 @@ async fn failed_stop_receipt_still_reclaims_the_execution_task() {
     tokio::time::timeout(Duration::from_secs(15), model.entered.notified())
         .await
         .unwrap();
-    f.engine.store.fail_commit_ack.store(true, Ordering::SeqCst);
+    f.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
     let result = tokio::time::timeout(Duration::from_secs(3), driver.stop(Duration::from_secs(2)))
         .await
         .unwrap();

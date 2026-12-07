@@ -1,4 +1,4 @@
-use super::{contracts::*, model::*, WorkEngine};
+use super::{contracts::*, model::*, WorkRuntime};
 use crate::runtime::store::RuntimeStore;
 use miumiu_core::{FeatureSnapshot, WorkBinding, WorkId};
 use mmdb::context::{ContextAccess, HistoryInput, HistoryKind, RecordPin};
@@ -10,7 +10,7 @@ use std::{
 
 struct Fixture {
     dir: tempfile::TempDir,
-    engine: Arc<WorkEngine>,
+    work: Arc<WorkRuntime>,
     runtime: Arc<RuntimeStore>,
     db: Arc<MemoryDatabase>,
 }
@@ -26,40 +26,40 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(RuntimeStore::open(dir.path().join("state")).unwrap());
         let db = Arc::new(MemoryDatabase::create_context(dir.path().join("context")).unwrap());
-        let engine = Arc::new(WorkEngine::new(runtime.clone(), db.clone(), "local-user").unwrap());
+        let sandbox =
+            crate::tools::sandbox::Sandbox::new(dir.path().to_owned(), Default::default()).unwrap();
+        let work = WorkRuntime::new(runtime.clone(), db.clone(), "local-user", sandbox).unwrap();
         Self {
             dir,
-            engine,
+            work,
             runtime,
             db,
         }
     }
 
     fn work_runtime(&self) -> Arc<crate::work::WorkRuntime> {
-        let sandbox =
-            crate::tools::sandbox::Sandbox::new(self.dir.path().to_owned(), Default::default())
-                .unwrap();
-        let runtime = crate::work::WorkRuntime::new(self.engine.clone(), sandbox);
-        runtime.open_admission();
-        runtime
+        self.work.open_admission();
+        self.work.clone()
     }
 
     fn reopen(self) -> Self {
         let Self {
             dir,
-            engine,
+            work,
             runtime,
             db,
         } = self;
-        drop(engine);
+        drop(work);
         drop(runtime);
         drop(db);
         let runtime = Arc::new(RuntimeStore::open(dir.path().join("state")).unwrap());
         let db = Arc::new(MemoryDatabase::open_context(dir.path().join("context")).unwrap());
-        let engine = Arc::new(WorkEngine::new(runtime.clone(), db.clone(), "local-user").unwrap());
+        let sandbox =
+            crate::tools::sandbox::Sandbox::new(dir.path().to_owned(), Default::default()).unwrap();
+        let work = WorkRuntime::new(runtime.clone(), db.clone(), "local-user", sandbox).unwrap();
         Self {
             dir,
-            engine,
+            work,
             runtime,
             db,
         }
@@ -111,12 +111,13 @@ impl Fixture {
         SpecDraft {
             personal_goal: None,
             harness: Default::default(),
-            goal: user.source.clone(),
+            goal: "research this topic".into(),
             constraints: vec![],
             requirements: vec![DeliveryRequirement {
                 key: "report".into(),
-                description: user.source.clone(),
+                description: "write the report".into(),
             }],
+            related_artifacts: vec![],
             completion: policy,
             mandate: Mandate {
                 orchestration: Default::default(),
@@ -131,37 +132,48 @@ impl Fixture {
         }
     }
 
+    fn research_spec(&self, policy: CompletionPolicy) -> crate::work::ResearchSpec {
+        crate::work::ResearchSpec {
+            personal_goal: None,
+            harness: Default::default(),
+            coding: None,
+            goal: "research this topic".into(),
+            requirements: vec!["write the report".into()],
+            constraints: vec![],
+            directories: vec![self.dir.path().canonicalize().unwrap()],
+            web_origins: vec![],
+            completion: policy,
+            budget: WorkBudget {
+                max_model_calls: Some(20),
+                ..Default::default()
+            },
+        }
+    }
+
     fn create(&self, policy: CompletionPolicy) -> WorkId {
         let user = self.user("research this topic");
-        self.engine
-            .create(
-                &user,
-                CreateWork {
-                    operation_id: OperationId::new(),
-                    spec: self.spec(&user, policy),
-                    related_work: None,
-                },
-            )
+        self.work
+            .create_work(&user, OperationId::new(), self.spec(&user, policy), None)
             .unwrap()
             .work_id
     }
 
     fn view(&self, id: WorkId) -> WorkView {
-        match self.engine.query(WorkQuery::Get(id)).unwrap() {
+        match self.work.query(WorkQuery::Get(id)).unwrap() {
             WorkQueryResult::Work(view) => view,
             _ => panic!("expected work"),
         }
     }
 
     fn ready(&self) -> Vec<WorkView> {
-        self.engine
+        self.work
             .store
             .ready(None, 50)
             .unwrap()
             .items
             .into_iter()
             .filter_map(|state| {
-                let view = self.engine.query(WorkQuery::Get(state.work_id)).unwrap();
+                let view = self.work.query(WorkQuery::Get(state.work_id)).unwrap();
                 match view {
                     WorkQueryResult::Work(view)
                         if view.sources_available && view.recovery.is_empty() =>
@@ -174,7 +186,7 @@ impl Fixture {
             .collect()
     }
 
-    fn command(&self, id: WorkId, action: UserAction) -> WorkResult<WorkReceipt> {
+    fn command(&self, id: WorkId, action: WorkUserAction) -> WorkResult<WorkReceipt> {
         let user = self.user("explicit local command");
         self.command_as(id, &user, action)
     }
@@ -183,31 +195,37 @@ impl Fixture {
         &self,
         id: WorkId,
         user: &UserAuthority,
-        action: UserAction,
+        action: WorkUserAction,
     ) -> WorkResult<WorkReceipt> {
-        self.engine.command(
+        self.work
+            .command_work(user, id, self.view(id).revision, OperationId::new(), &action, None)
+    }
+
+    fn command_with_spec(
+        &self,
+        id: WorkId,
+        user: &UserAuthority,
+        action: WorkUserAction,
+        spec: SpecDraft,
+    ) -> WorkResult<WorkReceipt> {
+        self.work.command_work(
             user,
-            WorkCommand {
-                operation_id: OperationId::new(),
-                work_id: id,
-                expected_revision: self.view(id).revision,
-                action,
-            },
+            id,
+            self.view(id).revision,
+            OperationId::new(),
+            &action,
+            Some(&spec),
         )
     }
 
     fn internal(&self, id: WorkId, action: InternalAction) -> WorkResult<WorkReceipt> {
-        self.engine.internal(InternalCommand {
-            operation_id: OperationId::new(),
-            work_id: id,
-            expected_revision: self.view(id).revision,
-            action,
-        })
+        self.work
+            .internal(id, self.view(id).revision, OperationId::new(), action)
     }
 
     fn inputs(&self, id: WorkId) -> Vec<WorkInput> {
         match self
-            .engine
+            .work
             .query(WorkQuery::Inputs {
                 work_id: id,
                 after: 0,
@@ -326,8 +344,8 @@ impl Fixture {
         self.view(id)
     }
 
-    fn accept_action(&self, view: &WorkView) -> UserAction {
-        UserAction::Accept {
+    fn accept_action(&self, view: &WorkView) -> WorkUserAction {
+        WorkUserAction::Accept {
             cycle_no: view.cycle_no,
             spec_revision: view.spec.revision,
             delivery_version: view.current_delivery.unwrap(),
@@ -347,54 +365,51 @@ impl Fixture {
 fn retries_return_original_receipts_even_after_other_commands_and_reject_content_reuse() {
     let f = Fixture::new();
     let user = f.user("create work");
-    let request = CreateWork {
-        operation_id: OperationId::new(),
-        spec: f.spec(&user, CompletionPolicy::HumanReview),
-        related_work: None,
-    };
-    let created = f.engine.create(&user, request.clone()).unwrap();
-    f.command(created.work_id, UserAction::Pause).unwrap();
-    assert_eq!(f.engine.create(&user, request.clone()).unwrap(), created);
-    let mut different = request.clone();
-    different.spec.completion = CompletionPolicy::OnDelivery;
+    let op = OperationId::new();
+    let spec = f.spec(&user, CompletionPolicy::HumanReview);
+    let created = f.work.create_work(&user, op, spec.clone(), None).unwrap();
+    f.command(created.work_id, WorkUserAction::Pause).unwrap();
+    assert_eq!(
+        f.work.create_work(&user, op, spec.clone(), None).unwrap(),
+        created
+    );
+    let mut different = spec.clone();
+    different.completion = CompletionPolicy::OnDelivery;
     assert!(matches!(
-        f.engine.create(&user, different),
+        f.work.create_work(&user, op, different, None),
         Err(WorkError::IdempotencyConflict)
     ));
     assert_eq!(f.inputs(created.work_id).len(), 1);
     assert_eq!(f.view(created.work_id).phase, WorkPhase::Paused);
     f.retract(user.source.clone());
-    assert_eq!(f.engine.create(&user, request).unwrap(), created);
+    assert_eq!(f.work.create_work(&user, op, spec, None).unwrap(), created);
 }
 
 #[test]
 fn concurrent_duplicate_creates_share_one_work_and_one_receipt() {
     let f = Fixture::new();
     let user = f.user("one assignment");
-    let request = CreateWork {
-        operation_id: OperationId::new(),
-        spec: f.spec(&user, CompletionPolicy::HumanReview),
-        related_work: None,
-    };
+    let op = OperationId::new();
+    let spec = f.spec(&user, CompletionPolicy::HumanReview);
     let barrier = Arc::new(Barrier::new(3));
     let mut threads = Vec::new();
     for _ in 0..2 {
-        let (engine, user, request, barrier) = (
-            f.engine.clone(),
+        let (work, user, spec, barrier) = (
+            f.work.clone(),
             user.clone(),
-            request.clone(),
+            spec.clone(),
             barrier.clone(),
         );
         threads.push(std::thread::spawn(move || {
             barrier.wait();
-            engine.create(&user, request).unwrap()
+            work.create_work(&user, op, spec, None).unwrap()
         }));
     }
     barrier.wait();
     let first = threads.remove(0).join().unwrap();
     assert_eq!(threads.remove(0).join().unwrap(), first);
     match f
-        .engine
+        .work
         .query(WorkQuery::List {
             phase: None,
             after: None,
@@ -416,28 +431,19 @@ fn concurrent_user_commands_have_one_winner_without_partial_input_or_event_write
     let barrier = Arc::new(Barrier::new(3));
     let mut threads = Vec::new();
     for pause in [true, false] {
-        let (engine, barrier, user) = (f.engine.clone(), barrier.clone(), f.user("command"));
+        let (work, barrier, user) = (f.work.clone(), barrier.clone(), f.user("command"));
         threads.push(std::thread::spawn(move || {
             let action = if pause {
-                UserAction::Pause
+                WorkUserAction::Pause
             } else {
-                UserAction::AppendInput {
-                    source: user.source.clone(),
+                WorkUserAction::Append {
                     purpose: InputPurpose::Instruction,
                 }
             };
             barrier.wait();
             (
                 pause,
-                engine.command(
-                    &user,
-                    WorkCommand {
-                        operation_id: OperationId::new(),
-                        work_id: id,
-                        expected_revision: expected,
-                        action,
-                    },
-                ),
+                work.command_work(&user, id, expected, OperationId::new(), &action, None),
             )
         }));
     }
@@ -454,7 +460,7 @@ fn concurrent_user_commands_have_one_winner_without_partial_input_or_event_write
     assert_eq!(f.inputs(id).len(), if pause_won { 1 } else { 2 });
     assert_eq!(f.view(id).revision, expected + 1);
     match f
-        .engine
+        .work
         .query(WorkQuery::Events {
             work_id: id,
             after: 0,
@@ -473,13 +479,12 @@ fn paused_work_receives_input_and_settles_inflight_results_without_completing() 
     let id = f.create(CompletionPolicy::OnDelivery);
     let round = f.start(id);
     let report = f.report(&round, ReportNext::Deliver, vec![]);
-    f.command(id, UserAction::Pause).unwrap();
+    f.command(id, WorkUserAction::Pause).unwrap();
     let user = f.user("add this constraint");
     f.command_as(
         id,
         &user,
-        UserAction::AppendInput {
-            source: user.source.clone(),
+        WorkUserAction::Append {
             purpose: InputPurpose::Instruction,
         },
     )
@@ -493,7 +498,7 @@ fn paused_work_receives_input_and_settles_inflight_results_without_completing() 
     assert_eq!(paused.pending_inputs, 2);
     assert!(paused.current_delivery.is_none());
     assert!(f.ready().is_empty());
-    f.command(id, UserAction::Resume).unwrap();
+    f.command(id, WorkUserAction::Resume).unwrap();
     assert_eq!(f.ready().len(), 1);
 }
 
@@ -503,17 +508,17 @@ fn cancellation_keeps_late_execution_evidence_and_cannot_be_reopened_or_resumed(
     let id = f.create(CompletionPolicy::OnDelivery);
     let round = f.start(id);
     let report = f.report(&round, ReportNext::Deliver, vec![]);
-    f.command(id, UserAction::Cancel).unwrap();
+    f.command(id, WorkUserAction::Cancel).unwrap();
     f.propose(&round, report).unwrap();
     f.finish(&round, RoundOutcome::Succeeded).unwrap();
     assert_eq!(f.view(id).phase, WorkPhase::EndedWithoutDelivery);
     assert!(f.view(id).active_run.is_none());
     assert!(matches!(
-        f.command(id, UserAction::Resume),
+        f.command(id, WorkUserAction::Resume),
         Err(WorkError::Blocked(_))
     ));
     assert!(matches!(
-        f.command(id, UserAction::Reopen { spec: None }),
+        f.command(id, WorkUserAction::Reopen { spec: None }),
         Err(WorkError::Blocked(_))
     ));
     assert!(f.ready().is_empty());
@@ -536,17 +541,21 @@ fn report_submission_is_not_delivery_and_human_acceptance_binds_the_visible_vers
     assert_eq!(review.phase, WorkPhase::Reviewable);
     assert!(f.ready().is_empty());
     let user = f.user("accept this result");
-    let request = WorkCommand {
-        operation_id: OperationId::new(),
-        work_id: id,
-        expected_revision: review.revision,
-        action: f.accept_action(&review),
-    };
-    let receipt = f.engine.command(&user, request.clone()).unwrap();
-    assert_eq!(f.engine.command(&user, request).unwrap(), receipt);
+    let op = OperationId::new();
+    let action = f.accept_action(&review);
+    let receipt = f
+        .work
+        .command_work(&user, id, review.revision, op, &action, None)
+        .unwrap();
+    assert_eq!(
+        f.work
+            .command_work(&user, id, review.revision, op, &action, None)
+            .unwrap(),
+        receipt
+    );
     assert_eq!(f.view(id).phase, WorkPhase::Completed);
     match f
-        .engine
+        .work
         .query(WorkQuery::Cycles {
             work_id: id,
             after: 0,
@@ -569,7 +578,8 @@ fn agreed_delivery_completion_has_no_fabricated_acceptance_and_reopen_preserves_
     let completed = f.reviewable(id);
     assert_eq!(completed.phase, WorkPhase::Completed);
     let old_delivery = completed.current_delivery.unwrap();
-    f.command(id, UserAction::Reopen { spec: None }).unwrap();
+    f.command(id, WorkUserAction::Reopen { spec: None })
+        .unwrap();
     let reopened = f.view(id);
     assert_eq!(reopened.cycle_no, 2);
     assert_eq!(reopened.phase, WorkPhase::Queued);
@@ -581,7 +591,7 @@ fn agreed_delivery_completion_has_no_fabricated_acceptance_and_reopen_preserves_
     assert!(matches!(
         f.command(
             id,
-            UserAction::Accept {
+            WorkUserAction::Accept {
                 cycle_no: 1,
                 spec_revision: 1,
                 delivery_version: old_delivery
@@ -590,7 +600,7 @@ fn agreed_delivery_completion_has_no_fabricated_acceptance_and_reopen_preserves_
         Err(WorkError::Invalid(_))
     ));
     match f
-        .engine
+        .work
         .query(WorkQuery::Cycles {
             work_id: id,
             after: 0,
@@ -622,8 +632,7 @@ fn input_arriving_after_report_prevents_obsolete_delivery_from_completing() {
     f.command_as(
         id,
         &user,
-        UserAction::AppendInput {
-            source: user.source.clone(),
+        WorkUserAction::Append {
             purpose: InputPurpose::Instruction,
         },
     )
@@ -647,12 +656,13 @@ fn changed_spec_invalidates_old_report_without_discarding_new_constraints() {
     let old_report = f.report(&round, ReportNext::Deliver, vec![]);
     let user = f.user("revise the research scope");
     let spec = f.spec(&user, CompletionPolicy::HumanReview);
-    f.command_as(
+    f.command_with_spec(
         id,
         &user,
-        UserAction::Revise {
-            spec: Box::new(spec.clone()),
+        WorkUserAction::Revise {
+            spec: f.research_spec(CompletionPolicy::HumanReview),
         },
+        spec.clone(),
     )
     .unwrap();
     f.propose(&round, old_report).unwrap();
@@ -673,25 +683,22 @@ fn acceptance_and_new_input_race_has_one_semantic_winner() {
     let barrier = Arc::new(Barrier::new(3));
     let mut threads = vec![];
     for accept in [true, false] {
-        let (engine, barrier, user) =
-            (f.engine.clone(), barrier.clone(), f.user("review response"));
+        let (work, barrier, user) =
+            (f.work.clone(), barrier.clone(), f.user("review response"));
         let action = if accept {
             f.accept_action(&view)
         } else {
-            UserAction::AppendInput {
-                source: user.source.clone(),
+            WorkUserAction::Append {
                 purpose: InputPurpose::Instruction,
             }
         };
-        let request = WorkCommand {
-            operation_id: OperationId::new(),
-            work_id: id,
-            expected_revision: view.revision,
-            action,
-        };
+        let expected_rev = view.revision;
         threads.push(std::thread::spawn(move || {
             barrier.wait();
-            (accept, engine.command(&user, request))
+            (
+                accept,
+                work.command_work(&user, id, expected_rev, OperationId::new(), &action, None),
+            )
         }));
     }
     barrier.wait();
@@ -720,7 +727,7 @@ fn retracted_source_blocks_acceptance_but_later_retraction_does_not_rewrite_comp
     let f = Fixture::new();
     let rejected_id = f.create(CompletionPolicy::HumanReview);
     let review = f.reviewable(rejected_id);
-    f.retract(review.spec.definition.goal.clone());
+    f.retract(review.spec.authorization_source.clone());
     assert!(matches!(
         f.command(rejected_id, f.accept_action(&review)),
         Err(WorkError::SourceUnavailable(_))
@@ -732,7 +739,7 @@ fn retracted_source_blocks_acceptance_but_later_retraction_does_not_rewrite_comp
     let review = f.reviewable(accepted_id);
     f.command(accepted_id, f.accept_action(&review)).unwrap();
     let accepted = f.view(accepted_id);
-    f.retract(review.spec.definition.goal);
+    f.retract(review.spec.authorization_source);
     let after = f.view(accepted_id);
     assert_eq!(after.phase, WorkPhase::Completed);
     assert_eq!(after.revision, accepted.revision);
@@ -783,8 +790,8 @@ fn question_answers_are_versioned_and_do_not_clear_a_user_pause() {
     f.finish(&round, RoundOutcome::Succeeded).unwrap();
     let waiting = f.view(id);
     assert_eq!(waiting.phase, WorkPhase::NeedsAnswer);
-    f.command(id, UserAction::Pause).unwrap();
-    let action = UserAction::Answer {
+    f.command(id, WorkUserAction::Pause).unwrap();
+    let action = WorkUserAction::Answer {
         attention: waiting.attention.unwrap(),
         expected_attention_revision: 1,
     };
@@ -806,25 +813,32 @@ fn untrusted_material_cannot_authorize_work_or_masquerade_as_user_input() {
     );
     let forged = UserAuthority::from_local_input(pin.clone(), FeatureSnapshot::default());
     assert!(matches!(
-        f.engine.create(
+        f.work.create_work(
             &forged,
-            CreateWork {
-                operation_id: OperationId::new(),
-                spec: f.spec(&forged, CompletionPolicy::OnDelivery),
-                related_work: None
-            }
+            OperationId::new(),
+            f.spec(&forged, CompletionPolicy::OnDelivery),
+            None
         ),
         Err(WorkError::Unauthorized)
     ));
     let id = f.create(CompletionPolicy::HumanReview);
+    assert!(matches!(
+        f.command_as(
+            id,
+            &forged,
+            WorkUserAction::Append {
+                purpose: InputPurpose::Instruction,
+            }
+        ),
+        Err(WorkError::Unauthorized)
+    ));
     let user = f.user("use this reference");
     assert!(matches!(
         f.command_as(
             id,
             &user,
-            UserAction::AppendInput {
-                source: pin.clone(),
-                purpose: InputPurpose::Instruction
+            WorkUserAction::Append {
+                purpose: InputPurpose::Answer,
             }
         ),
         Err(WorkError::Unauthorized)
@@ -832,8 +846,7 @@ fn untrusted_material_cannot_authorize_work_or_masquerade_as_user_input() {
     f.command_as(
         id,
         &user,
-        UserAction::AppendInput {
-            source: pin,
+        WorkUserAction::Append {
             purpose: InputPurpose::Material,
         },
     )
@@ -866,23 +879,23 @@ fn untrusted_material_cannot_authorize_work_or_masquerade_as_user_input() {
 fn lost_commit_ack_and_cold_reopen_preserve_operation_identity_and_work_facts() {
     let f = Fixture::new();
     let user = f.user("persistent work");
-    let request = CreateWork {
-        operation_id: OperationId::new(),
-        spec: f.spec(&user, CompletionPolicy::HumanReview),
-        related_work: None,
-    };
-    f.engine
+    let op = OperationId::new();
+    let spec = f.spec(&user, CompletionPolicy::HumanReview);
+    f.work
         .store
         .fail_commit_ack
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
-        matches!(f.engine.create(&user, request.clone()), Err(WorkError::CommitUnknown { operation }) if operation == request.operation_id)
+        matches!(f.work.create_work(&user, op, spec.clone(), None), Err(WorkError::CommitUnknown { operation }) if operation == op)
     );
-    let receipt = f.engine.create(&user, request.clone()).unwrap();
-    f.command(receipt.work_id, UserAction::Pause).unwrap();
+    let receipt = f.work.create_work(&user, op, spec.clone(), None).unwrap();
+    f.command(receipt.work_id, WorkUserAction::Pause).unwrap();
     let before = f.view(receipt.work_id);
     let f = f.reopen();
-    assert_eq!(f.engine.create(&user, request).unwrap(), receipt);
+    assert_eq!(
+        f.work.create_work(&user, op, spec, None).unwrap(),
+        receipt
+    );
     assert_eq!(f.view(receipt.work_id), before);
     assert_eq!(f.inputs(receipt.work_id).len(), 1);
 }
@@ -893,9 +906,9 @@ fn unknown_effects_cannot_be_cleared_by_resume_or_generic_retry() {
     let id = f.create(CompletionPolicy::HumanReview);
     let round = f.start(id);
     f.finish(&round, RoundOutcome::EffectUnknown).unwrap();
-    f.command(id, UserAction::Pause).unwrap();
-    f.command(id, UserAction::Resume).unwrap();
-    f.command(id, UserAction::Retry).unwrap();
+    f.command(id, WorkUserAction::Pause).unwrap();
+    f.command(id, WorkUserAction::Resume).unwrap();
+    f.command(id, WorkUserAction::Retry).unwrap();
     assert_eq!(f.view(id).phase, WorkPhase::NeedsRecovery);
     assert!(f
         .view(id)
@@ -909,16 +922,16 @@ fn bounded_pagination_and_repeated_ready_transitions_keep_indices_consistent() {
     let f = Fixture::new();
     let id = f.create(CompletionPolicy::HumanReview);
     for _ in 0..3 {
-        f.command(id, UserAction::Pause).unwrap();
+        f.command(id, WorkUserAction::Pause).unwrap();
         assert!(f.ready().is_empty());
-        f.command(id, UserAction::Resume).unwrap();
+        f.command(id, WorkUserAction::Resume).unwrap();
         assert_eq!(f.ready().len(), 1);
     }
     let mut after = 0;
     let mut events = vec![];
     loop {
         let WorkQueryResult::Events(page) = f
-            .engine
+            .work
             .query(WorkQuery::Events {
                 work_id: id,
                 after,
@@ -943,7 +956,7 @@ fn bounded_pagination_and_repeated_ready_transitions_keep_indices_consistent() {
         (1..=7).collect::<Vec<_>>()
     );
     assert!(matches!(
-        f.engine.query(WorkQuery::List {
+        f.work.query(WorkQuery::List {
             phase: None,
             after: None,
             limit: 201
@@ -951,7 +964,7 @@ fn bounded_pagination_and_repeated_ready_transitions_keep_indices_consistent() {
         Err(WorkError::LimitExceeded)
     ));
     assert!(matches!(
-        f.engine.query(WorkQuery::List {
+        f.work.query(WorkQuery::List {
             phase: None,
             after: Some("invalid!".into()),
             limit: 1
@@ -964,18 +977,18 @@ fn bounded_pagination_and_repeated_ready_transitions_keep_indices_consistent() {
 fn list_filters_live_source_availability_and_preserves_bounded_continuation() {
     let f = Fixture::new();
     let withdrawn = f.create(CompletionPolicy::HumanReview);
-    f.retract(f.view(withdrawn).spec.definition.goal);
+    f.retract(f.view(withdrawn).spec.authorization_source);
     let queued = f.create(CompletionPolicy::HumanReview);
     // Make this work the newest entry even if the clock has not advanced.
-    f.command(queued, UserAction::Pause).unwrap();
-    f.command(queued, UserAction::Resume).unwrap();
+    f.command(queued, WorkUserAction::Pause).unwrap();
+    f.command(queued, WorkUserAction::Resume).unwrap();
 
     let mut after = None;
     let mut recovered = Vec::new();
     let mut saw_empty_page = false;
     loop {
         let WorkQueryResult::List(page) = f
-            .engine
+            .work
             .query(WorkQuery::List {
                 phase: Some(WorkPhase::NeedsRecovery),
                 after,
@@ -988,7 +1001,7 @@ fn list_filters_live_source_availability_and_preserves_bounded_continuation() {
         if let Some(cursor) = &page.next {
             saw_empty_page |= page.items.is_empty();
             assert!(matches!(
-                f.engine.query(WorkQuery::List {
+                f.work.query(WorkQuery::List {
                     phase: Some(WorkPhase::Queued),
                     after: Some(cursor.clone()),
                     limit: 1,
@@ -1007,7 +1020,7 @@ fn list_filters_live_source_availability_and_preserves_bounded_continuation() {
     assert_eq!(recovered[0].work_id, withdrawn);
     assert_eq!(recovered[0].phase, f.view(withdrawn).phase);
     let WorkQueryResult::List(page) = f
-        .engine
+        .work
         .query(WorkQuery::List {
             phase: Some(WorkPhase::Queued),
             after: None,
@@ -1066,8 +1079,10 @@ fn storage_preflight_does_not_initialize_empty_or_repair_incomplete_work_storage
 #[test]
 fn future_work_schema_and_wrong_owner_are_rejected_before_work_commands() {
     let f = Fixture::new();
+    let sandbox =
+        crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
     assert!(matches!(
-        WorkEngine::new(f.runtime.clone(), f.db.clone(), "someone-else"),
+        WorkRuntime::new(f.runtime.clone(), f.db.clone(), "someone-else", sandbox.clone()),
         Err(WorkError::Unauthorized)
     ));
     f.runtime
@@ -1079,7 +1094,7 @@ fn future_work_schema_and_wrong_owner_are_rejected_before_work_commands() {
         )
         .unwrap();
     assert!(matches!(
-        WorkEngine::new(f.runtime.clone(), f.db.clone(), "local-user"),
+        WorkRuntime::new(f.runtime.clone(), f.db.clone(), "local-user", sandbox),
         Err(WorkError::UnsupportedSchema(4_294_967_295))
     ));
 }
@@ -1132,7 +1147,7 @@ fn late_old_generation_report_is_history_and_does_not_seal_current_execution() {
     let old = f.start(id);
     let old_report = f.report(&old, ReportNext::Deliver, vec![]);
     f.finish(&old, RoundOutcome::Interrupted).unwrap();
-    f.command(id, UserAction::Retry).unwrap();
+    f.command(id, WorkUserAction::Retry).unwrap();
     f.internal(
         id,
         InternalAction::Assign {
@@ -1150,7 +1165,7 @@ fn late_old_generation_report_is_history_and_does_not_seal_current_execution() {
     assert!(!view.execution_sealed);
     assert!(view.current_delivery.is_none());
     let WorkQueryResult::Events(page) = f
-        .engine
+        .work
         .query(WorkQuery::Events {
             work_id: id,
             after: 0,
@@ -1173,21 +1188,17 @@ fn retraction_racing_acceptance_never_creates_a_stale_success() {
     let view = f.reviewable(id);
     let user = f.user("accept the visible delivery");
     let barrier = Arc::new(Barrier::new(3));
-    let (engine, start) = (f.engine.clone(), barrier.clone());
-    let request = WorkCommand {
-        operation_id: OperationId::new(),
-        work_id: id,
-        expected_revision: view.revision,
-        action: f.accept_action(&view),
-    };
+    let (work, start) = (f.work.clone(), barrier.clone());
+    let action = f.accept_action(&view);
+    let rev = view.revision;
     let accept = std::thread::spawn(move || {
         start.wait();
-        engine.command(&user, request)
+        work.command_work(&user, id, rev, OperationId::new(), &action, None)
     });
     let (db, start, source) = (
         f.db.clone(),
         barrier.clone(),
-        view.spec.definition.goal.clone(),
+        view.spec.authorization_source.clone(),
     );
     let retract = std::thread::spawn(move || {
         let context = db
@@ -1222,15 +1233,12 @@ fn distinct_works_share_a_gap_free_committed_change_cursor() {
     let mut threads = Vec::new();
     for index in 0..2 {
         let user = f.user(&format!("assignment {index}"));
-        let request = CreateWork {
-            operation_id: OperationId::new(),
-            spec: f.spec(&user, CompletionPolicy::HumanReview),
-            related_work: None,
-        };
-        let (engine, start) = (f.engine.clone(), barrier.clone());
+        let spec = f.spec(&user, CompletionPolicy::HumanReview);
+        let (work, start) = (f.work.clone(), barrier.clone());
         threads.push(std::thread::spawn(move || {
             start.wait();
-            engine.create(&user, request).unwrap()
+            work.create_work(&user, OperationId::new(), spec, None)
+                .unwrap()
         }));
     }
     barrier.wait();
@@ -1240,7 +1248,7 @@ fn distinct_works_share_a_gap_free_committed_change_cursor() {
         .collect::<Vec<_>>();
     assert_ne!(receipts[0].work_id, receipts[1].work_id);
     let WorkQueryResult::Events(page) = f
-        .engine
+        .work
         .query(WorkQuery::Changes {
             after: 0,
             limit: 200,
@@ -1256,7 +1264,8 @@ fn distinct_works_share_a_gap_free_committed_change_cursor() {
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
-    f.command(receipts[0].work_id, UserAction::Pause).unwrap();
+    f.command(receipts[0].work_id, WorkUserAction::Pause)
+        .unwrap();
     let ready = f.ready();
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].work_id, receipts[1].work_id);
@@ -1279,12 +1288,33 @@ fn follow_up_continues_settled_interruptions_and_waits_for_superseded_rounds() {
     let id = f.create(CompletionPolicy::HumanReview);
     let old = f.start(id);
     f.finish(&old, RoundOutcome::Interrupted).unwrap();
+    let amend = |rev, resume| WorkUserAction::FollowUp {
+        amendment: Some(crate::work::SpecAmendment {
+            personal_goal: None,
+            base_spec_revision: rev,
+            shell: None,
+            goal: None,
+            requirements: vec![],
+            constraints: vec![],
+            add_directories: vec![],
+            remove_directories: vec![],
+            add_web_origins: vec![],
+            remove_web_origins: vec![],
+            completion: None,
+            max_model_calls: Default::default(),
+            max_tokens: Default::default(),
+            max_active_ms: Default::default(),
+        }),
+        purpose: InputPurpose::Instruction,
+        resume,
+        answer: None,
+    };
     let input = f.user("add detail only");
     f.command_as(
         id,
         &input,
-        UserAction::FollowUp {
-            spec: None,
+        WorkUserAction::FollowUp {
+            amendment: None,
             purpose: InputPurpose::Instruction,
             resume: false,
             answer: None,
@@ -1296,17 +1326,8 @@ fn follow_up_continues_settled_interruptions_and_waits_for_superseded_rounds() {
     let input = f.user("increase budget and continue");
     let mut spec = before.spec.definition.clone();
     spec.mandate.budget.max_tokens = Some(300000);
-    f.command_as(
-        id,
-        &input,
-        UserAction::FollowUp {
-            spec: Some(Box::new(spec)),
-            purpose: InputPurpose::Instruction,
-            resume: true,
-            answer: None,
-        },
-    )
-    .unwrap();
+    f.command_with_spec(id, &input, amend(before.spec.revision, true), spec)
+        .unwrap();
     let resumed = f.view(id);
     assert_eq!(resumed.revision, before.revision + 1);
     assert_eq!(resumed.phase, WorkPhase::Queued);
@@ -1317,18 +1338,10 @@ fn follow_up_continues_settled_interruptions_and_waits_for_superseded_rounds() {
     let running = f.start(id);
     let input = f.user("add another constraint and continue");
     let mut spec = f.view(id).spec.definition.clone();
-    spec.constraints.push(input.source.clone());
-    f.command_as(
-        id,
-        &input,
-        UserAction::FollowUp {
-            spec: Some(Box::new(spec)),
-            purpose: InputPurpose::Instruction,
-            resume: true,
-            answer: None,
-        },
-    )
-    .unwrap();
+    spec.constraints.push("another constraint".into());
+    let rev = f.view(id).spec.revision;
+    f.command_with_spec(id, &input, amend(rev, true), spec)
+        .unwrap();
     assert!(f.view(id).active_run.is_some());
     assert!(f.ready().is_empty());
     f.finish(&running, RoundOutcome::Interrupted).unwrap();
@@ -1336,19 +1349,11 @@ fn follow_up_continues_settled_interruptions_and_waits_for_superseded_rounds() {
     let running = f.start(id);
     let input = f.user("revise then continue, subject to later control");
     let mut spec = f.view(id).spec.definition.clone();
-    spec.constraints.push(input.source.clone());
-    f.command_as(
-        id,
-        &input,
-        UserAction::FollowUp {
-            spec: Some(Box::new(spec)),
-            purpose: InputPurpose::Instruction,
-            resume: true,
-            answer: None,
-        },
-    )
-    .unwrap();
-    f.command(id, UserAction::Pause).unwrap();
+    spec.constraints.push("third constraint".into());
+    let rev = f.view(id).spec.revision;
+    f.command_with_spec(id, &input, amend(rev, true), spec)
+        .unwrap();
+    f.command(id, WorkUserAction::Pause).unwrap();
     f.finish(&running, RoundOutcome::Interrupted).unwrap();
     assert_eq!(f.view(id).phase, WorkPhase::Paused);
     f.internal(
@@ -1362,8 +1367,8 @@ fn follow_up_continues_settled_interruptions_and_waits_for_superseded_rounds() {
     f.command_as(
         id,
         &input,
-        UserAction::FollowUp {
-            spec: None,
+        WorkUserAction::FollowUp {
+            amendment: None,
             purpose: InputPurpose::Instruction,
             resume: true,
             answer: None,

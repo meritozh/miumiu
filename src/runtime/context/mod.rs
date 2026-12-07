@@ -440,8 +440,8 @@ impl ContextCoordinator {
             &input.run,
             miumiu_contracts::working_context::Boundary::Start {
                 original: receipt.pin.clone(),
-                goal: Some(input.goal.clone()),
-                constraints: input.constraints.clone(),
+                goal: Some(input.authorization_source.clone()),
+                constraints: input.continuation_sources.clone(),
             },
         )
         .await;

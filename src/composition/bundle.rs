@@ -1058,7 +1058,7 @@ async fn start_work(
     graph_recovery: bool,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<Arc<WorkRuntimeServices>> {
-    let engine = Arc::new(crate::work::WorkEngine::with_budget(
+    let runtime = crate::work::WorkRuntime::with_options(
         store.clone(),
         context.database.clone(),
         "local-user",
@@ -1075,13 +1075,10 @@ async fn start_work(
                 .max_duration_secs
                 .map(|n| n.get().saturating_mul(1000)),
         },
-    )?);
-    let runtime = crate::work::WorkRuntime::with_environment_root(
-        engine,
         sandbox.clone(),
         Path::new(&paths.data_dir).join("work-environments"),
         Some(features.as_ref().clone()),
-    );
+    )?;
     let intake = crate::work::intake::WorkIntake::new(runtime.clone(), context.clone());
     runtime.install_graph_services(context.clone(), tools.clone(), router.clone());
     for tool in crate::work::front_tools::tools(intake.clone()) {

@@ -136,12 +136,10 @@ impl WorkDriver {
             loop {
                 let page = if priority {
                     self.runtime
-                        .engine
                         .store
                         .priority_ready(after.as_deref(), 8)?
                 } else {
                     self.runtime
-                        .engine
                         .store
                         .ordinary_ready(after.as_deref(), 8)?
                 };

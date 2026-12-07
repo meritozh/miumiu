@@ -18,16 +18,14 @@ impl WorkDriver {
         }
         super::super::usage::check_block(
             self.runtime
-                .engine
                 .store
                 .usage(work.work_id)?
                 .blocked(&mandate.budget),
         )?;
         let ctx = self
             .runtime
-            .engine
-            .context
-            .context(self.runtime.engine.access.clone())
+            .database
+            .context(self.runtime.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
         let mut sources = spec.sources();
         if let Some(g) = &work.personal_goal {
@@ -40,7 +38,7 @@ impl WorkDriver {
             .map_err(WorkError::SourceUnavailable)?;
         let mut after = None;
         loop {
-            let page: Page<WorkInput> = self.runtime.engine.store.page(
+            let page: Page<WorkInput> = self.runtime.store.page(
                 &format!("pending_input/{}/{:020}/", work.work_id, work.cycle_no),
                 after.as_deref(),
                 16,
@@ -60,7 +58,7 @@ impl WorkDriver {
 
     pub(super) fn recover_ready(&self, work: WorkState) -> WorkResult<()> {
         let id = work.work_id;
-        let spec = self.runtime.engine.store.spec(id, work.spec_revision)?;
+        let spec = self.runtime.store.spec(id, work.spec_revision)?;
         let result = self.reconcile_ready(&work, &spec);
         match result {
             Ok(None) => Ok(()),
@@ -76,7 +74,7 @@ impl WorkDriver {
     ) -> WorkResult<Option<RecoveryReason>> {
         let id = work.work_id;
         self.validate_dispatch(work, spec)?;
-        let graphs = crate::runtime::graph::GraphStore::new(self.runtime.engine.runtime.clone())
+        let graphs = crate::runtime::graph::GraphStore::new(self.runtime.runtime.clone())
             .work_children(id, work.cycle_no)
             .map_err(|e| WorkError::Corrupt(e.to_string()))?;
         if !graphs.is_empty() && !self.graph_recovered {
@@ -109,7 +107,6 @@ impl WorkDriver {
         if let Some(first) = &work.first_dispatch {
             let a = self
                 .runtime
-                .engine
                 .store
                 .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?
                 .value;
@@ -126,19 +123,16 @@ impl WorkDriver {
                 return Ok(Some(RecoveryReason::EnvironmentChanged));
             }
             if matches!(first, crate::work::model::FirstDispatch::Assigned) {
-                self.runtime.engine.internal(InternalCommand {
-                    work_id: id,
-                    expected_revision: work.revision,
-                    operation_id: operation(&format!(
-                        "recover-first/{id}/{}",
-                        binding.assignment_id
-                    )),
-                    action: InternalAction::RecoverUnstarted {
+                self.runtime.internal(
+                    id,
+                    work.revision,
+                    operation(&format!("recover-first/{id}/{}", binding.assignment_id)),
+                    InternalAction::RecoverUnstarted {
                         prior: binding,
                         session_id: a.session_id,
                         environment_id: a.environment_id,
                     },
-                })?;
+                )?;
             }
             return Ok(None);
         }
@@ -153,7 +147,6 @@ impl WorkDriver {
         }
         let assignment = self
             .runtime
-            .engine
             .store
             .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?
             .value;
@@ -170,7 +163,6 @@ impl WorkDriver {
         }
         let round = self
             .runtime
-            .engine
             .store
             .require::<ExecutionRound>(&round_key(id, &cp.run_id))?
             .value;
@@ -191,7 +183,6 @@ impl WorkDriver {
         } else {
             let report = self
                 .runtime
-                .engine
                 .store
                 .require::<ReportProposal>(&report_key(id, &cp.run_id))?
                 .value;
@@ -215,9 +206,8 @@ impl WorkDriver {
             }
             let ctx = self
                 .runtime
-                .engine
-                .context
-                .context(self.runtime.engine.access.clone())
+                .database
+                .context(self.runtime.access.clone())
                 .map_err(WorkError::SourceUnavailable)?;
             ctx.validate_current(
                 &report_sources(&report.draft)
@@ -234,21 +224,21 @@ impl WorkDriver {
             }
         }
         if cp.recovered.is_none() {
-            self.runtime.engine.internal(InternalCommand {
-                work_id: id,
-                expected_revision: work.revision,
-                operation_id: operation(&format!(
+            self.runtime.internal(
+                id,
+                work.revision,
+                operation(&format!(
                     "recover-checkpoint/{id}/{}/{}",
                     work.cycle_no, cp.run_id
                 )),
-                action: InternalAction::RecoverContinuation {
+                InternalAction::RecoverContinuation {
                     prior: binding,
                     run_id: cp.run_id.clone(),
                     next_action: cp.next_action.clone(),
                     session_id: assignment.session_id,
                     environment_id: assignment.environment_id,
                 },
-            })?;
+            )?;
         }
         Ok(None)
     }
@@ -284,15 +274,15 @@ impl WorkDriver {
         {
             return Ok(false);
         }
-        self.runtime.engine.internal(InternalCommand {
-            work_id: work.work_id,
-            expected_revision: work.revision,
-            operation_id: operation(&format!("retire-unclaimed/{id}")),
-            action: InternalAction::RetireUnclaimed {
+        self.runtime.internal(
+            work.work_id,
+            work.revision,
+            operation(&format!("retire-unclaimed/{id}")),
+            InternalAction::RetireUnclaimed {
                 binding: input.run.work.unwrap(),
                 run_id: id.clone(),
             },
-        })?;
+        )?;
         Ok(true)
     }
 
@@ -320,7 +310,6 @@ impl WorkDriver {
             .is_some_and(|r| r.status == RunStatus::Interrupted)
             || self
                 .runtime
-                .engine
                 .store
                 .get::<ReportProposal>(&report_key(work.work_id, run))?
                 .is_some()
@@ -329,7 +318,6 @@ impl WorkDriver {
         }
         let round = self
             .runtime
-            .engine
             .store
             .require::<ExecutionRound>(&round_key(work.work_id, run))?
             .value;
@@ -339,7 +327,7 @@ impl WorkDriver {
         {
             return Ok(false);
         }
-        let store = crate::runtime::graph::GraphStore::new(self.runtime.engine.runtime.clone());
+        let store = crate::runtime::graph::GraphStore::new(self.runtime.runtime.clone());
         let children = store
             .work_children(work.work_id, work.cycle_no)
             .map_err(|e| WorkError::Corrupt(e.to_string()))?;
@@ -360,16 +348,16 @@ impl WorkDriver {
         if !self.safe_child(work, &round, &child)? {
             return Ok(false);
         }
-        self.runtime.engine.internal(InternalCommand {
-            work_id: work.work_id,
-            expected_revision: work.revision,
-            operation_id: operation(&format!("park-child/{run}")),
-            action: InternalAction::ParkRecoveredChild {
+        self.runtime.internal(
+            work.work_id,
+            work.revision,
+            operation(&format!("park-child/{run}")),
+            InternalAction::ParkRecoveredChild {
                 binding: round.binding,
                 run_id: run.into(),
                 child,
             },
-        })?;
+        )?;
         Ok(true)
     }
 
@@ -383,7 +371,7 @@ impl WorkDriver {
             model::{EffectReceiptStatus as Effect, GraphRunStatus as Status},
             GraphStore,
         };
-        let store = GraphStore::new(self.runtime.engine.runtime.clone());
+        let store = GraphStore::new(self.runtime.runtime.clone());
         let graph = store
             .get_run(&child.id)
             .map_err(|e| WorkError::Corrupt(e.to_string()))?
@@ -417,13 +405,13 @@ impl WorkDriver {
         work: &WorkState,
         child: Option<(&str, &str)>,
     ) -> WorkResult<bool> {
-        let graphs = crate::runtime::graph::GraphStore::new(self.runtime.engine.runtime.clone());
+        let graphs = crate::runtime::graph::GraphStore::new(self.runtime.runtime.clone());
         let children = graphs
             .work_children(work.work_id, work.cycle_no)
             .map_err(|e| WorkError::Corrupt(e.to_string()))?;
         let mut after = None;
         loop {
-            let page: Page<ExecutionRound> = self.runtime.engine.store.page(
+            let page: Page<ExecutionRound> = self.runtime.store.page(
                 &format!("work/{}/round/", work.work_id),
                 after.as_deref(),
                 16,

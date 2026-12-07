@@ -179,9 +179,14 @@ impl ToolHandler for Query {
                     WorkQueryResult::Work(v) => v,
                     _ => unreachable!(),
                 };
-                let goal = self.intake.read_text(work_id, &view.spec.definition.goal)?;
-                let requirements=view.spec.definition.requirements.iter().map(|r|Ok(json!({"key":r.key,"reference":r.description,"text":self.intake.read_text(work_id,&r.description)?})))
-                    .collect::<WorkResult<Vec<_>>>()?;
+                let goal = &view.spec.definition.goal;
+                let requirements = view
+                    .spec
+                    .definition
+                    .requirements
+                    .iter()
+                    .map(|r| json!({"key": r.key, "text": r.description}))
+                    .collect::<Vec<_>>();
                 let mut text = format!(
                     "工作 {work_id}\n{goal}\n状态：{:?}\ncycle={} spec={}{}{}",
                     view.phase,
@@ -381,8 +386,8 @@ fn budget_change(value: Value) -> Value {
 fn amendment() -> Value {
     let changes = json!({"type":"array","maxItems":32,"items":{"anyOf":[
         object(json!({"kind":{"const":"add"},"text":string()}),&["kind","text"]),
-        object(json!({"kind":{"const":"replace"},"reference":pin(),"text":string()}),&["kind","reference","text"]),
-        object(json!({"kind":{"const":"remove"},"reference":pin()}),&["kind","reference"])]}});
+        object(json!({"kind":{"const":"replace"},"target":string(),"text":string()}),&["kind","target","text"]),
+        object(json!({"kind":{"const":"remove"},"target":string()}),&["kind","target"])]}});
     object(
         json!({"base_spec_revision":integer(),"goal":string(),"requirements":changes,"constraints":changes,
         "add_directories":strings(),"remove_directories":strings(),"add_web_origins":strings(),"remove_web_origins":strings(),
