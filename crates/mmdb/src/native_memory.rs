@@ -5990,7 +5990,7 @@ mod tests {
         // Exclusive root lease blocks concurrent open and releases on drop.
         assert!(matches!(
             MemoryDatabase::open_context(&t.root),
-            Err(MemoryError::StoreFormat(StoreFormatError::StoreBusy(path)))
+            Err(MemoryError::StoreFormat(StoreFormatError::Busy(path)))
                 if path == fs::canonicalize(&t.root).unwrap()
         ));
         t.db.take();
@@ -6015,7 +6015,7 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         assert!(matches!(
             MemoryDatabase::open_context(empty.path()),
-            Err(MemoryError::StoreFormat(StoreFormatError::MissingManagedMarker(_)))
+            Err(MemoryError::StoreFormat(StoreFormatError::Invalid(msg))) if msg.contains("no managed marker")
         ));
         assert!(matches!(
             MemoryDatabase::create_context(empty.path()),
@@ -6025,7 +6025,7 @@ mod tests {
         fs::write(foreign.path().join("legacy.data"), b"legacy").unwrap();
         assert!(matches!(
             MemoryDatabase::open_context(foreign.path()),
-            Err(MemoryError::StoreFormat(StoreFormatError::MissingManagedMarker(_)))
+            Err(MemoryError::StoreFormat(StoreFormatError::Invalid(msg))) if msg.contains("no managed marker")
         ));
 
         // Symlink store roots are refused.
@@ -6035,7 +6035,7 @@ mod tests {
             std::os::unix::fs::symlink(&t.root, &linked).unwrap();
             assert!(matches!(
                 MemoryDatabase::open_context(&linked),
-                Err(MemoryError::StoreFormat(StoreFormatError::StoreRootIsNotDirectory(p))) if p == linked
+                Err(MemoryError::StoreFormat(StoreFormatError::Invalid(msg))) if msg.contains("not a directory")
             ));
         }
 
