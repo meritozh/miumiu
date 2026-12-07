@@ -198,6 +198,14 @@ impl From<Action> for ControlAction {
         }
     }
 }
+fn key(run_id: String, attempt_id: String, fence: u64) -> AttemptKey {
+    AttemptKey {
+        run_id,
+        attempt_id,
+        fence,
+    }
+}
+
 pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<()> {
     let client = DaemonClient::connect_or_start(paths).await?;
     let segment = DaemonClient::path_segment;
@@ -256,14 +264,7 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
             fence,
         } => {
             client
-                .post_json(
-                    "/v1/harness/attempts/show",
-                    &AttemptKey {
-                        run_id: run,
-                        attempt_id: attempt,
-                        fence,
-                    },
-                )
+                .post_json("/v1/harness/attempts/show", &key(run, attempt, fence))
                 .await?
         }
         HarnessCommands::Observe {
@@ -272,14 +273,7 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
             fence,
         } => {
             client
-                .post_json(
-                    "/v1/harness/attempts/observe",
-                    &AttemptKey {
-                        run_id: run,
-                        attempt_id: attempt,
-                        fence,
-                    },
-                )
+                .post_json("/v1/harness/attempts/observe", &key(run, attempt, fence))
                 .await?
         }
         HarnessCommands::Show { run } => {
@@ -304,14 +298,7 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
         } => {
             let view: HarnessRunView = if let Some((attempt_id, fence)) = attempt.zip(fence) {
                 client
-                    .post_json(
-                        "/v1/harness/attempts/show",
-                        &AttemptKey {
-                            run_id: run,
-                            attempt_id,
-                            fence,
-                        },
-                    )
+                    .post_json("/v1/harness/attempts/show", &key(run, attempt_id, fence))
                     .await?
             } else {
                 client
@@ -339,11 +326,7 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
                 .post_json(
                     "/v1/harness/attempts/control",
                     &BoundCommand {
-                        key: AttemptKey {
-                            run_id: run,
-                            attempt_id: attempt,
-                            fence,
-                        },
+                        key: key(run, attempt, fence),
                         command: ControlCommand {
                             command_id,
                             control_revision,

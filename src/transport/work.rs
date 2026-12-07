@@ -299,6 +299,16 @@ async fn page(client: &DaemonClient, args: PageArgs, resource: &str) -> anyhow::
         .await?;
     print(&result)
 }
+fn list_query(after: Option<String>, limit: usize, phase: Option<String>) -> Vec<(&'static str, String)> {
+    let mut query = vec![("limit", limit.to_string())];
+    if let Some(phase) = phase {
+        query.push(("phase", phase));
+    }
+    if let Some(after) = after {
+        query.push(("after", after));
+    }
+    query
+}
 
 pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<()> {
     // Mutation IDs are printed before their first HTTP submission. Connecting
@@ -323,10 +333,6 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
             after,
             limit,
         } => {
-            let mut query = vec![("limit", limit.to_string())];
-            if let Some(after) = after {
-                query.push(("after", after));
-            }
             print(
                 &client
                     .get_json::<Page<SessionGoal>>(
@@ -334,7 +340,7 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
                             "/v1/sessions/{}/goals",
                             DaemonClient::path_segment(&session)?
                         ),
-                        &query,
+                        &list_query(after, limit, None),
                     )
                     .await?,
             )
@@ -354,16 +360,9 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
             after,
             limit,
         } => {
-            let mut query = vec![("limit", limit.to_string())];
-            if let Some(phase) = phase {
-                query.push(("phase", phase));
-            }
-            if let Some(after) = after {
-                query.push(("after", after));
-            }
             print(
                 &client
-                    .get_json::<WorkQueryResult>("/v1/work-items", &query)
+                    .get_json::<WorkQueryResult>("/v1/work-items", &list_query(after, limit, phase))
                     .await?,
             )
         }
@@ -384,13 +383,9 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
         WorkCommands::Deliveries(args) => page(&client, args, "deliveries").await,
         WorkCommands::Cycles(args) => page(&client, args, "cycles").await,
         WorkCommands::Attention { after, limit } => {
-            let mut query = vec![("limit", limit.to_string())];
-            if let Some(after) = after {
-                query.push(("after", after));
-            }
             print(
                 &client
-                    .get_json::<WorkQueryResult>("/v1/attention", &query)
+                    .get_json::<WorkQueryResult>("/v1/attention", &list_query(after, limit, None))
                     .await?,
             )
         }
@@ -462,15 +457,11 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
             .await
         }
         WorkCommands::Artifacts { id, after, limit } => {
-            let mut query = vec![("limit", limit.to_string())];
-            if let Some(after) = after {
-                query.push(("after", after));
-            }
             print(
                 &client
                     .get_json::<Page<ContentRecord>>(
                         &format!("/v1/work-items/{id}/artifacts"),
-                        &query,
+                        &list_query(after, limit, None),
                     )
                     .await?,
             )

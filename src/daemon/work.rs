@@ -92,26 +92,33 @@ fn request_id(headers: &HeaderMap) -> WorkResult<()> {
     super::memory_wire::validate_request_id(id)
         .map_err(|_| WorkError::Invalid("invalid x-miumiu-request-id"))
 }
+fn parse_command<T>(
+    headers: &HeaderMap,
+    body: Result<Json<T>, axum::extract::rejection::JsonRejection>,
+) -> Result<T, Response> {
+    if let Err(error) = request_id(headers) {
+        return Err(failure(error));
+    }
+    body.map(|Json(v)| v).map_err(|error| {
+        (
+            error.status(),
+            Json(json!({"error":error.body_text(),"code":"invalid_body"})),
+        )
+            .into_response()
+    })
+}
 async fn create(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
     body: Result<Json<WorkCreateRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(error) = request_id(&headers) {
-        return failure(error);
-    }
-    let Json(body) = match body {
-        Ok(body) => body,
-        Err(error) => {
-            return (
-                error.status(),
-                Json(json!({"error":error.body_text(),"code":"invalid_body"})),
-            )
-                .into_response()
+    match parse_command(&headers, body) {
+        Ok(body) => {
+            let features = runtime.feature_snapshot().clone();
+            execute(runtime, move |work| work.create(features, body)).await
         }
-    };
-    let features = runtime.feature_snapshot().clone();
-    execute(runtime, move |work| work.create(features, body)).await
+        Err(resp) => resp,
+    }
 }
 async fn command(
     State(runtime): State<Arc<Runtime>>,
@@ -119,21 +126,13 @@ async fn command(
     headers: HeaderMap,
     body: Result<Json<WorkCommandRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(error) = request_id(&headers) {
-        return failure(error);
-    }
-    let Json(body) = match body {
-        Ok(body) => body,
-        Err(error) => {
-            return (
-                error.status(),
-                Json(json!({"error":error.body_text(),"code":"invalid_body"})),
-            )
-                .into_response()
+    match parse_command(&headers, body) {
+        Ok(body) => {
+            let features = runtime.feature_snapshot().clone();
+            execute(runtime, move |work| work.command(features, id, body)).await
         }
-    };
-    let features = runtime.feature_snapshot().clone();
-    execute(runtime, move |work| work.command(features, id, body)).await
+        Err(resp) => resp,
+    }
 }
 async fn show(State(runtime): State<Arc<Runtime>>, Path(id): Path<WorkId>) -> Response {
     execute(runtime, move |work| work.query(WorkQuery::Get(id))).await

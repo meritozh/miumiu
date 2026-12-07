@@ -242,23 +242,34 @@ fn internal(error: anyhow::Error) -> Response {
         "harness storage unavailable",
     )
 }
-async fn profiles(State(runtime): State<Arc<Runtime>>) -> Response {
-    match runtime.harness().profiles() {
-        Ok(profiles) => Json(profiles).into_response(),
+fn json_or<T: Serialize>(result: anyhow::Result<T>, err_status: Option<StatusCode>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => match err_status {
+            Some(code) => fail(code, &error.to_string()),
+            None => internal(error),
+        },
+    }
+}
+fn opt_or<T: Serialize>(result: anyhow::Result<Option<T>>, missing: &str) -> Response {
+    match result {
+        Ok(Some(value)) => Json(value).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, missing),
         Err(error) => internal(error),
     }
 }
-
+async fn profiles(State(runtime): State<Arc<Runtime>>) -> Response {
+    json_or(runtime.harness().profiles(), None)
+}
 async fn save_profile(
     State(runtime): State<Arc<Runtime>>,
     Json(profile): Json<crate::harness::HarnessProfile>,
 ) -> Response {
-    match runtime.harness().save_profile(profile) {
-        Ok(profile) => Json(profile).into_response(),
-        Err(error) => fail(StatusCode::CONFLICT, &error.to_string()),
-    }
+    json_or(
+        runtime.harness().save_profile(profile),
+        Some(StatusCode::CONFLICT),
+    )
 }
-
 async fn candidates(
     State(runtime): State<Arc<Runtime>>,
     Json(selection): Json<HarnessSelection>,
@@ -270,13 +281,13 @@ async fn prefer(
     Path(session): Path<String>,
     Json(body): Json<Preference>,
 ) -> Response {
-    match runtime
-        .harness()
-        .set_preference(&session, body.profile.as_deref())
-    {
-        Ok(()) => Json(json!({"profile":body.profile})).into_response(),
-        Err(e) => fail(StatusCode::BAD_REQUEST, &e.to_string()),
-    }
+    json_or(
+        runtime
+            .harness()
+            .set_preference(&session, body.profile.as_deref())
+            .map(|()| json!({"profile":body.profile})),
+        Some(StatusCode::BAD_REQUEST),
+    )
 }
 async fn receipt(
     State(runtime): State<Arc<Runtime>>,
@@ -302,20 +313,13 @@ async fn receipt(
         }
         Ok(input.map(|r| json!({"input":r})))
     })();
-    match result {
-        Ok(Some(receipt)) => Json(receipt).into_response(),
-        Ok(None) => fail(StatusCode::NOT_FOUND, "receipt not found"),
-        Err(e) => internal(e),
-    }
+    opt_or(result, "receipt not found")
 }
 async fn session_view(
     State(runtime): State<Arc<Runtime>>,
     Path(session): Path<String>,
 ) -> Response {
-    match current_session(&runtime, &session) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => internal(e),
-    }
+    json_or(current_session(&runtime, &session), None)
 }
 pub(super) fn current_session(
     runtime: &Runtime,
@@ -353,50 +357,50 @@ pub(super) fn current_session(
     })
 }
 async fn run_view(State(runtime): State<Arc<Runtime>>, Path(run): Path<String>) -> Response {
-    match runtime
-        .harness()
-        .ledger()
-        .snapshot(&run)
-        .and_then(|s| s.map(HarnessRunView::project).transpose())
-    {
-        Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => fail(StatusCode::NOT_FOUND, "harness run not found"),
-        Err(e) => internal(e),
-    }
+    opt_or(
+        runtime
+            .harness()
+            .ledger()
+            .snapshot(&run)
+            .and_then(|s| s.map(HarnessRunView::project).transpose()),
+        "harness run not found",
+    )
 }
 async fn attempt_view(
     State(runtime): State<Arc<Runtime>>,
     Json(key): Json<AttemptKey>,
 ) -> Response {
     let ledger = runtime.harness().ledger();
-    let result = (|| -> anyhow::Result<Option<HarnessRunView>> {
-        let Some(mut snapshot) = ledger.snapshot(&key.run_id)? else {
-            return Ok(None);
-        };
-        let Some(attempt) = ledger.attempt(&key)? else {
-            return Ok(None);
-        };
-        snapshot.current = Some(attempt);
-        snapshot.blocked = None;
-        Ok(Some(HarnessRunView::project(snapshot)?))
-    })();
-    match result {
-        Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => fail(StatusCode::NOT_FOUND, "attempt not found"),
-        Err(e) => internal(e),
-    }
+    opt_or(
+        (|| -> anyhow::Result<Option<HarnessRunView>> {
+            let Some(mut snapshot) = ledger.snapshot(&key.run_id)? else {
+                return Ok(None);
+            };
+            let Some(attempt) = ledger.attempt(&key)? else {
+                return Ok(None);
+            };
+            snapshot.current = Some(attempt);
+            snapshot.blocked = None;
+            Ok(Some(HarnessRunView::project(snapshot)?))
+        })(),
+        "attempt not found",
+    )
 }
 async fn observe(State(runtime): State<Arc<Runtime>>, Json(key): Json<AttemptKey>) -> Response {
-    match runtime.harness().refresh_observation(&key).await {
-        Ok(phase) => Json(json!({"key":key,"phase":phase})).into_response(),
-        Err(error) => fail(StatusCode::CONFLICT, &error.to_string()),
-    }
+    json_or(
+        runtime
+            .harness()
+            .refresh_observation(&key)
+            .await
+            .map(|phase| json!({"key":key,"phase":phase})),
+        Some(StatusCode::CONFLICT),
+    )
 }
 async fn control(State(runtime): State<Arc<Runtime>>, Json(body): Json<BoundCommand>) -> Response {
-    match runtime.harness().control(&body.key, &body.command).await {
-        Ok(r) => Json(r).into_response(),
-        Err(e) => fail(StatusCode::CONFLICT, &e.to_string()),
-    }
+    json_or(
+        runtime.harness().control(&body.key, &body.command).await,
+        Some(StatusCode::CONFLICT),
+    )
 }
 async fn artifact(State(runtime): State<Arc<Runtime>>, Json(pin): Json<ArtifactRef>) -> Response {
     let ledger = runtime.harness().ledger();
