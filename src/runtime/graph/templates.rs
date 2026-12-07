@@ -9,9 +9,9 @@ use super::model::{
     TemplateCandidateStatus, TemplateValidationReport, ValueBinding, WorkflowTemplateVersion,
     GRAPH_SCHEMA_VERSION,
 };
-use super::store::{CasWrite, GraphStore, Stored};
+use super::journal::{CasWrite, GraphStore, Stored};
 use super::validator::{
-    is_valid_json_pointer, validate_template_candidate, validate_template_version, GraphValidator,
+    is_valid_json_pointer, validate_graph, validate_template_candidate, validate_template_version,
 };
 
 const BUILTIN_VALIDATOR: &str = "miumiu.graph-template-v1";
@@ -164,7 +164,7 @@ impl TemplateManager {
                 "candidate '{candidate_id}' is already promoted; run its immutable template version"
             );
         }
-        GraphValidator::validate(&candidate.proposed_graph)
+        validate_graph(&candidate.proposed_graph)
             .map_err(|error| anyhow::anyhow!("candidate graph is invalid: {error}"))?;
         validate_schema_instance("candidate input", &candidate.input_schema, inputs)?;
         let content_hash = candidate_content_hash(&candidate)?;
@@ -207,7 +207,7 @@ impl TemplateManager {
                     run.value.active_plan_revision
                 )
             })?;
-        GraphValidator::validate(&plan.value.graph)
+        validate_graph(&plan.value.graph)
             .map_err(|error| anyhow::anyhow!("source graph is invalid: {error}"))?;
 
         let mut graph = plan.value.graph;

@@ -410,7 +410,7 @@ impl GraphEngine {
             graph: proposed.graph,
             created_at_ts: now_u64(),
         };
-        validate_plan_revision(&plan)?;
+        validate_graph(&plan.graph)?;
         // Scheduler changes are staged; a validation error cannot erase the old frontier.
         let rebuilt = self.rebuild_after_replan(&mut run, &plan.graph, &executions);
         if let Err(error) = rebuilt {

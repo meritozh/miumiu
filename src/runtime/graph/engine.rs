@@ -29,11 +29,11 @@ use super::planner::{
     GraphPlanner, InitialPlanRequest, PlannerObservation, ReplanRequest, ToolContract,
 };
 use super::runtime_executor::{post_dispatch_failure, MAX_NODE_OUTPUT_BYTES};
-use super::store::{CasWrite, GraphStore, Stored};
+use super::journal::{CasWrite, GraphStore, Stored};
 use super::templates::{
     candidate_content_hash, template_content_hash, validate_schema_instance,
 };
-use super::validator::{validate_graph, validate_plan_revision};
+use super::validator::validate_graph;
 
 #[cfg(test)]
 use super::model::EdgeWhen;
@@ -301,7 +301,7 @@ impl GraphEngine {
             content_hash: stable_hash(&graph_value)?,
             created_at_ts: now,
         };
-        validate_plan_revision(&plan)?;
+        validate_graph(&plan.graph)?;
 
         let run = GraphRun {
             work_owner: self.work.as_ref().map(|(owner, _)| owner.clone()),
@@ -1119,7 +1119,6 @@ impl GraphEngine {
         self.prepare_descendants_for_effect_resolution(
             run_id,
             &execution.value.execution_id,
-            &execution.value.child_run_ids,
             &resolution,
         )
         .await?;
@@ -1573,7 +1572,6 @@ impl GraphEngine {
             status: NodeExecutionStatus::Running,
             effect_class: node.effect_class,
             effect_key: write_effect_key.clone(),
-            child_run_ids: Vec::new(),
             input: input.clone(),
             output: None,
             input_hash: input_hash.clone(),
@@ -1852,20 +1850,6 @@ impl GraphEngine {
                         ))
                     }
                 };
-                if !new_child_run_ids.is_empty() {
-                    if let Err(error) = self.store.link_child_runs(
-                        &attempt.run.run_id,
-                        &attempt.execution.execution_id,
-                        &new_child_run_ids,
-                    ) {
-                        let _ = self.cancel_child_runs(&new_child_run_ids).await;
-                        return DispatchResult::Failed(post_dispatch_failure(
-                            attempt.node.effect_class,
-                            "child_lineage_link_failed",
-                            error,
-                        ));
-                    }
-                }
                 if result.is_err() {
                     if let Err(error) = self.cancel_child_runs(&new_child_run_ids).await {
                         return DispatchResult::Failed(post_dispatch_failure(
@@ -2916,19 +2900,6 @@ impl GraphEngine {
                         && child.value.parent_execution_id.as_deref() == Some(execution_id),
                 );
             }
-            if let Some(execution) = self
-                .store
-                .get_node_execution(&parent.run_id, execution_id)?
-            {
-                if execution
-                    .value
-                    .child_run_ids
-                    .iter()
-                    .any(|linked| linked == child_run_id)
-                {
-                    return Ok(true);
-                }
-            }
         }
         let direct_children = self
             .store
@@ -2944,7 +2915,6 @@ impl GraphEngine {
         &self,
         run_id: &str,
         execution_id: &str,
-        causal_child_run_ids: &[String],
         resolution: &EffectResolution,
     ) -> anyhow::Result<()> {
         let mut causal_roots = self
@@ -2957,9 +2927,6 @@ impl GraphEngine {
             })
             .map(|run| run.value.run_id)
             .collect::<Vec<_>>();
-        // The child-side field is committed atomically with child creation.
-        // `child_run_ids` is retained as a compatibility/inspection index.
-        causal_roots.extend(causal_child_run_ids.iter().cloned());
         causal_roots.sort();
         causal_roots.dedup();
         let causal_roots = if causal_roots.is_empty() {
@@ -3726,9 +3693,8 @@ mod tests {
         assert_eq!(
             engine
                 .store()
-                .get_event(&run.run_id, 0)
-                .unwrap()
-                .unwrap()
+                .list_events(&run.run_id, None, 1)
+                .unwrap()[0]
                 .value
                 .payload["candidateTest"]["contentHash"],
             expected.content_hash

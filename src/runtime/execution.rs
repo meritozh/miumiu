@@ -26,7 +26,7 @@ pub(crate) trait WorkExecutionAuthority: ExecutionAuthority {
         run: crate::runtime::graph::GraphRun,
         plan: crate::runtime::graph::model::PlanRevision,
         event: crate::runtime::graph::model::RunEvent,
-    ) -> anyhow::Result<crate::runtime::graph::store::Stored<crate::runtime::graph::GraphRun>>;
+    ) -> anyhow::Result<crate::runtime::graph::journal::Stored<crate::runtime::graph::GraphRun>>;
 }
 
 /// An actual tool instance and its operation policy, assembled by trusted code.
@@ -282,7 +282,7 @@ impl ExecutionHandle {
         run: crate::runtime::graph::GraphRun,
         plan: crate::runtime::graph::model::PlanRevision,
         event: crate::runtime::graph::model::RunEvent,
-    ) -> anyhow::Result<crate::runtime::graph::store::Stored<crate::runtime::graph::GraphRun>> {
+    ) -> anyhow::Result<crate::runtime::graph::journal::Stored<crate::runtime::graph::GraphRun>> {
         self.validate_run(self.run())?;
         let owner = run
             .work_owner

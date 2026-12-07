@@ -22,7 +22,7 @@ use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::graph::model::{
     GraphRun, TemplateCandidate, TemplateRef, WorkflowTemplateVersion,
 };
-use crate::runtime::graph::store::Stored;
+use crate::runtime::graph::journal::Stored;
 use crate::runtime::graph::{
     DraftCandidateRequest, EffectResolution, GraphRunRequest, InputParameterization,
     PromotionRequest, TemplateManager, TemplateSelector,

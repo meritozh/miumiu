@@ -514,7 +514,7 @@ impl crate::runtime::execution::WorkExecutionAuthority for WorkAuthority {
         run: crate::runtime::graph::GraphRun,
         plan: crate::runtime::graph::model::PlanRevision,
         event: crate::runtime::graph::model::RunEvent,
-    ) -> anyhow::Result<crate::runtime::graph::store::Stored<crate::runtime::graph::GraphRun>> {
+    ) -> anyhow::Result<crate::runtime::graph::journal::Stored<crate::runtime::graph::GraphRun>> {
         let control = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let spec = self.check(&control)?;
         let owner = run

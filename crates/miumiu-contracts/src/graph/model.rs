@@ -459,9 +459,6 @@ pub struct NodeExecution {
     pub effect_class: EffectClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_key: Option<String>,
-    /// Durable child graph roots created by this exact node attempt.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub child_run_ids: Vec<String>,
     pub input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,

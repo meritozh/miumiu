@@ -9,12 +9,12 @@ pub mod frontier;
 pub mod journal;
 pub mod planner;
 pub mod runtime_executor;
-pub mod store;
 pub mod templates;
 pub mod validator;
 
 pub use engine::{EffectResolution, GraphEngine, GraphRecoveryReport, GraphRunRequest};
 pub use executor::{GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput};
+pub use journal::GraphStore;
 pub use model::{
     CandidateTestRef, GraphDefinition, GraphRun, GraphRunStatus, TemplateAlias, TemplateCandidate,
     WorkflowTemplateVersion,
@@ -24,7 +24,6 @@ pub use planner::{
     ReplanResult, ToolContract,
 };
 pub use runtime_executor::RuntimeGraphExecutor;
-pub use store::GraphStore;
 pub use templates::{
     CandidatePatch, DraftCandidateRequest, InputParameterization, PreparedCandidateTestRun,
     PromotionRequest, PromotionResult, TemplateManager, TemplateSelector,

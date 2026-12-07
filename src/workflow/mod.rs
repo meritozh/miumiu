@@ -174,7 +174,7 @@ mod tests {
     use crate::runtime::graph::executor::{
         GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
     };
-    use crate::runtime::graph::store::GraphStore;
+    use crate::runtime::graph::GraphStore;
     use crate::runtime::store::RuntimeStore;
 
     #[test]

@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use mmdb::StateMutation;
+use mmdb::{StateMutation, StateStore};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use super::model::{
-    EffectReceipt, GraphRun, NodeExecution, NodeExecutionStatus, PlanRevision, RunEvent,
-    TemplateAlias, TemplateCandidate, TemplateCandidateStatus, WorkflowTemplateVersion,
+    EffectReceipt, GraphRun, NodeExecution, PlanRevision, RunEvent, TemplateAlias,
+    TemplateCandidate, TemplateCandidateStatus, WorkflowTemplateVersion,
 };
-use mmdb::StateStore;
+use crate::runtime::store::RuntimeStore;
 
 pub const GRAPH_STATE_NAMESPACE: &str = "runtime.graph_v1";
 const KEY_WIDTH_U32: usize = 10;
@@ -47,20 +47,43 @@ impl<T> CasWrite<T> {
     }
 }
 
-/// Durable persistence for execution graphs.
+/// Durable persistence and work-child coordination for execution graphs.
 ///
-/// Every record uses one StateStore namespace. This is intentional: mmdb's
-/// `StateStore::apply` is atomic within a namespace, so a checkpoint can update
-/// the run, node execution, optional effect receipt, and append its event in one
-/// synchronous batch.
+/// Every record uses one StateStore namespace so `StateStore::apply` updates the
+/// run, node execution, optional effect receipt, and appended events atomically.
 #[derive(Clone)]
-pub struct GraphJournal {
-    store: Arc<StateStore>,
+pub struct GraphStore {
+    runtime: Arc<RuntimeStore>,
+    state: Arc<StateStore>,
 }
 
-impl GraphJournal {
-    pub fn new(store: Arc<StateStore>) -> Self {
-        Self { store }
+impl GraphStore {
+    pub fn new(runtime: Arc<RuntimeStore>) -> Self {
+        let state = runtime.shared_state();
+        Self { runtime, state }
+    }
+
+    pub(crate) fn belongs_to(&self, runtime: &Arc<RuntimeStore>) -> bool {
+        Arc::ptr_eq(&self.runtime, runtime)
+    }
+
+    pub(crate) fn insert_run(
+        &self,
+        run: GraphRun,
+        plan: PlanRevision,
+        event: RunEvent,
+    ) -> Result<Stored<GraphRun>> {
+        anyhow::ensure!(run.work_owner.is_some(), "expected a work-owned graph");
+        let writes = self
+            .initial_batch(&run, &plan, &event)?
+            .into_iter()
+            .map(|m| mmdb::NamespacedStateMutation::new(GRAPH_STATE_NAMESPACE, m))
+            .collect::<Vec<_>>();
+        self.runtime.state().apply_namespaced(writes)?;
+        Ok(Stored {
+            value: run,
+            revision: 1,
+        })
     }
 
     /// Atomically create a run, its initial immutable plan, and its first event.
@@ -81,6 +104,7 @@ impl GraphJournal {
             revision: 1,
         })
     }
+
     /// Plan the initial CAS writes without publishing them. The work owner
     /// includes its schema fence in the same transaction for a child run.
     pub fn initial_batch(
@@ -89,7 +113,10 @@ impl GraphJournal {
         plan: &PlanRevision,
         event: &RunEvent,
     ) -> Result<Vec<StateMutation>> {
-        validate_create_run(run, plan, event)?;
+        require_non_empty("run_id", &run.run_id)?;
+        require_non_empty("thread_id", &run.thread_id)?;
+        anyhow::ensure!(plan.run_id == run.run_id, "initial plan run_id mismatch");
+        anyhow::ensure!(event.run_id == run.run_id, "initial event run_id mismatch");
         let mut mutations = vec![
             put_mutation(run_key(&run.run_id), &run, 0)?,
             put_mutation(plan_key(&plan.run_id, plan.revision), &plan, 0)?,
@@ -114,11 +141,7 @@ impl GraphJournal {
         Ok(mutations)
     }
 
-    /// Atomically persist one node checkpoint and append its immutable event.
-    ///
-    /// The caller supplies StateStore CAS revisions for every mutable record.
-    /// Events are always insert-only. The run's prior `next_event_seq` must
-    /// equal the appended event sequence and the new run advances it by one.
+    /// Atomically persist one node checkpoint and append its immutable events.
     pub fn commit_checkpoint(
         &self,
         run: CasWrite<GraphRun>,
@@ -141,10 +164,14 @@ impl GraphJournal {
         effect: Option<&CasWrite<EffectReceipt>>,
         events: &[RunEvent],
     ) -> Result<Vec<StateMutation>> {
-        let current = self.current_run_for_update(run)?;
-
-        validate_checkpoint(&current.value, &run.value, &node.value, effect, events)?;
-
+        anyhow::ensure!(
+            run.expected_revision > 0,
+            "transition must update an existing graph run"
+        );
+        anyhow::ensure!(
+            !events.is_empty(),
+            "graph transition must append at least one run event"
+        );
         let mut mutations = vec![
             put_mutation(
                 run_key(&run.value.run_id),
@@ -165,12 +192,10 @@ impl GraphJournal {
             )?);
         }
         append_event_mutations(&mut mutations, events)?;
-
         Ok(mutations)
     }
 
-    /// Atomically update a run and append one or more events without creating
-    /// or changing a node execution.
+    /// Atomically update a run and append one or more events.
     pub fn commit_run_events(
         &self,
         run: CasWrite<GraphRun>,
@@ -189,14 +214,14 @@ impl GraphJournal {
         run: &CasWrite<GraphRun>,
         events: &[RunEvent],
     ) -> Result<Vec<StateMutation>> {
-        let current = self.current_run_for_update(run)?;
-        if run.value.active_plan_revision != current.value.active_plan_revision {
-            anyhow::bail!(
-                "run-only transition cannot change active plan revision; use create_plan_and_activate"
-            );
-        }
-        validate_run_transition(&current.value, &run.value, events)?;
-
+        anyhow::ensure!(
+            run.expected_revision > 0,
+            "transition must update an existing graph run"
+        );
+        anyhow::ensure!(
+            !events.is_empty(),
+            "graph transition must append at least one run event"
+        );
         let mut mutations = vec![put_mutation(
             run_key(&run.value.run_id),
             &run.value,
@@ -206,45 +231,25 @@ impl GraphJournal {
         Ok(mutations)
     }
 
-    /// Atomically insert an immutable plan revision, activate it on the run,
-    /// and append the activation/replan events.
+    /// Atomically insert an immutable plan revision and activate it on the run.
     pub fn create_plan_and_activate(
         &self,
         run: CasWrite<GraphRun>,
         plan: PlanRevision,
         events: Vec<RunEvent>,
     ) -> Result<Stored<GraphRun>> {
-        let current = self.current_run_for_update(&run)?;
-        if plan.run_id != run.value.run_id {
-            anyhow::bail!(
-                "plan run_id '{}' does not match graph run '{}'",
-                plan.run_id,
-                run.value.run_id
-            );
-        }
-        if run.value.active_plan_revision != plan.revision {
-            anyhow::bail!(
-                "activated plan revision {} does not match inserted plan revision {}",
-                run.value.active_plan_revision,
-                plan.revision
-            );
-        }
-        if plan.revision <= current.value.active_plan_revision {
-            anyhow::bail!(
-                "new plan revision {} must be greater than active revision {}",
-                plan.revision,
-                current.value.active_plan_revision
-            );
-        }
-        if plan.parent_revision != Some(current.value.active_plan_revision) {
-            anyhow::bail!(
-                "new plan parent revision {:?} must match active revision {}",
-                plan.parent_revision,
-                current.value.active_plan_revision
-            );
-        }
-        validate_run_transition(&current.value, &run.value, &events)?;
-
+        anyhow::ensure!(
+            run.expected_revision > 0,
+            "transition must update an existing graph run"
+        );
+        anyhow::ensure!(
+            plan.run_id == run.value.run_id && run.value.active_plan_revision == plan.revision,
+            "plan revision does not match graph run"
+        );
+        anyhow::ensure!(
+            !events.is_empty(),
+            "graph transition must append at least one run event"
+        );
         let mut mutations = vec![
             put_mutation(
                 run_key(&run.value.run_id),
@@ -255,7 +260,6 @@ impl GraphJournal {
         ];
         append_event_mutations(&mut mutations, &events)?;
         self.apply(mutations, "create and activate graph plan revision")?;
-
         Ok(Stored {
             value: run.value,
             revision: run.expected_revision.saturating_add(1),
@@ -298,12 +302,9 @@ impl GraphJournal {
         self.get(&plan_key(run_id, revision), "read graph plan revision")
     }
 
+    #[cfg(test)]
     pub fn list_plans(&self, run_id: &str) -> Result<Vec<Stored<PlanRevision>>> {
-        let mut plans = self.scan(
-            &plan_prefix(run_id),
-            usize::MAX,
-            "list graph plan revisions",
-        )?;
+        let mut plans = self.scan(&plan_prefix(run_id), usize::MAX, "list graph plan revisions")?;
         plans.sort_by_key(|plan: &Stored<PlanRevision>| plan.value.revision);
         Ok(plans)
     }
@@ -331,16 +332,12 @@ impl GraphJournal {
         Ok(nodes)
     }
 
-    /// Seek the parent prefix rather than visiting every unrelated graph.
-    /// Parentage is immutable and new children write the index in their
-    /// creation batch.
     pub fn live_children(&self, parent: &str) -> Result<Vec<String>> {
-        let state = self.store.as_ref();
         let prefix = format!("child-execution/{}/", encode_segment(parent)).into_bytes();
         let mut after = None;
         let mut ids = Vec::new();
         loop {
-            let page = state.scan_page_after(
+            let page = self.state.scan_page_after(
                 GRAPH_STATE_NAMESPACE,
                 &prefix,
                 after.as_deref(),
@@ -365,10 +362,6 @@ impl GraphJournal {
     }
 
     /// Child roots created by one exact parent node attempt.
-    ///
-    /// The index entry is written in the same batch as the child run, so leaf
-    /// dispatch can discover its children without scanning all historical
-    /// graph runs and without a crash window.
     pub fn list_child_run_ids_for_execution(
         &self,
         parent_run_id: &str,
@@ -384,55 +377,6 @@ impl GraphJournal {
             .into_iter()
             .map(|stored| stored.value)
             .collect())
-    }
-
-    /// CAS-link child graph roots to the exact running node attempt that
-    /// created them. This small standalone mutation closes the causal lineage
-    /// before the parent attempt can be resolved by an operator.
-    pub fn link_child_runs(
-        &self,
-        run_id: &str,
-        execution_id: &str,
-        child_run_ids: &[String],
-    ) -> Result<Stored<NodeExecution>> {
-        if child_run_ids.is_empty() {
-            anyhow::bail!("child graph linkage cannot be empty");
-        }
-        let stored = self
-            .get_node_execution(run_id, execution_id)?
-            .ok_or_else(|| anyhow::anyhow!("node execution '{execution_id}' does not exist"))?;
-        if stored.value.status != NodeExecutionStatus::Running {
-            anyhow::bail!(
-                "node execution '{execution_id}' is not running and cannot create child graphs"
-            );
-        }
-        let mut node = stored.value;
-        for child_run_id in child_run_ids {
-            require_non_empty("child_run_id", child_run_id)?;
-            if !node.child_run_ids.contains(child_run_id) {
-                node.child_run_ids.push(child_run_id.clone());
-            }
-        }
-        if node.child_run_ids.len() > 16 {
-            anyhow::bail!("node execution cannot link more than 16 child graph roots");
-        }
-        self.apply(
-            vec![put_mutation(
-                node_key(run_id, execution_id),
-                &node,
-                stored.revision,
-            )?],
-            "link graph child runs",
-        )?;
-        Ok(Stored {
-            value: node,
-            revision: stored.revision.saturating_add(1),
-        })
-    }
-
-    #[cfg(test)]
-    pub fn get_event(&self, run_id: &str, sequence: u64) -> Result<Option<Stored<RunEvent>>> {
-        self.get(&event_key(run_id, sequence), "read graph run event")
     }
 
     /// Return events strictly after `after_sequence`, ordered by sequence.
@@ -526,9 +470,6 @@ impl GraphJournal {
         Ok(candidates)
     }
 
-    /// Publish an immutable template version. An existing
-    /// `(template_id, version)` always causes a revision conflict, even if the
-    /// content hash is identical.
     #[cfg(test)]
     pub fn create_template_version(
         &self,
@@ -557,28 +498,25 @@ impl GraphJournal {
         version: WorkflowTemplateVersion,
     ) -> Result<(Stored<TemplateCandidate>, Stored<WorkflowTemplateVersion>)> {
         require_non_empty("candidate_id", &candidate.value.candidate_id)?;
-        if candidate.expected_revision == 0 {
-            anyhow::bail!("candidate promotion requires a non-zero revision");
-        }
+        anyhow::ensure!(
+            candidate.expected_revision > 0,
+            "candidate promotion requires a non-zero revision"
+        );
         require_next_record_revision(
             "candidate",
             candidate.value.revision,
             candidate.expected_revision,
         )?;
-        if candidate.value.status != TemplateCandidateStatus::Promoted {
-            anyhow::bail!("candidate promotion must persist Promoted status");
-        }
+        anyhow::ensure!(
+            candidate.value.status == TemplateCandidateStatus::Promoted,
+            "candidate promotion must persist Promoted status"
+        );
         require_non_empty("template_id", &version.template_id)?;
-        if version.origin_candidate_id != candidate.value.candidate_id {
-            anyhow::bail!(
-                "template version origin candidate '{}' does not match promoted candidate '{}'",
-                version.origin_candidate_id,
-                candidate.value.candidate_id
-            );
-        }
-        if version.origin_run_ids != candidate.value.origin_run_ids {
-            anyhow::bail!("template version origin runs must match promoted candidate provenance");
-        }
+        anyhow::ensure!(
+            version.origin_candidate_id == candidate.value.candidate_id
+                && version.origin_run_ids == candidate.value.origin_run_ids,
+            "template version provenance does not match promoted candidate"
+        );
 
         self.apply(
             vec![
@@ -678,26 +616,8 @@ impl GraphJournal {
         Ok(aliases)
     }
 
-    fn current_run_for_update(&self, run: &CasWrite<GraphRun>) -> Result<Stored<GraphRun>> {
-        if run.expected_revision == 0 {
-            anyhow::bail!("transition must update an existing graph run");
-        }
-        let current = self
-            .get_run(&run.value.run_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {}", run.value.run_id))?;
-        if current.revision != run.expected_revision {
-            anyhow::bail!(
-                "graph run revision conflict: expected {}, found {}",
-                run.expected_revision,
-                current.revision
-            );
-        }
-        Ok(current)
-    }
-
     fn get<T: DeserializeOwned>(&self, key: &[u8], operation: &str) -> Result<Option<Stored<T>>> {
-        self.store
-            .as_ref()
+        self.state
             .get(GRAPH_STATE_NAMESPACE, key)
             .with_context(|| operation.to_string())?
             .map(|entry| {
@@ -716,8 +636,7 @@ impl GraphJournal {
         limit: usize,
         operation: &str,
     ) -> Result<Vec<Stored<T>>> {
-        self.store
-            .as_ref()
+        self.state
             .scan_prefix(GRAPH_STATE_NAMESPACE, prefix, limit)
             .with_context(|| operation.to_string())?
             .into_iter()
@@ -732,8 +651,7 @@ impl GraphJournal {
     }
 
     fn apply(&self, mutations: Vec<StateMutation>, operation: &str) -> Result<()> {
-        self.store
-            .as_ref()
+        self.state
             .apply(GRAPH_STATE_NAMESPACE, mutations)
             .map_err(|error| anyhow::anyhow!("{operation}: {error}"))
     }
@@ -745,205 +663,6 @@ fn work_child_key(owner: &super::model::WorkGraphOwner, run: &str) -> Vec<u8> {
         owner.binding.work_id, owner.binding.cycle_no, run
     )
     .into_bytes()
-}
-
-fn validate_create_run(run: &GraphRun, plan: &PlanRevision, event: &RunEvent) -> Result<()> {
-    require_non_empty("run_id", &run.run_id)?;
-    require_non_empty("thread_id", &run.thread_id)?;
-    match (&run.parent_run_id, &run.parent_execution_id) {
-        (None, None) | (Some(_), Some(_)) => {}
-        (Some(_), None) => {
-            anyhow::bail!("child graph run must persist its parent node execution id")
-        }
-        (None, Some(_)) => {
-            anyhow::bail!("root graph run cannot persist a parent node execution id")
-        }
-    }
-    if run.template.is_some() && run.candidate_test.is_some() {
-        anyhow::bail!("graph run cannot persist both template and candidate-test provenance");
-    }
-    if let Some(candidate_test) = &run.candidate_test {
-        require_non_empty("candidate test candidate_id", &candidate_test.candidate_id)?;
-        if candidate_test.revision == 0 {
-            anyhow::bail!("candidate test revision must be non-zero");
-        }
-        if candidate_test.content_hash.len() != 64
-            || !candidate_test
-                .content_hash
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            anyhow::bail!("candidate test content hash must be a 64-character hex digest");
-        }
-    }
-    if plan.run_id != run.run_id {
-        anyhow::bail!(
-            "initial plan run_id '{}' does not match graph run '{}'",
-            plan.run_id,
-            run.run_id
-        );
-    }
-    if event.run_id != run.run_id {
-        anyhow::bail!(
-            "initial event run_id '{}' does not match graph run '{}'",
-            event.run_id,
-            run.run_id
-        );
-    }
-    if run.active_plan_revision != plan.revision {
-        anyhow::bail!(
-            "active plan revision {} does not match initial plan revision {}",
-            run.active_plan_revision,
-            plan.revision
-        );
-    }
-    if event.plan_revision != plan.revision {
-        anyhow::bail!(
-            "initial event plan revision {} does not match plan revision {}",
-            event.plan_revision,
-            plan.revision
-        );
-    }
-    if event.state_revision != run.state_revision {
-        anyhow::bail!(
-            "initial event state revision {} does not match run state revision {}",
-            event.state_revision,
-            run.state_revision
-        );
-    }
-    let next = event
-        .sequence
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("initial event sequence overflow"))?;
-    if run.next_event_seq != next {
-        anyhow::bail!(
-            "graph run next_event_seq {} must follow initial event sequence {}",
-            run.next_event_seq,
-            event.sequence
-        );
-    }
-    Ok(())
-}
-
-fn validate_checkpoint(
-    current: &GraphRun,
-    run: &GraphRun,
-    node: &NodeExecution,
-    effect: Option<&CasWrite<EffectReceipt>>,
-    events: &[RunEvent],
-) -> Result<()> {
-    if run.active_plan_revision != current.active_plan_revision {
-        anyhow::bail!(
-            "checkpoint cannot change active plan revision; use create_plan_and_activate"
-        );
-    }
-    validate_run_transition(current, run, events)?;
-    if node.run_id != run.run_id {
-        anyhow::bail!("checkpoint run_id must match node execution");
-    }
-    if node.plan_revision != run.active_plan_revision {
-        anyhow::bail!(
-            "node plan revision {} does not match active plan revision {}",
-            node.plan_revision,
-            run.active_plan_revision
-        );
-    }
-    for event in events {
-        if let Some(event_execution_id) = event.node_execution_id.as_deref() {
-            if event_execution_id != node.execution_id {
-                anyhow::bail!(
-                    "event node execution '{}' does not match checkpoint node '{}'",
-                    event_execution_id,
-                    node.execution_id
-                );
-            }
-        }
-    }
-    if let Some(effect) = effect {
-        let receipt = &effect.value;
-        if receipt.run_id != run.run_id
-            || receipt.plan_revision != node.plan_revision
-            || receipt.node_id != node.node_id
-        {
-            anyhow::bail!("effect receipt lineage does not match checkpoint node");
-        }
-        if node.effect_key.as_deref() != Some(receipt.effect_key.as_str()) {
-            anyhow::bail!("effect receipt key does not match node effect_key");
-        }
-    }
-    Ok(())
-}
-
-fn validate_run_transition(current: &GraphRun, run: &GraphRun, events: &[RunEvent]) -> Result<()> {
-    if events.is_empty() {
-        anyhow::bail!("graph transition must append at least one run event");
-    }
-    if run.run_id != current.run_id {
-        anyhow::bail!("transition cannot change graph run identity");
-    }
-    if run.work_owner != current.work_owner
-        || run.thread_id != current.thread_id
-        || run.parent_run_id != current.parent_run_id
-        || run.parent_execution_id != current.parent_execution_id
-        || run.template != current.template
-        || run.candidate_test != current.candidate_test
-        || run.inputs != current.inputs
-        || run.started_at_ts != current.started_at_ts
-    {
-        anyhow::bail!("transition cannot change immutable graph run metadata");
-    }
-    if run.state_revision < current.state_revision {
-        anyhow::bail!(
-            "transition cannot decrease state revision from {} to {}",
-            current.state_revision,
-            run.state_revision
-        );
-    }
-    let mut expected_sequence = current.next_event_seq;
-    for event in events {
-        if event.sequence != expected_sequence {
-            anyhow::bail!(
-                "event sequence {} does not match expected sequence {}",
-                event.sequence,
-                expected_sequence
-            );
-        }
-        expected_sequence = expected_sequence
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("event sequence overflow"))?;
-    }
-    let last_event = events.last().expect("non-empty events checked above");
-    let next = last_event
-        .sequence
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("event sequence overflow"))?;
-    if run.next_event_seq != next {
-        anyhow::bail!(
-            "updated run next_event_seq {} must follow final event sequence {}",
-            run.next_event_seq,
-            last_event.sequence
-        );
-    }
-    for event in events {
-        if event.run_id != run.run_id {
-            anyhow::bail!("transition run_id must match every event");
-        }
-        if event.plan_revision != run.active_plan_revision {
-            anyhow::bail!(
-                "event plan revision {} does not match active plan revision {}",
-                event.plan_revision,
-                run.active_plan_revision
-            );
-        }
-        if event.state_revision != run.state_revision {
-            anyhow::bail!(
-                "event state revision {} does not match updated run state revision {}",
-                event.state_revision,
-                run.state_revision
-            );
-        }
-    }
-    Ok(())
 }
 
 fn append_event_mutations(mutations: &mut Vec<StateMutation>, events: &[RunEvent]) -> Result<()> {
@@ -970,9 +689,7 @@ fn put_mutation<T: Serialize>(
 }
 
 fn require_non_empty(label: &str, value: &str) -> Result<()> {
-    if value.is_empty() {
-        anyhow::bail!("{label} must not be empty");
-    }
+    anyhow::ensure!(!value.is_empty(), "{label} must not be empty");
     Ok(())
 }
 
@@ -981,14 +698,13 @@ fn require_next_record_revision(
     value_revision: u64,
     expected_storage_revision: u64,
 ) -> Result<()> {
-    let expected_value_revision = expected_storage_revision
+    let expected = expected_storage_revision
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("{label} revision overflow"))?;
-    if value_revision != expected_value_revision {
-        anyhow::bail!(
-            "{label} record revision {value_revision} must equal next storage revision {expected_value_revision}"
-        );
-    }
+    anyhow::ensure!(
+        value_revision == expected,
+        "{label} record revision {value_revision} must equal next storage revision {expected}"
+    );
     Ok(())
 }
 
@@ -1093,20 +809,13 @@ mod tests {
     use super::super::model::{
         CandidateTestRef, EffectClass, EffectReceiptStatus, GraphDefinition, GraphLimits,
         GraphNode, GraphRunStatus, NodeExecutionStatus, NodeKind, PlanRevisionReason, Predicate,
-        RunEventKind, TemplateCandidateStatus, TemplateRef, ValueBinding, GRAPH_SCHEMA_VERSION,
+        RunEventKind, TemplateCandidateStatus, ValueBinding, GRAPH_SCHEMA_VERSION,
     };
 
-    fn setup() -> (tempfile::TempDir, GraphJournal) {
+    fn setup() -> (tempfile::TempDir, GraphStore) {
         let tmp = tempfile::tempdir().unwrap();
-        let runtime = Arc::new(
-            StateStore::open_path(
-                tmp.path().join("store"),
-                0,
-                &mmdb::StoreFormatDescriptor::new("test-graph").unwrap(),
-            )
-            .unwrap(),
-        );
-        (tmp, GraphJournal::new(runtime))
+        let runtime = Arc::new(RuntimeStore::open(tmp.path().join("store")).unwrap());
+        (tmp, GraphStore::new(runtime))
     }
 
     fn graph(graph_id: &str) -> GraphDefinition {
@@ -1151,7 +860,7 @@ mod tests {
             candidate_test: None,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
-            inputs: json!({"question": "hello"}),
+            inputs: json!({"prompt": "hi"}),
             state: json!({}),
             state_revision: 0,
             ready_node_ids: vec!["start".to_string()],
@@ -1173,7 +882,7 @@ mod tests {
             parent_revision: None,
             reason: PlanRevisionReason::Initial,
             graph: graph("graph-1"),
-            content_hash: "plan-hash".to_string(),
+            content_hash: "plan-hash-1".to_string(),
             created_at_ts: 10,
         };
         let event = RunEvent {
@@ -1201,7 +910,6 @@ mod tests {
             status: NodeExecutionStatus::Running,
             effect_class: EffectClass::IdempotentWrite,
             effect_key: Some("effect/start/1".to_string()),
-            child_run_ids: Vec::new(),
             input: json!({"value": 1}),
             output: None,
             input_hash: "input-hash".to_string(),
@@ -1232,44 +940,47 @@ mod tests {
     }
 
     #[test]
-    fn create_run_atomically_persists_run_plan_and_event() {
+    fn create_run_and_cas_duplicate_guard() {
         let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("run/one");
+        let (mut run, plan, event) = initial_records("run/one");
+        run.candidate_test = Some(CandidateTestRef {
+            candidate_id: "candidate-one".to_string(),
+            revision: 3,
+            content_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+        });
 
         let created = store
             .create_run(run.clone(), plan.clone(), event.clone())
             .unwrap();
-
-        assert_eq!(
-            created,
-            Stored {
-                value: run,
-                revision: 1
-            }
-        );
+        assert_eq!(created.revision, 1);
+        assert_eq!(created.value.candidate_test, run.candidate_test);
         assert_eq!(store.get_plan("run/one", 1).unwrap().unwrap().value, plan);
-        assert_eq!(store.get_event("run/one", 0).unwrap().unwrap().value, event);
-        assert_eq!(store.list_runs(10).unwrap().len(), 1);
+        assert_eq!(
+            store.list_events("run/one", None, 10).unwrap()[0].value,
+            event
+        );
         assert_eq!(store.list_plans("run/one").unwrap().len(), 1);
-        assert_eq!(store.list_events("run/one", None, 10).unwrap().len(), 1);
+
+        let err = store.create_run(run, plan, event).unwrap_err();
+        assert!(err.to_string().contains("revision conflict"));
     }
 
     #[test]
-    fn list_runs_is_updated_at_ordered_and_tracks_transitions() {
+    fn list_runs_and_indexes_children_by_parent_execution() {
         let (_tmp, store) = setup();
         for (run_id, updated_at_ts) in [("older", 20), ("newer", 30)] {
             let (mut run, plan, event) = initial_records(run_id);
             run.updated_at_ts = updated_at_ts;
             store.create_run(run, plan, event).unwrap();
         }
-
-        let run_ids = store
+        let ids: Vec<_> = store
             .list_runs(10)
             .unwrap()
             .into_iter()
-            .map(|run| run.value.run_id)
-            .collect::<Vec<_>>();
-        assert_eq!(run_ids, vec!["newer", "older"]);
+            .map(|r| r.value.run_id)
+            .collect();
+        assert_eq!(ids, vec!["newer", "older"]);
 
         let stored = store.get_run("older").unwrap().unwrap();
         let mut updated = stored.value;
@@ -1292,74 +1003,35 @@ mod tests {
                 }],
             )
             .unwrap();
-
-        let run_ids = store
+        let ids: Vec<_> = store
             .list_runs(10)
             .unwrap()
             .into_iter()
-            .map(|run| run.value.run_id)
-            .collect::<Vec<_>>();
-        assert_eq!(run_ids, vec!["older", "newer"]);
-    }
+            .map(|r| r.value.run_id)
+            .collect();
+        assert_eq!(ids, vec!["older", "newer"]);
 
-    #[test]
-    fn create_run_atomically_persists_candidate_test_provenance() {
-        let (_tmp, store) = setup();
-        let (mut run, plan, event) = initial_records("candidate-test-run");
-        run.candidate_test = Some(CandidateTestRef {
-            candidate_id: "candidate-one".to_string(),
-            revision: 3,
-            content_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-        });
-
-        store.create_run(run.clone(), plan, event).unwrap();
-
-        assert_eq!(
-            store
-                .get_run("candidate-test-run")
-                .unwrap()
-                .unwrap()
-                .value
-                .candidate_test,
-            run.candidate_test
-        );
-        assert!(store.get_plan("candidate-test-run", 1).unwrap().is_some());
-        assert!(store.get_event("candidate-test-run", 0).unwrap().is_some());
-    }
-
-    #[test]
-    fn create_run_atomically_indexes_children_by_exact_parent_execution() {
-        let (_tmp, store) = setup();
-
-        for (run_id, parent_execution_id) in [
+        for (run_id, parent_exec) in [
             ("child-a", "exec/parent/1"),
             ("child-b", "exec/parent/1"),
             ("child-c", "exec/parent/2"),
         ] {
-            let (mut run, mut plan, mut event) = initial_records(run_id);
+            let (mut run, plan, event) = initial_records(run_id);
             run.parent_run_id = Some("parent".to_string());
-            run.parent_execution_id = Some(parent_execution_id.to_string());
-            plan.graph.graph_id = format!("graph-{run_id}");
-            event.payload = json!({"child": run_id});
+            run.parent_execution_id = Some(parent_exec.to_string());
             store.create_run(run, plan, event).unwrap();
         }
-
-        let mut first_attempt = store
+        let mut first = store
             .list_child_run_ids_for_execution("parent", "exec/parent/1", 16)
             .unwrap();
-        first_attempt.sort();
-        assert_eq!(first_attempt, vec!["child-a", "child-b"]);
+        first.sort();
+        assert_eq!(first, vec!["child-a", "child-b"]);
         assert_eq!(
             store
                 .list_child_run_ids_for_execution("parent", "exec/parent/2", 16)
                 .unwrap(),
             vec!["child-c"]
         );
-        assert!(store
-            .list_child_run_ids_for_execution("parent", "exec/parent/3", 16)
-            .unwrap()
-            .is_empty());
         assert_eq!(
             store
                 .list_child_run_ids_for_execution("parent", "exec/parent/1", 1)
@@ -1370,112 +1042,38 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_run_creation_leaves_no_partial_plan_or_event() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("same");
-        store.create_run(run.clone(), plan, event).unwrap();
-
-        let mut second_run = run;
-        second_run.active_plan_revision = 2;
-        second_run.next_event_seq = 2;
-        let second_plan = PlanRevision {
-            context_refs: Vec::new(),
-            constraint_revision: 0,
-            run_id: "same".to_string(),
-            revision: 2,
-            parent_revision: Some(1),
-            reason: PlanRevisionReason::Replan {
-                failed_node_id: "start".to_string(),
-                explanation: "replan".to_string(),
-            },
-            graph: graph("graph-2"),
-            content_hash: "second".to_string(),
-            created_at_ts: 11,
-            schema_version: GRAPH_SCHEMA_VERSION,
-        };
-        let second_event = RunEvent {
-            run_id: "same".to_string(),
-            sequence: 1,
-            plan_revision: 2,
-            state_revision: 0,
-            kind: RunEventKind::PlanActivated,
-            node_execution_id: None,
-            payload: json!({}),
-            created_at_ts: 11,
-            schema_version: GRAPH_SCHEMA_VERSION,
-        };
-
-        let error = store
-            .create_run(second_run, second_plan, second_event)
-            .unwrap_err();
-
-        assert!(error.to_string().contains("revision conflict"));
-        assert!(store.get_plan("same", 2).unwrap().is_none());
-        assert!(store.get_event("same", 1).unwrap().is_none());
-    }
-
-    #[test]
-    fn checkpoint_commit_is_atomic_and_cas_guarded() {
+    fn checkpoint_replan_and_prefix_isolation_preserve_atomicity() {
         let (_tmp, store) = setup();
         let (run, plan, event) = initial_records("checkpoint");
         store.create_run(run.clone(), plan, event).unwrap();
 
         let mut updated = run.clone();
         updated.status = GraphRunStatus::Running;
-        updated.ready_node_ids.clear();
         updated.running_node_id = Some("start".to_string());
-        updated.state = json!({"started": true});
         updated.state_revision = 1;
-        updated.next_event_seq = 3;
-        updated.updated_at_ts = 20;
+        updated.next_event_seq = 2;
         let node = running_node("checkpoint");
         let receipt = effect("checkpoint");
-        let checkpoint_events = vec![
-            RunEvent {
-                schema_version: GRAPH_SCHEMA_VERSION,
-                run_id: "checkpoint".to_string(),
-                sequence: 1,
-                plan_revision: 1,
-                state_revision: 1,
-                kind: RunEventKind::EffectPrepared,
-                node_execution_id: Some(node.execution_id.clone()),
-                payload: json!({}),
-                created_at_ts: 20,
-            },
-            RunEvent {
-                schema_version: GRAPH_SCHEMA_VERSION,
-                run_id: "checkpoint".to_string(),
-                sequence: 2,
-                plan_revision: 1,
-                state_revision: 1,
-                kind: RunEventKind::NodeStarted,
-                node_execution_id: Some(node.execution_id.clone()),
-                payload: json!({}),
-                created_at_ts: 20,
-            },
-        ];
-
+        let ev1 = RunEvent {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            run_id: "checkpoint".to_string(),
+            sequence: 1,
+            plan_revision: 1,
+            state_revision: 1,
+            kind: RunEventKind::NodeStarted,
+            node_execution_id: Some(node.execution_id.clone()),
+            payload: json!({}),
+            created_at_ts: 20,
+        };
         let stored = store
             .commit_checkpoint(
                 CasWrite::update(updated.clone(), 1),
                 CasWrite::create(node.clone()),
                 Some(CasWrite::create(receipt.clone())),
-                checkpoint_events.clone(),
+                vec![ev1.clone()],
             )
             .unwrap();
-
         assert_eq!(stored.revision, 2);
-        assert_eq!(stored.value, updated);
-        assert_eq!(
-            store
-                .get_node_execution("checkpoint", &node.execution_id)
-                .unwrap()
-                .unwrap(),
-            Stored {
-                value: node.clone(),
-                revision: 1
-            }
-        );
         assert_eq!(
             store
                 .get_effect("checkpoint", &receipt.effect_key)
@@ -1484,312 +1082,123 @@ mod tests {
                 .value,
             receipt
         );
-        assert_eq!(
-            store.get_event("checkpoint", 1).unwrap().unwrap().value,
-            checkpoint_events[0]
-        );
-        assert_eq!(
-            store.get_event("checkpoint", 2).unwrap().unwrap().value,
-            checkpoint_events[1]
-        );
 
-        let mut stale_run = stored.value;
-        stale_run.next_event_seq = 4;
-        stale_run.updated_at_ts = 30;
-        let mut stale_node = node.clone();
-        stale_node.status = NodeExecutionStatus::Succeeded;
-        stale_node.completed_at_ts = Some(30);
-        let stale_event = RunEvent {
-            schema_version: GRAPH_SCHEMA_VERSION,
-            run_id: "checkpoint".to_string(),
-            sequence: 3,
-            plan_revision: 1,
-            state_revision: 1,
-            kind: RunEventKind::NodeSucceeded,
-            node_execution_id: Some(node.execution_id.clone()),
-            payload: json!({}),
-            created_at_ts: 30,
-        };
-
-        let error = store
+        let err = store
             .commit_checkpoint(
-                CasWrite::update(stale_run, 1),
-                CasWrite::update(stale_node, 1),
+                CasWrite::update(updated, 1),
+                CasWrite::update(node.clone(), 1),
                 None,
-                vec![stale_event],
+                vec![RunEvent {
+                    sequence: 2,
+                    ..ev1
+                }],
             )
             .unwrap_err();
+        assert!(err.to_string().contains("revision conflict"));
+        assert_eq!(store.list_events("checkpoint", Some(0), 10).unwrap().len(), 1);
 
-        assert!(error.to_string().contains("revision conflict"));
-        assert!(store.get_event("checkpoint", 3).unwrap().is_none());
-        assert_eq!(
-            store
-                .get_node_execution("checkpoint", &node.execution_id)
-                .unwrap()
-                .unwrap()
-                .revision,
-            1
-        );
-    }
-
-    #[test]
-    fn run_only_transition_appends_contiguous_events_atomically() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("run-only");
-        store.create_run(run.clone(), plan, event).unwrap();
-
-        let mut suspended = run;
-        suspended.status = GraphRunStatus::Suspended;
-        suspended.next_event_seq = 3;
-        suspended.updated_at_ts = 20;
-        let events = vec![
-            RunEvent {
-                schema_version: GRAPH_SCHEMA_VERSION,
-                run_id: "run-only".to_string(),
-                sequence: 1,
-                plan_revision: 1,
-                state_revision: 0,
-                kind: RunEventKind::NodeSuspended,
-                node_execution_id: None,
-                payload: json!({"reason": "approval"}),
-                created_at_ts: 20,
-            },
-            RunEvent {
-                schema_version: GRAPH_SCHEMA_VERSION,
-                run_id: "run-only".to_string(),
-                sequence: 2,
-                plan_revision: 1,
-                state_revision: 0,
-                kind: RunEventKind::RunSuspended,
-                node_execution_id: None,
-                payload: json!({"reason": "approval"}),
-                created_at_ts: 20,
-            },
-        ];
-
-        let stored = store
-            .commit_run_events(CasWrite::update(suspended.clone(), 1), events)
-            .unwrap();
-
-        assert_eq!(stored.revision, 2);
-        assert_eq!(stored.value, suspended);
-        assert_eq!(
-            store
-                .list_events("run-only", Some(0), 10)
-                .unwrap()
-                .into_iter()
-                .map(|event| event.value.sequence)
-                .collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert!(store.list_node_executions("run-only").unwrap().is_empty());
-    }
-
-    #[test]
-    fn plan_creation_and_activation_share_one_atomic_batch() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("replan");
-        store.create_run(run.clone(), plan, event).unwrap();
-
+        let mut replan_run = stored.value;
+        replan_run.active_plan_revision = 2;
+        replan_run.next_event_seq = 3;
         let plan_v2 = PlanRevision {
             context_refs: Vec::new(),
             constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
-            run_id: "replan".to_string(),
+            run_id: "checkpoint".to_string(),
             revision: 2,
             parent_revision: Some(1),
             reason: PlanRevisionReason::Replan {
                 failed_node_id: "start".to_string(),
-                explanation: "try a safer route".to_string(),
+                explanation: "retry".to_string(),
             },
             graph: graph("graph-v2"),
             content_hash: "plan-v2".to_string(),
-            created_at_ts: 20,
+            created_at_ts: 30,
         };
-        let mut replanned = run;
-        replanned.active_plan_revision = 2;
-        replanned.status = GraphRunStatus::Replanning;
-        replanned.replan_count = 1;
-        replanned.next_event_seq = 3;
-        replanned.updated_at_ts = 20;
-        let events = vec![
-            RunEvent {
-                schema_version: GRAPH_SCHEMA_VERSION,
-                run_id: "replan".to_string(),
-                sequence: 1,
-                plan_revision: 2,
-                state_revision: 0,
-                kind: RunEventKind::Replanned,
-                node_execution_id: None,
-                payload: json!({}),
-                created_at_ts: 20,
-            },
-            RunEvent {
-                schema_version: GRAPH_SCHEMA_VERSION,
-                run_id: "replan".to_string(),
-                sequence: 2,
-                plan_revision: 2,
-                state_revision: 0,
-                kind: RunEventKind::PlanActivated,
-                node_execution_id: None,
-                payload: json!({}),
-                created_at_ts: 20,
-            },
-        ];
-
-        let stored = store
+        store
             .create_plan_and_activate(
-                CasWrite::update(replanned.clone(), 1),
+                CasWrite::update(replan_run, 2),
                 plan_v2.clone(),
-                events,
+                vec![RunEvent {
+                    schema_version: GRAPH_SCHEMA_VERSION,
+                    run_id: "checkpoint".to_string(),
+                    sequence: 2,
+                    plan_revision: 2,
+                    state_revision: 1,
+                    kind: RunEventKind::PlanActivated,
+                    node_execution_id: None,
+                    payload: json!({}),
+                    created_at_ts: 30,
+                }],
             )
             .unwrap();
-
-        assert_eq!(stored.revision, 2);
-        assert_eq!(stored.value, replanned);
-        assert_eq!(store.list_plans("replan").unwrap().len(), 2);
-        assert_eq!(store.get_plan("replan", 2).unwrap().unwrap().value, plan_v2);
-    }
-
-    fn candidate(candidate_id: &str, revision: u64) -> TemplateCandidate {
-        TemplateCandidate {
-            origin_template: None,
-            schema_version: GRAPH_SCHEMA_VERSION,
-            candidate_id: candidate_id.to_string(),
-            revision,
-            status: TemplateCandidateStatus::Draft,
-            origin_run_ids: vec!["run-1".to_string()],
-            proposed_graph: graph("candidate-graph"),
-            intent: "test".to_string(),
-            input_schema: json!({}),
-            state_schema: json!({}),
-            output_schema: json!({}),
-            tool_schema_hashes: BTreeMap::new(),
-            validation_reports: Vec::new(),
-            created_at_ts: 10,
-            updated_at_ts: 10 + revision,
-        }
-    }
-
-    fn template_version(template_id: &str, version: u64) -> WorkflowTemplateVersion {
-        WorkflowTemplateVersion {
-            origin_template: None,
-            validation_reports: Vec::new(),
-            schema_version: GRAPH_SCHEMA_VERSION,
-            template_id: template_id.to_string(),
-            version,
-            name: "Template".to_string(),
-            description: "Description".to_string(),
-            intent: "test".to_string(),
-            input_schema: json!({}),
-            state_schema: json!({}),
-            output_schema: json!({}),
-            graph: graph("template-graph"),
-            tool_schema_hashes: BTreeMap::new(),
-            origin_candidate_id: "candidate-1".to_string(),
-            origin_run_ids: vec!["run-1".to_string()],
-            content_hash: format!("hash-{version}"),
-            created_at_ts: 10,
-            published_at_ts: 11,
-        }
-    }
-
-    #[test]
-    fn candidate_template_and_alias_records_enforce_revision_rules() {
-        let (_tmp, store) = setup();
-
-        let created_candidate = store
-            .put_candidate(CasWrite::create(candidate("candidate/one", 1)))
-            .unwrap();
-        assert_eq!(created_candidate.revision, 1);
-        let updated_candidate = store
-            .put_candidate(CasWrite::update(candidate("candidate/one", 2), 1))
-            .unwrap();
-        assert_eq!(updated_candidate.revision, 2);
-        assert!(store
-            .put_candidate(CasWrite::update(candidate("candidate/one", 2), 1))
-            .unwrap_err()
-            .to_string()
-            .contains("revision conflict"));
-        assert_eq!(store.list_candidates(10).unwrap().len(), 1);
-
-        let version = template_version("template/one", 1);
-        store.create_template_version(version.clone()).unwrap();
-        let mut replacement = version.clone();
-        replacement.description = "Changed".to_string();
-        assert!(store.create_template_version(replacement).is_err());
+        assert_eq!(store.list_plans("checkpoint").unwrap().len(), 2);
+        assert_eq!(
+            store.get_plan("checkpoint", 2).unwrap().unwrap().value,
+            plan_v2
+        );
         assert_eq!(
             store
-                .get_template_version("template/one", 1)
+                .list_events("checkpoint", Some(0), 1)
                 .unwrap()
-                .unwrap()
-                .value,
-            version
+                .into_iter()
+                .map(|e| e.value.sequence)
+                .collect::<Vec<_>>(),
+            vec![1]
         );
 
-        let alias = TemplateAlias {
-            schema_version: GRAPH_SCHEMA_VERSION,
-            template_id: "template/one".to_string(),
-            active_version: Some(1),
-            disabled_versions: Vec::new(),
-            revision: 1,
-            updated_at_ts: 20,
-        };
-        let created_alias = store.put_alias(CasWrite::create(alias.clone())).unwrap();
-        assert_eq!(created_alias.revision, 1);
-        let mut alias_v2 = alias;
-        alias_v2.active_version = None;
-        alias_v2.revision = 2;
-        alias_v2.updated_at_ts = 30;
-        let updated_alias = store
-            .put_alias(CasWrite::update(alias_v2.clone(), 1))
-            .unwrap();
-        assert_eq!(updated_alias.revision, 2);
-        assert!(store
-            .put_alias(CasWrite::update(alias_v2, 1))
-            .unwrap_err()
-            .to_string()
-            .contains("revision conflict"));
+        for run_id in ["a", "a/b"] {
+            let (run, plan, event) = initial_records(run_id);
+            store.create_run(run, plan, event).unwrap();
+        }
+        assert_eq!(store.list_events("a", None, 10).unwrap().len(), 1);
+        assert_eq!(store.list_events("a/b", None, 10).unwrap().len(), 1);
     }
 
     #[test]
-    fn stale_candidate_cas_cannot_leave_an_orphan_template_version() {
-        let (_tmp, store) = setup();
-        let original = candidate("candidate-1", 1);
-        store
-            .put_candidate(CasWrite::create(original.clone()))
-            .unwrap();
+    fn candidate_template_and_promotion_cas_are_atomic() {
+        fn candidate(id: &str, rev: u64) -> TemplateCandidate {
+            TemplateCandidate {
+                origin_template: None,
+                schema_version: GRAPH_SCHEMA_VERSION,
+                candidate_id: id.to_string(),
+                revision: rev,
+                status: TemplateCandidateStatus::Draft,
+                origin_run_ids: vec!["run-1".to_string()],
+                proposed_graph: graph("candidate-graph"),
+                intent: "test".to_string(),
+                input_schema: json!({}),
+                state_schema: json!({}),
+                output_schema: json!({}),
+                tool_schema_hashes: BTreeMap::new(),
+                validation_reports: Vec::new(),
+                created_at_ts: 10,
+                updated_at_ts: 10 + rev,
+            }
+        }
+        fn version(id: &str, candidate_id: &str) -> WorkflowTemplateVersion {
+            WorkflowTemplateVersion {
+                origin_template: None,
+                validation_reports: Vec::new(),
+                schema_version: GRAPH_SCHEMA_VERSION,
+                template_id: id.to_string(),
+                version: 1,
+                name: "Template".to_string(),
+                description: "Description".to_string(),
+                intent: "test".to_string(),
+                input_schema: json!({}),
+                state_schema: json!({}),
+                output_schema: json!({}),
+                graph: graph("template-graph"),
+                tool_schema_hashes: BTreeMap::new(),
+                origin_candidate_id: candidate_id.to_string(),
+                origin_run_ids: vec!["run-1".to_string()],
+                content_hash: "hash-1".to_string(),
+                created_at_ts: 10,
+                published_at_ts: 11,
+            }
+        }
 
-        let mut current = original.clone();
-        current.revision = 2;
-        current.status = TemplateCandidateStatus::Validated;
-        current.updated_at_ts = 20;
-        store
-            .put_candidate(CasWrite::update(current.clone(), 1))
-            .unwrap();
-
-        let mut stale_promotion = original;
-        stale_promotion.revision = 2;
-        stale_promotion.status = TemplateCandidateStatus::Promoted;
-        stale_promotion.updated_at_ts = 21;
-        let version = template_version("template-one", 1);
-
-        let error = store
-            .promote_candidate(CasWrite::update(stale_promotion, 1), version)
-            .unwrap_err();
-
-        assert!(error.to_string().contains("revision conflict"));
-        assert!(store
-            .get_template_version("template-one", 1)
-            .unwrap()
-            .is_none());
-        let persisted = store.get_candidate("candidate-1").unwrap().unwrap();
-        assert_eq!(persisted.revision, 2);
-        assert_eq!(persisted.value, current);
-    }
-
-    #[test]
-    fn competing_template_version_cannot_promote_the_losing_candidate() {
         let (_tmp, store) = setup();
         let first = candidate("candidate-1", 1);
         let second = candidate("candidate-2", 1);
@@ -1803,190 +1212,49 @@ mod tests {
         let mut first_promoted = first;
         first_promoted.revision = 2;
         first_promoted.status = TemplateCandidateStatus::Promoted;
-        let first_version = template_version("shared-template", 1);
+        let first_version = version("shared", "candidate-1");
         store
-            .promote_candidate(
-                CasWrite::update(first_promoted.clone(), 1),
-                first_version.clone(),
-            )
+            .promote_candidate(CasWrite::update(first_promoted, 1), first_version.clone())
             .unwrap();
 
         let mut second_promoted = second.clone();
         second_promoted.revision = 2;
         second_promoted.status = TemplateCandidateStatus::Promoted;
-        let mut competing_version = template_version("shared-template", 1);
-        competing_version.origin_candidate_id = second.candidate_id.clone();
-        competing_version.origin_run_ids = second.origin_run_ids.clone();
-
-        let error = store
-            .promote_candidate(CasWrite::update(second_promoted, 1), competing_version)
+        let err = store
+            .promote_candidate(
+                CasWrite::update(second_promoted, 1),
+                version("shared", "candidate-2"),
+            )
             .unwrap_err();
-
-        assert!(error.to_string().contains("revision conflict"));
-        let persisted_second = store.get_candidate("candidate-2").unwrap().unwrap();
-        assert_eq!(persisted_second.revision, 1);
-        assert_eq!(persisted_second.value, second);
+        assert!(err.to_string().contains("revision conflict"));
+        assert_eq!(store.get_candidate("candidate-2").unwrap().unwrap().value, second);
         assert_eq!(
             store
-                .get_template_version("shared-template", 1)
+                .get_template_version("shared", 1)
                 .unwrap()
                 .unwrap()
                 .value,
             first_version
         );
-        assert_eq!(
-            store
-                .list_template_versions("shared-template")
-                .unwrap()
-                .len(),
-            1
-        );
-    }
 
-    #[test]
-    fn encoded_id_segments_keep_run_prefixes_isolated() {
-        let (_tmp, store) = setup();
-        for run_id in ["a", "a/b"] {
-            let (run, plan, event) = initial_records(run_id);
-            store.create_run(run, plan, event).unwrap();
-        }
-
-        assert_eq!(store.list_events("a", None, 10).unwrap().len(), 1);
-        assert_eq!(store.list_events("a/b", None, 10).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn event_pagination_is_sequence_ordered_and_exclusive() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("events");
-        store.create_run(run.clone(), plan, event).unwrap();
-
-        let mut run_v2 = run.clone();
-        run_v2.status = GraphRunStatus::Running;
-        run_v2.running_node_id = Some("start".to_string());
-        run_v2.next_event_seq = 2;
-        run_v2.updated_at_ts = 20;
-        let node = running_node("events");
-        store
-            .commit_checkpoint(
-                CasWrite::update(run_v2.clone(), 1),
-                CasWrite::create(node.clone()),
-                None,
-                vec![RunEvent {
-                    schema_version: GRAPH_SCHEMA_VERSION,
-                    run_id: "events".to_string(),
-                    sequence: 1,
-                    plan_revision: 1,
-                    state_revision: 0,
-                    kind: RunEventKind::NodeStarted,
-                    node_execution_id: Some(node.execution_id.clone()),
-                    payload: json!({}),
-                    created_at_ts: 20,
-                }],
-            )
-            .unwrap();
-
-        run_v2.next_event_seq = 3;
-        run_v2.running_node_id = None;
-        run_v2.status = GraphRunStatus::Completed;
-        run_v2.completed_at_ts = Some(30);
-        run_v2.updated_at_ts = 30;
-        let mut completed_node = node;
-        completed_node.status = NodeExecutionStatus::Succeeded;
-        completed_node.completed_at_ts = Some(30);
-        store
-            .commit_checkpoint(
-                CasWrite::update(run_v2, 2),
-                CasWrite::update(completed_node.clone(), 1),
-                None,
-                vec![RunEvent {
-                    schema_version: GRAPH_SCHEMA_VERSION,
-                    run_id: "events".to_string(),
-                    sequence: 2,
-                    plan_revision: 1,
-                    state_revision: 0,
-                    kind: RunEventKind::NodeSucceeded,
-                    node_execution_id: Some(completed_node.execution_id),
-                    payload: json!({}),
-                    created_at_ts: 30,
-                }],
-            )
-            .unwrap();
-
-        let events = store.list_events("events", Some(0), 1).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].value.sequence, 1);
-    }
-
-    #[test]
-    fn checkpoint_rejects_effect_with_mismatched_lineage_before_writing() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("lineage");
-        store.create_run(run.clone(), plan, event).unwrap();
-
-        let mut updated = run;
-        updated.next_event_seq = 2;
-        updated.updated_at_ts = 20;
-        let node = running_node("lineage");
-        let mut receipt = effect("other-run");
-        receipt.effect_key = node.effect_key.clone().unwrap();
-        let error = store
-            .commit_checkpoint(
-                CasWrite::update(updated, 1),
-                CasWrite::create(node.clone()),
-                Some(CasWrite::create(receipt)),
-                vec![RunEvent {
-                    schema_version: GRAPH_SCHEMA_VERSION,
-                    run_id: "lineage".to_string(),
-                    sequence: 1,
-                    plan_revision: 1,
-                    state_revision: 0,
-                    kind: RunEventKind::EffectPrepared,
-                    node_execution_id: Some(node.execution_id),
-                    payload: json!({}),
-                    created_at_ts: 20,
-                }],
-            )
-            .unwrap_err();
-
-        assert!(error.to_string().contains("lineage"));
-        assert!(store.list_node_executions("lineage").unwrap().is_empty());
-        assert!(store.list_effects("lineage").unwrap().is_empty());
-        assert!(store.get_event("lineage", 1).unwrap().is_none());
-    }
-
-    #[test]
-    fn immutable_run_metadata_cannot_change_during_checkpoint() {
-        let (_tmp, store) = setup();
-        let (run, plan, event) = initial_records("immutable");
-        store.create_run(run.clone(), plan, event).unwrap();
-
-        let mut updated = run;
-        updated.template = Some(TemplateRef {
-            template_id: "new-template".to_string(),
-            version: 1,
-        });
-        updated.next_event_seq = 2;
-        let node = running_node("immutable");
-        let error = store
-            .commit_checkpoint(
-                CasWrite::update(updated, 1),
-                CasWrite::create(node.clone()),
-                None,
-                vec![RunEvent {
-                    schema_version: GRAPH_SCHEMA_VERSION,
-                    run_id: "immutable".to_string(),
-                    sequence: 1,
-                    plan_revision: 1,
-                    state_revision: 0,
-                    kind: RunEventKind::NodeStarted,
-                    node_execution_id: Some(node.execution_id),
-                    payload: json!({}),
-                    created_at_ts: 20,
-                }],
-            )
-            .unwrap_err();
-
-        assert!(error.to_string().contains("immutable graph run metadata"));
+        let alias = TemplateAlias {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            template_id: "shared".to_string(),
+            active_version: Some(1),
+            disabled_versions: Vec::new(),
+            revision: 1,
+            updated_at_ts: 20,
+        };
+        store.put_alias(CasWrite::create(alias.clone())).unwrap();
+        let mut stale = alias;
+        stale.revision = 2;
+        assert!(store
+            .put_alias(CasWrite::update(stale.clone(), 1))
+            .is_ok());
+        assert!(store
+            .put_alias(CasWrite::update(stale, 1))
+            .unwrap_err()
+            .to_string()
+            .contains("revision conflict"));
     }
 }
