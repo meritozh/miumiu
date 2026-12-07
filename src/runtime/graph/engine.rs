@@ -20,19 +20,16 @@ use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
 };
 use super::model::{
-    CandidateTestRef, EffectClass, EffectReceipt, EffectReceiptStatus, GraphDefinition, GraphRun,
-    GraphRunStatus, GraphSuspension, GraphSuspensionReason, NodeExecution, NodeExecutionStatus,
-    NodeKind, PlanRevision, PlanRevisionReason, RunEvent, RunEventKind, TemplateRef,
-    GRAPH_SCHEMA_VERSION,
+    EffectClass, EffectReceipt, EffectReceiptStatus, GraphDefinition, GraphRun, GraphRunStatus,
+    GraphSuspension, GraphSuspensionReason, NodeExecution, NodeExecutionStatus, NodeKind,
+    PlanRevision, PlanRevisionReason, RunEvent, RunEventKind, TemplateRef, GRAPH_SCHEMA_VERSION,
 };
 use super::planner::{
     GraphPlanner, InitialPlanRequest, PlannerObservation, ReplanRequest, ToolContract,
 };
 use super::runtime_executor::{post_dispatch_failure, MAX_NODE_OUTPUT_BYTES};
 use super::journal::{CasWrite, GraphStore, Stored};
-use super::templates::{
-    candidate_content_hash, template_content_hash, validate_schema_instance,
-};
+use super::templates::{template_content_hash, validate_schema_instance};
 use super::validator::validate_graph;
 
 #[cfg(test)]
@@ -53,7 +50,6 @@ pub struct GraphRunRequest {
     pub parent_run_id: Option<String>,
     pub parent_execution_id: Option<String>,
     pub template: Option<TemplateRef>,
-    pub candidate_test: Option<CandidateTestRef>,
     pub graph: GraphDefinition,
     pub inputs: Value,
 }
@@ -70,7 +66,6 @@ impl GraphRunRequest {
             parent_run_id: None,
             parent_execution_id: None,
             template: None,
-            candidate_test: None,
             graph,
             inputs,
         }
@@ -238,7 +233,6 @@ impl GraphEngine {
         tool_snapshot: ToolSnapshot,
     ) -> anyhow::Result<GraphRun> {
         self.validate_template_request(&request)?;
-        self.validate_candidate_test_request(&request)?;
         validate_graph(&request.graph)?;
         let encoded_inputs = serde_json::to_vec(&request.inputs)?;
         if encoded_inputs.len() > MAX_RUN_INPUT_BYTES {
@@ -316,7 +310,6 @@ impl GraphEngine {
             parent_run_id: request.parent_run_id,
             parent_execution_id: request.parent_execution_id,
             template: request.template,
-            candidate_test: request.candidate_test,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
             inputs: request.inputs,
@@ -343,7 +336,6 @@ impl GraphEngine {
             payload: json!({
                 "graphId": request.graph.graph_id,
                 "template": run.template,
-                "candidateTest": run.candidate_test,
             }),
             created_at_ts: now,
         };
@@ -3033,9 +3025,6 @@ impl GraphEngine {
     }
 
     fn validate_template_request(&self, request: &GraphRunRequest) -> anyhow::Result<()> {
-        if request.template.is_some() && request.candidate_test.is_some() {
-            anyhow::bail!("graph run cannot be both a template run and a candidate test run");
-        }
         let Some(template_ref) = request.template.as_ref() else {
             return Ok(());
         };
@@ -3058,22 +3047,6 @@ impl GraphEngine {
                 template_ref.version
             );
         }
-        if self
-            .store
-            .get_alias(&template_ref.template_id)?
-            .is_some_and(|alias| {
-                alias
-                    .value
-                    .disabled_versions
-                    .contains(&template_ref.version)
-            })
-        {
-            anyhow::bail!(
-                "workflow template '{}@{}' is disabled",
-                template_ref.template_id,
-                template_ref.version
-            );
-        }
         if request.graph != template.graph {
             anyhow::bail!(
                 "workflow template '{}@{}' graph does not match its immutable version",
@@ -3082,59 +3055,6 @@ impl GraphEngine {
             );
         }
         validate_schema_instance("template input", &template.input_schema, &request.inputs)
-    }
-
-    fn validate_candidate_test_request(&self, request: &GraphRunRequest) -> anyhow::Result<()> {
-        let Some(candidate_ref) = request.candidate_test.as_ref() else {
-            return Ok(());
-        };
-        if request.parent_run_id.is_some() || request.parent_execution_id.is_some() {
-            anyhow::bail!("candidate test run must be a root graph run");
-        }
-        if candidate_ref.candidate_id.trim().is_empty() || candidate_ref.revision == 0 {
-            anyhow::bail!("candidate test provenance is incomplete");
-        }
-        let stored = self
-            .store
-            .get_candidate(&candidate_ref.candidate_id)?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "workflow candidate '{}' does not exist",
-                    candidate_ref.candidate_id
-                )
-            })?;
-        if stored.revision != candidate_ref.revision
-            || stored.value.revision != candidate_ref.revision
-        {
-            anyhow::bail!(
-                "workflow candidate '{}' revision changed before test-run creation",
-                candidate_ref.candidate_id
-            );
-        }
-        if stored.value.status == super::model::TemplateCandidateStatus::Promoted {
-            anyhow::bail!(
-                "workflow candidate '{}' is already promoted",
-                candidate_ref.candidate_id
-            );
-        }
-        let current_hash = candidate_content_hash(&stored.value)?;
-        if current_hash != candidate_ref.content_hash {
-            anyhow::bail!(
-                "workflow candidate '{}' content changed before test-run creation",
-                candidate_ref.candidate_id
-            );
-        }
-        if request.graph != stored.value.proposed_graph {
-            anyhow::bail!(
-                "workflow candidate '{}' graph does not match its current revision",
-                candidate_ref.candidate_id
-            );
-        }
-        validate_schema_instance(
-            "candidate input",
-            &stored.value.input_schema,
-            &request.inputs,
-        )
     }
 
     fn validate_template_completion(
@@ -3502,7 +3422,7 @@ mod tests {
     use super::super::MAX_NODE_INPUT_BYTES;
     use crate::runtime::graph::model::{
         GraphEdge, GraphLimits, GraphNode, NodeInputBinding, Predicate, ReplanCause, RetryPolicy,
-        TemplateCandidate, TemplateCandidateStatus, ValueBinding, WorkflowTemplateVersion,
+        ValueBinding, WorkflowTemplateVersion,
     };
     use crate::runtime::graph::planner::{
         GraphPlanner, GraphPlannerError, InitialPlanRequest, ReplanRequest, ReplanResult,
@@ -3638,67 +3558,6 @@ mod tests {
             effect_class: EffectClass::ReadOnly,
             supports_idempotency: false,
         }
-    }
-
-    #[tokio::test]
-    async fn candidate_test_run_persists_exact_prepared_provenance() {
-        let (_tmp, engine) = setup(Arc::new(QueueExecutor::new([])));
-        let definition = graph(vec![restricted_node("candidate")], Vec::new());
-        let candidate = TemplateCandidate {
-            origin_template: None,
-            schema_version: GRAPH_SCHEMA_VERSION,
-            candidate_id: "candidate-one".to_string(),
-            revision: 1,
-            status: TemplateCandidateStatus::Draft,
-            origin_run_ids: vec!["origin-run".to_string()],
-            proposed_graph: definition.clone(),
-            intent: "repeat this task".to_string(),
-            input_schema: json!({"type": "object"}),
-            state_schema: json!({}),
-            output_schema: json!({}),
-            tool_schema_hashes: BTreeMap::new(),
-            validation_reports: Vec::new(),
-            created_at_ts: 1,
-            updated_at_ts: 1,
-        };
-        engine
-            .store()
-            .put_candidate(CasWrite::create(candidate))
-            .unwrap();
-        let manager = super::super::templates::TemplateManager::new(engine.store().clone());
-        let prepared = manager
-            .prepare_candidate_test_run("candidate-one", &json!({"query": "changed"}))
-            .unwrap();
-        let expected = prepared.provenance.clone();
-        let mut request = GraphRunRequest::new(
-            "candidate-test-thread",
-            prepared.graph,
-            json!({"query": "changed"}),
-        );
-        request.candidate_test = Some(prepared.provenance);
-
-        let run = engine.create_run(request).await.unwrap();
-
-        assert_eq!(run.candidate_test, Some(expected.clone()));
-        assert_eq!(
-            engine
-                .store()
-                .get_run(&run.run_id)
-                .unwrap()
-                .unwrap()
-                .value
-                .candidate_test,
-            Some(expected.clone())
-        );
-        assert_eq!(
-            engine
-                .store()
-                .list_events(&run.run_id, None, 1)
-                .unwrap()[0]
-                .value
-                .payload["candidateTest"]["contentHash"],
-            expected.content_hash
-        );
     }
 
     fn tool_node(node_id: &str, effect_class: EffectClass) -> GraphNode {
@@ -4473,7 +4332,6 @@ mod tests {
                 parent_run_id: Some(parent.run_id.clone()),
                 parent_execution_id: Some(parent_attempt.execution.execution_id),
                 template: None,
-                candidate_test: None,
                 graph: safe_graph.clone(),
                 inputs: json!({}),
             })
@@ -4491,7 +4349,6 @@ mod tests {
                 parent_run_id: Some(child.run_id.clone()),
                 parent_execution_id: Some(child_attempt.execution.execution_id),
                 template: None,
-                candidate_test: None,
                 graph: safe_graph,
                 inputs: json!({}),
             })
@@ -4549,7 +4406,6 @@ mod tests {
                 parent_run_id: Some(parent.run_id),
                 parent_execution_id: Some("finished-parent-attempt".to_string()),
                 template: None,
-                candidate_test: None,
                 graph: graph(vec![tool_node("read", EffectClass::ReadOnly)], Vec::new()),
                 inputs: json!({}),
             })
@@ -4672,7 +4528,6 @@ mod tests {
                 parent_run_id: Some(parent.run_id.clone()),
                 parent_execution_id: Some(first_attempt.execution.execution_id.clone()),
                 template: None,
-                candidate_test: None,
                 graph: graph(
                     vec![tool_node(
                         "old-child-write",
@@ -4705,7 +4560,6 @@ mod tests {
                 parent_run_id: Some(parent.run_id.clone()),
                 parent_execution_id: Some(second_attempt.execution.execution_id.clone()),
                 template: None,
-                candidate_test: None,
                 graph: graph(
                     vec![tool_node("current-child-read", EffectClass::ReadOnly)],
                     Vec::new(),
@@ -4763,7 +4617,6 @@ mod tests {
                 parent_run_id: Some(parent.run_id.clone()),
                 parent_execution_id: Some(attempt.execution.execution_id.clone()),
                 template: None,
-                candidate_test: None,
                 graph: graph(
                     vec![tool_node("child-write", EffectClass::NonIdempotentWrite)],
                     Vec::new(),
@@ -4818,7 +4671,6 @@ mod tests {
                 parent_run_id: Some(parent.run_id.clone()),
                 parent_execution_id: Some(parent_attempt.execution.execution_id.clone()),
                 template: None,
-                candidate_test: None,
                 graph: graph(
                     vec![tool_node("child-read", EffectClass::ReadOnly)],
                     Vec::new(),
@@ -4845,7 +4697,6 @@ mod tests {
                 parent_run_id: Some(child.run_id),
                 parent_execution_id: Some(child_attempt.execution.execution_id),
                 template: None,
-                candidate_test: None,
                 graph: graph(
                     vec![tool_node("grandchild-read", EffectClass::ReadOnly)],
                     Vec::new(),
@@ -5182,7 +5033,6 @@ mod tests {
                 parent_run_id: Some(parent.run_id.clone()),
                 parent_execution_id: Some(parent_attempt.execution.execution_id),
                 template: None,
-                candidate_test: None,
                 graph: definition,
                 inputs: json!({}),
             })
@@ -5232,7 +5082,6 @@ mod tests {
             }),
             graph: definition.clone(),
             tool_schema_hashes: BTreeMap::new(),
-            origin_candidate_id: "candidate".to_string(),
             origin_run_ids: vec!["origin".to_string()],
             content_hash: String::new(),
             created_at_ts: 1,
@@ -5255,7 +5104,6 @@ mod tests {
                     template_id: "reusable".to_string(),
                     version: 1,
                 }),
-                candidate_test: None,
                 graph: definition.clone(),
                 inputs: json!({}),
             })
@@ -5278,7 +5126,6 @@ mod tests {
                     template_id: "reusable".to_string(),
                     version: 1,
                 }),
-                candidate_test: None,
                 graph: mismatched,
                 inputs: json!({"query": "first"}),
             })
@@ -5387,7 +5234,6 @@ mod tests {
                 template_id: template.template_id.clone(),
                 version: template.version,
             }),
-            candidate_test: None,
             graph: template.graph.clone(),
             inputs,
         }
@@ -5948,7 +5794,7 @@ mod tests {
 
     #[tokio::test]
     async fn template_invocations_evolve_independently_and_save_validated_new_version() {
-        use super::super::templates::{DraftCandidateRequest, PromotionRequest, TemplateManager};
+        use super::super::templates::{SaveTemplateRequest, TemplateManager};
         let initial = graph(vec![restricted_node("observe")], vec![]);
         let replacement = graph(
             vec![restricted_node("observe"), restricted_node("validate")],
@@ -5976,7 +5822,6 @@ mod tests {
             output_schema: json!({}),
             graph: initial.clone(),
             tool_schema_hashes: BTreeMap::new(),
-            origin_candidate_id: "seed".into(),
             origin_run_ids: vec!["seed-run".into()],
             content_hash: String::new(),
             created_at_ts: 1,
@@ -6012,38 +5857,19 @@ mod tests {
             1
         );
         let manager = TemplateManager::new(engine.store().clone());
-        let draft = manager
-            .create_draft_from_successful_run(DraftCandidateRequest::new(
-                "improvement",
-                &improved.run_id,
-                "validate contradictory evidence",
-                10,
-            ))
-            .unwrap();
-        assert_eq!(draft.value.origin_template, Some(reference.clone()));
-        let prepared = manager
-            .prepare_candidate_test_run("improvement", &json!({}))
-            .unwrap();
-        let mut test_request = GraphRunRequest::new("validation-thread", prepared.graph, json!({}));
-        test_request.candidate_test = Some(prepared.provenance);
-        let tested = engine.run(test_request).await.unwrap();
-        assert_eq!(tested.status, GraphRunStatus::Completed);
-        let validated = manager
-            .validate_candidate("improvement", draft.revision, vec![tested.run_id], 20)
-            .unwrap();
-        let promoted = manager
-            .promote_candidate(PromotionRequest {
-                candidate_id: "improvement".into(),
-                expected_candidate_revision: validated.revision,
-                template_id: reference.template_id.clone(),
-                name: "Research".into(),
-                description: "Validated improvement".into(),
-                now_ts: 30,
-            })
-            .unwrap();
-        assert_eq!(promoted.version.value.version, 2);
-        assert_eq!(promoted.version.value.origin_template, Some(reference));
-        assert!(!promoted.version.value.validation_reports.is_empty());
+        let mut save = SaveTemplateRequest::new(
+            reference.template_id.clone(),
+            &improved.run_id,
+            "Research",
+            "validate contradictory evidence",
+            30,
+        );
+        save.description = "Validated improvement".into();
+        let saved = manager.save_from_run(save).unwrap();
+        assert_eq!(saved.value.version, 2);
+        assert_eq!(saved.value.origin_template, Some(reference));
+        assert_eq!(saved.value.origin_run_ids, vec![improved.run_id]);
+        assert!(!saved.value.validation_reports.is_empty());
         assert_eq!(
             engine
                 .store()
@@ -6061,6 +5887,6 @@ mod tests {
                 .active_plan_revision,
             1
         );
-        assert_eq!(promoted.version.value.graph, replacement);
+        assert_eq!(saved.value.graph, replacement);
     }
 }

@@ -398,11 +398,6 @@ pub enum WorkflowCommands {
         #[command(subcommand)]
         subcommand: GraphCommands,
     },
-    /// Manage reusable-workflow candidates.
-    Candidate {
-        #[command(subcommand)]
-        subcommand: CandidateCommands,
-    },
     /// Manage immutable reusable-workflow templates.
     Template {
         #[command(subcommand)]
@@ -477,100 +472,26 @@ pub enum EffectCommands {
 }
 
 #[derive(Subcommand)]
-pub enum CandidateCommands {
-    /// Create a draft candidate from a successfully completed graph run.
-    Create {
-        candidate_id: String,
+pub enum TemplateCommands {
+    /// Save an immutable template version directly from a completed graph run.
+    Save {
+        template_id: String,
         #[arg(long)]
         run: String,
         #[arg(long)]
-        intent: String,
-        /// Repeatable JSON parameterization object.
-        #[arg(long = "parameter")]
-        parameters: Vec<String>,
-        #[arg(long)]
-        input_schema: Option<String>,
-        #[arg(long)]
-        state_schema: Option<String>,
-        #[arg(long)]
-        output_schema: Option<String>,
-        /// Repeatable TOOL=SCHEMA_HASH entry.
-        #[arg(long = "tool-schema-hash")]
-        tool_schema_hashes: Vec<String>,
-    },
-    /// List recent candidates.
-    List {
-        #[arg(long, default_value = "20")]
-        limit: usize,
-    },
-    /// Execute the exact current candidate graph as validation evidence.
-    TestRun {
-        candidate_id: String,
-        #[arg(long, default_value = "{}")]
-        inputs: String,
-        #[arg(long)]
-        thread: Option<String>,
-    },
-    /// Validate the current candidate revision.
-    Validate {
-        candidate_id: String,
-        /// Current candidate storage revision.
-        #[arg(long)]
-        revision: u64,
-        /// Repeatable completed graph run used as validation evidence.
-        #[arg(long = "tested-run")]
-        tested_runs: Vec<String>,
-    },
-    /// Promote a validated candidate to a new immutable version.
-    ///
-    /// Promotion deliberately does not activate the new version.
-    Promote {
-        candidate_id: String,
-        /// Current candidate storage revision.
-        #[arg(long)]
-        revision: u64,
-        #[arg(long)]
-        template: String,
-        #[arg(long)]
         name: String,
+        #[arg(long)]
+        intent: String,
         #[arg(long, default_value = "")]
         description: String,
     },
-}
-
-#[derive(Subcommand)]
-pub enum TemplateCommands {
-    /// List aliases and immutable versions, optionally filtered by template ID.
+    /// List saved templates or all versions for one template ID.
     List {
         template_id: Option<String>,
         #[arg(long, default_value = "100")]
         limit: usize,
     },
-    /// Explicitly point a template alias at an immutable version.
-    Activate {
-        template_id: String,
-        version: u64,
-        /// Current alias storage revision, or 0 when creating the alias.
-        #[arg(long)]
-        revision: u64,
-    },
-    /// Move an active alias to an earlier immutable version.
-    Rollback {
-        template_id: String,
-        version: u64,
-        /// Current alias storage revision.
-        #[arg(long)]
-        revision: u64,
-    },
-    /// Disable the currently active version and clear the alias target.
-    Disable {
-        template_id: String,
-        /// Current alias storage revision.
-        #[arg(long)]
-        revision: u64,
-    },
-    /// Run a published immutable template using either its active alias or an
-    /// explicit version. Exactly one selector is required.
+    /// Run a published immutable template using either --latest or an explicit --version.
     Run {
         template_id: String,
         #[arg(
@@ -579,8 +500,8 @@ pub enum TemplateCommands {
             conflicts_with = "version",
             required_unless_present = "version"
         )]
-        active: bool,
-        #[arg(long, conflicts_with = "active", required_unless_present = "active")]
+        latest: bool,
+        #[arg(long, conflicts_with = "latest", required_unless_present = "latest")]
         version: Option<u64>,
         /// JSON object supplied as template inputs.
         #[arg(long, default_value = "{}")]
@@ -1003,7 +924,7 @@ mod tests {
     #[test]
     fn template_run_requires_exactly_one_selector() {
         assert!(
-            Cli::try_parse_from(["miumiu", "workflow", "template", "run", "research",]).is_err()
+            Cli::try_parse_from(["miumiu", "workflow", "template", "run", "research"]).is_err()
         );
         assert!(Cli::try_parse_from([
             "miumiu",
@@ -1011,29 +932,29 @@ mod tests {
             "template",
             "run",
             "research",
-            "--active",
+            "--latest",
             "--version",
             "2",
         ])
         .is_err());
 
-        let active = Cli::try_parse_from([
+        let latest = Cli::try_parse_from([
             "miumiu",
             "workflow",
             "template",
             "run",
             "research",
-            "--active",
+            "--latest",
             "--inputs",
             r#"{"query":"rust"}"#,
         ])
         .unwrap();
         assert!(matches!(
-            active.command,
+            latest.command,
             Commands::Workflow {
                 subcommand: WorkflowCommands::Template {
                     subcommand: TemplateCommands::Run {
-                        active: true,
+                        latest: true,
                         version: None,
                         ..
                     }
@@ -1043,40 +964,12 @@ mod tests {
     }
 
     #[test]
-    fn candidate_test_run_is_explicit_and_parameterized() {
-        let command = Cli::try_parse_from([
-            "miumiu",
-            "workflow",
-            "candidate",
-            "test-run",
-            "candidate-1",
-            "--inputs",
-            r#"{"query":"rust"}"#,
-            "--thread",
-            "candidate-validation",
-        ])
-        .unwrap();
-        assert!(matches!(
-            command.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::Candidate {
-                    subcommand: CandidateCommands::TestRun {
-                        candidate_id,
-                        thread: Some(thread),
-                        ..
-                    }
-                }
-            } if candidate_id == "candidate-1" && thread == "candidate-validation"
-        ));
-    }
-
-    #[test]
     fn nested_help_describes_the_requested_operator_command() {
         let help = Cli::try_parse_from(["miumiu", "workflow", "template", "run", "--help"])
             .err()
             .unwrap()
             .to_string();
-        assert!(help.contains("--active"));
+        assert!(help.contains("--latest"));
         assert!(help.contains("--version"));
         assert!(help.contains("--inputs"));
 

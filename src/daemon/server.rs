@@ -19,13 +19,11 @@ use crate::daemon::protocol::{
 use crate::llm::types::ChatContentPart;
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
-use crate::runtime::graph::model::{
-    GraphRun, TemplateCandidate, TemplateRef, WorkflowTemplateVersion,
-};
+use crate::runtime::graph::model::{GraphRun, TemplateRef, WorkflowTemplateVersion};
 use crate::runtime::graph::journal::Stored;
+use crate::runtime::graph::templates::redact_public_json;
 use crate::runtime::graph::{
-    DraftCandidateRequest, EffectResolution, GraphRunRequest, InputParameterization,
-    PromotionRequest, TemplateManager, TemplateSelector,
+    EffectResolution, GraphRunRequest, SaveTemplateRequest, TemplateManager, TemplateSelector,
 };
 use crate::runtime::memory_record::parse_record_ref;
 use crate::tools::types::ToolInvocationContext;
@@ -286,10 +284,6 @@ fn empty_json_object() -> Value {
     json!({})
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Default)]
 struct PresentJsonValue {
     present: bool,
@@ -378,128 +372,7 @@ fn public_json<T: Serialize>(value: &T) -> Value {
 }
 
 fn sanitize_public_json(value: &mut Value) {
-    match value {
-        Value::Object(object) => {
-            for (key, child) in object {
-                if key.to_ascii_lowercase().ends_with("schema") {
-                    sanitize_public_schema(child);
-                    continue;
-                }
-                if key == "toolSchemaHashes" {
-                    continue;
-                }
-                if is_public_secret_key(key) {
-                    *child = Value::String("[REDACTED]".to_string());
-                    continue;
-                }
-                if key.eq_ignore_ascii_case("error") {
-                    if let Value::String(error) = child {
-                        *error = sanitize_error_str(error);
-                        continue;
-                    }
-                }
-                if key.eq_ignore_ascii_case("diagnostics") {
-                    if let Value::Array(diagnostics) = child {
-                        for diagnostic in diagnostics {
-                            if let Value::String(message) = diagnostic {
-                                *message = sanitize_error_str(message);
-                            }
-                        }
-                    }
-                }
-                sanitize_public_json(child);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                sanitize_public_json(item);
-            }
-        }
-        Value::String(text) => {
-            let redacted = redact_secret_tokens(text);
-            if redacted.contains("<redacted>") {
-                *text = redacted;
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn sanitize_public_schema(schema: &mut Value) {
-    match schema {
-        Value::Object(object) => {
-            if let Some(Value::Object(properties)) = object.get_mut("properties") {
-                for (property_name, property_schema) in properties {
-                    if is_public_secret_key(property_name) {
-                        if let Value::Object(property_schema) = property_schema {
-                            for key in ["default", "const", "enum", "example", "examples"] {
-                                property_schema.remove(key);
-                            }
-                            property_schema.insert("writeOnly".to_string(), Value::Bool(true));
-                        }
-                    }
-                    sanitize_public_schema(property_schema);
-                }
-            }
-            for (key, child) in object {
-                if key != "properties" {
-                    if matches!(
-                        key.as_str(),
-                        "default" | "const" | "enum" | "example" | "examples"
-                    ) {
-                        sanitize_public_json(child);
-                    } else {
-                        sanitize_public_schema(child);
-                    }
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                sanitize_public_schema(item);
-            }
-        }
-        Value::String(text) => {
-            let redacted = redact_secret_tokens(text);
-            if redacted.contains("<redacted>") {
-                *text = redacted;
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn is_public_secret_key(key: &str) -> bool {
-    let normalized = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    matches!(
-        normalized.as_str(),
-        "password"
-            | "passwd"
-            | "secret"
-            | "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "apikey"
-            | "authorization"
-            | "cookie"
-            | "sessioncookie"
-            | "privatekey"
-            | "clientsecret"
-            | "accesskey"
-            | "secretkey"
-            | "credential"
-            | "credentials"
-    ) || normalized.ends_with("password")
-        || normalized.ends_with("passwd")
-        || normalized.ends_with("secret")
-        || normalized.ends_with("token")
-        || normalized.ends_with("apikey")
-        || normalized.ends_with("privatekey")
-        || normalized.ends_with("clientsecret")
+    redact_public_json(value, sanitize_error_str, redact_secret_tokens);
 }
 
 fn stored_public_json<T: Serialize>(stored: &Stored<T>) -> Value {
@@ -517,7 +390,6 @@ fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
         "parentRunId": stored.value.parent_run_id,
         "parentExecutionId": stored.value.parent_execution_id,
         "template": stored.value.template,
-        "candidateTest": stored.value.candidate_test,
         "activePlanRevision": stored.value.active_plan_revision,
         "status": stored.value.status,
         "stateRevision": stored.value.state_revision,
@@ -537,32 +409,6 @@ fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
     summary
 }
 
-fn candidate_summary_json(stored: &Stored<TemplateCandidate>) -> Value {
-    let latest_validation = stored.value.validation_reports.last().map(|report| {
-        json!({
-            "validator": report.validator,
-            "passed": report.passed,
-            "diagnosticCount": report.diagnostics.len(),
-            "testedRunCount": report.tested_run_ids.len(),
-            "createdAtTs": report.created_at_ts,
-        })
-    });
-    let mut summary = json!({
-        "storeRevision": stored.revision,
-        "candidateId": stored.value.candidate_id,
-        "revision": stored.value.revision,
-        "status": stored.value.status,
-        "originRunIds": stored.value.origin_run_ids,
-        "intent": stored.value.intent,
-        "validationReportCount": stored.value.validation_reports.len(),
-        "latestValidation": latest_validation,
-        "createdAtTs": stored.value.created_at_ts,
-        "updatedAtTs": stored.value.updated_at_ts,
-    });
-    sanitize_public_json(&mut summary);
-    summary
-}
-
 fn template_version_summary_json(stored: &Stored<WorkflowTemplateVersion>) -> Value {
     let mut summary = json!({
         "storeRevision": stored.revision,
@@ -571,7 +417,6 @@ fn template_version_summary_json(stored: &Stored<WorkflowTemplateVersion>) -> Va
         "name": stored.value.name,
         "description": stored.value.description,
         "intent": stored.value.intent,
-        "originCandidateId": stored.value.origin_candidate_id,
         "originRunIds": stored.value.origin_run_ids,
         "contentHash": stored.value.content_hash,
         "createdAtTs": stored.value.created_at_ts,
@@ -763,25 +608,13 @@ struct EffectResolutionRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CandidateParameterizationRequest {
-    node_id: String,
-    target_pointer: String,
-    input_pointer: String,
-    #[serde(default)]
-    schema: Option<Value>,
-    #[serde(default = "default_true")]
-    required: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CandidateDraftBody {
-    #[serde(default)]
-    candidate_id: Option<String>,
+struct SaveTemplateBody {
+    template_id: String,
     origin_run_id: String,
-    intent: String,
+    name: String,
     #[serde(default)]
-    parameterizations: Vec<CandidateParameterizationRequest>,
+    description: String,
+    intent: String,
     #[serde(default)]
     input_schema: Option<Value>,
     #[serde(default)]
@@ -792,52 +625,6 @@ struct CandidateDraftBody {
     tool_schema_hashes: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CandidateValidationBody {
-    expected_revision: u64,
-    #[serde(default)]
-    tested_run_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CandidateTestRunBody {
-    thread_id: String,
-    #[serde(default = "empty_json_object")]
-    inputs: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CandidatePromotionBody {
-    expected_revision: u64,
-    template_id: String,
-    name: String,
-    #[serde(default)]
-    description: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateActivateBody {
-    version: u64,
-    expected_revision: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateRollbackBody {
-    target_version: u64,
-    expected_revision: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateDisableBody {
-    expected_revision: u64,
-}
-
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "selector",
@@ -845,7 +632,7 @@ struct TemplateDisableBody {
     rename_all_fields = "camelCase"
 )]
 enum TemplateInvocationSelector {
-    Active,
+    Latest,
     Version { version: u64 },
 }
 
@@ -3608,77 +3395,27 @@ async fn graph_effect_handler(
     }
 }
 
-async fn graph_candidates_handler(
+async fn graph_template_save_handler(
     State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<LimitQuery>,
+    Json(body): Json<SaveTemplateBody>,
 ) -> Response {
-    let limit = match bounded_limit(
-        "limit",
-        query.limit,
-        DEFAULT_GRAPH_LIST_LIMIT,
-        MAX_GRAPH_LIST_LIMIT,
-    ) {
-        Ok(limit) => limit,
-        Err(error) => return bad_graph_request(error),
-    };
-    let graph = require_graph!(runtime);
-    match graph.store().list_candidates(limit) {
-        Ok(candidates) => Json(json!({
-            "candidates": candidates.iter().map(candidate_summary_json).collect::<Vec<_>>(),
-            "limit": limit,
-        }))
-        .into_response(),
-        Err(error) => graph_internal_error("listCandidates", &error),
-    }
-}
-
-async fn graph_candidate_draft_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<CandidateDraftBody>,
-) -> Response {
-    if let Some(candidate_id) = body.candidate_id.as_deref() {
-        if let Err(error) = validate_identifier("candidateId", candidate_id) {
-            return bad_graph_request(error);
-        }
-    }
-    if let Err(error) = validate_identifier("originRunId", &body.origin_run_id)
+    if let Err(error) = validate_identifier("templateId", &body.template_id)
+        .and_then(|_| validate_identifier("originRunId", &body.origin_run_id))
+        .and_then(|_| validate_text("name", &body.name, MAX_GRAPH_ID_BYTES))
         .and_then(|_| validate_text("intent", &body.intent, MAX_GRAPH_INTENT_BYTES))
     {
         return bad_graph_request(error);
     }
-    if body.parameterizations.len() > MAX_GRAPH_COLLECTION_ITEMS
-        || body.tool_schema_hashes.len() > MAX_GRAPH_COLLECTION_ITEMS
-    {
+    if body.description.len() > MAX_GRAPH_DESCRIPTION_BYTES {
         return bad_graph_request(format!(
-            "candidate collections must not exceed {MAX_GRAPH_COLLECTION_ITEMS} items"
+            "description is {} bytes; maximum is {MAX_GRAPH_DESCRIPTION_BYTES}",
+            body.description.len()
         ));
     }
-    for parameter in &body.parameterizations {
-        if let Err(error) = validate_identifier("parameterization nodeId", &parameter.node_id)
-            .and_then(|_| {
-                validate_text(
-                    "parameterization targetPointer",
-                    &parameter.target_pointer,
-                    4 * 1024,
-                )
-            })
-            .and_then(|_| {
-                validate_text(
-                    "parameterization inputPointer",
-                    &parameter.input_pointer,
-                    4 * 1024,
-                )
-            })
-        {
-            return bad_graph_request(error);
-        }
-        if let Some(schema) = parameter.schema.as_ref() {
-            if let Err(error) =
-                validate_json_size("parameterization schema", schema, MAX_GRAPH_SCHEMA_BYTES)
-            {
-                return bad_graph_request(error);
-            }
-        }
+    if body.tool_schema_hashes.len() > MAX_GRAPH_COLLECTION_ITEMS {
+        return bad_graph_request(format!(
+            "toolSchemaHashes must not exceed {MAX_GRAPH_COLLECTION_ITEMS} items"
+        ));
     }
     for (label, schema) in [
         ("inputSchema", body.input_schema.as_ref()),
@@ -3691,32 +3428,14 @@ async fn graph_candidate_draft_handler(
             }
         }
     }
-    for (tool_name, schema_hash) in &body.tool_schema_hashes {
-        if let Err(error) = validate_identifier("tool name", tool_name)
-            .and_then(|_| validate_identifier("tool schema hash", schema_hash))
-        {
-            return bad_graph_request(error);
-        }
-    }
-
-    let mut request = DraftCandidateRequest::new(
-        body.candidate_id
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    let mut request = SaveTemplateRequest::new(
+        body.template_id,
         body.origin_run_id,
+        body.name,
         body.intent,
         current_timestamp(),
     );
-    request.parameterizations = body
-        .parameterizations
-        .into_iter()
-        .map(|parameter| InputParameterization {
-            node_id: parameter.node_id,
-            target_pointer: parameter.target_pointer,
-            input_pointer: parameter.input_pointer,
-            schema: parameter.schema,
-            required: parameter.required,
-        })
-        .collect();
+    request.description = body.description;
     if let Some(schema) = body.input_schema {
         request.input_schema = schema;
     }
@@ -3730,143 +3449,13 @@ async fn graph_candidate_draft_handler(
 
     let graph = require_graph!(runtime);
     let manager = TemplateManager::new(graph.store().clone());
-    match manager.create_draft_from_successful_run(request) {
-        Ok(candidate) => (
+    match manager.save_from_run(request) {
+        Ok(version) => (
             StatusCode::CREATED,
-            Json(json!({
-                "ok": true,
-                "candidate": stored_public_json(&candidate),
-                "promoted": false,
-                "activated": false,
-            })),
+            Json(json!({ "ok": true, "templateVersion": stored_public_json(&version) })),
         )
             .into_response(),
-        Err(error) => graph_operation_error("createCandidateDraft", &error),
-    }
-}
-
-async fn graph_candidate_validate_handler(
-    Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<CandidateValidationBody>,
-) -> Response {
-    if let Err(error) = validate_identifier("candidateId", &candidate_id) {
-        return bad_graph_request(error);
-    }
-    if body.tested_run_ids.len() > MAX_GRAPH_COLLECTION_ITEMS {
-        return bad_graph_request(format!(
-            "testedRunIds must not exceed {MAX_GRAPH_COLLECTION_ITEMS} items"
-        ));
-    }
-    for run_id in &body.tested_run_ids {
-        if let Err(error) = validate_identifier("tested runId", run_id) {
-            return bad_graph_request(error);
-        }
-    }
-    let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.validate_candidate(
-        &candidate_id,
-        body.expected_revision,
-        body.tested_run_ids,
-        current_timestamp(),
-    ) {
-        Ok(candidate) => Json(json!({
-            "ok": true,
-            "candidate": stored_public_json(&candidate),
-            "promoted": false,
-            "activated": false,
-        }))
-        .into_response(),
-        Err(error) => graph_operation_error("validateCandidate", &error),
-    }
-}
-
-async fn graph_candidate_test_run_handler(
-    Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<CandidateTestRunBody>,
-) -> Response {
-    if let Err(error) = validate_identifier("candidateId", &candidate_id)
-        .and_then(|_| validate_identifier("threadId", &body.thread_id))
-        .and_then(|_| validate_json_object("inputs", &body.inputs))
-        .and_then(|_| validate_json_size("inputs", &body.inputs, MAX_GRAPH_INPUT_BYTES))
-    {
-        return bad_graph_request(error);
-    }
-    let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    let prepared = match manager.prepare_candidate_test_run(&candidate_id, &body.inputs) {
-        Ok(prepared) => prepared,
-        Err(error) => return graph_operation_error("prepareCandidateTestRun", &error),
-    };
-    let mut request = GraphRunRequest::new(body.thread_id, prepared.graph, body.inputs);
-    request.candidate_test = Some(prepared.provenance);
-    match graph.run(request).await {
-        Ok(run) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "ok": true,
-                "candidateId": candidate_id,
-                "validationEvidenceRunId": run.run_id,
-                "run": public_json(&run),
-                "promoted": false,
-                "activated": false,
-            })),
-        )
-            .into_response(),
-        Err(error) => graph_operation_error("runCandidateTest", &error),
-    }
-}
-
-async fn graph_candidate_promote_handler(
-    Path(candidate_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<CandidatePromotionBody>,
-) -> Response {
-    if let Err(error) = validate_identifier("candidateId", &candidate_id)
-        .and_then(|_| validate_identifier("templateId", &body.template_id))
-        .and_then(|_| validate_text("name", &body.name, MAX_GRAPH_ID_BYTES))
-    {
-        return bad_graph_request(error);
-    }
-    if body.description.len() > MAX_GRAPH_DESCRIPTION_BYTES {
-        return bad_graph_request(format!(
-            "description is {} bytes; maximum is {MAX_GRAPH_DESCRIPTION_BYTES}",
-            body.description.len()
-        ));
-    }
-    let graph = require_graph!(runtime);
-    let already_published = match graph.store().list_template_versions(&body.template_id) {
-        Ok(versions) => versions
-            .iter()
-            .any(|version| version.value.origin_candidate_id == candidate_id),
-        Err(error) => return graph_internal_error("inspectCandidatePromotion", &error),
-    };
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.promote_candidate(PromotionRequest {
-        candidate_id,
-        expected_candidate_revision: body.expected_revision,
-        template_id: body.template_id,
-        name: body.name,
-        description: body.description,
-        now_ts: current_timestamp(),
-    }) {
-        Ok(result) => (
-            if already_published {
-                StatusCode::OK
-            } else {
-                StatusCode::CREATED
-            },
-            Json(json!({
-                "ok": true,
-                "templateVersion": stored_public_json(&result.version),
-                "candidate": stored_public_json(&result.candidate),
-                "activated": false,
-            })),
-        )
-            .into_response(),
-        Err(error) => graph_operation_error("promoteCandidate", &error),
+        Err(error) => graph_operation_error("saveTemplate", &error),
     }
 }
 
@@ -3892,14 +3481,6 @@ async fn graph_templates_handler(
         };
     let version_scan_truncated = versions.len() > MAX_GRAPH_RECORD_LIMIT;
     versions.truncate(MAX_GRAPH_RECORD_LIMIT);
-    let aliases = match store.list_aliases() {
-        Ok(aliases) => aliases,
-        Err(error) => return graph_internal_error("listTemplateAliases", &error),
-    };
-    let aliases = aliases
-        .into_iter()
-        .map(|alias| (alias.value.template_id.clone(), alias))
-        .collect::<BTreeMap<_, _>>();
     let mut grouped = BTreeMap::<String, (usize, Stored<WorkflowTemplateVersion>)>::new();
     for version in versions {
         let template_id = version.value.template_id.clone();
@@ -3918,7 +3499,6 @@ async fn graph_templates_handler(
         .into_iter()
         .take(limit)
         .map(|(template_id, (version_count, latest))| {
-            let alias = aliases.get(&template_id);
             let mut summary = json!({
                 "templateId": template_id,
                 "name": latest.value.name,
@@ -3926,11 +3506,6 @@ async fn graph_templates_handler(
                 "latestVersion": latest.value.version,
                 "latestPublishedAtTs": latest.value.published_at_ts,
                 "versionCount": version_count,
-                "activeVersion": alias.and_then(|alias| alias.value.active_version),
-                "disabledVersions": alias
-                    .map(|alias| alias.value.disabled_versions.clone())
-                    .unwrap_or_default(),
-                "aliasStoreRevision": alias.map(|alias| alias.revision),
             });
             sanitize_public_json(&mut summary);
             summary
@@ -3971,88 +3546,13 @@ async fn graph_template_versions_handler(
     versions.reverse();
     let truncated = versions.len() > limit;
     versions.truncate(limit);
-    let alias = match store.get_alias(&template_id) {
-        Ok(alias) => alias.as_ref().map(stored_public_json),
-        Err(error) => return graph_internal_error("getTemplateAlias", &error),
-    };
     Json(json!({
         "templateId": template_id,
-        "alias": alias,
         "versions": versions.iter().map(template_version_summary_json).collect::<Vec<_>>(),
         "truncated": truncated,
         "limit": limit,
     }))
     .into_response()
-}
-
-async fn graph_template_activate_handler(
-    Path(template_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<TemplateActivateBody>,
-) -> Response {
-    if let Err(error) = validate_identifier("templateId", &template_id) {
-        return bad_graph_request(error);
-    }
-    let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.set_active_alias(
-        &template_id,
-        body.version,
-        body.expected_revision,
-        current_timestamp(),
-    ) {
-        Ok(alias) => (
-            if body.expected_revision == 0 {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
-            Json(json!({ "ok": true, "alias": stored_public_json(&alias) })),
-        )
-            .into_response(),
-        Err(error) => graph_operation_error("activateTemplate", &error),
-    }
-}
-
-async fn graph_template_rollback_handler(
-    Path(template_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<TemplateRollbackBody>,
-) -> Response {
-    if let Err(error) = validate_identifier("templateId", &template_id) {
-        return bad_graph_request(error);
-    }
-    let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.rollback_alias(
-        &template_id,
-        body.target_version,
-        body.expected_revision,
-        current_timestamp(),
-    ) {
-        Ok(alias) => {
-            Json(json!({ "ok": true, "alias": stored_public_json(&alias) })).into_response()
-        }
-        Err(error) => graph_operation_error("rollbackTemplate", &error),
-    }
-}
-
-async fn graph_template_disable_handler(
-    Path(template_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<TemplateDisableBody>,
-) -> Response {
-    if let Err(error) = validate_identifier("templateId", &template_id) {
-        return bad_graph_request(error);
-    }
-    let graph = require_graph!(runtime);
-    let manager = TemplateManager::new(graph.store().clone());
-    match manager.disable_active_alias(&template_id, body.expected_revision, current_timestamp()) {
-        Ok(alias) => {
-            Json(json!({ "ok": true, "alias": stored_public_json(&alias) })).into_response()
-        }
-        Err(error) => graph_operation_error("disableTemplate", &error),
-    }
 }
 
 async fn graph_template_run_handler(
@@ -4068,7 +3568,7 @@ async fn graph_template_run_handler(
         return bad_graph_request(error);
     }
     let selector = match body.selector {
-        TemplateInvocationSelector::Active => TemplateSelector::Active,
+        TemplateInvocationSelector::Latest => TemplateSelector::Latest,
         TemplateInvocationSelector::Version { version } => TemplateSelector::Version(version),
     };
     let graph = require_graph!(runtime);
@@ -4909,39 +4409,13 @@ impl ChatServer {
                 post(graph_approval_handler),
             )
             .route("/graph/runs/{run_id}/effect", post(graph_effect_handler))
-            .route("/graph/candidates", get(graph_candidates_handler))
             .route(
-                "/graph/candidates/from-success",
-                post(graph_candidate_draft_handler),
+                "/graph/templates",
+                get(graph_templates_handler).post(graph_template_save_handler),
             )
-            .route(
-                "/graph/candidates/{candidate_id}/validate",
-                post(graph_candidate_validate_handler),
-            )
-            .route(
-                "/graph/candidates/{candidate_id}/runs",
-                post(graph_candidate_test_run_handler),
-            )
-            .route(
-                "/graph/candidates/{candidate_id}/promote",
-                post(graph_candidate_promote_handler),
-            )
-            .route("/graph/templates", get(graph_templates_handler))
             .route(
                 "/graph/templates/{template_id}/versions",
                 get(graph_template_versions_handler),
-            )
-            .route(
-                "/graph/templates/{template_id}/activate",
-                post(graph_template_activate_handler),
-            )
-            .route(
-                "/graph/templates/{template_id}/rollback",
-                post(graph_template_rollback_handler),
-            )
-            .route(
-                "/graph/templates/{template_id}/disable",
-                post(graph_template_disable_handler),
             )
             .route(
                 "/graph/templates/{template_id}/runs",
@@ -6685,13 +6159,13 @@ mod tests {
 
     #[test]
     fn template_invocation_requires_an_explicit_selector() {
-        let active: TemplateInvocationBody = serde_json::from_value(json!({
+        let latest: TemplateInvocationBody = serde_json::from_value(json!({
             "threadId": "thread-1",
-            "selector": "active",
+            "selector": "latest",
             "inputs": {},
         }))
         .unwrap();
-        assert_eq!(active.selector, TemplateInvocationSelector::Active);
+        assert_eq!(latest.selector, TemplateInvocationSelector::Latest);
 
         let version: TemplateInvocationBody = serde_json::from_value(json!({
             "threadId": "thread-1",
@@ -6710,17 +6184,6 @@ mod tests {
             "inputs": {},
         }))
         .is_err());
-    }
-
-    #[test]
-    fn candidate_parameterizations_default_to_required() {
-        let parameter: CandidateParameterizationRequest = serde_json::from_value(json!({
-            "nodeId": "fetch",
-            "targetPointer": "/query",
-            "inputPointer": "/query",
-        }))
-        .unwrap();
-        assert!(parameter.required);
     }
 
     #[test]
@@ -6751,7 +6214,6 @@ mod tests {
                 limits: Default::default(),
             },
             tool_schema_hashes: BTreeMap::new(),
-            origin_candidate_id: "candidate".to_string(),
             origin_run_ids: vec!["run".to_string()],
             content_hash: "unused".to_string(),
             created_at_ts: 1,

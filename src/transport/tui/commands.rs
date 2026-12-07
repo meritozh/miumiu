@@ -54,10 +54,10 @@ Limits: list <= 50, inspect events <= 50, goal <= 32 KiB, JSON <= 64 KiB.";
 const TEMPLATE_COMMAND_HELP: &str = "\
 Published graph template commands:
 /template list [template-id]
-/template run <template-id> active [--inputs <json-object>]
+/template run <template-id> latest [--inputs <json-object>]
 /template run <template-id> version <number> [--inputs <json-object>]
 
-Only published immutable versions are runnable. These commands never promote or activate candidates.";
+Only published immutable versions are runnable.";
 
 #[derive(Debug, Clone, PartialEq)]
 enum GraphSlashOperation {
@@ -630,7 +630,7 @@ impl ChatTuiApp {
                 inputs,
             } => {
                 let selector = match selector {
-                    TemplateSelector::Active => json!({ "selector": "active" }),
+                    TemplateSelector::Latest => json!({ "selector": "latest" }),
                     TemplateSelector::Version(version) => {
                         json!({ "selector": "version", "version": version })
                     }
@@ -2164,7 +2164,7 @@ fn parse_template_slash_operation(input: &str) -> Result<TemplateSlashOperation>
             validate_graph_identifier("template ID", template_id)?;
             let (selector_word, rest) = required_word(rest, "template selector")?;
             let (selector, rest) = match selector_word {
-                "active" => (TemplateSelector::Active, rest),
+                "latest" => (TemplateSelector::Latest, rest),
                 "version" => {
                     let (version, rest) = required_word(rest, "template version")?;
                     (
@@ -2176,7 +2176,7 @@ fn parse_template_slash_operation(input: &str) -> Result<TemplateSlashOperation>
                     TemplateSelector::Version(parse_template_version(&compact[1..])?),
                     rest,
                 ),
-                _ => anyhow::bail!("template selector must be 'active' or 'version <number>'"),
+                _ => anyhow::bail!("template selector must be 'latest' or 'version <number>'"),
             };
             let inputs = parse_inputs_flag(rest)?;
             Ok(TemplateSlashOperation::Run {
@@ -2583,11 +2583,11 @@ mod tests {
     #[test]
     fn template_parser_requires_an_explicit_published_selector() {
         assert_eq!(
-            parse_template_slash_operation(r#"run report active --inputs {"region":"cn"}"#)
+            parse_template_slash_operation(r#"run report latest --inputs {"region":"cn"}"#)
                 .unwrap(),
             TemplateSlashOperation::Run {
                 template_id: "report".to_string(),
-                selector: TemplateSelector::Active,
+                selector: TemplateSelector::Latest,
                 inputs: json!({"region": "cn"}),
             }
         );

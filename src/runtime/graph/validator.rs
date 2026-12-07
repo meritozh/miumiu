@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::model::{
-    EdgeWhen, EffectClass, GraphDefinition, GraphNode, NodeKind, Predicate, TemplateCandidate,
-    ValueBinding, WorkflowTemplateVersion, GRAPH_SCHEMA_VERSION,
+    EdgeWhen, EffectClass, GraphDefinition, GraphNode, NodeKind, Predicate, ValueBinding,
+    WorkflowTemplateVersion, GRAPH_SCHEMA_VERSION,
 };
 
 pub const MAX_NODE_ATTEMPTS: u32 = 8;
@@ -328,29 +328,6 @@ pub fn validate_graph(definition: &GraphDefinition) -> Result<(), GraphValidatio
     v.finish()
 }
 
-pub fn validate_template_candidate(
-    candidate: &TemplateCandidate,
-) -> Result<(), GraphValidationErrors> {
-    let mut v = Validator {
-        errors: validate_graph(&candidate.proposed_graph)
-            .err()
-            .map_or_else(Vec::new, |e| e.errors),
-    };
-    v.schema_version(candidate.schema_version, "template candidate");
-    v.nonempty("candidateId", &candidate.candidate_id, "candidate id");
-    v.nonempty("intent", &candidate.intent, "intent");
-    if candidate.revision == 0 {
-        v.err("revision", "candidate revision must be at least 1");
-    }
-    if candidate.origin_run_ids.is_empty() {
-        v.err(
-            "originRunIds",
-            "candidate must cite at least one originating run",
-        );
-    }
-    v.finish()
-}
-
 pub fn validate_template_version(
     template: &WorkflowTemplateVersion,
 ) -> Result<(), GraphValidationErrors> {
@@ -363,11 +340,6 @@ pub fn validate_template_version(
     v.nonempty("templateId", &template.template_id, "template id");
     v.nonempty("name", &template.name, "template name");
     v.nonempty("intent", &template.intent, "intent");
-    v.nonempty(
-        "originCandidateId",
-        &template.origin_candidate_id,
-        "origin candidate id",
-    );
     v.nonempty("contentHash", &template.content_hash, "content hash");
     if template.version == 0 {
         v.err("version", "template version must be at least 1");

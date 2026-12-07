@@ -15,16 +15,10 @@ pub mod validator;
 pub use engine::{EffectResolution, GraphEngine, GraphRecoveryReport, GraphRunRequest};
 pub use executor::{GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput};
 pub use journal::GraphStore;
-pub use model::{
-    CandidateTestRef, GraphDefinition, GraphRun, GraphRunStatus, TemplateAlias, TemplateCandidate,
-    WorkflowTemplateVersion,
-};
+pub use model::{GraphDefinition, GraphRun, GraphRunStatus, WorkflowTemplateVersion};
 pub use planner::{
     GraphPlanner, InitialPlanRequest, LlmGraphPlanner, PlannerObservation, ReplanRequest,
     ReplanResult, ToolContract,
 };
 pub use runtime_executor::RuntimeGraphExecutor;
-pub use templates::{
-    CandidatePatch, DraftCandidateRequest, InputParameterization, PreparedCandidateTestRun,
-    PromotionRequest, PromotionResult, TemplateManager, TemplateSelector,
-};
+pub use templates::{SaveTemplateRequest, TemplateManager, TemplateSelector};

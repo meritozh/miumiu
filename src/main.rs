@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 #[cfg(test)]
@@ -13,14 +12,13 @@ use miumiu::memory::system::{
     MemoryResponse, OperatorMemoryCommand, ProposalQueue, PurgeSelector, UserClaimDomain,
 };
 use miumiu::runtime::config::load_daemon_config;
-use miumiu::runtime::graph::InputParameterization;
 use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
-    parse_args_help, CandidateCommands, CatalogCommands, Cli, Commands, EffectCommands,
-    GraphCommands, LogCommands, McpCommands, MemoryArtifactCommands, MemoryClaimDomainArg,
-    MemoryCommands, MemoryFeedbackKindArg, MemoryJobCommands, MemoryProposalCommands,
-    MemoryProposalQueueArg, MemoryPurgeCommands, PluginsCommands, ServiceCommands, SkillsCommands,
-    TemplateCommands, WorkflowCommands,
+    parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
+    McpCommands, MemoryArtifactCommands, MemoryClaimDomainArg, MemoryCommands,
+    MemoryFeedbackKindArg, MemoryJobCommands, MemoryProposalCommands, MemoryProposalQueueArg,
+    MemoryPurgeCommands, PluginsCommands, ServiceCommands, SkillsCommands, TemplateCommands,
+    WorkflowCommands,
 };
 use mmdb::native_memory::{
     ArtifactLocator, ArtifactRange, NewArtifactPassage, OperationId, ProposalDecision,
@@ -34,7 +32,6 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const MAX_WORKFLOW_JSON_ARGUMENT_BYTES: usize = 256 * 1024;
-const MAX_WORKFLOW_COLLECTION_ITEMS: usize = 128;
 const MAX_GRAPH_LIST_LIMIT: usize = 100;
 const MAX_GRAPH_EVENT_LIMIT: usize = 500;
 const MAX_ARTIFACT_PASSAGE_JSON_BYTES: usize = MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
@@ -1107,27 +1104,12 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
         WorkflowCommands::Graph { subcommand } => {
             run_graph_command_remote(&client, subcommand).await?
         }
-        WorkflowCommands::Candidate { subcommand } => {
-            run_candidate_command_remote(&client, subcommand).await?
-        }
         WorkflowCommands::Template { subcommand } => {
             run_template_command_remote(&client, subcommand).await?
         }
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CandidateParameterArgument {
-    node_id: String,
-    target_pointer: String,
-    input_pointer: String,
-    #[serde(default)]
-    schema: Option<Value>,
-    #[serde(default = "default_parameter_required")]
-    required: bool,
 }
 
 async fn run_graph_command_remote(
@@ -1225,128 +1207,31 @@ async fn run_graph_command_remote(
     }
 }
 
-async fn run_candidate_command_remote(
-    client: &daemon_client::DaemonClient,
-    subcommand: CandidateCommands,
-) -> Result<Value> {
-    match subcommand {
-        CandidateCommands::Create {
-            candidate_id,
-            run,
-            intent,
-            parameters,
-            input_schema,
-            state_schema,
-            output_schema,
-            tool_schema_hashes,
-        } => {
-            ensure_collection("parameterization", &parameters)?;
-            ensure_total_argument_bytes("parameterizations", &parameters)?;
-            let parameterizations = parameters
-                .iter()
-                .enumerate()
-                .map(|(index, raw)| parse_parameterization(index, raw))
-                .collect::<Result<Vec<_>>>()?;
-            let parameterizations = parameterizations
-                .into_iter()
-                .map(|parameter| {
-                    json!({
-                        "nodeId": parameter.node_id,
-                        "targetPointer": parameter.target_pointer,
-                        "inputPointer": parameter.input_pointer,
-                        "schema": parameter.schema,
-                        "required": parameter.required,
-                    })
-                })
-                .collect::<Vec<_>>();
-            client
-                .post_json(
-                    "/graph/candidates/from-success",
-                    &json!({
-                        "candidateId": candidate_id,
-                        "originRunId": run,
-                        "intent": intent,
-                        "parameterizations": parameterizations,
-                        "inputSchema": input_schema
-                            .map(|value| parse_json_argument("input schema", &value))
-                            .transpose()?,
-                        "stateSchema": state_schema
-                            .map(|value| parse_json_argument("state schema", &value))
-                            .transpose()?,
-                        "outputSchema": output_schema
-                            .map(|value| parse_json_argument("output schema", &value))
-                            .transpose()?,
-                        "toolSchemaHashes": parse_tool_schema_hashes(tool_schema_hashes)?,
-                    }),
-                )
-                .await
-        }
-        CandidateCommands::List { limit } => {
-            ensure_limit("candidate list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-            client
-                .get_json("/graph/candidates", &[("limit", limit.to_string())])
-                .await
-        }
-        CandidateCommands::TestRun {
-            candidate_id,
-            inputs,
-            thread,
-        } => {
-            let inputs = parse_json_object_argument("inputs", &inputs)?;
-            let thread_id = thread.unwrap_or_else(|| {
-                format!("workflow:candidate:{candidate_id}:{}", uuid::Uuid::new_v4())
-            });
-            client
-                .post_json(
-                    &format!("/graph/candidates/{candidate_id}/runs"),
-                    &json!({ "threadId": thread_id, "inputs": inputs }),
-                )
-                .await
-        }
-        CandidateCommands::Validate {
-            candidate_id,
-            revision,
-            tested_runs,
-        } => {
-            require_existing_revision("candidate", revision)?;
-            client
-                .post_json(
-                    &format!("/graph/candidates/{candidate_id}/validate"),
-                    &json!({
-                        "expectedRevision": revision,
-                        "testedRunIds": nonempty_unique_values("tested run", tested_runs)?,
-                    }),
-                )
-                .await
-        }
-        CandidateCommands::Promote {
-            candidate_id,
-            revision,
-            template,
-            name,
-            description,
-        } => {
-            require_existing_revision("candidate", revision)?;
-            client
-                .post_json(
-                    &format!("/graph/candidates/{candidate_id}/promote"),
-                    &json!({
-                        "expectedRevision": revision,
-                        "templateId": template,
-                        "name": name,
-                        "description": description,
-                    }),
-                )
-                .await
-        }
-    }
-}
-
 async fn run_template_command_remote(
     client: &daemon_client::DaemonClient,
     subcommand: TemplateCommands,
 ) -> Result<Value> {
     match subcommand {
+        TemplateCommands::Save {
+            template_id,
+            run,
+            name,
+            intent,
+            description,
+        } => {
+            client
+                .post_json(
+                    "/graph/templates",
+                    &json!({
+                        "templateId": template_id,
+                        "originRunId": run,
+                        "name": name,
+                        "intent": intent,
+                        "description": description,
+                    }),
+                )
+                .await
+        }
         TemplateCommands::List { template_id, limit } => {
             ensure_limit("template list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
             let path = template_id
@@ -1356,46 +1241,9 @@ async fn run_template_command_remote(
                 .get_json(&path, &[("limit", limit.to_string())])
                 .await
         }
-        TemplateCommands::Activate {
-            template_id,
-            version,
-            revision,
-        } => {
-            client
-                .post_json(
-                    &format!("/graph/templates/{template_id}/activate"),
-                    &json!({ "version": version, "expectedRevision": revision }),
-                )
-                .await
-        }
-        TemplateCommands::Rollback {
-            template_id,
-            version,
-            revision,
-        } => {
-            require_existing_revision("template alias", revision)?;
-            client
-                .post_json(
-                    &format!("/graph/templates/{template_id}/rollback"),
-                    &json!({ "targetVersion": version, "expectedRevision": revision }),
-                )
-                .await
-        }
-        TemplateCommands::Disable {
-            template_id,
-            revision,
-        } => {
-            require_existing_revision("template alias", revision)?;
-            client
-                .post_json(
-                    &format!("/graph/templates/{template_id}/disable"),
-                    &json!({ "expectedRevision": revision }),
-                )
-                .await
-        }
         TemplateCommands::Run {
             template_id,
-            active,
+            latest,
             version,
             inputs,
             thread,
@@ -1404,13 +1252,13 @@ async fn run_template_command_remote(
             let thread_id = thread.unwrap_or_else(|| {
                 format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4())
             });
-            let selector = if active {
-                json!({ "selector": "active" })
+            let selector = if latest {
+                json!({ "selector": "latest" })
             } else {
                 json!({
                     "selector": "version",
                     "version": version.ok_or_else(|| anyhow::anyhow!(
-                        "template run requires --active or --version"
+                        "template run requires --latest or --version"
                     ))?,
                 })
             };
@@ -1422,26 +1270,6 @@ async fn run_template_command_remote(
                 .await
         }
     }
-}
-
-fn default_parameter_required() -> bool {
-    true
-}
-
-fn parse_parameterization(index: usize, raw: &str) -> Result<InputParameterization> {
-    let label = format!("parameter {}", index.saturating_add(1));
-    let value = parse_json_argument(&label, raw)?;
-    let parsed: CandidateParameterArgument = serde_json::from_value(value)
-        .with_context(|| format!("{label} must be a parameterization object"))?;
-    require_nonempty_argument("parameter nodeId", &parsed.node_id)?;
-    require_nonempty_argument("parameter targetPointer", &parsed.target_pointer)?;
-    require_nonempty_argument("parameter inputPointer", &parsed.input_pointer)?;
-
-    let mut parameter =
-        InputParameterization::new(parsed.node_id, parsed.target_pointer, parsed.input_pointer);
-    parameter.schema = parsed.schema;
-    parameter.required = parsed.required;
-    Ok(parameter)
 }
 
 fn parse_json_argument(label: &str, raw: &str) -> Result<Value> {
@@ -1463,76 +1291,9 @@ fn parse_json_object_argument(label: &str, raw: &str) -> Result<Value> {
     Ok(value)
 }
 
-fn parse_tool_schema_hashes(entries: Vec<String>) -> Result<BTreeMap<String, String>> {
-    let mut hashes = BTreeMap::new();
-    for entry in entries {
-        let (tool, hash) = entry
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("tool schema hash must use TOOL=SCHEMA_HASH"))?;
-        let tool = tool.trim();
-        let hash = hash.trim();
-        require_nonempty_argument("tool schema hash tool", tool)?;
-        require_nonempty_argument("tool schema hash value", hash)?;
-        if hashes.insert(tool.to_string(), hash.to_string()).is_some() {
-            anyhow::bail!("duplicate tool schema hash for '{tool}'");
-        }
-    }
-    Ok(hashes)
-}
-
-fn nonempty_unique_values(label: &str, values: Vec<String>) -> Result<Vec<String>> {
-    let mut result = Vec::with_capacity(values.len());
-    for value in values {
-        let trimmed = value.trim();
-        require_nonempty_argument(label, trimmed)?;
-        result.push(trimmed.to_string());
-    }
-    result.sort();
-    result.dedup();
-    Ok(result)
-}
-
-fn require_nonempty_argument(label: &str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        anyhow::bail!("{label} must not be empty");
-    }
-    Ok(())
-}
-
-fn require_existing_revision(label: &str, revision: u64) -> Result<()> {
-    if revision == 0 {
-        anyhow::bail!("{label} revision must be the current non-zero storage revision");
-    }
-    Ok(())
-}
-
 fn ensure_limit(label: &str, value: usize, maximum: usize) -> Result<()> {
     if value > maximum {
         anyhow::bail!("{label} {value} exceeds maximum {maximum}");
-    }
-    Ok(())
-}
-
-fn ensure_collection<T>(label: &str, values: &[T]) -> Result<()> {
-    ensure_limit(
-        &format!("{label} count"),
-        values.len(),
-        MAX_WORKFLOW_COLLECTION_ITEMS,
-    )
-}
-
-fn ensure_total_argument_bytes(label: &str, values: &[String]) -> Result<()> {
-    let total = values.iter().try_fold(0_usize, |total, value| {
-        total
-            .checked_add(value.len())
-            .ok_or_else(|| anyhow::anyhow!("{label} byte count overflow"))
-    })?;
-    if total > MAX_WORKFLOW_JSON_ARGUMENT_BYTES {
-        anyhow::bail!(
-            "{label} total {} bytes; maximum is {}",
-            total,
-            MAX_WORKFLOW_JSON_ARGUMENT_BYTES
-        );
     }
     Ok(())
 }
@@ -1731,57 +1492,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("maximum"));
-    }
-
-    #[test]
-    fn candidate_parameterizations_are_strict_and_default_to_required() {
-        let parameter = parse_parameterization(
-            0,
-            r#"{
-                "nodeId":"search",
-                "targetPointer":"/query",
-                "inputPointer":"/query"
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(parameter.node_id, "search");
-        assert!(parameter.required);
-
-        assert!(parse_parameterization(
-            0,
-            r#"{
-                "nodeId":"search",
-                "targetPointer":"/query",
-                "inputPointer":"/query",
-                "unexpected":true
-            }"#,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn tool_schema_hashes_reject_ambiguous_or_duplicate_entries() {
-        let hashes =
-            parse_tool_schema_hashes(vec!["search=abc".to_string(), "write=def".to_string()])
-                .unwrap();
-        assert_eq!(hashes["search"], "abc");
-        assert!(parse_tool_schema_hashes(vec!["missing-separator".to_string()]).is_err());
-        assert!(parse_tool_schema_hashes(
-            vec!["search=abc".to_string(), "search=def".to_string(),]
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn repeated_workflow_arguments_have_count_and_aggregate_byte_limits() {
-        let too_many = vec![String::new(); MAX_WORKFLOW_COLLECTION_ITEMS + 1];
-        assert!(ensure_collection("parameterization", &too_many).is_err());
-
-        let oversized = vec![
-            "x".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES / 2 + 1),
-            "y".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES / 2 + 1),
-        ];
-        assert!(ensure_total_argument_bytes("parameters", &oversized).is_err());
     }
 
     #[test]

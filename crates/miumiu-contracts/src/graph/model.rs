@@ -356,16 +356,6 @@ pub struct GraphSuspension {
     pub payload: Value,
 }
 
-/// Durable provenance for a graph run created through the explicit candidate
-/// validation surface. Ordinary discovery runs never carry this marker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CandidateTestRef {
-    pub candidate_id: String,
-    pub revision: u64,
-    pub content_hash: String,
-}
-
 /// Durable provenance only. Dispatch additionally requires a live work lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -411,8 +401,6 @@ pub struct GraphRun {
     pub parent_execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<TemplateRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_test: Option<CandidateTestRef>,
     pub active_plan_revision: u32,
     pub status: GraphRunStatus,
     pub inputs: Value,
@@ -552,15 +540,6 @@ pub struct RunEvent {
     pub created_at_ts: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TemplateCandidateStatus {
-    Draft,
-    Validated,
-    Rejected,
-    Promoted,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateValidationReport {
@@ -571,31 +550,6 @@ pub struct TemplateValidationReport {
     #[serde(default)]
     pub tested_run_ids: Vec<String>,
     pub created_at_ts: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateCandidate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_template: Option<TemplateRef>,
-    #[serde(default = "graph_schema_version")]
-    pub schema_version: u32,
-    pub candidate_id: String,
-    pub revision: u64,
-    pub status: TemplateCandidateStatus,
-    #[serde(default)]
-    pub origin_run_ids: Vec<String>,
-    pub proposed_graph: GraphDefinition,
-    pub intent: String,
-    pub input_schema: Value,
-    pub state_schema: Value,
-    pub output_schema: Value,
-    #[serde(default)]
-    pub tool_schema_hashes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub validation_reports: Vec<TemplateValidationReport>,
-    pub created_at_ts: u64,
-    pub updated_at_ts: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -618,26 +572,11 @@ pub struct WorkflowTemplateVersion {
     pub graph: GraphDefinition,
     #[serde(default)]
     pub tool_schema_hashes: BTreeMap<String, String>,
-    pub origin_candidate_id: String,
     #[serde(default)]
     pub origin_run_ids: Vec<String>,
     pub content_hash: String,
     pub created_at_ts: u64,
     pub published_at_ts: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateAlias {
-    #[serde(default = "graph_schema_version")]
-    pub schema_version: u32,
-    pub template_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_version: Option<u64>,
-    #[serde(default)]
-    pub disabled_versions: Vec<u64>,
-    pub revision: u64,
-    pub updated_at_ts: u64,
 }
 
 #[cfg(test)]

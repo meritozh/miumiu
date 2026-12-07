@@ -81,7 +81,6 @@ impl ToolHandler for DelegateToolHandler {
                 .as_ref()
                 .map(|graph| graph.node_execution_id.clone()),
             template: None,
-            candidate_test: None,
             graph,
             inputs: json!({"task": task, "label": label}),
         };

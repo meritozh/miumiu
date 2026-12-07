@@ -6,8 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use super::model::{
-    EffectReceipt, GraphRun, NodeExecution, PlanRevision, RunEvent, TemplateAlias,
-    TemplateCandidate, TemplateCandidateStatus, WorkflowTemplateVersion,
+    EffectReceipt, GraphRun, NodeExecution, PlanRevision, RunEvent, WorkflowTemplateVersion,
 };
 use crate::runtime::store::RuntimeStore;
 
@@ -424,53 +423,6 @@ impl GraphStore {
         Ok(effects)
     }
 
-    /// Create or CAS-update a mutable template candidate.
-    pub fn put_candidate(
-        &self,
-        candidate: CasWrite<TemplateCandidate>,
-    ) -> Result<Stored<TemplateCandidate>> {
-        require_non_empty("candidate_id", &candidate.value.candidate_id)?;
-        require_next_record_revision(
-            "candidate",
-            candidate.value.revision,
-            candidate.expected_revision,
-        )?;
-        self.apply(
-            vec![put_mutation(
-                candidate_key(&candidate.value.candidate_id),
-                &candidate.value,
-                candidate.expected_revision,
-            )?],
-            "write graph template candidate",
-        )?;
-        Ok(Stored {
-            value: candidate.value,
-            revision: candidate.expected_revision.saturating_add(1),
-        })
-    }
-
-    pub fn get_candidate(&self, candidate_id: &str) -> Result<Option<Stored<TemplateCandidate>>> {
-        self.get(
-            &candidate_key(candidate_id),
-            "read graph template candidate",
-        )
-    }
-
-    pub fn list_candidates(&self, limit: usize) -> Result<Vec<Stored<TemplateCandidate>>> {
-        let mut candidates =
-            self.scan(b"candidate/", usize::MAX, "list graph template candidates")?;
-        candidates.sort_by(|left: &Stored<TemplateCandidate>, right| {
-            right
-                .value
-                .updated_at_ts
-                .cmp(&left.value.updated_at_ts)
-                .then_with(|| left.value.candidate_id.cmp(&right.value.candidate_id))
-        });
-        candidates.truncate(limit);
-        Ok(candidates)
-    }
-
-    #[cfg(test)]
     pub fn create_template_version(
         &self,
         version: WorkflowTemplateVersion,
@@ -488,62 +440,6 @@ impl GraphStore {
             value: version,
             revision: 1,
         })
-    }
-
-    /// Atomically mark a candidate promoted and publish its immutable template
-    /// version. A CAS conflict on either record leaves both records unchanged.
-    pub fn promote_candidate(
-        &self,
-        candidate: CasWrite<TemplateCandidate>,
-        version: WorkflowTemplateVersion,
-    ) -> Result<(Stored<TemplateCandidate>, Stored<WorkflowTemplateVersion>)> {
-        require_non_empty("candidate_id", &candidate.value.candidate_id)?;
-        anyhow::ensure!(
-            candidate.expected_revision > 0,
-            "candidate promotion requires a non-zero revision"
-        );
-        require_next_record_revision(
-            "candidate",
-            candidate.value.revision,
-            candidate.expected_revision,
-        )?;
-        anyhow::ensure!(
-            candidate.value.status == TemplateCandidateStatus::Promoted,
-            "candidate promotion must persist Promoted status"
-        );
-        require_non_empty("template_id", &version.template_id)?;
-        anyhow::ensure!(
-            version.origin_candidate_id == candidate.value.candidate_id
-                && version.origin_run_ids == candidate.value.origin_run_ids,
-            "template version provenance does not match promoted candidate"
-        );
-
-        self.apply(
-            vec![
-                put_mutation(
-                    candidate_key(&candidate.value.candidate_id),
-                    &candidate.value,
-                    candidate.expected_revision,
-                )?,
-                put_mutation(
-                    template_version_key(&version.template_id, version.version),
-                    &version,
-                    0,
-                )?,
-            ],
-            "promote graph template candidate",
-        )?;
-
-        Ok((
-            Stored {
-                value: candidate.value,
-                revision: candidate.expected_revision.saturating_add(1),
-            },
-            Stored {
-                value: version,
-                revision: 1,
-            },
-        ))
     }
 
     pub fn get_template_version(
@@ -584,36 +480,6 @@ impl GraphStore {
         });
         versions.truncate(limit);
         Ok(versions)
-    }
-
-    /// Create or CAS-update a template alias.
-    pub fn put_alias(&self, alias: CasWrite<TemplateAlias>) -> Result<Stored<TemplateAlias>> {
-        require_non_empty("alias template_id", &alias.value.template_id)?;
-        require_next_record_revision("alias", alias.value.revision, alias.expected_revision)?;
-        self.apply(
-            vec![put_mutation(
-                alias_key(&alias.value.template_id),
-                &alias.value,
-                alias.expected_revision,
-            )?],
-            "write graph template alias",
-        )?;
-        Ok(Stored {
-            value: alias.value,
-            revision: alias.expected_revision.saturating_add(1),
-        })
-    }
-
-    pub fn get_alias(&self, template_id: &str) -> Result<Option<Stored<TemplateAlias>>> {
-        self.get(&alias_key(template_id), "read graph template alias")
-    }
-
-    pub fn list_aliases(&self) -> Result<Vec<Stored<TemplateAlias>>> {
-        let mut aliases = self.scan(b"alias/", usize::MAX, "list graph template aliases")?;
-        aliases.sort_by(|left: &Stored<TemplateAlias>, right| {
-            left.value.template_id.cmp(&right.value.template_id)
-        });
-        Ok(aliases)
     }
 
     fn get<T: DeserializeOwned>(&self, key: &[u8], operation: &str) -> Result<Option<Stored<T>>> {
@@ -693,21 +559,6 @@ fn require_non_empty(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_next_record_revision(
-    label: &str,
-    value_revision: u64,
-    expected_storage_revision: u64,
-) -> Result<()> {
-    let expected = expected_storage_revision
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("{label} revision overflow"))?;
-    anyhow::ensure!(
-        value_revision == expected,
-        "{label} record revision {value_revision} must equal next storage revision {expected}"
-    );
-    Ok(())
-}
-
 fn run_key(run_id: &str) -> Vec<u8> {
     format!("run/{}", encode_segment(run_id)).into_bytes()
 }
@@ -771,10 +622,6 @@ fn child_execution_key(
     key
 }
 
-fn candidate_key(candidate_id: &str) -> Vec<u8> {
-    format!("candidate/{}", encode_segment(candidate_id)).into_bytes()
-}
-
 fn template_version_prefix(template_id: &str) -> Vec<u8> {
     format!("template/{}/version/", encode_segment(template_id)).into_bytes()
 }
@@ -783,10 +630,6 @@ fn template_version_key(template_id: &str, version: u64) -> Vec<u8> {
     let mut key = template_version_prefix(template_id);
     key.extend_from_slice(format!("{version:0KEY_WIDTH_U64$}").as_bytes());
     key
-}
-
-fn alias_key(template_id: &str) -> Vec<u8> {
-    format!("alias/{}", encode_segment(template_id)).into_bytes()
 }
 
 fn encode_segment(value: &str) -> String {
@@ -807,9 +650,9 @@ mod tests {
 
     use super::*;
     use super::super::model::{
-        CandidateTestRef, EffectClass, EffectReceiptStatus, GraphDefinition, GraphLimits,
-        GraphNode, GraphRunStatus, NodeExecutionStatus, NodeKind, PlanRevisionReason, Predicate,
-        RunEventKind, TemplateCandidateStatus, ValueBinding, GRAPH_SCHEMA_VERSION,
+        EffectClass, EffectReceiptStatus, GraphDefinition, GraphLimits, GraphNode, GraphRunStatus,
+        NodeExecutionStatus, NodeKind, PlanRevisionReason, Predicate, RunEventKind, ValueBinding,
+        GRAPH_SCHEMA_VERSION,
     };
 
     fn setup() -> (tempfile::TempDir, GraphStore) {
@@ -857,7 +700,6 @@ mod tests {
             parent_run_id: None,
             parent_execution_id: None,
             template: None,
-            candidate_test: None,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
             inputs: json!({"prompt": "hi"}),
@@ -942,19 +784,11 @@ mod tests {
     #[test]
     fn create_run_and_cas_duplicate_guard() {
         let (_tmp, store) = setup();
-        let (mut run, plan, event) = initial_records("run/one");
-        run.candidate_test = Some(CandidateTestRef {
-            candidate_id: "candidate-one".to_string(),
-            revision: 3,
-            content_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-        });
-
+        let (run, plan, event) = initial_records("run/one");
         let created = store
             .create_run(run.clone(), plan.clone(), event.clone())
             .unwrap();
         assert_eq!(created.revision, 1);
-        assert_eq!(created.value.candidate_test, run.candidate_test);
         assert_eq!(store.get_plan("run/one", 1).unwrap().unwrap().value, plan);
         assert_eq!(
             store.list_events("run/one", None, 10).unwrap()[0].value,
@@ -1156,105 +990,30 @@ mod tests {
     }
 
     #[test]
-    fn candidate_template_and_promotion_cas_are_atomic() {
-        fn candidate(id: &str, rev: u64) -> TemplateCandidate {
-            TemplateCandidate {
-                origin_template: None,
-                schema_version: GRAPH_SCHEMA_VERSION,
-                candidate_id: id.to_string(),
-                revision: rev,
-                status: TemplateCandidateStatus::Draft,
-                origin_run_ids: vec!["run-1".to_string()],
-                proposed_graph: graph("candidate-graph"),
-                intent: "test".to_string(),
-                input_schema: json!({}),
-                state_schema: json!({}),
-                output_schema: json!({}),
-                tool_schema_hashes: BTreeMap::new(),
-                validation_reports: Vec::new(),
-                created_at_ts: 10,
-                updated_at_ts: 10 + rev,
-            }
-        }
-        fn version(id: &str, candidate_id: &str) -> WorkflowTemplateVersion {
-            WorkflowTemplateVersion {
-                origin_template: None,
-                validation_reports: Vec::new(),
-                schema_version: GRAPH_SCHEMA_VERSION,
-                template_id: id.to_string(),
-                version: 1,
-                name: "Template".to_string(),
-                description: "Description".to_string(),
-                intent: "test".to_string(),
-                input_schema: json!({}),
-                state_schema: json!({}),
-                output_schema: json!({}),
-                graph: graph("template-graph"),
-                tool_schema_hashes: BTreeMap::new(),
-                origin_candidate_id: candidate_id.to_string(),
-                origin_run_ids: vec!["run-1".to_string()],
-                content_hash: "hash-1".to_string(),
-                created_at_ts: 10,
-                published_at_ts: 11,
-            }
-        }
-
+    fn template_version_create_is_immutable_and_cas_protected() {
         let (_tmp, store) = setup();
-        let first = candidate("candidate-1", 1);
-        let second = candidate("candidate-2", 1);
-        store
-            .put_candidate(CasWrite::create(first.clone()))
-            .unwrap();
-        store
-            .put_candidate(CasWrite::create(second.clone()))
-            .unwrap();
-
-        let mut first_promoted = first;
-        first_promoted.revision = 2;
-        first_promoted.status = TemplateCandidateStatus::Promoted;
-        let first_version = version("shared", "candidate-1");
-        store
-            .promote_candidate(CasWrite::update(first_promoted, 1), first_version.clone())
-            .unwrap();
-
-        let mut second_promoted = second.clone();
-        second_promoted.revision = 2;
-        second_promoted.status = TemplateCandidateStatus::Promoted;
-        let err = store
-            .promote_candidate(
-                CasWrite::update(second_promoted, 1),
-                version("shared", "candidate-2"),
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("revision conflict"));
-        assert_eq!(store.get_candidate("candidate-2").unwrap().unwrap().value, second);
-        assert_eq!(
-            store
-                .get_template_version("shared", 1)
-                .unwrap()
-                .unwrap()
-                .value,
-            first_version
-        );
-
-        let alias = TemplateAlias {
+        let v1 = WorkflowTemplateVersion {
+            origin_template: None,
+            validation_reports: Vec::new(),
             schema_version: GRAPH_SCHEMA_VERSION,
             template_id: "shared".to_string(),
-            active_version: Some(1),
-            disabled_versions: Vec::new(),
-            revision: 1,
-            updated_at_ts: 20,
+            version: 1,
+            name: "Template".to_string(),
+            description: "Description".to_string(),
+            intent: "test".to_string(),
+            input_schema: json!({}),
+            state_schema: json!({}),
+            output_schema: json!({}),
+            graph: graph("template-graph"),
+            tool_schema_hashes: BTreeMap::new(),
+            origin_run_ids: vec!["run-1".to_string()],
+            content_hash: "hash-1".to_string(),
+            created_at_ts: 10,
+            published_at_ts: 11,
         };
-        store.put_alias(CasWrite::create(alias.clone())).unwrap();
-        let mut stale = alias;
-        stale.revision = 2;
-        assert!(store
-            .put_alias(CasWrite::update(stale.clone(), 1))
-            .is_ok());
-        assert!(store
-            .put_alias(CasWrite::update(stale, 1))
-            .unwrap_err()
-            .to_string()
-            .contains("revision conflict"));
+        store.create_template_version(v1.clone()).unwrap();
+        let err = store.create_template_version(v1.clone()).unwrap_err();
+        assert!(err.to_string().contains("revision conflict"));
+        assert_eq!(store.get_template_version("shared", 1).unwrap().unwrap().value, v1);
     }
 }
