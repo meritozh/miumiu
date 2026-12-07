@@ -196,7 +196,7 @@ packages define the shared types and provide their implementations.
 
 | Packages | Responsibility |
 |---|---|
-| [mmdb](../../crates/mmdb/) and [nucleus-core](../../crates/nucleus-core/) | In-repo multimodal database (storage, vector, graph, blob, context) and compile-time plugin container/effect lifecycle |
+| [mmdb](../../crates/mmdb/) and [nucleus-core](../../crates/nucleus-core/) | In-repo embedded context, evidence memory, and state store (`mmdb`) and compile-time plugin container/effect lifecycle (`nucleus-core`) |
 | [miumiu-core](../../crates/miumiu-core/) | Run and Work identity, feature scopes and snapshots, tool effects and outcomes |
 | [miumiu-contracts](../../crates/miumiu-contracts/src/lib.rs) | Rust interfaces, scoped service keys and durable facts exchanged between plugins and the host |
 | [miumiu-bundle](../../crates/miumiu-bundle/) and [composition](../../src/composition/) | A single daemon startup path, ordered plugin factories, product grants and typed service registration |

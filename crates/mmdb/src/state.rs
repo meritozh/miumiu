@@ -1,8 +1,8 @@
+use crate::core::{Error, Result};
 use crate::store_format::{
     inspect_store_root, require_managed_store, StoreFormatDescriptor, StoreLease, StoreRootState,
 };
 use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle, PersistMode};
-use mmdb_core::{Error, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -137,10 +137,6 @@ impl StateStore {
             .open()
             .map_err(|error| Error::Storage(error.to_string()))?;
         Self::open_with_lease(keyspace, tenant, Some(lease))
-    }
-
-    pub(crate) fn open(keyspace: Keyspace, tenant: u32) -> Result<Self> {
-        Self::open_with_lease(keyspace, tenant, None)
     }
 
     fn open_with_lease(keyspace: Keyspace, tenant: u32, lease: Option<StoreLease>) -> Result<Self> {
@@ -584,9 +580,17 @@ mod tests {
     use crate::{
         native_memory::MemoryDatabase,
         store_format::{require_managed_store, StoreFormatDescriptor, STORE_MANIFEST_FILE},
-        Database,
     };
     use serde_json::json;
+
+    fn test_state(dir: &std::path::Path) -> StateStore {
+        StateStore::open_path(
+            dir.join("state"),
+            0,
+            &StoreFormatDescriptor::new("state-test-v1").unwrap(),
+        )
+        .unwrap()
+    }
 
     #[test]
     fn sparse_queue_rebuild_keeps_new_keys_behind_the_cursor_and_skips_old_tombstones() {
@@ -734,8 +738,7 @@ mod tests {
     #[test]
     fn state_round_trip_batch_and_replace_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
 
         assert_eq!(
             state
@@ -794,8 +797,7 @@ mod tests {
     #[test]
     fn prefix_cursor_reads_only_live_entries_after_the_exclusive_key() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
         for key in [
             b"job/001".as_slice(),
             b"job/002".as_slice(),
@@ -851,8 +853,7 @@ mod tests {
     #[test]
     fn state_revision_conflict_leaves_batch_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
         state.put("workflow", b"run/1", json!("running")).unwrap();
 
         let error = state
@@ -1012,38 +1013,19 @@ mod tests {
     #[test]
     fn state_is_tenant_scoped() {
         let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let fmt = StoreFormatDescriptor::new("tenant-test-v1").unwrap();
         {
-            let db = Database::open_with(
-                dir.path(),
-                crate::DatabaseConfig {
-                    tenant: 1,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            db.state().put("chat", b"session", json!("one")).unwrap();
+            let state = StateStore::open_path(&root, 1, &fmt).unwrap();
+            state.put("chat", b"session", json!("one")).unwrap();
         }
         {
-            let db = Database::open_with(
-                dir.path(),
-                crate::DatabaseConfig {
-                    tenant: 2,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            assert!(db.state().get("chat", b"session").unwrap().is_none());
+            let state = StateStore::open_path(&root, 2, &fmt).unwrap();
+            assert!(state.get("chat", b"session").unwrap().is_none());
         }
-        let db = Database::open_with(
-            dir.path(),
-            crate::DatabaseConfig {
-                tenant: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let state = StateStore::open_path(&root, 1, &fmt).unwrap();
         assert_eq!(
-            db.state().get("chat", b"session").unwrap().unwrap().value,
+            state.get("chat", b"session").unwrap().unwrap().value,
             json!("one")
         );
     }
@@ -1051,8 +1033,7 @@ mod tests {
     #[test]
     fn state_prefix_scan_handles_long_ff_suffix() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
         let key = vec![0xff; 512];
 
         state.put("binary", &key, json!("value")).unwrap();
@@ -1068,8 +1049,7 @@ mod tests {
     #[test]
     fn replace_prefix_rejects_entries_outside_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
         state.put("chat", b"target/old", json!("old")).unwrap();
 
         let error = state
@@ -1090,8 +1070,7 @@ mod tests {
     #[test]
     fn state_rejects_oversized_encoded_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
         let oversized_key = vec![0; 65_529];
 
         let error = state.put("n", oversized_key, json!("value")).unwrap_err();
@@ -1101,8 +1080,7 @@ mod tests {
     #[test]
     fn delete_then_recreate_rejects_stale_revision() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
 
         assert_eq!(state.put("cas", b"key", json!("first")).unwrap(), 1);
         state
@@ -1137,8 +1115,7 @@ mod tests {
     #[test]
     fn duplicate_batch_keys_are_rejected_without_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path()).unwrap();
-        let state = db.state();
+        let state = test_state(dir.path());
 
         let error = state
             .apply(

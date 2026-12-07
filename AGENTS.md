@@ -6,7 +6,7 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。用户可以编写 
 
 ### Commands
 
-本仓库自包含 MMDB (`crates/mmdb*`) 与 Nucleus (`crates/nucleus-core`) 源码，无需额外检出外部仓库。Rust 版本由 `rust-toolchain.toml` 指定；桌面端 (`--features desktop`) 仅支持 macOS。
+本仓库自包含 MMDB (`crates/mmdb`) 与 Nucleus (`crates/nucleus-core`) 源码，无需额外检出外部仓库。Rust 版本由 `rust-toolchain.toml` 指定；桌面端 (`--features desktop`) 仅支持 macOS。
 
 | 用途 | 命令 |
 | --- | --- |
@@ -21,7 +21,7 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。用户可以编写 
 ### Layout
 
 - `crates/miumiu-contracts/` 定义插件与宿主共享的接口和服务键。`src/composition/` 与 `crates/miumiu-bundle/` 在编译期静态装配插件，无 WASM 或运行时动态加载。
-- `crates/mmdb*` 与 `crates/nucleus-core/` 为工作区内嵌的多模态记忆与插件生命周期内核。
+- `crates/mmdb` 与 `crates/nucleus-core/` 为工作区内嵌的记忆/上下文存储与插件生命周期内核。
 - `nsh.json` 与 `nsh.lock` 位于仓库根目录，定义以 `desktop/App.tsx` 为入口、以 `desktop/theme.json` 为主题的标准 NSH (`0.8.1`) 应用；`desktop/` 存放 TSX 前端与 `desktop/tsconfig.json`；`crates/miumiu-native/` 提供原生模块 `"miumiu/native"` 及其默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）；`src/transport/desktop/mod.rs` 为 Cargo/CLI 的 macOS 桌面宿主入口。
 - `src/workflow/rhai_runtime.rs` 实现工作流脚本可调用的宿主函数。`crates/plugin-workflow/src/compile.rs` 负责工作流定义的编译。
 - [个人智能体](docs/polaris/personal-agent.md)列出产品目标和现行功能契约。[术语表](docs/GLOSSARY.md)统一会话、运行、工作与插件术语。

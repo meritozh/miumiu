@@ -6378,13 +6378,6 @@ impl MemoryDatabase {
         self.keyspace.batch().durability(Some(PersistMode::SyncAll))
     }
 
-    /// Acquire the single context write mutex. New facade modules
-    /// (`crate::entity`, `crate::extraction`) hold this guard across read-modify
-    /// -write sequences exactly like the built-in context writers.
-    pub(crate) fn lock_write(&self) -> parking_lot::MutexGuard<'_, ()> {
-        self.write_lock.lock()
-    }
-
     fn new_audit_event(
         &self,
         operation: OperationContext,

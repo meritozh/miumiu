@@ -14,7 +14,7 @@ for suite in "${suites[@]}"; do
   case "$suite" in
     mmdb)
       echo "=== mmdb ==="
-      cargo test --locked --offline -p mmdb -p mmdb-core -p mmdb-storage -p mmdb-vector -p mmdb-graph -p mmdb-blob -p mmdb-catalog -p mmdb-query
+      cargo test --locked --offline -p mmdb
       ;;
     nucleus-core)
       echo "=== nucleus-core ==="
