@@ -152,19 +152,6 @@ impl WorkToolRole {
     pub fn delegatable(self) -> bool {
         matches!(self, Self::Source | Self::ExternalWrite)
     }
-    // Only used to interpret receipts/child manifests written before roles existed.
-    pub fn legacy(name: &str) -> Self {
-        match name {
-            "context" | "read_file" | "web_search" | "web_fetch" | "project_list"
-            | "project_read" => Self::Source,
-            "work_graph" | "delegate" => Self::ChildExecution,
-            "project_edit" | "project_write" | "shell" => Self::ExternalWrite,
-            "code_evidence" | "work_save_artifact" | "work_report" | "work_request_input" => {
-                Self::Local
-            }
-            _ => Self::Unknown,
-        }
-    }
 }
 
 /// Explicit external-effect contract for a tool.
@@ -188,8 +175,6 @@ pub struct ToolEffectContract {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
     pub supports_idempotency_key: bool,
-    pub supports_reconciliation: bool,
-    pub supports_compensation: bool,
 }
 
 impl ToolEffectContract {
@@ -201,8 +186,6 @@ impl ToolEffectContract {
             max_duration_ms: None,
             work_role: None,
             supports_idempotency_key: false,
-            supports_reconciliation: false,
-            supports_compensation: false,
         }
     }
 
@@ -244,35 +227,12 @@ impl ToolEffectContract {
         self
     }
 
-    pub const fn with_reconciliation_support(mut self) -> Self {
-        self.supports_reconciliation = true;
-        self
-    }
-
-    pub const fn with_compensation_support(mut self) -> Self {
-        self.supports_compensation = true;
-        self
-    }
-
-    pub const fn is_automatic_retry_safe(self) -> bool {
-        !matches!(self.effect_class, EffectClass::NonIdempotentWrite)
-    }
-
     /// Whether a graph node's declaration is at least as conservative as the
     /// tool's actual contract. A caller may deliberately over-declare risk
     /// (for example, treating an unknown legacy tool as non-idempotent), but
     /// it must never under-declare it.
     pub const fn accepts_graph_declaration(self, declared: EffectClass) -> bool {
-        effect_risk(declared) >= effect_risk(self.effect_class)
-    }
-}
-
-const fn effect_risk(effect_class: EffectClass) -> u8 {
-    match effect_class {
-        EffectClass::Pure => 0,
-        EffectClass::ReadOnly => 1,
-        EffectClass::IdempotentWrite => 2,
-        EffectClass::NonIdempotentWrite => 3,
+        declared.risk() >= self.effect_class.risk()
     }
 }
 

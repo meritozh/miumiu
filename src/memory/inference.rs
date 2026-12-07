@@ -4,8 +4,6 @@ use crate::llm::types::{ChatMessage, ChatRequest, LlmConfig, StopReason, TaskTyp
 use async_trait::async_trait;
 pub use miumiu_contracts::memory::*;
 use miumiu_contracts::model::ModelCompletion;
-#[cfg(test)]
-use mmdb::native_memory::{EvidenceClass, Scope, TemporalFacts};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -187,15 +185,15 @@ mod tests {
             vec![DreamEvidence {
                 token: EvidenceToken::for_index(0),
                 class: EvidenceClass::UserAssertion,
-                temporal: TemporalFacts::observed_at(100).into(),
+                temporal: TemporalFacts::observed_at(100),
                 lifecycle: DreamEvidenceLifecycle::Direct,
                 text: "The user prefers tea".into(),
             }],
             vec![DreamCandidate {
                 token: CandidateToken::for_index(0),
                 kind: CandidateKind::Claim,
-                temporal: TemporalFacts::observed_at(90).into(),
-                state: DreamRecordState::Active,
+                temporal: TemporalFacts::observed_at(90),
+                state: RecordState::Active,
                 evidence_class: None,
                 lifecycle: None,
                 relation: None,
@@ -332,7 +330,7 @@ mod tests {
         let proposal = DreamOutput {
             changes: vec![DreamChange::CreateClaim {
                 draft: dream.draft_tokens[0].clone(),
-                domain: DreamClaimDomain::UserPreference,
+                domain: ClaimDomain::UserPreference,
                 proposition: "The user prefers tea".into(),
                 evidence: vec![dream.evidence[0].token.clone()],
             }],
@@ -398,9 +396,9 @@ mod tests {
         dream_input.evidence.push(DreamEvidence {
             token: EvidenceToken::for_index(1),
             class: EvidenceClass::AssistantCommitment,
-            temporal: TemporalFacts::observed_at(101).into(),
+            temporal: TemporalFacts::observed_at(101),
             lifecycle: DreamEvidenceLifecycle::TerminalTurn {
-                status: DreamTerminalStatus::Completed,
+                status: TerminalTurnStatus::Completed,
             },
             text: format!("I promise {ASSISTANT_SECRET}"),
         });
@@ -408,8 +406,8 @@ mod tests {
         dream_input.candidates.push(DreamCandidate {
             token: CandidateToken::for_index(1),
             kind: CandidateKind::Entity,
-            temporal: TemporalFacts::observed_at(90).into(),
-            state: DreamRecordState::Active,
+            temporal: TemporalFacts::observed_at(90),
+            state: RecordState::Active,
             evidence_class: None,
             lifecycle: None,
             relation: None,
@@ -418,8 +416,8 @@ mod tests {
         dream_input.candidates.push(DreamCandidate {
             token: CandidateToken::for_index(2),
             kind: CandidateKind::Evidence,
-            temporal: TemporalFacts::observed_at(80).into(),
-            state: DreamRecordState::Active,
+            temporal: TemporalFacts::observed_at(80),
+            state: RecordState::Active,
             evidence_class: Some(EvidenceClass::UserAssertion),
             lifecycle: Some(DreamEvidenceLifecycle::Direct),
             relation: None,
@@ -455,7 +453,7 @@ mod tests {
             DreamOutput {
                 changes: vec![DreamChange::CreateEntity {
                     draft: DraftToken::for_index(0),
-                    kind: DreamEntityKind::Person,
+                    kind: EntityKind::Person,
                     canonical_name: secret.into(),
                     aliases: vec!["safe".into()],
                     evidence: vec![EvidenceToken::for_index(0)],
@@ -464,7 +462,7 @@ mod tests {
             DreamOutput {
                 changes: vec![DreamChange::CreateEntity {
                     draft: DraftToken::for_index(0),
-                    kind: DreamEntityKind::Person,
+                    kind: EntityKind::Person,
                     canonical_name: "safe".into(),
                     aliases: vec![secret.into()],
                     evidence: vec![EvidenceToken::for_index(0)],
@@ -479,7 +477,7 @@ mod tests {
                     to: DreamEndpoint::Draft {
                         token: DraftToken::for_index(1),
                     },
-                    kind: DreamRelationKind::About,
+                    kind: RelationKind::About,
                     evidence: vec![EvidenceToken::for_index(0)],
                     qualifier: Some(secret.into()),
                 }],

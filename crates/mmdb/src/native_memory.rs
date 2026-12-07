@@ -175,6 +175,7 @@ pub enum Scope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TemporalFacts {
     pub observed_at_ms: i64,
     pub source_at_ms: Option<i64>,
@@ -210,6 +211,7 @@ impl TemporalFacts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecordState {
     Active,
     Retracted,
@@ -252,6 +254,7 @@ pub enum EvidenceClass {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TerminalTurnStatus {
     Completed,
     Failed,
@@ -280,6 +283,7 @@ pub enum EvidenceLifecycleTruth {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClaimDomain {
     UserProfile,
     UserPreference,
@@ -546,6 +550,7 @@ pub struct CorrectionReceipt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntityKind {
     Person,
     Organization,
@@ -585,6 +590,7 @@ pub struct EntityRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RelationKind {
     Supports,
     Contradicts,

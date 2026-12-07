@@ -192,11 +192,7 @@ impl WorkRuntime {
                 .map(|i| ExecutionSource {
                     input_id: i.value.sequence,
                     source: i.value.source.clone(),
-                    purpose: match i.value.purpose {
-                        InputPurpose::Instruction => ExecutionInputPurpose::Instruction,
-                        InputPurpose::Material => ExecutionInputPurpose::Material,
-                        InputPurpose::Answer => ExecutionInputPurpose::Answer,
-                    },
+                    purpose: i.value.purpose,
                 })
                 .collect(),
         };

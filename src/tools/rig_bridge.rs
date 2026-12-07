@@ -45,7 +45,7 @@ fn retry_delay(attempt: u32) -> Duration {
 }
 
 fn max_internal_retries(effect: ToolEffectContract) -> u32 {
-    if effect.is_automatic_retry_safe() {
+    if effect.effect_class.is_retry_safe() {
         MAX_RETRIES
     } else {
         0

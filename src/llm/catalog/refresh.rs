@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::llm::types::{
-    Capabilities, Cost, Modalities, Modality, ModelInfo, ModelLimit, ModelStatus, ProviderId,
+    Capabilities, Cost, Modalities, Modality, ModelInfo, ModelLimit, ProviderId,
 };
 use crate::memory::paths::RuntimePaths;
 
@@ -250,7 +250,6 @@ fn transform_model(provider: ProviderId, raw: &serde_json::Value) -> Result<Mode
             },
         },
         cost,
-        status: ModelStatus::Active,
     })
 }
 
@@ -446,7 +445,6 @@ mod tests {
                 },
             },
             cost: None,
-            status: ModelStatus::Active,
         }
     }
 }

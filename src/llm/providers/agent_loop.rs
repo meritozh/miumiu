@@ -1273,7 +1273,6 @@ fn sum_usage(left: &TokenUsage, right: &TokenUsage) -> TokenUsage {
             .reasoning_tokens
             .zip(right.reasoning_tokens)
             .map(|(l, r)| l.saturating_add(r)),
-        provider_raw: None,
     }
 }
 

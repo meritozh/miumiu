@@ -598,7 +598,7 @@ impl RuntimeStore {
                 role: call
                     .effect_contract
                     .work_role
-                    .unwrap_or_else(|| crate::tools::types::WorkToolRole::legacy(&call.tool_name)),
+                    .unwrap_or(crate::tools::types::WorkToolRole::Unknown),
                 id,
                 name: call.tool_name,
                 outcome: call.outcome,
@@ -1267,7 +1267,7 @@ mod tests {
     async fn runtime_records_receipts_and_sources_roundtrip() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("runtime");
-        let contract = ToolEffectContract::idempotent_write().with_idempotency_key_support().with_reconciliation_support();
+        let contract = ToolEffectContract::idempotent_write().with_idempotency_key_support();
         let memory_exposure = MemoryExposureContract::json_pointers(
             vec!["/title".into()], vec!["/eventId".into()], vec!["/code".into()], 512,
         ).unwrap();

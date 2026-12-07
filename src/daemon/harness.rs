@@ -130,9 +130,6 @@ impl HarnessRunView {
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?;
-            if let Some(usage) = &mut result.usage {
-                usage.provider_raw = None;
-            }
             result.completed_effects = a.completed_effects;
             result.recent_effects = a.recent_effects;
             result.work_report_applicable = a.work_report_applicable;

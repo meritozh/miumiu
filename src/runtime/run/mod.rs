@@ -140,13 +140,13 @@ impl RunEngine {
             "invalid harness outcome"
         );
         let mut run = self.get_run(id)?.ok_or_else(|| anyhow::anyhow!("run record missing"))?;
-        let step_status = match status {
-            RunStatus::Completed => StepStatus::Completed,
-            RunStatus::Cancelled => StepStatus::Cancelled,
-            _ => StepStatus::Failed,
+        let step_status = if matches!(status, RunStatus::Completed | RunStatus::Cancelled) {
+            status
+        } else {
+            RunStatus::Failed
         };
         for mut step in self.list_steps(id)? {
-            if step.status == StepStatus::Running {
+            if step.status == RunStatus::Running {
                 step.status = step_status;
                 step.completed_at_ts = Some(at);
                 step.error = error.map(str::to_owned);
@@ -171,12 +171,12 @@ impl RunEngine {
         let error = "run interrupted by process restart";
         let mut steps = 0;
         for mut step in self.scan_state_prefix::<StepRecord>(NS_RUN_STEPS, &[])? {
-            if step.status != StepStatus::Running
+            if step.status != RunStatus::Running
                 || crate::harness::ledger::AttemptLedger::preserve_run(self.state(), &step.run_id)?
             {
                 continue;
             }
-            step.status = StepStatus::Interrupted;
+            step.status = RunStatus::Interrupted;
             step.completed_at_ts = Some(now_u64());
             step.error = Some(error.to_string());
             self.put_step(&step)?;
@@ -245,7 +245,7 @@ impl RunGuard {
             run_id: self.context.run_id.clone(),
             step_id,
             phase,
-            status: StepStatus::Running,
+            status: RunStatus::Running,
             started_at_ts: now,
             completed_at_ts: None,
             error: None,
@@ -264,14 +264,14 @@ impl RunGuard {
             self.active_step.is_some(),
             "cannot complete a run step when no step is active"
         );
-        self.finish_step(StepStatus::Completed, None)
+        self.finish_step(RunStatus::Completed, None)
     }
 
     pub fn fail_step(&mut self, error: &str) -> anyhow::Result<()> {
         let status = if is_cancellation_error(error) {
-            StepStatus::Cancelled
+            RunStatus::Cancelled
         } else {
-            StepStatus::Failed
+            RunStatus::Failed
         };
         self.finish_step(status, Some(error))
     }
@@ -293,7 +293,7 @@ impl RunGuard {
         self.finalize(status, Some(error)).await
     }
 
-    fn finish_step(&mut self, status: StepStatus, error: Option<&str>) -> anyhow::Result<()> {
+    fn finish_step(&mut self, status: RunStatus, error: Option<&str>) -> anyhow::Result<()> {
         let Some(mut step) = self.active_step.take() else {
             return Ok(());
         };
@@ -314,9 +314,9 @@ impl RunGuard {
         }
         if self.active_step.is_some() {
             let step_status = if status == RunStatus::Cancelled {
-                StepStatus::Cancelled
+                RunStatus::Cancelled
             } else {
-                StepStatus::Failed
+                RunStatus::Failed
             };
             self.finish_step(step_status, Some(error.unwrap_or("run terminated")))?;
         }
@@ -347,7 +347,7 @@ impl Drop for RunGuard {
             return;
         }
         let error = "run future dropped before finalization";
-        let _ = self.finish_step(StepStatus::Cancelled, Some(error));
+        let _ = self.finish_step(RunStatus::Cancelled, Some(error));
         let now = now_u64();
         self.record.status = RunStatus::Cancelled;
         self.record.current_step_id = None;
@@ -425,7 +425,7 @@ mod tests {
             g2.begin_step(RunPhase::AgentLoop).unwrap();
         }
         assert_eq!(engine.get_run(&id2).unwrap().unwrap().status, RunStatus::Cancelled);
-        assert_eq!(engine.list_steps(&id2).unwrap()[0].status, StepStatus::Cancelled);
+        assert_eq!(engine.list_steps(&id2).unwrap()[0].status, RunStatus::Cancelled);
 
         let c3 = RunContext::chat("thread-1", &features);
         let id3 = c3.run_id.clone();
@@ -434,7 +434,7 @@ mod tests {
         g3.fail("provider failed").await.unwrap();
         let run3 = engine.get_run(&id3).unwrap().unwrap();
         assert_eq!((run3.status, run3.error.as_deref()), (RunStatus::Failed, Some("provider failed")));
-        assert_eq!(engine.list_steps(&id3).unwrap()[0].status, StepStatus::Failed);
+        assert_eq!(engine.list_steps(&id3).unwrap()[0].status, RunStatus::Failed);
         assert_eq!(store.list_recent_turns(3).await.unwrap().len(), 3);
     }
 
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!((report.runs, report.steps), (2, 1));
         assert_eq!(engine.get_run(&id1).unwrap().unwrap().status, RunStatus::Interrupted);
         assert_eq!(engine.get_run(&id2).unwrap().unwrap().status, RunStatus::Interrupted);
-        assert_eq!(engine.list_steps(&id2).unwrap()[0].status, StepStatus::Interrupted);
+        assert_eq!(engine.list_steps(&id2).unwrap()[0].status, RunStatus::Interrupted);
         assert!(store.list_recent_turns(2).await.unwrap().iter().all(|t| t.status == "interrupted"));
     }
 }

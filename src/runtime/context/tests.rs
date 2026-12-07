@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent::types::{AgentEvent, TokenUsage};
-use crate::features::{standard_snapshot, worker_snapshot, FeatureId, FeatureScopeId, WORKSPACE_READ};
+use crate::features::{standard_snapshot, FeatureId, FeatureScopeId, WORKSPACE_READ};
 use crate::llm::providers::agent_loop::{
     run_agent_with_model, AgentRunControl, AgentRunParams, NonReplayableAgentError,
 };
@@ -559,7 +559,8 @@ async fn cross_session_inference_recall_prefix_cap_and_minimal_isolation() {
     assert_eq!(env["recalled"][0]["truncated"], true);
     assert_eq!(pins.len(), 2);
 
-    let mut next = RunContext::chat("other-session", &worker_snapshot());
+    let worker = standard_snapshot().attenuate("worker", &[WORKSPACE_READ]).unwrap();
+    let mut next = RunContext::chat("other-session", &worker);
     next.parent_run_id = Some(t.run.run_id.clone());
     assert_eq!(coordinator.recall(&next, "zircon".into()).await.unwrap().hits.len(), 1);
     let isolated = coordinator.database.context(ContextAccess::new("another-user", Actor::Assistant)).unwrap();

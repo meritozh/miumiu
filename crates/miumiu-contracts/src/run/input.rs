@@ -1,20 +1,14 @@
 //! Durable work input identity. Holding this manifest alone confers no authority.
+use crate::work::InputPurpose;
 use miumiu_core::{RunContext, RunKind};
 use mmdb::context::RecordPin;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionInputPurpose {
-    Instruction,
-    Material,
-    Answer,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSource {
     pub input_id: u64,
     pub source: RecordPin,
-    pub purpose: ExecutionInputPurpose,
+    pub purpose: InputPurpose,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionInput {

@@ -75,31 +75,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_does_not_leak() {
-        let s = SecretString::new("sk-supersecret".into());
-        assert_eq!(format!("{s:?}"), "SecretString([redacted])");
-        assert_eq!(format!("{s}"), "[redacted]");
-    }
-
-    #[test]
-    fn empty_is_marked() {
-        let s = SecretString::new(String::new());
-        assert_eq!(format!("{s:?}"), "SecretString(empty)");
-        assert!(s.is_empty());
-    }
-
-    #[test]
-    fn expose_returns_underlying() {
-        let s = SecretString::from("token");
-        assert_eq!(s.expose(), "token");
-    }
-
-    #[test]
-    fn json_roundtrips_as_plain_string() {
-        let s = SecretString::from("k");
-        let v = serde_json::to_value(&s).unwrap();
-        assert_eq!(v, serde_json::json!("k"));
-        let back: SecretString = serde_json::from_value(v).unwrap();
-        assert_eq!(back.expose(), "k");
+    fn secret_string_redacts_display_and_roundtrips_json() {
+        let secret = SecretString::new("sk-supersecret".into());
+        assert_eq!((format!("{secret:?}"), format!("{secret}"), secret.expose()), ("SecretString([redacted])".into(), "[redacted]".into(), "sk-supersecret"));
+        let empty = SecretString::default();
+        assert!(empty.is_empty());
+        assert_eq!(format!("{empty:?}"), "SecretString(empty)");
+        let encoded = serde_json::to_value(SecretString::from("k")).unwrap();
+        assert_eq!(encoded, serde_json::json!("k"));
+        assert_eq!(serde_json::from_value::<SecretString>(encoded).unwrap().expose(), "k");
     }
 }

@@ -50,21 +50,17 @@ pub fn reasoning_additional_params(
         return None;
     }
     match provider {
-        ProviderId::OpenAi => {
+        ProviderId::OpenAi | ProviderId::Codex | ProviderId::Custom => {
             let wire = match effort {
                 ReasoningEffort::Low => "low",
                 ReasoningEffort::Medium => "medium",
                 ReasoningEffort::High | ReasoningEffort::Max => "high",
             };
-            Some(serde_json::json!({ "reasoning_effort": wire }))
-        }
-        ProviderId::Codex | ProviderId::Custom => {
-            let wire = match effort {
-                ReasoningEffort::Low => "low",
-                ReasoningEffort::Medium => "medium",
-                ReasoningEffort::High | ReasoningEffort::Max => "high",
-            };
-            Some(serde_json::json!({ "reasoning": { "effort": wire } }))
+            Some(if provider == ProviderId::OpenAi {
+                serde_json::json!({ "reasoning_effort": wire })
+            } else {
+                serde_json::json!({ "reasoning": { "effort": wire } })
+            })
         }
         ProviderId::Anthropic | ProviderId::ZAiAnthropic => {
             let requested = match effort {
@@ -344,6 +340,26 @@ impl ProviderId {
     pub fn uses_subscription(self) -> bool {
         self == Self::Codex
     }
+
+    pub const fn meta(self) -> ProviderMeta {
+        match self {
+            Self::Codex => ProviderMeta { label: "Codex (ChatGPT)", default_base_url: "", default_model: "gpt-5.4" },
+            Self::Anthropic => ProviderMeta { label: "Anthropic", default_base_url: "https://api.anthropic.com", default_model: "claude-sonnet-4-5" },
+            Self::OpenAi => ProviderMeta { label: "OpenAI", default_base_url: "https://api.openai.com/v1", default_model: "gpt-4o" },
+            Self::OpenRouter => ProviderMeta { label: "OpenRouter", default_base_url: "https://openrouter.ai/api/v1", default_model: "z-ai/glm-4.5-air:free" },
+            Self::DeepSeek => ProviderMeta { label: "DeepSeek", default_base_url: "https://api.deepseek.com", default_model: "deepseek-chat" },
+            Self::ZAi => ProviderMeta { label: "Z.AI", default_base_url: "https://api.z.ai/api/paas/v4", default_model: "glm-4.7" },
+            Self::ZAiAnthropic => ProviderMeta { label: "Z.AI Anthropic", default_base_url: "https://api.z.ai/api/anthropic", default_model: "glm-4.7" },
+            Self::Custom => ProviderMeta { label: "Custom Responses", default_base_url: "", default_model: "ark/seed-evolving" },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderMeta {
+    pub label: &'static str,
+    pub default_base_url: &'static str,
+    pub default_model: &'static str,
 }
 
 impl std::fmt::Display for ProviderId {
@@ -365,8 +381,6 @@ pub struct ModelInfo {
     pub capabilities: Capabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
-    #[serde(default = "ModelStatus::default")]
-    pub status: ModelStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,15 +442,6 @@ pub struct Cost {
     pub cache_write: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ModelStatus {
-    #[default]
-    Active,
-    Beta,
-    Deprecated,
-}
-
 // ── Partial overlays for user overrides ──────────────────────────────
 
 /// Mirror of `ModelInfo` with every field optional. Used in
@@ -455,8 +460,6 @@ pub struct PartialModelInfo {
     pub capabilities: Option<PartialCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<ModelStatus>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -656,22 +659,6 @@ pub enum StopReason {
     Unknown,
 }
 
-impl StopReason {
-    /// Parse Anthropic's `stop_reason` wire string. Kept for any caller that
-    /// inspects raw Anthropic responses outside the rig router (none today;
-    /// retained for symmetry with future provider hooks).
-    #[allow(dead_code)]
-    pub fn from_anthropic(reason: &str) -> Self {
-        match reason {
-            "end_turn" | "stop_sequence" => StopReason::Stop,
-            "max_tokens" => StopReason::Length,
-            "tool_use" => StopReason::ToolCalls,
-            "" => StopReason::Unknown,
-            other => StopReason::Other(other.to_string()),
-        }
-    }
-}
-
 impl std::fmt::Display for StopReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -731,88 +718,27 @@ pub struct TokenUsage {
     /// Reasoning / thinking tokens consumed by the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
-    /// The provider's raw usage sub-object, usage-related fields only. Request
-    /// headers, `Authorization` / `Bearer` credentials are never passed in or
-    /// stored here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_raw: Option<serde_json::Value>,
 }
 
 impl TokenUsage {
-    /// Map an OpenAI **Responses API** `usage` object (already-parsed JSON)
-    /// onto our extended [`TokenUsage`].
-    ///
-    /// Only usage-related sub-fields are read. `provider_raw` is a typed
-    /// whitelist projection of exactly those fields — unknown siblings on the
-    /// incoming object are dropped. This function receives *only* the `usage`
-    /// object — never request headers — so `Authorization` / `Bearer`
-    /// material cannot leak into the stored raw.
+    /// Map an OpenAI **Responses API** `usage` object onto [`TokenUsage`].
     pub fn from_openai_responses_usage(raw: &serde_json::Value) -> Self {
-        let input_tokens = raw
-            .get("input_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let output_tokens = raw
-            .get("output_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+        let input_tokens = raw.get("input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let output_tokens = raw.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
         let total_tokens = raw
             .get("total_tokens")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(input_tokens.saturating_add(output_tokens));
-
         let cached_input_tokens = raw
             .get("input_tokens_details")
-            .and_then(|details| details.get("cached_tokens"))
-            .or_else(|| {
-                raw.get("prompt_tokens_details")
-                    .and_then(|details| details.get("cached_tokens"))
-            })
+            .and_then(|d| d.get("cached_tokens"))
+            .or_else(|| raw.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")))
             .and_then(serde_json::Value::as_u64);
-
-        // Reasoning tokens may appear under output_tokens_details or top-level,
-        // depending on the Responses API revision.
         let reasoning_tokens = raw
             .get("output_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| {
-                raw.get("reasoning_tokens")
-                    .and_then(serde_json::Value::as_u64)
-            });
-
-        // Whitelist projection: only usage-related scalar/detail fields are
-        // echoed into `provider_raw`. Anything else on the incoming `usage`
-        // object (unknown siblings, request fields, headers that somehow
-        // leaked, model names beyond the wire) is deliberately dropped. The
-        // input to this function is already the *usage* sub-object — never
-        // request headers — so `Authorization` / `Bearer` material cannot
-        // reach here, and the projection is defense-in-depth.
-        let mut raw_projection = serde_json::Map::new();
-        raw_projection.insert(
-            "input_tokens".to_string(),
-            serde_json::Value::from(input_tokens),
-        );
-        raw_projection.insert(
-            "output_tokens".to_string(),
-            serde_json::Value::from(output_tokens),
-        );
-        raw_projection.insert(
-            "total_tokens".to_string(),
-            serde_json::Value::from(total_tokens),
-        );
-        if let Some(cached) = cached_input_tokens {
-            raw_projection.insert(
-                "input_tokens_details".to_string(),
-                serde_json::json!({ "cached_tokens": cached }),
-            );
-        }
-        if let Some(reasoning) = reasoning_tokens {
-            raw_projection.insert(
-                "output_tokens_details".to_string(),
-                serde_json::json!({ "reasoning_tokens": reasoning }),
-            );
-        }
+            .and_then(|d| d.get("reasoning_tokens"))
+            .or_else(|| raw.get("reasoning_tokens"))
+            .and_then(serde_json::Value::as_u64);
 
         Self {
             input_tokens,
@@ -821,22 +747,8 @@ impl TokenUsage {
             cached_input_tokens,
             cache_write_tokens: None,
             reasoning_tokens,
-            provider_raw: Some(serde_json::Value::Object(raw_projection)),
         }
     }
-}
-
-/// Cache hit/miss status, distinguishing "the provider did not report cache
-/// usage" from a genuine miss.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheStatus {
-    /// Provider explicitly reported a cache hit (cached input tokens > 0).
-    Hit,
-    /// Provider reported cache usage information and it was a miss (0).
-    Miss,
-    /// Provider did not return any cache usage information at all.
-    NotReported,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -862,64 +774,43 @@ mod reasoning_tests {
 
     fn test_model(provider: ProviderId, reasoning: bool, output: u32) -> ModelInfo {
         ModelInfo {
-            id: "m1".to_string(),
+            id: "m1".into(),
             provider,
-            name: "Model 1".to_string(),
-            family: Some("test".to_string()),
-            limit: ModelLimit {
-                context: 128_000,
-                output,
-                input: None,
-            },
+            name: "Model 1".into(),
+            family: Some("test".into()),
+            limit: ModelLimit { context: 128_000, output, input: None },
             capabilities: Capabilities {
                 tools: true,
                 reasoning,
                 attachment: true,
-                modalities: Modalities {
-                    input: vec![Modality::Text],
-                    output: vec![Modality::Text],
-                },
+                modalities: Modalities { input: vec![Modality::Text], output: vec![Modality::Text] },
             },
             cost: None,
-            status: ModelStatus::Active,
         }
     }
 
     #[test]
     fn reasoning_params_map_per_provider_and_skip_non_reasoning() {
         let non_reasoning = test_model(ProviderId::OpenAi, false, 16_384);
+        assert_eq!(reasoning_additional_params(ProviderId::OpenAi, &non_reasoning, Some(ReasoningEffort::High)), None);
         assert_eq!(
-            reasoning_additional_params(ProviderId::OpenAi, &non_reasoning, Some(ReasoningEffort::High)),
-            None
-        );
-
-        let openai_r = test_model(ProviderId::OpenAi, true, 16_384);
-        assert_eq!(
-            reasoning_additional_params(ProviderId::OpenAi, &openai_r, Some(ReasoningEffort::Max)),
+            reasoning_additional_params(ProviderId::OpenAi, &test_model(ProviderId::OpenAi, true, 16_384), Some(ReasoningEffort::Max)),
             Some(serde_json::json!({ "reasoning_effort": "high" }))
         );
-
-        let codex_r = test_model(ProviderId::Codex, true, 16_384);
         assert_eq!(
-            reasoning_additional_params(ProviderId::Codex, &codex_r, Some(ReasoningEffort::Medium)),
+            reasoning_additional_params(ProviderId::Codex, &test_model(ProviderId::Codex, true, 16_384), Some(ReasoningEffort::Medium)),
             Some(serde_json::json!({ "reasoning": { "effort": "medium" } }))
         );
-
-        let anthropic_small = test_model(ProviderId::Anthropic, true, 8_192);
         assert_eq!(
-            reasoning_additional_params(ProviderId::Anthropic, &anthropic_small, Some(ReasoningEffort::Max)),
+            reasoning_additional_params(ProviderId::Anthropic, &test_model(ProviderId::Anthropic, true, 8_192), Some(ReasoningEffort::Max)),
             Some(serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 7_168 } }))
         );
-
-        let openrouter_r = test_model(ProviderId::OpenRouter, true, 16_384);
         assert_eq!(
-            reasoning_additional_params(ProviderId::OpenRouter, &openrouter_r, Some(ReasoningEffort::Max)),
+            reasoning_additional_params(ProviderId::OpenRouter, &test_model(ProviderId::OpenRouter, true, 16_384), Some(ReasoningEffort::Max)),
             Some(serde_json::json!({ "reasoning": { "effort": "max" } }))
         );
-
-        let deepseek_r = test_model(ProviderId::DeepSeek, true, 16_384);
         assert_eq!(
-            reasoning_additional_params(ProviderId::DeepSeek, &deepseek_r, Some(ReasoningEffort::High)),
+            reasoning_additional_params(ProviderId::DeepSeek, &test_model(ProviderId::DeepSeek, true, 16_384), Some(ReasoningEffort::High)),
             None
         );
     }

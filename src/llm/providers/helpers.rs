@@ -112,6 +112,5 @@ pub fn observed_usage<R: 'static>(
         cache_write_tokens: (u.cache_creation_input_tokens > 0)
             .then_some(u.cache_creation_input_tokens),
         reasoning_tokens: (u.reasoning_tokens > 0).then_some(u.reasoning_tokens),
-        provider_raw: None,
     })
 }

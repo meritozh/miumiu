@@ -1648,8 +1648,8 @@ mod tests {
     use serde_json::json;
 
     use crate::memory::inference::{
-        DreamChange, DreamClaimDomain, DreamInput, DreamOutput, LawyerInput, LawyerOutput,
-        LawyerVerdict, MemoryInference,
+        DreamChange, DreamInput, DreamOutput, LawyerInput, LawyerOutput, LawyerVerdict,
+        MemoryInference,
     };
     use crate::memory::sources::{evidence_source_pin, resolve_canonical_runtime_source};
     use crate::runtime::conversation::{ConversationItemContent, ConversationTurnRecord};
@@ -1734,7 +1734,7 @@ mod tests {
             Ok(DreamOutput {
                 changes: vec![DreamChange::CreateClaim {
                     draft: input.draft_tokens[0].clone(),
-                    domain: DreamClaimDomain::UserPreference,
+                    domain: ClaimDomain::UserPreference,
                     proposition: "The user prefers oolong tea".into(),
                     evidence: vec![source.token.clone()],
                 }],

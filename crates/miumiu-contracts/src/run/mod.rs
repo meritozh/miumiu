@@ -28,16 +28,6 @@ impl RunStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepStatus {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-    Interrupted,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
@@ -68,7 +58,7 @@ pub struct StepRecord {
     pub run_id: String,
     pub step_id: u64,
     pub phase: RunPhase,
-    pub status: StepStatus,
+    pub status: RunStatus,
     pub started_at_ts: u64,
     pub completed_at_ts: Option<u64>,
     pub error: Option<String>,

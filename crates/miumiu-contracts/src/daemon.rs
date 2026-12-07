@@ -234,10 +234,8 @@ pub fn read_pid_file(pid_file: &Path) -> Option<u32> {
 }
 
 pub fn try_remove_pid_file_if_matches(pid_file: &Path, pid: u32) {
-    if let Ok(contents) = std::fs::read_to_string(pid_file) {
-        if contents.trim().parse::<u32>().ok() == Some(pid) {
-            let _ = std::fs::remove_file(pid_file);
-        }
+    if read_pid_file(pid_file) == Some(pid) {
+        let _ = std::fs::remove_file(pid_file);
     }
 }
 
@@ -308,59 +306,23 @@ mod tests {
 
     #[test]
     fn daemon_identity_proof_binds_capability_version_root_and_nonce() {
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let root = "/tmp/miumiu-root";
-        let nonce = "nonce_0123456789abcdef";
+        let (cap, root, nonce) = (
+            "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef",
+            "/tmp/miumiu-root",
+            "nonce_0123456789abcdef",
+        );
         let proof = daemon_identity_proof(cap, DAEMON_API_VERSION, root, nonce);
         assert_eq!(proof.len(), 64);
-        assert!(verify_daemon_identity_proof(
-            cap,
-            DAEMON_API_VERSION,
-            root,
-            nonce,
-            &proof
-        ));
-        assert!(!verify_daemon_identity_proof(
-            "wrong-cap-0123456789abcdef0123456789abcdef",
-            DAEMON_API_VERSION,
-            root,
-            nonce,
-            &proof
-        ));
-        assert!(!verify_daemon_identity_proof(
-            cap,
-            DAEMON_API_VERSION + 1,
-            root,
-            nonce,
-            &proof
-        ));
-        assert!(!verify_daemon_identity_proof(
-            cap,
-            DAEMON_API_VERSION,
-            "/tmp/other-root",
-            nonce,
-            &proof
-        ));
-        assert!(!verify_daemon_identity_proof(
-            cap,
-            DAEMON_API_VERSION,
-            root,
-            "other_nonce_0123456789",
-            &proof
-        ));
-        assert!(!verify_daemon_identity_proof(
-            cap,
-            DAEMON_API_VERSION,
-            root,
-            "short",
-            &proof
-        ));
-        assert!(!verify_daemon_identity_proof(
-            cap,
-            DAEMON_API_VERSION,
-            root,
-            "bad nonce with spaces!!",
-            &proof
-        ));
+        assert!(verify_daemon_identity_proof(cap, DAEMON_API_VERSION, root, nonce, &proof));
+        for (c, v, r, n) in [
+            ("wrong-cap-0123456789abcdef0123456789abcdef", DAEMON_API_VERSION, root, nonce),
+            (cap, DAEMON_API_VERSION + 1, root, nonce),
+            (cap, DAEMON_API_VERSION, "/tmp/other-root", nonce),
+            (cap, DAEMON_API_VERSION, root, "other_nonce_0123456789"),
+            (cap, DAEMON_API_VERSION, root, "short"),
+            (cap, DAEMON_API_VERSION, root, "bad nonce with spaces!!"),
+        ] {
+            assert!(!verify_daemon_identity_proof(c, v, r, n, &proof));
+        }
     }
 }

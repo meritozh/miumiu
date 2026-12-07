@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mmdb::native_memory::EvidenceClass;
 use mmdb::native_memory::{
-    Actor, ClaimDomain, EntityKind, EvidenceId, EvidenceLifecycle, EvidenceLifecycleTruth,
+    Actor, EvidenceId, EvidenceLifecycle, EvidenceLifecycleTruth,
     EvidenceRevisionPin, InspectedRecord, MemoryDatabase, NewEvidence, NewProposalBundle,
     NewProposalReview, OperationContext, OperationId, ProposalChange, ProposalDraftId,
     ProposalEndpoint, ProposalId, ProposalReceipt, ProposalReviewFinding, ProposalReviewReceipt,
@@ -17,11 +17,10 @@ use ulid::Ulid;
 
 use crate::memory::inference::{
     label_looks_sensitive, text_looks_sensitive, CandidateKind, CandidateToken, DraftToken,
-    DreamCandidate, DreamCandidateRelation, DreamChange, DreamClaimDomain, DreamEndpoint,
-    DreamEntityKind, DreamEvidence, DreamEvidenceLifecycle, DreamExistingEndpoint, DreamInput,
-    DreamOutput, DreamRelationKind, EvidenceToken, LawyerFindingCode, LawyerInput, LawyerOutput,
-    LawyerPin, LawyerVerdict, MemoryInference, RelatedEndpointToken, MAX_INFERENCE_CANDIDATES,
-    MAX_INFERENCE_EVIDENCE,
+    DreamCandidate, DreamCandidateRelation, DreamChange, DreamEndpoint, DreamEvidence,
+    DreamEvidenceLifecycle, DreamExistingEndpoint, DreamInput, DreamOutput, EvidenceToken,
+    LawyerFindingCode, LawyerInput, LawyerOutput, LawyerPin, LawyerVerdict, MemoryInference,
+    RelatedEndpointToken, MAX_INFERENCE_CANDIDATES, MAX_INFERENCE_EVIDENCE,
 };
 use crate::memory::recall::bounded_native_source_text;
 use crate::memory::sources::{pin_conversation_evidence_source, pin_tool_evidence_source};
@@ -762,7 +761,7 @@ impl TokenizedInput {
                 ..
             } => DreamChange::CreateClaim {
                 draft: self.draft_token(*draft_id)?,
-                domain: dream_claim_domain(*domain),
+                domain: *domain,
                 proposition: proposition.clone(),
                 evidence: self.evidence_tokens(evidence_ids)?,
             },
@@ -775,7 +774,7 @@ impl TokenizedInput {
                 ..
             } => DreamChange::CreateEntity {
                 draft: self.draft_token(*draft_id)?,
-                kind: dream_entity_kind(*kind),
+                kind: *kind,
                 canonical_name: canonical_name.clone(),
                 aliases: aliases.clone(),
                 evidence: self.evidence_tokens(evidence_ids)?,
@@ -791,7 +790,7 @@ impl TokenizedInput {
                 draft: self.draft_token(*draft_id)?,
                 from: self.dream_endpoint(*from)?,
                 to: self.dream_endpoint(*to)?,
-                kind: dream_relation_kind(*kind),
+                kind: *kind,
                 evidence: self.evidence_tokens(evidence_ids)?,
                 qualifier: qualifier.clone(),
             },
@@ -1249,15 +1248,15 @@ fn bounded_model_text(text: &str) -> String {
 fn project_candidate(
     record: InspectedRecord,
     token: CandidateToken,
-) -> Option<(DreamCandidate, Option<(RecordRef, RecordRef, DreamRelationKind)>)> {
+) -> Option<(DreamCandidate, Option<(RecordRef, RecordRef, RelationKind)>)> {
     match record {
         InspectedRecord::Evidence(record) => record.text.map(|text| {
             (
                 DreamCandidate {
                     token,
                     kind: CandidateKind::Evidence,
-                    temporal: record.header.temporal.into(),
-                    state: record.availability.state.into(),
+                    temporal: record.header.temporal,
+                    state: record.availability.state,
                     evidence_class: Some(record.header.class),
                     lifecycle: Some(dream_evidence_lifecycle(record.header.lifecycle)),
                     relation: None,
@@ -1271,8 +1270,8 @@ fn project_candidate(
                 DreamCandidate {
                     token,
                     kind: CandidateKind::Claim,
-                    temporal: record.header.temporal.into(),
-                    state: record.header.state.into(),
+                    temporal: record.header.temporal,
+                    state: record.header.state,
                     evidence_class: None,
                     lifecycle: None,
                     relation: None,
@@ -1290,8 +1289,8 @@ fn project_candidate(
                 DreamCandidate {
                     token,
                     kind: CandidateKind::Entity,
-                    temporal: record.header.temporal.into(),
-                    state: record.header.state.into(),
+                    temporal: record.header.temporal,
+                    state: record.header.state,
                     evidence_class: None,
                     lifecycle: None,
                     relation: None,
@@ -1304,8 +1303,8 @@ fn project_candidate(
             DreamCandidate {
                 token,
                 kind: CandidateKind::SemanticRelation,
-                temporal: TemporalFacts::observed_at(record.header.recorded_at_ms).into(),
-                state: record.header.state.into(),
+                temporal: TemporalFacts::observed_at(record.header.recorded_at_ms),
+                state: record.header.state,
                 evidence_class: None,
                 lifecycle: None,
                 relation: None,
@@ -1318,7 +1317,7 @@ fn project_candidate(
             Some((
                 record.header.from,
                 record.header.to,
-                dream_relation_kind(record.header.kind),
+                record.header.kind,
             )),
         )),
         InspectedRecord::SemanticRelation(_)
@@ -1352,9 +1351,7 @@ fn dream_evidence_lifecycle(value: EvidenceLifecycleTruth) -> DreamEvidenceLifec
     match value {
         EvidenceLifecycleTruth::Direct => DreamEvidenceLifecycle::Direct,
         EvidenceLifecycleTruth::TerminalTurn { status, .. } => {
-            DreamEvidenceLifecycle::TerminalTurn {
-                status: status.into(),
-            }
+            DreamEvidenceLifecycle::TerminalTurn { status }
         }
     }
 }
@@ -1364,45 +1361,6 @@ fn proposal_receipt(header: &mmdb::native_memory::ProposalRevisionHeader) -> Pro
         id: header.id,
         revision: header.revision,
         status: header.status,
-    }
-}
-
-fn dream_claim_domain(value: ClaimDomain) -> DreamClaimDomain {
-    match value {
-        ClaimDomain::UserProfile => DreamClaimDomain::UserProfile,
-        ClaimDomain::UserPreference => DreamClaimDomain::UserPreference,
-        ClaimDomain::UserNote => DreamClaimDomain::UserNote,
-        ClaimDomain::ExternalFact => DreamClaimDomain::ExternalFact,
-        ClaimDomain::WorkspaceFact => DreamClaimDomain::WorkspaceFact,
-        ClaimDomain::SessionContext => DreamClaimDomain::SessionContext,
-        ClaimDomain::ArtifactContent => DreamClaimDomain::ArtifactContent,
-        ClaimDomain::SystemFact => DreamClaimDomain::SystemFact,
-        ClaimDomain::AssistantCommitment => DreamClaimDomain::AssistantCommitment,
-    }
-}
-
-fn dream_entity_kind(value: EntityKind) -> DreamEntityKind {
-    match value {
-        EntityKind::Person => DreamEntityKind::Person,
-        EntityKind::Organization => DreamEntityKind::Organization,
-        EntityKind::Place => DreamEntityKind::Place,
-        EntityKind::Work => DreamEntityKind::Work,
-        EntityKind::Concept => DreamEntityKind::Concept,
-        EntityKind::Artifact => DreamEntityKind::Artifact,
-        EntityKind::Event => DreamEntityKind::Event,
-        EntityKind::Other => DreamEntityKind::Other,
-    }
-}
-
-fn dream_relation_kind(value: RelationKind) -> DreamRelationKind {
-    match value {
-        RelationKind::Supports => DreamRelationKind::Supports,
-        RelationKind::Contradicts => DreamRelationKind::Contradicts,
-        RelationKind::Supersedes => DreamRelationKind::Supersedes,
-        RelationKind::About => DreamRelationKind::About,
-        RelationKind::RefersTo => DreamRelationKind::RefersTo,
-        RelationKind::DerivedFrom => DreamRelationKind::DerivedFrom,
-        RelationKind::CanonicalizesTo => DreamRelationKind::CanonicalizesTo,
     }
 }
 
@@ -1434,8 +1392,8 @@ mod tests {
 
     use crate::llm::types::{AssistantMessage, ChatRequest, StopReason, TaskType};
     use crate::memory::inference::{
-        DreamChange, DreamClaimDomain, DreamInput, DreamOutput, LawyerInput, LawyerOutput,
-        LawyerVerdict, LlmMemoryInference, MemoryInference,
+        ClaimDomain, DreamChange, DreamInput, DreamOutput, LawyerInput, LawyerOutput, LawyerVerdict,
+        LlmMemoryInference, MemoryInference, RecordState,
     };
     use crate::memory::system::TerminalTurnOutcome;
     use crate::runtime::conversation::{
@@ -1445,7 +1403,6 @@ mod tests {
     use crate::runtime::store::RuntimeStore;
     use miumiu_contracts::model::ModelCompletion;
 
-    use crate::memory::inference::DreamRecordState;
     use super::*;
 
     const ARG_SECRET: &str = "ARG_SECRET_08f6d25b";
@@ -1563,7 +1520,7 @@ mod tests {
         assert!(dream.evidence.iter().any(|item| matches!(
             item.lifecycle,
             DreamEvidenceLifecycle::TerminalTurn {
-                status: crate::memory::inference::DreamTerminalStatus::Interrupted
+                status: TerminalTurnStatus::Interrupted
             }
         )));
     }
@@ -1611,7 +1568,7 @@ mod tests {
             Ok(DreamOutput {
                 changes: vec![DreamChange::CreateClaim {
                     draft: input.draft_tokens[0].clone(),
-                    domain: DreamClaimDomain::UserPreference,
+                    domain: ClaimDomain::UserPreference,
                     proposition: "MODEL_SECRET_955cf20a".into(),
                     evidence: vec![input.evidence[0].token.clone()],
                 }],
@@ -1639,7 +1596,7 @@ mod tests {
             Ok(DreamOutput {
                 changes: vec![DreamChange::CreateClaim {
                     draft: input.draft_tokens[0].clone(),
-                    domain: DreamClaimDomain::UserPreference,
+                    domain: ClaimDomain::UserPreference,
                     proposition: "The user prefers jasmine tea".into(),
                     evidence: vec![source.token.clone()],
                 }],
@@ -1969,10 +1926,10 @@ mod tests {
 
         let (projection, endpoints) = project_candidate(record, CandidateToken::for_index(2)).unwrap();
         assert_eq!(projection.kind, CandidateKind::SemanticRelation);
-        assert_eq!(projection.state, DreamRecordState::Active);
+        assert_eq!(projection.state, RecordState::Active);
         assert!(projection.temporal.observed_at_ms > 0);
         let (from, to, kind) = endpoints.unwrap();
-        assert_eq!(kind, DreamRelationKind::Contradicts);
+        assert_eq!(kind, RelationKind::Contradicts);
         assert_eq!(existing_relation_endpoint(from, &tokens, &mut BTreeMap::new()), DreamExistingEndpoint::Candidate { token: CandidateToken::for_index(0) });
         assert_eq!(existing_relation_endpoint(to, &tokens, &mut BTreeMap::new()), DreamExistingEndpoint::Candidate { token: CandidateToken::for_index(1) });
     }

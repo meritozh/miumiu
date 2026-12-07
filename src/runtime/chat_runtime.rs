@@ -1670,7 +1670,7 @@ mod tests {
     #[cfg(feature = "feature-memory")]
     use crate::memory::system::{OperatorMemoryCommand, UserClaimDomain};
     use crate::memory::system::{MemoryOutboxJob, MemoryOutboxJobState, MemoryResponse, TerminalTurnOutcome};
-    use crate::runtime::run::{RunStatus, StepStatus};
+    use crate::runtime::run::RunStatus;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use async_trait::async_trait;
     use mmdb::native_memory::MemoryDatabase;
@@ -2052,7 +2052,7 @@ mod tests {
         assert!(fail_sess.run_test_turn("exercise").await.unwrap_err().to_string().contains("scripted provider failure"));
         let ctx = failed_ctx.lock().unwrap().clone().unwrap();
         assert_eq!((run_engine.get_run(&ctx.run_id).unwrap().unwrap().status, ctx.step_id), (RunStatus::Failed, 2));
-        assert_eq!(run_engine.list_steps(&ctx.run_id).unwrap().into_iter().map(|s| s.status).collect::<Vec<_>>(), vec![StepStatus::Completed, StepStatus::Failed, StepStatus::Completed]);
+        assert_eq!(run_engine.list_steps(&ctx.run_id).unwrap().into_iter().map(|s| s.status).collect::<Vec<_>>(), vec![RunStatus::Completed, RunStatus::Failed, RunStatus::Completed]);
 
         let captured = Arc::new(StdMutex::new(None));
         let cap_sess = test_session(&runtime, "canonical-session", MockMode::Ok { emit_tools: true, capture_prompt: Some(captured.clone()), answer: Some("canonical answer") });
@@ -2122,7 +2122,7 @@ mod tests {
         assert!(session.cancel_active_turn());
         assert!(task.await.unwrap().unwrap_err().to_string().contains("aborted"));
         assert_eq!(run_engine.get_run(&run_id).unwrap().unwrap().status, RunStatus::Cancelled);
-        assert_eq!(run_engine.list_steps(&run_id).unwrap().into_iter().map(|s| s.status).collect::<Vec<_>>(), vec![StepStatus::Completed, StepStatus::Cancelled, StepStatus::Completed]);
+        assert_eq!(run_engine.list_steps(&run_id).unwrap().into_iter().map(|s| s.status).collect::<Vec<_>>(), vec![RunStatus::Completed, RunStatus::Cancelled, RunStatus::Completed]);
         assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, ConversationEvent::TurnCompleted { status: ConversationStatus::Cancelled, .. })));
         runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
     }

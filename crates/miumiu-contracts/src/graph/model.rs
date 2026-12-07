@@ -11,22 +11,6 @@ fn graph_schema_version() -> u32 {
     GRAPH_SCHEMA_VERSION
 }
 
-fn default_max_nodes() -> usize {
-    128
-}
-
-fn default_max_fanout() -> usize {
-    16
-}
-
-fn default_max_replans() -> u32 {
-    2
-}
-
-fn default_max_attempts() -> u32 {
-    1
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GraphLimits {
@@ -38,9 +22,9 @@ pub struct GraphLimits {
 impl Default for GraphLimits {
     fn default() -> Self {
         Self {
-            max_nodes: default_max_nodes(),
-            max_fanout: default_max_fanout(),
-            max_replans: default_max_replans(),
+            max_nodes: 128,
+            max_fanout: 16,
+            max_replans: 2,
         }
     }
 }
@@ -115,7 +99,6 @@ pub enum NodeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RetryPolicy {
-    #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
     pub initial_backoff_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,7 +108,7 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_attempts: default_max_attempts(),
+            max_attempts: 1,
             initial_backoff_ms: 0,
             max_backoff_ms: None,
         }
@@ -579,78 +562,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graph_limits_defaults_are_bounded() {
-        assert_eq!(
-            GraphLimits::default(),
-            GraphLimits {
-                max_nodes: 128,
-                max_fanout: 16,
-                max_replans: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn node_and_binding_records_use_camel_case_json() {
-        let node = GraphNode {
-            node_id: "agent".to_string(),
-            kind: NodeKind::RestrictedAgent {
-                prompt: "Return JSON".to_string(),
-                allowed_tools: vec!["read".to_string()],
-                output_schema: None,
-            },
-            effect_class: EffectClass::ReadOnly,
-            input_bindings: vec![NodeInputBinding {
-                target_pointer: "/request".to_string(),
-                value: ValueBinding::NodeOutput {
-                    node_id: "prepare".to_string(),
-                    pointer: "/text".to_string(),
-                },
-            }],
-            output_pointer: Some("/agent".to_string()),
-            idempotency_key: None,
-            retry_policy: RetryPolicy::default(),
-            timeout_ms: Some(1_000),
-        };
-
-        let value = serde_json::to_value(node).unwrap();
-        assert_eq!(value["nodeId"], "agent");
-        assert_eq!(value["kind"], "restrictedAgent");
-        assert_eq!(value["effectClass"], "readOnly");
-        assert_eq!(value["inputBindings"][0]["targetPointer"], "/request");
-        assert_eq!(value["inputBindings"][0]["value"]["source"], "nodeOutput");
-    }
-
-    #[test]
-    fn graph_definition_round_trips_default_limits() {
+    fn graph_definition_and_node_json_round_trip() {
         let definition = GraphDefinition {
             schema_version: GRAPH_SCHEMA_VERSION,
-            graph_id: "one".to_string(),
-            entry_node_id: "start".to_string(),
-            terminal_node_ids: vec!["start".to_string()],
+            graph_id: "one".into(),
+            entry_node_id: "agent".into(),
+            terminal_node_ids: vec!["agent".into()],
             nodes: vec![GraphNode {
-                node_id: "start".to_string(),
-                kind: NodeKind::Guard {
-                    predicate: Predicate::Truthy {
-                        value: ValueBinding::Literal {
-                            value: Value::Bool(true),
-                        },
-                    },
+                node_id: "agent".into(),
+                kind: NodeKind::RestrictedAgent {
+                    prompt: "Return JSON".into(),
+                    allowed_tools: vec!["read".into()],
+                    output_schema: None,
                 },
-                effect_class: EffectClass::Pure,
-                input_bindings: Vec::new(),
-                output_pointer: None,
+                effect_class: EffectClass::ReadOnly,
+                input_bindings: vec![NodeInputBinding {
+                    target_pointer: "/request".into(),
+                    value: ValueBinding::NodeOutput {
+                        node_id: "prepare".into(),
+                        pointer: "/text".into(),
+                    },
+                }],
+                output_pointer: Some("/agent".into()),
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
-                timeout_ms: None,
+                timeout_ms: Some(1_000),
             }],
             edges: Vec::new(),
             limits: GraphLimits::default(),
         };
-
-        let json = serde_json::to_string(&definition).unwrap();
-        let decoded: GraphDefinition = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, definition);
+        let value = serde_json::to_value(&definition).unwrap();
+        assert_eq!(value["nodes"][0]["kind"], "restrictedAgent");
+        assert_eq!(value["nodes"][0]["effectClass"], "readOnly");
+        assert_eq!(value["nodes"][0]["inputBindings"][0]["value"]["source"], "nodeOutput");
+        assert_eq!(serde_json::from_value::<GraphDefinition>(value).unwrap(), definition);
     }
 }
 

@@ -265,10 +265,8 @@ mod tests {
     fn effect_contract_defaults_to_fail_safe_non_idempotent_write() {
         let effect = ToolEffectContract::default();
         assert_eq!(effect.effect_class, EffectClass::NonIdempotentWrite);
-        assert!(!effect.is_automatic_retry_safe());
+        assert!(!effect.effect_class.is_retry_safe());
         assert!(!effect.supports_idempotency_key);
-        assert!(!effect.supports_reconciliation);
-        assert!(!effect.supports_compensation);
     }
 
     #[test]
@@ -285,17 +283,12 @@ mod tests {
 
     #[test]
     fn effect_capabilities_are_explicit_and_serializable() {
-        let effect = ToolEffectContract::idempotent_write()
-            .with_idempotency_key_support()
-            .with_reconciliation_support()
-            .with_compensation_support();
+        let effect = ToolEffectContract::idempotent_write().with_idempotency_key_support();
         let encoded = serde_json::to_value(effect).unwrap();
 
         assert_eq!(encoded["effectClass"], "idempotentWrite");
         assert_eq!(encoded["supportsIdempotencyKey"], true);
-        assert_eq!(encoded["supportsReconciliation"], true);
-        assert_eq!(encoded["supportsCompensation"], true);
-        assert!(effect.is_automatic_retry_safe());
+        assert!(effect.effect_class.is_retry_safe());
     }
 
     #[test]

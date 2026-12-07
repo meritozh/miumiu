@@ -1234,7 +1234,17 @@ pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEv
             }
         }
         "done" => AgentEvent::Done {
-            stop_reason: crate::llm::types::StopReason::from_anthropic(data),
+            stop_reason: match data.trim() {
+                "" | "unknown" => crate::llm::types::StopReason::Unknown,
+                "stop" => crate::llm::types::StopReason::Stop,
+                "length" => crate::llm::types::StopReason::Length,
+                "tool_calls" => crate::llm::types::StopReason::ToolCalls,
+                "content_filter" => crate::llm::types::StopReason::ContentFilter,
+                "iteration_limit" => crate::llm::types::StopReason::IterationLimit,
+                "token_budget" => crate::llm::types::StopReason::TokenBudget,
+                "deadline" => crate::llm::types::StopReason::Deadline,
+                other => crate::llm::types::StopReason::Other(other.to_string()),
+            },
             usage: Default::default(),
         },
         "error" => AgentEvent::Error {

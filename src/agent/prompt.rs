@@ -181,7 +181,7 @@ impl PromptRuntime {
                 && contribution
                     .feature
                     .as_ref()
-                    .is_none_or(|feature| features.contains_feature(feature))
+                    .is_none_or(|feature| features.contains_feature_id(feature.as_str()))
             {
                 contributions.insert(id.clone(), contribution.clone());
             }
@@ -192,7 +192,7 @@ impl PromptRuntime {
                     && contribution
                         .feature
                         .as_ref()
-                        .is_none_or(|feature| features.contains_feature(feature))
+                        .is_none_or(|feature| features.contains_feature_id(feature.as_str()))
                 {
                     contributions.insert(id.clone(), contribution.clone());
                 }

@@ -9,8 +9,8 @@ use anyhow::{bail, Result};
 
 use miumiu_contracts::llm::{
     Capabilities, Cost, LlmConfig, LlmProviderConfig, Modalities, Modality, ModelInfo, ModelLimit,
-    ModelStatus, PartialCapabilities, PartialModalities, PartialModelInfo, ProviderId,
-    ReasoningEffort, RouteConfig, SecretString, TaskType,
+    PartialCapabilities, PartialModalities, PartialModelInfo, ProviderId, ReasoningEffort,
+    RouteConfig, SecretString, TaskType,
 };
 
 pub use miumiu_contracts::model::{
@@ -428,9 +428,6 @@ fn merge_partial_onto(info: &mut ModelInfo, partial: &PartialModelInfo) {
     if let Some(cost) = &partial.cost {
         info.cost = Some(cost.clone());
     }
-    if let Some(status) = partial.status {
-        info.status = status;
-    }
 }
 
 fn build_user_added(pid: ProviderId, mid: &str, partial: &PartialModelInfo) -> Result<ModelInfo> {
@@ -480,7 +477,6 @@ fn build_user_added(pid: ProviderId, mid: &str, partial: &PartialModelInfo) -> R
                 }),
         },
         cost: partial.cost.clone(),
-        status: partial.status.unwrap_or(ModelStatus::Active),
     })
 }
 
@@ -558,7 +554,6 @@ mod tests {
                     },
                 },
                 cost: None,
-                status: ModelStatus::Active,
             },
             ModelInfo {
                 id: "gpt-5.2".into(),
@@ -580,7 +575,6 @@ mod tests {
                     },
                 },
                 cost: None,
-                status: ModelStatus::Active,
             },
         ]
     }
