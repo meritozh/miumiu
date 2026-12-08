@@ -1,10 +1,154 @@
 use super::contracts::*;
-use miumiu_core::{AssignmentId, WorkBinding, WorkId};
+#[cfg(feature = "feature-work")]
+use crate::agent::types::TokenUsage;
+#[cfg(feature = "feature-work")]
+use crate::runtime::execution::ModelCall;
+use miumiu_core::{WorkBinding, WorkId};
+#[cfg(feature = "feature-work")]
+use miumiu_core::AssignmentId;
 use mmdb::context::RecordPin;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SCHEMA_VERSION: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContentKind {
+    Input,
+    Source {
+        location: String,
+        truncated: bool,
+    },
+    Artifact {
+        artifact_id: String,
+        version: u64,
+        title: String,
+    },
+    Report,
+    Note,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContentRecord {
+    pub pin: RecordPin,
+    pub work_id: Option<WorkId>,
+    pub binding: Option<WorkBinding>,
+    pub run_id: Option<String>,
+    pub kind: ContentKind,
+    pub sha256: String,
+    pub bytes: usize,
+    pub sources: Vec<RecordPin>,
+    pub saved_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReview {
+    Pending,
+    Approved,
+    ChangesRequested,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalState {
+    pub session: String,
+    pub review: PlanReview,
+    pub review_source: Option<RecordPin>,
+    pub rounds_used: u64,
+    pub max_rounds: u64,
+    #[serde(default)]
+    pub eligible_since_ms: u64,
+    pub next_trigger_ms: Option<u64>,
+    pub last_trigger_ms: Option<u64>,
+    pub waiting_for_trigger: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalTodo {
+    pub requirement: String,
+    pub text: String,
+    pub delivered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionGoal {
+    pub work_id: WorkId,
+    pub revision: u64,
+    pub state: GoalState,
+    pub work_phase: WorkPhase,
+    pub goal: String,
+    pub completion: CompletionPolicy,
+    pub plan: String,
+    pub schedule: Option<miumiu_contracts::work::GoalSchedule>,
+    pub todo: Vec<GoalTodo>,
+}
+
+#[cfg(feature = "feature-work")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum CallState {
+    Reserved,
+    Unknown,
+    Known(TokenUsage),
+}
+
+#[cfg(feature = "feature-work")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CallRecord {
+    pub call: ModelCall,
+    pub state: CallState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkUsage {
+    pub model_calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub reserved_tokens: u64,
+    pub unsettled_calls: u64,
+    pub active_ms: u64,
+    pub open_segments: u64,
+    #[serde(default)]
+    pub unknown_harness_call_counts: u64,
+    #[serde(default)]
+    pub unknown_harness_token_totals: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finished_segments: BTreeMap<String, u64>,
+    #[cfg(feature = "feature-work")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) calls: BTreeMap<String, CallRecord>,
+    #[cfg(not(feature = "feature-work"))]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    calls: BTreeMap<String, serde_json::Value>,
+}
+
+impl WorkUsage {
+    pub(crate) fn blocked(&self, budget: &WorkBudget) -> Option<RecoveryReason> {
+        if (budget.max_tokens.is_some()
+            && (self.unsettled_calls > 0 || self.unknown_harness_token_totals > 0))
+            || (budget.max_model_calls.is_some() && self.unknown_harness_call_counts > 0)
+            || (budget.max_active_ms.is_some() && self.open_segments > 0)
+        {
+            return Some(RecoveryReason::UsageUncertain);
+        }
+        if budget
+            .max_model_calls
+            .is_some_and(|max| self.model_calls >= max)
+            || budget
+                .max_tokens
+                .is_some_and(|max| self.total_tokens >= max)
+            || budget
+                .max_active_ms
+                .is_some_and(|max| self.active_ms >= max)
+        {
+            return Some(RecoveryReason::BudgetExhausted);
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkSpec {
@@ -13,6 +157,7 @@ pub struct WorkSpec {
     pub authorization_source: RecordPin,
 }
 
+#[cfg(feature = "feature-work")]
 impl WorkSpec {
     pub(crate) fn sources(&self) -> BTreeSet<RecordPin> {
         let mut pins = BTreeSet::from([self.authorization_source.clone()]);
@@ -114,6 +259,7 @@ pub struct Delivery {
     pub created_at_ms: u64,
 }
 
+#[cfg(feature = "feature-work")]
 impl Delivery {
     pub(crate) fn sources(&self) -> BTreeSet<RecordPin> {
         let mut pins = BTreeSet::from([self.report.clone()]);
@@ -142,7 +288,6 @@ pub enum WorkEventKind {
     Reopened,
     RetryRequested,
     Assigned,
-    ContinuationRecovered,
     RoundReserved,
     InputsDelivered,
     ReportProposed,
@@ -173,7 +318,7 @@ pub struct WorkEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkCore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub personal_goal: Option<super::GoalState>,
+    pub personal_goal: Option<GoalState>,
     pub work_id: WorkId,
     pub revision: u64,
     pub cycle_no: u64,
@@ -196,19 +341,14 @@ pub struct WorkCore {
 pub struct WorkView {
     #[serde(flatten)]
     pub core: WorkCore,
-    pub usage: super::usage::WorkUsage,
+    pub usage: WorkUsage,
     pub spec: WorkSpec,
     pub phase: WorkPhase,
     pub assignment: Option<WorkBinding>,
     pub sources_available: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ChildCheckpoint {
-    pub id: String,
-    pub invocation: String,
-    pub plan_revision: u32,
-}
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Continuation {
     pub run_id: String,
@@ -216,11 +356,9 @@ pub(crate) struct Continuation {
     pub spec_revision: u64,
     pub control_revision: u64,
     pub next_action: String,
-    pub recovered: Option<WorkBinding>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub child: Option<ChildCheckpoint>,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkState {
     #[serde(flatten)]
@@ -245,12 +383,14 @@ pub(crate) struct WorkState {
     pub origin: RecordPin,
 }
 
+#[cfg(feature = "feature-work")]
 impl std::ops::Deref for WorkState {
     type Target = WorkCore;
     fn deref(&self) -> &WorkCore {
         &self.core
     }
 }
+#[cfg(feature = "feature-work")]
 impl std::ops::DerefMut for WorkState {
     fn deref_mut(&mut self) -> &mut WorkCore {
         &mut self.core
@@ -268,6 +408,7 @@ impl std::ops::DerefMut for WorkView {
     }
 }
 
+#[cfg(feature = "feature-work")]
 impl WorkState {
     pub fn phase(&self) -> WorkPhase {
         if let Some(outcome) = &self.outcome {
@@ -299,18 +440,19 @@ impl WorkState {
         self.continuation.as_ref().filter(|cp| {
             cp.spec_revision == self.spec_revision
                 && cp.control_revision == self.control_revision
-                && self.binding() == Some(cp.recovered.unwrap_or(cp.binding))
+                && self.binding() == Some(cp.binding)
         })
     }
-    pub fn can_run(&self) -> bool {
-        self.ready
-            && self.outcome.is_none()
+    pub(super) fn can_run_base(&self) -> bool {
+        self.outcome.is_none()
             && self.pause.is_none()
             && self.recovery.is_empty()
             && self.attention.is_none()
             && self.active_run.is_none()
             && self.current_delivery.is_none()
-            && self.personal_goal.as_ref().is_none_or(|g| g.can_reserve())
+    }
+    pub fn can_run(&self) -> bool {
+        self.ready && self.can_run_base() && self.personal_goal.as_ref().is_none_or(|g| g.can_reserve())
     }
 
     pub fn binding(&self) -> Option<WorkBinding> {
@@ -325,7 +467,7 @@ impl WorkState {
     pub fn view(&self, spec: WorkSpec) -> WorkView {
         WorkView {
             core: self.core.clone(),
-            usage: super::usage::WorkUsage::default(),
+            usage: WorkUsage::default(),
             spec,
             phase: self.phase(),
             assignment: self.binding(),
@@ -334,6 +476,7 @@ impl WorkState {
     }
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Assignment {
     pub binding: WorkBinding,
@@ -342,6 +485,7 @@ pub(crate) struct Assignment {
     pub feature_digest: String,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RoundStatus {
     Reserved,
@@ -352,6 +496,7 @@ pub(crate) enum RoundStatus {
     },
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ExecutionRound {
     pub run_id: String,
@@ -364,6 +509,7 @@ pub(crate) struct ExecutionRound {
     pub status: RoundStatus,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ReportProposal {
     pub run_id: String,
@@ -372,6 +518,7 @@ pub(crate) struct ReportProposal {
     pub draft: ReportDraft,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ProgressEvidence {
     pub cycle_no: u64,
@@ -379,12 +526,14 @@ pub(crate) struct ProgressEvidence {
     pub run_id: String,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone)]
 pub(crate) struct Stored<T> {
     pub value: T,
     pub revision: u64,
 }
 
+#[cfg(feature = "feature-work")]
 pub(crate) struct Snapshot {
     pub state: WorkState,
     pub spec: WorkSpec,
@@ -397,6 +546,7 @@ pub(crate) struct Snapshot {
     pub seen_evidence: BTreeSet<RecordPin>,
 }
 
+#[cfg(feature = "feature-work")]
 pub(crate) enum RecordChange {
     Spec(WorkSpec),
     Cycle(Stored<WorkCycle>),
@@ -409,6 +559,7 @@ pub(crate) enum RecordChange {
     ProgressEvidence(ProgressEvidence),
 }
 
+#[cfg(feature = "feature-work")]
 pub(crate) struct Change {
     pub child_checkpoint: Vec<mmdb::NamespacedStateMutation>,
     pub state: WorkState,
@@ -423,6 +574,7 @@ pub(crate) struct Change {
     pub execution_binding: Option<WorkBinding>,
 }
 
+#[cfg(feature = "feature-work")]
 impl Change {
     pub fn new(state: WorkState, event: WorkEventKind, source: Option<RecordPin>) -> Self {
         Self {

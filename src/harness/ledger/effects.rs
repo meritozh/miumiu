@@ -33,11 +33,17 @@ impl AttemptLedger {
             "action already dispatched"
         );
         if let Some(work) = tx.current(key)?.work {
+            #[cfg(feature = "feature-work")]
             tx.writes.push(crate::work::harness_dispatch_guard(
                 &tx.ledger.state,
                 work,
                 &key.run_id,
             )?);
+            #[cfg(not(feature = "feature-work"))]
+            {
+                let _ = work;
+                anyhow::bail!("work feature unavailable");
+            }
         }
         let a = tx.current_mut(key)?;
         ensure!(a.phase == AttemptPhase::Running, "action admission closed");
@@ -224,19 +230,28 @@ impl AttemptLedger {
         phase: AttemptPhase,
         report: Value,
     ) -> Result<()> {
+        #[cfg_attr(not(feature = "feature-work"), allow(unused_mut))]
         let mut applicable = None;
         if phase.is_terminal() {
             if let Some(binding) = tx.current(key)?.work {
-                let (guard, current) =
-                    crate::work::harness_result_guard(&tx.ledger.state, binding, &key.run_id)?;
-                tx.writes.push(guard);
-                applicable = Some(current);
-                if external_work_meter(&tx.current(key)?.scope, &tx.current(key)?.decision) {
-                    tx.writes.push(crate::work::settle_harness_usage(
-                        &tx.ledger.state,
-                        binding.work_id,
-                        &report,
-                    )?);
+                #[cfg(feature = "feature-work")]
+                {
+                    let (guard, current) =
+                        crate::work::harness_result_guard(&tx.ledger.state, binding, &key.run_id)?;
+                    tx.writes.push(guard);
+                    applicable = Some(current);
+                    if external_work_meter(&tx.current(key)?.scope, &tx.current(key)?.decision) {
+                        tx.writes.push(crate::work::settle_harness_usage(
+                            &tx.ledger.state,
+                            binding.work_id,
+                            &report,
+                        )?);
+                    }
+                }
+                #[cfg(not(feature = "feature-work"))]
+                {
+                    let _ = binding;
+                    anyhow::bail!("work feature unavailable");
                 }
             }
         }

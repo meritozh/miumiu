@@ -195,19 +195,15 @@ impl ChildTool {
             .ok_or_else(|| anyhow::anyhow!("missing parent tool instances"))?
             .for_child(child.clone())?;
         let contracts = tool_set_contracts(&snapshot)?;
-        let router = self
-            .runtime
-            .graph_services
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("work graph services missing"))?
-            .router
-            .clone();
-        let planner = Arc::new(LlmGraphPlanner::for_work(router, child.clone()));
         let services = self
             .runtime
             .graph_services
             .get()
-            .expect("work graph services");
+            .ok_or_else(|| anyhow::anyhow!("work graph services missing"))?;
+        let planner = Arc::new(LlmGraphPlanner::for_work(
+            services.router.clone(),
+            child.clone(),
+        ));
         let engine = GraphEngine::new(
             GraphStore::new(self.runtime.runtime.clone()),
             Arc::new(WorkNodeExecutor {
@@ -343,14 +339,6 @@ impl ChildTool {
                 && owner.mode == self.mode,
             "child no longer matches active work, specification or environment"
         );
-        if self.input.resume_child.is_some() {
-            anyhow::ensure!(
-                self.input.resume_child.as_deref() == Some(id)
-                    && self.input.predecessor_run.as_deref() == Some(owner.root_run_id.as_str())
-                    && owner.control_revision == self.input.control_revision,
-                "recovered child checkpoint changed"
-            );
-        }
         let (child, engine, _) = self.open_child(id, &owner.tools, root, ctx)?;
         let roles = owner
             .tool_roles
@@ -728,16 +716,25 @@ impl super::WorkRuntime {
             }
         }
     }
+    pub(super) fn active_children(
+        &self,
+        work_id: miumiu_core::WorkId,
+        cycle_no: u64,
+    ) -> WorkResult<Vec<GraphRun>> {
+        Ok(GraphStore::new(self.runtime.clone())
+            .work_children(work_id, cycle_no)
+            .map_err(|e| WorkError::Corrupt(e.to_string()))?
+            .into_iter()
+            .filter(|g| {
+                !matches!(
+                    g.status,
+                    GraphRunStatus::Completed | GraphRunStatus::Cancelled | GraphRunStatus::Failed
+                )
+            })
+            .collect())
+    }
     pub(super) fn check_child_settlement(&self, state: &super::model::WorkState) -> WorkResult<()> {
-        let children = GraphStore::new(self.runtime.clone())
-            .work_children(state.work_id, state.cycle_no)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        if children.iter().any(|g| {
-            !matches!(
-                g.status,
-                GraphRunStatus::Completed | GraphRunStatus::Cancelled | GraphRunStatus::Failed
-            )
-        }) {
+        if !self.active_children(state.work_id, state.cycle_no)?.is_empty() {
             return Err(WorkError::Blocked(
                 "child graph requires settlement before delivery or cleanup",
             ));
@@ -747,16 +744,8 @@ impl super::WorkRuntime {
 }
 impl WorkRuntime {
     pub(super) fn graph_guidance(&self, id: miumiu_core::WorkId, cycle: u64) -> WorkResult<String> {
-        let children = GraphStore::new(self.runtime.clone())
-            .work_children(id, cycle)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        let pending = children.iter().find(|g| {
-            !matches!(
-                g.status,
-                GraphRunStatus::Completed | GraphRunStatus::Cancelled | GraphRunStatus::Failed
-            )
-        });
-        Ok(if let Some(run) = pending {
+        let active = self.active_children(id, cycle)?;
+        Ok(if let Some(run) = active.first() {
             format!("Continue existing child {} by calling {} with only resume_child set to its ID. The work driver applies the human decision; do not interpret or invent one.", run.run_id,if run.work_owner.as_ref().is_some_and(|o|o.mode==WorkOrchestration::Delegate){"delegate"}else{"work_graph"})
         } else {
             String::from("When authorized, use work_graph for a multi-step plan or delegate for a single child task. Honor an explicit orchestration request. Only the root submits the final report.")

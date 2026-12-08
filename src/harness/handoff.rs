@@ -94,9 +94,15 @@ impl EffectiveGrant {
                 .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))),
             prior,
             explicit_workspace: req.selection.workspace.is_some(),
+            #[cfg(feature = "feature-work")]
             work_root: req.review.and_then(|w| w.root.clone()),
+            #[cfg(not(feature = "feature-work"))]
+            work_root: None,
             work_mutation: req.work.is_some_and(|w| w.environment_id.is_some()),
+            #[cfg(feature = "feature-work")]
             work_budget: req.review.map(|w| w.budget.clone()).unwrap_or_default(),
+            #[cfg(not(feature = "feature-work"))]
+            work_budget: WorkBudget::default(),
             work_usage_at_dispatch,
             external_exclusion: exclusion.map(str::to_owned),
         }
@@ -360,16 +366,24 @@ impl AttemptCoordinator {
         &self,
         binding: Option<miumiu_core::WorkBinding>,
     ) -> Result<Option<WorkUsage>> {
-        binding
-            .map(|b| {
-                let authority = self
-                    .work_runtime
-                    .get()
-                    .and_then(|w| w.upgrade())
-                    .context("Work budget authority unavailable")?;
-                Ok(authority.store.usage(b.work_id)?)
-            })
-            .transpose()
+        #[cfg(feature = "feature-work")]
+        {
+            binding
+                .map(|b| {
+                    let authority = self
+                        .work_runtime
+                        .get()
+                        .and_then(|w| w.upgrade())
+                        .context("Work budget authority unavailable")?;
+                    Ok(authority.store.usage(b.work_id)?)
+                })
+                .transpose()
+        }
+        #[cfg(not(feature = "feature-work"))]
+        {
+            ensure!(binding.is_none(), "Work budget authority unavailable");
+            Ok(None)
+        }
     }
 
     pub(super) async fn preflight_handoff(

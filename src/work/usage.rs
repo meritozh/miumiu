@@ -9,69 +9,10 @@ use crate::agent::types::TokenUsage;
 use crate::runtime::execution::ModelCall;
 use miumiu_core::WorkId;
 use mmdb::{NamespacedStateMutation, StateMutation};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::Serialize;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkUsage {
-    pub model_calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_tokens: u64,
-    pub reserved_tokens: u64,
-    pub unsettled_calls: u64,
-    pub active_ms: u64,
-    pub open_segments: u64,
-    /// An external loop need not report how many provider calls it made.
-    #[serde(default)]
-    pub unknown_harness_call_counts: u64,
-    #[serde(default)]
-    pub unknown_harness_token_totals: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_run: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub finished_segments: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) calls: BTreeMap<String, CallRecord>,
-}
-
-impl WorkUsage {
-    pub(crate) fn blocked(&self, budget: &WorkBudget) -> Option<RecoveryReason> {
-        if (budget.max_tokens.is_some()
-            && (self.unsettled_calls > 0 || self.unknown_harness_token_totals > 0))
-            || (budget.max_model_calls.is_some() && self.unknown_harness_call_counts > 0)
-            || (budget.max_active_ms.is_some() && self.open_segments > 0)
-        {
-            return Some(RecoveryReason::UsageUncertain);
-        }
-        if budget
-            .max_model_calls
-            .is_some_and(|max| self.model_calls >= max)
-            || budget
-                .max_tokens
-                .is_some_and(|max| self.total_tokens >= max)
-            || budget
-                .max_active_ms
-                .is_some_and(|max| self.active_ms >= max)
-        {
-            return Some(RecoveryReason::BudgetExhausted);
-        }
-        None
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum CallState {
-    Reserved,
-    Unknown,
-    Known(TokenUsage),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CallRecord {
-    pub call: ModelCall,
-    pub state: CallState,
-}
+pub(crate) use super::model::{CallRecord, CallState};
+pub use super::model::WorkUsage;
 
 impl WorkStore {
     fn stored_usage(&self, id: WorkId) -> WorkResult<Stored<WorkUsage>> {

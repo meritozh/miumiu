@@ -180,6 +180,7 @@ pub(crate) struct McpRuntimeServices {
     pub bridge: Arc<McpToolBridge>,
 }
 
+#[cfg(feature = "feature-work")]
 pub(crate) struct WorkRuntimeServices {
     pub intake: Arc<crate::work::intake::WorkIntake>,
     pub runtime: Arc<crate::work::WorkRuntime>,
@@ -198,6 +199,7 @@ pub struct CompositionCleanup {
         Vec<ToolRegistration>,
     )>,
     sessions: Option<Arc<SessionRuntime>>,
+    #[cfg(feature = "feature-work")]
     work_driver: Option<Arc<crate::work::driver::WorkDriver>>,
 }
 
@@ -211,12 +213,18 @@ impl CompositionCleanup {
             mcp: None,
             harness: None,
             sessions: None,
+            #[cfg(feature = "feature-work")]
             work_driver: None,
         }
     }
 
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
-        let mut errors = Vec::new();
+        #[cfg_attr(
+            not(any(feature = "feature-work", feature = "feature-mcp")),
+            allow(unused_mut)
+        )]
+        let mut errors: Vec<String> = Vec::new();
+        #[cfg(feature = "feature-work")]
         if let Some(driver) = self.work_driver.take() {
             if let Err(err) = driver.stop(Duration::from_secs(5)).await {
                 errors.push(err.to_string());
@@ -270,6 +278,7 @@ pub struct CoreComposition {
     pub(crate) skills: Arc<Vec<SkillPackage>>,
     pub(crate) mcp: Option<Arc<McpRuntimeServices>>,
     pub(crate) workflows: Option<Arc<WorkflowRunner>>,
+    #[cfg(feature = "feature-work")]
     pub(crate) work: Option<Arc<WorkRuntimeServices>>,
     pub(crate) cleanup: CompositionCleanup,
 }
@@ -541,7 +550,14 @@ async fn start_services<B: Bundle>(
     let evidence = tools.register_scoped(FeatureScopeId::GLOBAL, harness.evidence_tool())?;
     cleanup.harness = Some((harness.clone(), vec![evidence]));
 
-    harness.restore(&context, &runs, None).await?;
+    harness
+        .restore(
+            &context,
+            &runs,
+            #[cfg(feature = "feature-work")]
+            None,
+        )
+        .await?;
     let sessions = Arc::new(SessionRuntime::new(
         agents,
         SessionRuntimeDependencies {
@@ -584,8 +600,6 @@ async fn start_services<B: Bundle>(
     } else {
         None
     };
-    #[cfg(not(feature = "feature-work"))]
-    let work: Option<Arc<WorkRuntimeServices>> = None;
 
     let mut owned_cleanup = CompositionCleanup::new();
     std::mem::swap(&mut owned_cleanup, cleanup);
@@ -605,6 +619,7 @@ async fn start_services<B: Bundle>(
         skills,
         mcp,
         workflows,
+        #[cfg(feature = "feature-work")]
         work,
         cleanup: owned_cleanup,
     })
@@ -1246,6 +1261,7 @@ mod tests {
         .unwrap();
 
         let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
+        #[cfg(feature = "feature-work")]
         assert_eq!(
             composition.work.is_some(),
             DefaultBundle::default_profile()

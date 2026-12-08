@@ -164,7 +164,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     let mut req = create_request(&f);
     req.spec.budget.max_model_calls = Some(2);
     let id = rt.create(features(), req).unwrap().work_id;
-    f.internal(id, InternalAction::Assign { session_id: format!("work-{id}-1"), environment_id: None, prior: None }).unwrap();
+    f.internal(id, InternalAction::Assign { session_id: format!("work-{id}-1"), environment_id: None }).unwrap();
     let view = f.view(id);
     let goal = view.spec.authorization_source.clone();
     let artifact = rt.context.save(SaveContent {
@@ -520,7 +520,7 @@ mod b1 {
         git(&r, &["commit", "-qm", "ignore local"]);
         let (id, project) = coding(&rt, &f, &r, true);
         let env = rt.prepare_environment(id, &project).unwrap();
-        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()), prior: None }).unwrap();
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
         let input = execution_tests::reserve(&f, id);
         let registry = ToolRegistry::new();
         let mut grants = crate::work::coding_tools::assemble(&rt, &input, &project).unwrap();

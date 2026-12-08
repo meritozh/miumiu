@@ -96,39 +96,38 @@ fn fingerprint(
     Ok((meta.mode(), size, hash.finalize(), data))
 }
 pub use miumiu_contracts::work::CodingProject;
-pub(super) trait ResolveCodingProject {
-    fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()>;
-}
-impl ResolveCodingProject for CodingProject {
-    fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()> {
-        self.repository = sandbox.jail(
-            self.repository
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF8 repo"))?,
-        )?;
-        anyhow::ensure!(
-            self.repository == git_path(&self.repository, "--show-toplevel")?,
-            "select the repository root"
-        );
-        anyhow::ensure!(
-            !self.base.is_empty()
-                && self.base.len() <= 256
-                && !self.base.starts_with('-')
-                && !self.base.chars().any(char::is_control),
-            "invalid Git base"
-        );
-        self.base = line(
-            &self.repository,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{}^{{commit}}", self.base),
-            ],
-        )?;
-        anyhow::ensure!(self.valid_resolved(), "invalid resolved base");
-        Ok(())
-    }
+pub(super) fn resolve_coding_project(
+    project: &mut CodingProject,
+    sandbox: &Sandbox,
+) -> anyhow::Result<()> {
+    project.repository = sandbox.jail(
+        project
+            .repository
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF8 repo"))?,
+    )?;
+    anyhow::ensure!(
+        project.repository == git_path(&project.repository, "--show-toplevel")?,
+        "select the repository root"
+    );
+    anyhow::ensure!(
+        !project.base.is_empty()
+            && project.base.len() <= 256
+            && !project.base.starts_with('-')
+            && !project.base.chars().any(char::is_control),
+        "invalid Git base"
+    );
+    project.base = line(
+        &project.repository,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{}^{{commit}}", project.base),
+        ],
+    )?;
+    anyhow::ensure!(project.valid_resolved(), "invalid resolved base");
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -240,13 +239,13 @@ fn controlled_config(repo: &Path) -> anyhow::Result<()> {
 impl EnvironmentRecord {
     pub(super) fn check_confirmed(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.confirmed_version.as_ref() == Some(&self.version()?.digest),
+            self.confirmed_version.as_ref() == Some(&self.digest()?),
             "checkout changed outside the confirmed work effects"
         );
         Ok(())
     }
     pub(super) fn confirm_effect(&mut self) -> anyhow::Result<()> {
-        self.confirmed_version = Some(self.version()?.digest);
+        self.confirmed_version = Some(self.digest()?);
         Ok(())
     }
     pub(super) fn verify(&self) -> anyhow::Result<()> {
@@ -317,7 +316,7 @@ impl WorkRuntime {
             );
         }
         let mut resolved = project.clone();
-        resolved.resolve(self.sandbox())?;
+        resolve_coding_project(&mut resolved, self.sandbox())?;
         anyhow::ensure!(
             &resolved == project,
             "bound repository identity has changed"
@@ -333,9 +332,9 @@ impl WorkRuntime {
                     "bound project or base changed"
                 );
                 if s.value.status != EnvironmentStatus::Preparing {
-                    let version = s.value.version()?;
+                    let digest = s.value.digest()?;
                     anyhow::ensure!(
-                        s.value.confirmed_version.as_ref() == Some(&version.digest),
+                        s.value.confirmed_version.as_ref() == Some(&digest),
                         "checkout differs from its last confirmed effect; inspect and restore the recorded version before resuming"
                     );
                     return Ok(s.value);
@@ -406,7 +405,7 @@ impl WorkRuntime {
         );
         record.identity = Some(ident(&record.directory)?);
         record.status = EnvironmentStatus::Ready;
-        record.confirmed_version = Some(record.version()?.digest);
+        record.confirmed_version = Some(record.digest()?);
         self.save_environment(&record, rev)?;
         Ok(record)
     }
@@ -438,7 +437,16 @@ impl EnvironmentRecord {
         );
         Ok(f)
     }
+    pub(super) fn digest(&self) -> anyhow::Result<String> {
+        Ok(self.scan_tree(false)?.0)
+    }
     pub(super) fn version(&self) -> anyhow::Result<CodeVersion> {
+        Ok(self
+            .scan_tree(true)?
+            .1
+            .expect("full evidence requested"))
+    }
+    fn scan_tree(&self, include_evidence: bool) -> anyhow::Result<(String, Option<CodeVersion>)> {
         use base64::Engine as _;
         let root = self.root_handle()?;
         let head = line(&self.directory, &["rev-parse", "HEAD"])?;
@@ -482,10 +490,14 @@ impl EnvironmentRecord {
                 "-z",
             ],
         )?;
-        let others = git(
-            &self.directory,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?;
+        let others = if include_evidence {
+            git(
+                &self.directory,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+            )?
+        } else {
+            Vec::new()
+        };
         let added: std::collections::BTreeSet<_> = others
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
@@ -503,13 +515,15 @@ impl EnvironmentRecord {
             self.validation_inputs.len() <= 8192,
             "too many validation inputs"
         );
+        let mut checked = 0usize;
         for p in list
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
             .chain(self.validation_inputs.iter().map(|s| s.as_bytes()))
             .collect::<std::collections::BTreeSet<_>>()
         {
-            anyhow::ensure!(files.len() < 8192, "too many source files to verify");
+            anyhow::ensure!(checked < 8192, "too many source files to verify");
+            checked += 1;
             let path = Path::new(std::str::from_utf8(p)?);
             validate(path)?;
             hasher.update(&(p.len() as u64).to_be_bytes());
@@ -517,7 +531,9 @@ impl EnvironmentRecord {
             let meta = match std::fs::symlink_metadata(self.directory.join(path)) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    files.insert(path.display().to_string(), "deleted".into());
+                    if include_evidence {
+                        files.insert(path.display().to_string(), "deleted".into());
+                    }
                     hasher.update(b"absent");
                     continue;
                 }
@@ -541,8 +557,7 @@ impl EnvironmentRecord {
                     &root,
                     path,
                     TOTAL.saturating_sub(bytes),
-                    added
-                        .contains(p)
+                    (include_evidence && added.contains(p))
                         .then_some(OUTPUT_LIMIT.saturating_sub(added_bytes)),
                 )?
             };
@@ -554,28 +569,34 @@ impl EnvironmentRecord {
             );
             hasher.update(&mode.to_be_bytes());
             hasher.update(hash.as_bytes());
-            files.insert(
-                path.display().to_string(),
-                format!("{mode:o}:{len}:{}", hash.to_hex()),
-            );
-            if added.contains(p) {
-                added_bytes += len;
-                anyhow::ensure!(
-                    added_bytes <= OUTPUT_LIMIT,
-                    "added files exceed evidence budget at {}",
-                    path.display()
+            if include_evidence {
+                files.insert(
+                    path.display().to_string(),
+                    format!("{mode:o}:{len}:{}", hash.to_hex()),
                 );
-                added_files.insert(
-                    path.to_str().unwrap().to_owned(),
-                    base64::engine::general_purpose::STANDARD.encode(content),
-                );
+                if added.contains(p) {
+                    added_bytes += len;
+                    anyhow::ensure!(
+                        added_bytes <= OUTPUT_LIMIT,
+                        "added files exceed evidence budget at {}",
+                        path.display()
+                    );
+                    added_files.insert(
+                        path.to_str().unwrap().to_owned(),
+                        base64::engine::general_purpose::STANDARD.encode(content),
+                    );
+                }
             }
+        }
+        let digest = hasher.finalize().to_hex().to_string();
+        if !include_evidence {
+            return Ok((digest, None));
         }
         let version = CodeVersion {
             environment: self.id.clone(),
             base: self.base.clone(),
             head,
-            digest: hasher.finalize().to_hex().to_string(),
+            digest: digest.clone(),
             diff,
             staged_diff,
             files,
@@ -585,6 +606,6 @@ impl EnvironmentRecord {
             serde_json::to_vec(&version)?.len() <= OUTPUT_LIMIT,
             "change evidence exceeds limit"
         );
-        Ok(version)
+        Ok((digest, Some(version)))
     }
 }

@@ -199,51 +199,46 @@ impl ToolHandler for Query {
                         .map(|v| format!(" attention={v}"))
                         .unwrap_or_default()
                 );
-                let mut question = None;
-                let mut attention_version = None;
+                let (mut question, mut attention_version) = (None, None);
                 if let Some(id) = view.attention {
-                    if let WorkQueryResult::Attention(page) =
-                        runtime.query(WorkQuery::Attention {
-                            work_id,
-                            after: id.saturating_sub(1),
-                            limit: 1,
-                        })?
-                    {
-                        if let Some(attention) = page.items.into_iter().find(|a| a.id == id) {
-                            text.push_str(&format!(
-                                "\n待回答：{}\n{}\nattention={} revision={}",
-                                attention.question,
-                                attention.choices.join("\n"),
-                                attention.id,
-                                attention.revision
-                            ));
-                            attention_version = Some(AttentionVersion {
-                                attention: attention.id,
-                                revision: attention.revision,
-                            });
-                            question = Some(
-                                json!({"attention":attention,"text":&attention.question,"choices":&attention.choices}),
-                            );
-                        }
+                    if let Some(row) = runtime.store.get::<Attention>(&super::store::numbered(
+                        work_id,
+                        "attention",
+                        id,
+                    ))? {
+                        let attention = row.value;
+                        text.push_str(&format!(
+                            "\n待回答：{}\n{}\nattention={} revision={}",
+                            attention.question,
+                            attention.choices.join("\n"),
+                            attention.id,
+                            attention.revision
+                        ));
+                        attention_version = Some(AttentionVersion {
+                            attention: attention.id,
+                            revision: attention.revision,
+                        });
+                        question = Some(
+                            json!({"attention":attention,"text":&attention.question,"choices":&attention.choices}),
+                        );
                     }
                 }
-                let mut delivery = None;
-                if let Some(version) = view.current_delivery {
-                    if let WorkQueryResult::Deliveries(page) =
-                        runtime.query(WorkQuery::Deliveries {
-                            work_id,
-                            after: version.saturating_sub(1),
-                            limit: 1,
-                        })?
-                    {
-                        if let Some(report) = page.items.into_iter().find(|d| d.version == version)
-                        {
-                            let body = self.intake.read_text(work_id, &report.report)?;
-                            text.push_str(&format!("\n交付报告：\n{body}"));
-                            delivery = Some(json!({"delivery":report,"text":body}));
-                        }
+                let delivery = if let Some(version) = view.current_delivery {
+                    if let Some(row) = runtime.store.get::<Delivery>(&super::store::numbered(
+                        work_id,
+                        "delivery",
+                        version,
+                    ))? {
+                        let report = row.value;
+                        let body = self.intake.read_text(work_id, &report.report)?;
+                        text.push_str(&format!("\n交付报告：\n{body}"));
+                        Some(json!({"delivery":report,"text":body}))
+                    } else {
+                        None
                     }
-                }
+                } else {
+                    None
+                };
                 let identity = format!(
                     "work-query-{}",
                     super::context::operation(&format!(
@@ -334,83 +329,68 @@ fn without_null_fields(mut value: Value) -> Value {
     }
     value
 }
-fn string() -> Value {
+fn s() -> Value {
     json!({"type":"string"})
 }
-fn integer() -> Value {
+fn int() -> Value {
     json!({"type":"integer","minimum":1})
 }
-fn strings() -> Value {
-    json!({"type":"array","items":string(),"maxItems":32})
+fn uint() -> Value {
+    json!({"type":"integer","minimum":0})
+}
+fn strs() -> Value {
+    json!({"type":"array","items":s(),"maxItems":32})
 }
 fn pin() -> Value {
     super::tools::pin_schema()
 }
 fn attention() -> Value {
-    object(
-        json!({"attention":integer(),"revision":integer()}),
-        &["attention", "revision"],
-    )
+    object(json!({"attention":int(),"revision":int()}), &["attention", "revision"])
 }
-fn budget_change(value: Value) -> Value {
-    json!({"anyOf":[object(json!({"kind":{"const":"keep"}}),&["kind"]),object(json!({"kind":{"const":"clear"}}),&["kind"]),object(json!({"kind":{"const":"set"},"value":value}),&["kind","value"]) ]})
+fn budget_change() -> Value {
+    json!({"anyOf":[object(json!({"kind":{"const":"keep"}}),&["kind"]),object(json!({"kind":{"const":"clear"}}),&["kind"]),object(json!({"kind":{"const":"set"},"value":uint()}),&["kind","value"])]})
 }
 fn amendment() -> Value {
     let changes = json!({"type":"array","maxItems":32,"items":{"anyOf":[
-        object(json!({"kind":{"const":"add"},"text":string()}),&["kind","text"]),
-        object(json!({"kind":{"const":"replace"},"target":string(),"text":string()}),&["kind","target","text"]),
-        object(json!({"kind":{"const":"remove"},"target":string()}),&["kind","target"])]}});
+        object(json!({"kind":{"const":"add"},"text":s()}),&["kind","text"]),
+        object(json!({"kind":{"const":"replace"},"target":s(),"text":s()}),&["kind","target","text"]),
+        object(json!({"kind":{"const":"remove"},"target":s()}),&["kind","target"])]}});
     object(
-        json!({"base_spec_revision":integer(),"goal":string(),"requirements":changes,"constraints":changes,
-        "add_directories":strings(),"remove_directories":strings(),"add_web_origins":strings(),"remove_web_origins":strings(),
-        "completion":{"enum":["human_review","on_delivery"]},"max_model_calls":budget_change(json!({"type":"integer","minimum":0})),"max_tokens":budget_change(json!({"type":"integer","minimum":0})),"max_active_ms":budget_change(json!({"type":"integer","minimum":0}))}),
+        json!({"base_spec_revision":int(),"goal":s(),"requirements":changes,"constraints":changes,
+        "add_directories":strs(),"remove_directories":strs(),"add_web_origins":strs(),"remove_web_origins":strs(),
+        "completion":{"enum":["human_review","on_delivery"]},"max_model_calls":budget_change(),"max_tokens":budget_change(),"max_active_ms":budget_change()}),
         &["base_spec_revision"],
     )
 }
 fn proposal_schema() -> Value {
     let spec = object(
-        json!({"coding":object(json!({"repository":string(),"base":string(),"shell":{"type":"boolean"}}),&["repository","shell"]),"goal":string(),"requirements":strings(),"constraints":strings(),"directories":strings(),"web_origins":strings(),
-        "completion":{"enum":["human_review","on_delivery"]},"budget":object(json!({"max_model_calls":{"type":["integer","null"],"minimum":0},"max_tokens":{"type":["integer","null"],"minimum":0},"max_active_ms":{"type":["integer","null"],"minimum":0}}),&[])}),
+        json!({"coding":object(json!({"repository":s(),"base":s(),"shell":{"type":"boolean"}}),&["repository","shell"]),"goal":s(),"requirements":strs(),"constraints":strs(),"directories":strs(),"web_origins":strs(),
+        "completion":{"enum":["human_review","on_delivery"]},"budget":object(json!({"max_model_calls":uint(),"max_tokens":uint(),"max_active_ms":uint()}),&[])}),
         &["goal", "requirements"],
     );
     let mut actions = vec![
-        object(
-            json!({"kind":{"const":"create"},"spec":spec,"related_work":string(),"related_artifacts":{"type":"array","items":pin(),"maxItems":16}}),
-            &["kind", "spec"],
-        ),
-        object(
-            json!({"kind":{"const":"follow_up"},"amendment":amendment(),"purpose":{"enum":["instruction","material","answer"]},"resume":{"type":"boolean"},"answer":attention()}),
-            &["kind", "purpose", "resume"],
-        ),
-        object(
-            json!({"kind":{"const":"accept"},"cycle_no":integer(),"spec_revision":integer(),"delivery_version":integer()}),
-            &["kind", "cycle_no", "spec_revision", "delivery_version"],
-        ),
+        object(json!({"kind":{"const":"create"},"spec":spec,"related_work":s(),"related_artifacts":{"type":"array","items":pin(),"maxItems":16}}), &["kind", "spec"]),
+        object(json!({"kind":{"const":"follow_up"},"amendment":amendment(),"purpose":{"enum":["instruction","material","answer"]},"resume":{"type":"boolean"},"answer":attention()}), &["kind", "purpose", "resume"]),
+        object(json!({"kind":{"const":"accept"},"cycle_no":int(),"spec_revision":int(),"delivery_version":int()}), &["kind", "cycle_no", "spec_revision", "delivery_version"]),
     ];
     for kind in ["pause", "resume", "cancel", "retry"] {
         actions.push(object(json!({"kind":{"const":kind}}), &["kind"]));
     }
     object(
-        json!({"items":{"type":"array","minItems":1,"maxItems":8,"items":object(json!({"basis":string(),"work_id":string(),"expected_revision":integer(),"action":{"anyOf":actions}}),&["basis","action"])}}),
+        json!({"items":{"type":"array","minItems":1,"maxItems":8,"items":object(json!({"basis":s(),"work_id":s(),"expected_revision":int(),"action":{"anyOf":actions}}),&["basis","action"])}}),
         &["items"],
     )
 }
 fn query_schema() -> Value {
     let mut commands = vec![
         object(json!({"command":{"const":"context"}}), &["command"]),
-        object(
-            json!({"command":{"const":"get"},"work_id":string()}),
-            &["command", "work_id"],
-        ),
-        object(
-            json!({"command":{"const":"list"},"phase":{"enum":["queued","running","needs_answer","reviewable","paused","needs_recovery","completed","ended_without_delivery"]},"after":string(),"limit":{"type":"integer","minimum":1,"maximum":50}}),
-            &["command"],
-        ),
+        object(json!({"command":{"const":"get"},"work_id":s()}), &["command", "work_id"]),
+        object(json!({"command":{"const":"list"},"phase":{"enum":["queued","running","needs_answer","reviewable","paused","needs_recovery","completed","ended_without_delivery"]},"after":s(),"limit":{"type":"integer","minimum":1,"maximum":50}}), &["command"]),
     ];
     for command in ["inputs", "deliveries", "attention", "artifacts"] {
-        commands.push(object(json!({"command":{"const":command},"work_id":string(),"after":if command=="artifacts" {string()}else{json!({"type":"integer","minimum":0})},"limit":{"type":"integer","minimum":1,"maximum":50}}),&["command","work_id"]));
+        commands.push(object(json!({"command":{"const":command},"work_id":s(),"after":if command=="artifacts"{s()}else{uint()},"limit":{"type":"integer","minimum":1,"maximum":50}}), &["command", "work_id"]));
     }
-    commands.push(object(json!({"command":{"const":"read"},"work_id":string(),"pin":pin(),"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":65536}}),&["command","work_id","pin"]));
+    commands.push(object(json!({"command":{"const":"read"},"work_id":s(),"pin":pin(),"offset":uint(),"limit":{"type":"integer","minimum":1,"maximum":65536}}), &["command", "work_id", "pin"]));
     object(json!({"query":{"anyOf":commands}}), &["query"])
 }
 

@@ -10,17 +10,26 @@ impl AttemptCoordinator {
         &self,
         context: &Arc<ContextCoordinator>,
         runs: &RunEngine,
-        work: Option<&Arc<crate::work::WorkRuntime>>,
+        #[cfg(feature = "feature-work")] work: Option<&Arc<crate::work::WorkRuntime>>,
     ) -> Result<()> {
         self.context.get_or_init(|| Arc::downgrade(context));
+        #[cfg(feature = "feature-work")]
         if let Some(work) = work {
             self.work_runtime.get_or_init(|| Arc::downgrade(work));
         }
+        #[cfg(feature = "feature-work")]
+        let work_present = work.is_some();
+        #[cfg(not(feature = "feature-work"))]
+        let work_present = false;
         for record in self.ledger().unresolved()? {
-            if record.work.is_some() != work.is_some() {
+            if record.work.is_some() != work_present {
                 continue;
             }
-            if let Err(error) = self.observe(&record, work, runs).await {
+            #[cfg(feature = "feature-work")]
+            let res = self.observe(&record, work, runs).await;
+            #[cfg(not(feature = "feature-work"))]
+            let res = self.observe(&record, runs).await;
+            if let Err(error) = res {
                 tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution")
             }
         }
@@ -38,17 +47,26 @@ impl AttemptCoordinator {
             .filter(|a| a.key == *key)
             .context("stale_fence")?;
         if record.phase == AttemptPhase::NeedsReconciliation {
-            let runtime = self.work_runtime.get().and_then(std::sync::Weak::upgrade);
-            anyhow::ensure!(
-                record.work.is_none() || runtime.is_some(),
-                "Work scope unavailable"
-            );
-            self.observe(
-                &record,
-                runtime.as_ref(),
-                &RunEngine::new(self.store.clone()),
-            )
-            .await?;
+            #[cfg(feature = "feature-work")]
+            {
+                let runtime = self.work_runtime.get().and_then(std::sync::Weak::upgrade);
+                anyhow::ensure!(
+                    record.work.is_none() || runtime.is_some(),
+                    "Work scope unavailable"
+                );
+                self.observe(
+                    &record,
+                    runtime.as_ref(),
+                    &RunEngine::new(self.store.clone()),
+                )
+                .await?;
+            }
+            #[cfg(not(feature = "feature-work"))]
+            {
+                anyhow::ensure!(record.work.is_none(), "Work scope unavailable");
+                self.observe(&record, &RunEngine::new(self.store.clone()))
+                    .await?;
+            }
         }
         let current = self
             .ledger()
@@ -64,8 +82,8 @@ impl AttemptCoordinator {
     async fn observe(
         &self,
         record: &AttemptRecord,
-        work: Option<&Arc<crate::work::WorkRuntime>>,
-        runs: &RunEngine,
+        #[cfg(feature = "feature-work")] work: Option<&Arc<crate::work::WorkRuntime>>,
+        #[cfg_attr(not(feature = "feature-work"), allow(unused_variables))] runs: &RunEngine,
     ) -> Result<()> {
         let Some(driver) = record.decision["selected"]
             .as_str()
@@ -101,6 +119,7 @@ impl AttemptCoordinator {
                     "recovered result changed native binding"
                 );
                 let artifact = self.ledger().artifact(&record.key, "answer", &text)?;
+                #[cfg(feature = "feature-work")]
                 let proposal = if let (Some(runtime), Some(owner)) = (work, record.work) {
                     let frame = runs.reserved_input(&record.key.run_id)?;
                     let spec = runtime
@@ -123,6 +142,11 @@ impl AttemptCoordinator {
                             .await?,
                     )
                 } else {
+                    None
+                };
+                #[cfg(not(feature = "feature-work"))]
+                let proposal: Option<crate::work::ReportDraft> = {
+                    anyhow::ensure!(record.work.is_none(), "Work scope unavailable");
                     None
                 };
                 (
@@ -172,7 +196,10 @@ impl AttemptCoordinator {
             .get()
             .and_then(std::sync::Weak::upgrade)
             .context("context owner unavailable")?;
+        #[cfg(feature = "feature-work")]
         let work = self.work.get().and_then(std::sync::Weak::upgrade);
+        #[cfg(not(feature = "feature-work"))]
+        let work: Option<Arc<()>> = None;
         self.ledger()
             .project_control(
                 &self.store,

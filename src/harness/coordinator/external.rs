@@ -105,6 +105,7 @@ impl AttemptCoordinator {
                     );
                 }
                 let artifact = self.ledger.artifact(key, "answer", &text)?;
+                #[cfg(feature = "feature-work")]
                 let proposal = if let (Some(review), Some(work)) = (req.review, req.work) {
                     let expected_commit = decision
                         .candidates
@@ -135,6 +136,17 @@ impl AttemptCoordinator {
                         }
                     }
                 } else {
+                    None
+                };
+                #[cfg(not(feature = "feature-work"))]
+                let proposal: Option<crate::work::ReportDraft> = {
+                    if req.work.is_some() {
+                        return self.ledger.finish(
+                            key,
+                            AttemptPhase::Failed,
+                            json!({"error":"invalid work report: work feature unavailable","artifact":artifact,"projection":"external","usage":usage}),
+                        );
+                    }
                     None
                 };
                 (

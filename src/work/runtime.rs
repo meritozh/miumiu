@@ -1,6 +1,6 @@
 //! The transport-facing work interface. Adapters provide text and intent;
 //! trusted authority, durable originals and domain commands are coordinated here.
-use super::environment::ResolveCodingProject;
+use super::environment::resolve_coding_project;
 use super::{
     context::{SaveContent, WorkContext},
     execution::WorkControl,
@@ -248,9 +248,7 @@ impl WorkRuntime {
         if !self.accepting.load(Ordering::Acquire) {
             return Err(WorkError::Blocked("work admission is closed"));
         }
-        if !cfg!(feature = "feature-work")
-            || !features.contains_feature_id(crate::features::ORCHESTRATION_WORK)
-        {
+        if !features.contains_feature_id(crate::features::ORCHESTRATION_WORK) {
             return Err(WorkError::FeatureUnavailable);
         }
         Ok(())
@@ -545,8 +543,7 @@ impl WorkRuntime {
             {
                 return Err(WorkError::Unauthorized);
             }
-            project
-                .resolve(&self.sandbox)
+            resolve_coding_project(project, &self.sandbox)
                 .map_err(|e| WorkError::Rejected(e.to_string()))?;
         }
         for directory in &mut spec.directories {

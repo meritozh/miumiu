@@ -1,58 +1,19 @@
 //! Authenticated HTTP adapter; the WorkRuntime owns durable admission.
-use super::protocol::validate_request_id;
 use super::server::ApiError;
-use crate::{runtime::chat_runtime::Runtime, work::*};
+use crate::work::{ContentRecord, WorkError};
+use axum::http::StatusCode;
+#[cfg(not(feature = "feature-work"))]
 use axum::{
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
     routing::{get, post},
-    Json, Router,
+    Router,
 };
-use miumiu_core::WorkId;
 use mmdb::context::{PayloadPage, RecordPin};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkListQuery {
-    pub phase: Option<WorkPhase>,
-    pub after: Option<String>,
-    #[serde(default)]
-    pub limit: usize,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CursorQuery {
-    pub after: Option<String>,
-    #[serde(default)]
-    pub limit: usize,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SequenceQuery {
-    #[serde(default)]
-    pub after: u64,
-    #[serde(default)]
-    pub limit: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactQuery {
-    pub version: u64,
-    #[serde(default)]
-    pub offset: u64,
-    #[serde(default = "body_page")]
-    pub limit: usize,
-}
-fn body_page() -> usize {
-    64 * 1024
-}
+#[cfg(feature = "feature-work")]
+pub(super) use enabled::routes;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArtifactResponse {
@@ -66,25 +27,6 @@ pub struct ContentRequest {
     pub pin: RecordPin,
     pub offset: u64,
     pub limit: usize,
-}
-
-pub(super) fn routes() -> Router<Arc<Runtime>> {
-    Router::new()
-        .route("/v1/work-items", get(list).post(create))
-        .route("/v1/sessions/{session}/goals", get(goals))
-        .route("/v1/work-items/changes", get(changes))
-        .route("/v1/attention", get(pending_attention))
-        .route("/v1/work-items/{id}", get(show))
-        .route("/v1/work-items/{id}/commands", post(command))
-        .route("/v1/work-items/{id}/events", get(events))
-        .route("/v1/work-items/{id}/inputs", get(inputs))
-        .route("/v1/work-items/{id}/attention", get(attention))
-        .route("/v1/work-items/{id}/deliveries", get(deliveries))
-        .route("/v1/work-items/{id}/cycles", get(cycles))
-        .route("/v1/work-items/{id}/artifacts", get(artifacts))
-        .route("/v1/work-items/{id}/artifacts/{artifact}", get(artifact))
-        .route("/v1/work-items/{id}/content", post(content))
-        .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES))
 }
 
 fn work_api_error(error: WorkError) -> ApiError {
@@ -115,6 +57,100 @@ fn work_api_error(error: WorkError) -> ApiError {
     ApiError(status, body)
 }
 
+#[cfg(not(feature = "feature-work"))]
+pub(super) fn routes() -> Router<Arc<crate::runtime::chat_runtime::Runtime>> {
+    async fn unavailable() -> ApiError {
+        work_api_error(WorkError::FeatureUnavailable)
+    }
+    Router::new()
+        .route("/v1/work-items", get(unavailable).post(unavailable))
+        .route("/v1/sessions/{session}/goals", get(unavailable))
+        .route("/v1/work-items/changes", get(unavailable))
+        .route("/v1/attention", get(unavailable))
+        .route("/v1/work-items/{id}", get(unavailable))
+        .route("/v1/work-items/{id}/commands", post(unavailable))
+        .route("/v1/work-items/{id}/events", get(unavailable))
+        .route("/v1/work-items/{id}/inputs", get(unavailable))
+        .route("/v1/work-items/{id}/attention", get(unavailable))
+        .route("/v1/work-items/{id}/deliveries", get(unavailable))
+        .route("/v1/work-items/{id}/cycles", get(unavailable))
+        .route("/v1/work-items/{id}/artifacts", get(unavailable))
+        .route("/v1/work-items/{id}/artifacts/{artifact}", get(unavailable))
+        .route("/v1/work-items/{id}/content", post(unavailable))
+}
+
+#[cfg(feature = "feature-work")]
+mod enabled {
+    use super::*;
+    use crate::daemon::protocol::validate_request_id;
+    use crate::{runtime::chat_runtime::Runtime, work::*};
+    use axum::{
+        extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
+        http::HeaderMap,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use miumiu_core::WorkId;
+
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct WorkListQuery {
+        pub phase: Option<WorkPhase>,
+        pub after: Option<String>,
+        #[serde(default)]
+        pub limit: usize,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CursorQuery {
+        pub after: Option<String>,
+        #[serde(default)]
+        pub limit: usize,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SequenceQuery {
+        #[serde(default)]
+        pub after: u64,
+        #[serde(default)]
+        pub limit: usize,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ArtifactQuery {
+        pub version: u64,
+        #[serde(default)]
+        pub offset: u64,
+        #[serde(default = "body_page")]
+        pub limit: usize,
+    }
+    fn body_page() -> usize {
+        64 * 1024
+    }
+
+    pub(in super::super) fn routes() -> Router<Arc<Runtime>> {
+        Router::new()
+            .route("/v1/work-items", get(list).post(create))
+            .route("/v1/sessions/{session}/goals", get(goals))
+            .route("/v1/work-items/changes", get(changes))
+            .route("/v1/attention", get(pending_attention))
+            .route("/v1/work-items/{id}", get(show))
+            .route("/v1/work-items/{id}/commands", post(command))
+            .route("/v1/work-items/{id}/events", get(events))
+            .route("/v1/work-items/{id}/inputs", get(inputs))
+            .route("/v1/work-items/{id}/attention", get(attention))
+            .route("/v1/work-items/{id}/deliveries", get(deliveries))
+            .route("/v1/work-items/{id}/cycles", get(cycles))
+            .route("/v1/work-items/{id}/artifacts", get(artifacts))
+            .route("/v1/work-items/{id}/artifacts/{artifact}", get(artifact))
+            .route("/v1/work-items/{id}/content", post(content))
+            .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES))
+    }
+
 async fn execute<T: Serialize + Send + 'static>(
     runtime: Arc<Runtime>,
     call: impl FnOnce(&WorkRuntime) -> WorkResult<T> + Send + 'static,
@@ -137,7 +173,7 @@ async fn execute<T: Serialize + Send + 'static>(
 
 fn parse_command<T>(headers: &HeaderMap, body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     let id = headers
-        .get(super::protocol::DAEMON_REQUEST_ID_HEADER)
+        .get(crate::daemon::protocol::DAEMON_REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| work_api_error(WorkError::Invalid("missing x-miumiu-request-id")))?;
     validate_request_id(id)
@@ -179,14 +215,8 @@ async fn goals(
     Path(session): Path<String>,
     Query(q): Query<CursorQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let features = runtime.feature_snapshot().clone();
     execute(runtime, move |w| {
-        w.session_goals(
-            &session,
-            q.after.as_deref(),
-            if q.limit == 0 { 16 } else { q.limit },
-            &features,
-        )
+        w.session_goals(&session, q.after.as_deref(), if q.limit == 0 { 16 } else { q.limit })
     })
     .await
 }
@@ -283,11 +313,16 @@ async fn content(
 ) -> Result<impl IntoResponse, ApiError> {
     execute(runtime, move |work| work.read(id, &body.pin, body.offset, body.limit)).await
 }
+}
 
 #[cfg(all(test, feature = "feature-work"))]
 mod tests {
     use super::*;
-    use crate::{memory::paths::RuntimePaths, runtime::config::AgentProfilesConfig};
+    use crate::{
+        memory::paths::RuntimePaths,
+        runtime::{chat_runtime::Runtime, config::AgentProfilesConfig},
+        work::*,
+    };
     use mmdb::native_memory::OperationId;
     use std::time::Duration;
 

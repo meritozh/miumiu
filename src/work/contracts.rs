@@ -1,4 +1,6 @@
-use miumiu_core::{FeatureSnapshot, WorkBinding, WorkId};
+#[cfg(feature = "feature-work")]
+use miumiu_core::{FeatureSnapshot, WorkBinding};
+use miumiu_core::WorkId;
 use mmdb::context::RecordPin;
 use serde::{Deserialize, Serialize};
 
@@ -8,12 +10,14 @@ pub use miumiu_contracts::work::{
 };
 /// Constructed only by a trusted local input adapter. Never deserialized from
 /// a command body or chosen by the model submitting that command.
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone)]
 pub struct UserAuthority {
     pub(crate) source: RecordPin,
     pub(crate) features: FeatureSnapshot,
 }
 
+#[cfg(feature = "feature-work")]
 impl UserAuthority {
     pub(crate) fn from_local_input(source: RecordPin, features: FeatureSnapshot) -> Self {
         Self { source, features }
@@ -23,6 +27,7 @@ impl UserAuthority {
 pub use miumiu_contracts::work::{
     CompletionPolicy, DeliveryRequirement, WorkAction, WorkBudget, WorkOrchestration, WorkResource,
 };
+#[cfg(feature = "feature-work")]
 pub(crate) fn orchestration_compiled(mode: WorkOrchestration) -> bool {
     match mode {
         WorkOrchestration::Graph => cfg!(feature = "feature-workflow"),
@@ -91,6 +96,7 @@ pub enum WorkQueryResult {
 }
 
 // These contracts are runtime-only and deliberately have no Deserialize.
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) enum InternalAction {
     DeliverScheduled {
@@ -101,7 +107,6 @@ pub(crate) enum InternalAction {
     Assign {
         session_id: String,
         environment_id: Option<String>,
-        prior: Option<WorkBinding>,
     },
     ReserveRound {
         binding: WorkBinding,
@@ -122,8 +127,6 @@ pub(crate) enum InternalAction {
         binding: WorkBinding,
         run_id: String,
         outcome: RoundOutcome,
-        parked_child: Option<super::model::ChildCheckpoint>,
-        unclaimed: bool,
     },
     RequireRecovery {
         reason: RecoveryReason,
@@ -131,6 +134,7 @@ pub(crate) enum InternalAction {
 }
 
 pub use miumiu_contracts::work::ArtifactEvidence;
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReportDraft {
     pub report: RecordPin,
@@ -141,6 +145,7 @@ pub(crate) struct ReportDraft {
 }
 
 pub use miumiu_contracts::work::{ChildDecision, ChildEffectObservation};
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ReportNext {
     Continue {
@@ -155,6 +160,7 @@ pub(crate) enum ReportNext {
     Deliver,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RoundOutcome {
     Succeeded,

@@ -188,42 +188,25 @@ impl WorkReview {
                 "missing bounded artifact evidence"
             );
             for path in &artifact.paths {
-                if files.contains_key(path) {
-                    continue;
+                if !files.contains_key(path) {
+                    anyhow::ensure!(files.len() < 32, "too many files cited");
+                    files.insert(path.clone(), checkout.evidence(path).await?);
                 }
-                anyhow::ensure!(files.len() < 32, "too many files cited");
-                let version = checkout.evidence(path).await?;
-                files.insert(path.clone(), version);
             }
         }
         let frame = input.clone();
         let runtime = self.runtime.clone();
-        let key = format!("harness/{attempt}");
         let attempt = attempt.to_owned();
         self.runtime
             .blocking(move || {
-                let binding = frame.run.work.expect("claimed Work");
-                let save = |id: String, kind, body, sources| -> anyhow::Result<RecordPin> {
-                    Ok(runtime
-                        .context
-                        .save(SaveContent {
-                            identity: format!("{key}/{id}"),
-                            work_id: Some(binding.work_id),
-                            binding: Some(binding),
-                            run_id: Some(frame.run.run_id.clone()),
-                            kind,
-                            body,
-                            sources,
-                        })?
-                        .pin)
-                };
                 let mut pins = BTreeMap::new();
                 for (i, (path, (commit, blob, body))) in files.into_iter().enumerate() {
-                    let location = format!("git:{commit}:{path}#{blob}");
-                    let pin = save(
-                        format!("source/{i}"),
+                    let pin = save_harness_content(
+                        &runtime,
+                        &frame,
+                        &format!("harness/{attempt}/source/{i}"),
                         ContentKind::Source {
-                            location,
+                            location: format!("git:{commit}:{path}#{blob}"),
                             truncated: false,
                         },
                         body,
@@ -240,8 +223,10 @@ impl WorkReview {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    let artifact = save(
-                        format!("artifact/{i}"),
+                    let artifact = save_harness_content(
+                        &runtime,
+                        &frame,
+                        &format!("harness/{attempt}/artifact/{i}"),
                         ContentKind::Artifact {
                             artifact_id: format!("review-{attempt}-{i}"),
                             version: 1,
@@ -257,8 +242,10 @@ impl WorkReview {
                     });
                 }
                 let new_sources: Vec<_> = pins.into_values().collect();
-                let report = save(
-                    "report".into(),
+                let report = save_harness_content(
+                    &runtime,
+                    &frame,
+                    &format!("harness/{attempt}/report"),
                     ContentKind::Report,
                     response.summary,
                     new_sources.clone(),
@@ -287,6 +274,29 @@ impl WorkReview {
             .blocking(move || runtime.submit_review(&frame, &attempt, proposal))
             .await
     }
+}
+
+fn save_harness_content(
+    runtime: &WorkRuntime,
+    frame: &ExecutionInput,
+    identity: &str,
+    kind: ContentKind,
+    body: String,
+    sources: Vec<RecordPin>,
+) -> anyhow::Result<RecordPin> {
+    let binding = frame.run.work.expect("claimed Work");
+    Ok(runtime
+        .context
+        .save(SaveContent {
+            identity: identity.into(),
+            work_id: Some(binding.work_id),
+            binding: Some(binding),
+            run_id: Some(frame.run.run_id.clone()),
+            kind,
+            body,
+            sources,
+        })?
+        .pin)
 }
 
 impl WorkRuntime {

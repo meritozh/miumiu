@@ -4,46 +4,18 @@ use crate::runtime::store::RuntimeStore;
 use miumiu_core::{WorkBinding, WorkId};
 use mmdb::{
     context::*,
-    native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts},
+    native_memory::{Actor, MemoryDatabase, OperationId, Scope},
     StateMutation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const BODY_PAGE_BYTES: usize = 64 * 1024;
 const NS: &str = "runtime.work_content_v1";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ContentKind {
-    Input,
-    Source {
-        location: String,
-        truncated: bool,
-    },
-    Artifact {
-        artifact_id: String,
-        version: u64,
-        title: String,
-    },
-    Report,
-    Note,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContentRecord {
-    pub pin: RecordPin,
-    pub work_id: Option<WorkId>,
-    pub binding: Option<WorkBinding>,
-    pub run_id: Option<String>,
-    pub kind: ContentKind,
-    pub sha256: String,
-    pub bytes: usize,
-    pub sources: Vec<RecordPin>,
-    pub saved_at_ms: u64,
-}
+pub use super::model::{ContentKind, ContentRecord};
 
 #[derive(Serialize, Deserialize)]
 struct ContentReceipt {
@@ -66,7 +38,6 @@ pub(crate) struct WorkContext {
     runtime: Arc<RuntimeStore>,
     database: Arc<MemoryDatabase>,
     access: ContextAccess,
-    note_type: OnceLock<RecordPin>,
     write: Mutex<()>,
 }
 
@@ -82,42 +53,19 @@ impl WorkContext {
             runtime,
             database,
             access,
-            note_type: OnceLock::new(),
             write: Mutex::new(()),
         }
     }
 
     pub(super) fn matches_receipt(&self, identity: &str, pin: &RecordPin) -> WorkResult<bool> {
-        let Some(entry) = self
+        Ok(self
             .store
             .state
             .get(NS, format!("receipt/{}", operation(identity)))
             .map_err(WorkError::Storage)?
-        else {
-            return Ok(false);
-        };
-        let receipt: ContentReceipt = serde_json::from_value(entry.value)?;
-        Ok(receipt.record.pin == *pin)
-    }
-
-    fn note_type_pin(&self) -> WorkResult<RecordPin> {
-        if let Some(pin) = self.note_type.get() {
-            return Ok(pin.clone());
-        }
-        let mut definition = TypeDefinition::note(Scope::Personal);
-        definition.name = "miumiu.work.note".into();
-        let pin = self
-            .database
-            .context(self.access.clone())
-            .map_err(WorkError::SourceUnavailable)?
-            .define_type(
-                operation(&format!("type/v2/{}", definition.name)),
-                definition,
-            )
-            .map_err(WorkError::SourceUnavailable)?
-            .pin;
-        let _ = self.note_type.set(pin.clone());
-        Ok(pin)
+            .map(|entry| decode_receipt(&entry.value))
+            .transpose()?
+            .is_some_and(|r| r.record.pin == *pin))
     }
 
     pub fn save(&self, request: SaveContent) -> WorkResult<ContentRecord> {
@@ -207,61 +155,34 @@ impl WorkContext {
             .database
             .context(access)
             .map_err(WorkError::SourceUnavailable)?;
-        let receipt = match &request.kind {
-            ContentKind::Note => {
-                let type_pin = self.note_type_pin()?;
-                let properties = [(
-                    "text".into(),
-                    serde_json::Value::String(request.body.clone()),
-                )]
-                .into_iter()
-                .collect();
-                context
-                    .save_object(
-                        operation,
-                        ObjectInput {
-                            type_pin,
-                            scope: Scope::Personal,
-                            properties,
-                            sources: request.sources.clone(),
-                            information: InformationKind::Inference,
-                            temporal: TemporalFacts::observed_at(occurred_at_ms),
-                        },
-                    )
-                    .map_err(WorkError::SourceUnavailable)?
-            }
-            _ => context
-                .append_history(
-                    operation,
-                    HistoryInput {
-                        sources: request.sources.clone(),
-                        session,
-                        event_id: operation.to_string(),
-                        scope: Scope::Personal,
-                        kind: if request.kind == ContentKind::Input {
-                            HistoryKind::UserMessage
-                        } else {
-                            HistoryKind::Notice
-                        },
-                        media_type: "text/plain; charset=utf-8".into(),
-                        occurred_at_ms,
-                        expected_sequence: None,
+        let receipt = context
+            .append_history(
+                operation,
+                HistoryInput {
+                    sources: request.sources.clone(),
+                    session,
+                    event_id: operation.to_string(),
+                    scope: Scope::Personal,
+                    kind: if request.kind == ContentKind::Input {
+                        HistoryKind::UserMessage
+                    } else {
+                        HistoryKind::Notice
                     },
-                    request.body.as_bytes(),
-                )
-                .map_err(WorkError::SourceUnavailable)?,
-        };
-        let payload = match request.kind {
-            ContentKind::Note => serde_json::to_vec(&serde_json::json!({"text": request.body}))?,
-            _ => request.body.as_bytes().to_vec(),
-        };
+                    media_type: "text/plain; charset=utf-8".into(),
+                    occurred_at_ms,
+                    expected_sequence: None,
+                },
+                request.body.as_bytes(),
+            )
+            .map_err(WorkError::SourceUnavailable)?;
+        let payload = request.body.as_bytes();
         let record = ContentRecord {
             pin: receipt.pin,
             work_id: request.work_id,
             binding: request.binding,
             run_id: request.run_id,
             kind: request.kind,
-            sha256: hash(&payload),
+            sha256: hash(payload),
             bytes: payload.len(),
             sources: request.sources,
             saved_at_ms: occurred_at_ms as u64,
@@ -312,20 +233,28 @@ impl WorkContext {
         Ok(record)
     }
 
+    fn has_owner(&self, key: &str) -> WorkResult<bool> {
+        if self
+            .store
+            .state
+            .get(NS, key)
+            .map_err(WorkError::Storage)?
+            .is_some()
+        {
+            self.store.state.confirm_durable().map_err(WorkError::Storage)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Associate a previously saved record (e.g., an intake original or a related
     /// work's artifact) with this Work's ownership index.
     pub(super) fn associate_record(&self, work: WorkId, record: &ContentRecord) -> WorkResult<()> {
         self.store.work(work)?;
         self.validate(&record.pin)?;
         let key = owner_key(work, &record.pin)?;
-        if self
-            .store
-            .state
-            .get(NS, &key)
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            return self.store.state.confirm_durable().map_err(WorkError::Storage);
+        if self.has_owner(&key)? {
+            return Ok(());
         }
         let mut owned = record.clone();
         owned.work_id = Some(work);
@@ -341,14 +270,8 @@ impl WorkContext {
         let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
         self.validate(pin)?;
         let key = owner_key(work, pin)?;
-        if self
-            .store
-            .state
-            .get(NS, &key)
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            return self.store.state.confirm_durable().map_err(WorkError::Storage);
+        if self.has_owner(&key)? {
+            return Ok(());
         }
         let context = self
             .database
@@ -537,6 +460,10 @@ pub(super) fn put(key: String, value: &impl Serialize, revision: u64) -> WorkRes
         value: serde_json::to_value(value)?,
         expected_revision: Some(revision),
     })
+}
+
+fn decode_receipt(value: &serde_json::Value) -> WorkResult<ContentReceipt> {
+    serde_json::from_value(value.clone()).map_err(Into::into)
 }
 
 fn session_purpose(work: Option<WorkId>) -> crate::runtime::store::InternalSessionPurpose {

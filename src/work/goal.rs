@@ -1,32 +1,10 @@
 //! A personal goal binds a reviewed plan to a Work. All actual execution,
 //! pause, input consumption and delivery still belong to that Work.
 use super::{contracts::*, model::WorkState, *};
-use mmdb::context::RecordPin;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub use miumiu_contracts::work::{GoalPlan, GoalSchedule, MissedTrigger};
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanReview {
-    Pending,
-    Approved,
-    ChangesRequested,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalState {
-    pub session: String,
-    pub review: PlanReview,
-    pub review_source: Option<RecordPin>,
-    pub rounds_used: u64,
-    pub max_rounds: u64,
-    #[serde(default)]
-    pub eligible_since_ms: u64,
-    pub next_trigger_ms: Option<u64>,
-    pub last_trigger_ms: Option<u64>,
-    pub waiting_for_trigger: bool,
-}
+pub use super::model::{GoalState, GoalTodo, PlanReview, SessionGoal};
+pub use miumiu_contracts::work::GoalPlan;
 impl GoalState {
     pub(super) fn pending(plan: &GoalPlan, old: Option<&Self>) -> Self {
         let previous = old.and_then(|s| s.last_trigger_ms);
@@ -66,33 +44,10 @@ impl WorkState {
             && g.review_source.is_some()
             && g.waiting_for_trigger
             && g.rounds_used < g.max_rounds
-            && self.outcome.is_none()
-            && self.pause.is_none()
-            && self.recovery.is_empty()
-            && self.attention.is_none()
-            && self.active_run.is_none()
-            && self.current_delivery.is_none())
+            && self.can_run_base())
         .then_some(g.next_trigger_ms)
         .flatten()
     }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GoalTodo {
-    pub requirement: String,
-    pub text: String,
-    pub delivered: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionGoal {
-    pub work_id: miumiu_core::WorkId,
-    pub revision: u64,
-    pub state: GoalState,
-    pub work_phase: WorkPhase,
-    pub goal: String,
-    pub completion: CompletionPolicy,
-    pub plan: String,
-    pub schedule: Option<GoalSchedule>,
-    pub todo: Vec<GoalTodo>,
 }
 impl WorkRuntime {
     pub fn session_goals(
@@ -100,7 +55,6 @@ impl WorkRuntime {
         session: &str,
         after: Option<&str>,
         limit: usize,
-        _features: &miumiu_core::FeatureSnapshot,
     ) -> WorkResult<Page<SessionGoal>> {
         let limit = if limit == 0 {
             DEFAULT_PAGE_SIZE

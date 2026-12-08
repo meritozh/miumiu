@@ -133,12 +133,15 @@ impl ToolHandler for Bound {
         &self,
         input: &Value,
     ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
-        if !matches!(self.kind, Kind::Write | Kind::Edit) {
+        let mut props = json!({"environment":self.env.id});
+        let target = if matches!(self.kind, Kind::Write | Kind::Edit) {
+            let path = Path::new(field(input, "path")?);
+            environment::validate(path)?;
+            Some(crate::rooted_file::PinnedTarget::capture(&self.env.root_handle()?, path)?)
+        } else {
             return Ok(None);
-        }
-        let path = Path::new(field(input, "path")?);
-        environment::validate(path)?;
-        let target = crate::rooted_file::PinnedTarget::capture(&self.env.root_handle()?, path)?;
+        };
+        let target = target.unwrap();
         let (args, description) = if matches!(self.kind, Kind::Write) {
             let content = field(input, "content")?;
             anyhow::ensure!(content.len() <= environment::FILE_LIMIT, "write exceeds limit");
@@ -146,7 +149,7 @@ impl ToolHandler for Bound {
                 json!({"content":content}),
                 format!(
                     "Write {} ({} → {} bytes)",
-                    path.display(),
+                    target.path().display(),
                     target.prior_bytes().unwrap_or(0),
                     content.len()
                 ),
@@ -162,17 +165,19 @@ impl ToolHandler for Bound {
                 json!({"old_text":old,"new_text":new}),
                 format!(
                     "Edit {}: replace one {}-byte match with {} bytes",
-                    path.display(),
+                    target.path().display(),
                     old.len(),
                     new.len()
                 ),
             )
         };
-        let effective_input = json!({"environment":self.env.id,"path":target.path(),"target":target.witness(),"args":args});
+        props["path"] = json!(target.path());
+        props["target"] = json!(target.witness());
+        props["args"] = args;
         let mut bound = self.clone();
         bound.approved_file = Some(Arc::new(target));
         Ok(Some(miumiu_contracts::tool::PreparedEffect {
-            effective_input,
+            effective_input: props,
             description,
             handler: Arc::new(bound),
         }))
@@ -365,10 +370,9 @@ impl Bound {
         let before = args["verify"]
             .as_bool()
             .unwrap_or(false)
-            .then(|| env.version())
+            .then(|| env.digest())
             .transpose()
-            .map_err(NoToolEffect::new)?
-            .map(|v| v.digest);
+            .map_err(NoToolEffect::new)?;
         let timeout = std::time::Duration::from_secs(
             args["timeoutSecs"].as_u64().unwrap_or(30).clamp(1, 120),
         );
@@ -380,7 +384,7 @@ impl Bound {
             |_| Ok(()),
         ))?;
         if let Some(before) = before {
-            let after = env.version()?.digest;
+            let after = env.digest()?;
             output["validationInputs"] = json!(env.validation_inputs);
             output["verified"] = json!(output["success"] == true && before == after);
             output["before"] = json!(before);
@@ -481,9 +485,8 @@ pub(super) fn check_delivery(
 ) -> WorkResult<()> {
     let env: EnvironmentRecord = store.require(&format!("environment/{work}"))?.value;
     let current = env
-        .version()
-        .map_err(|e| WorkError::Rejected(e.to_string()))?
-        .digest;
+        .digest()
+        .map_err(|e| WorkError::Rejected(e.to_string()))?;
     let revision = store.work(work)?.spec_revision;
     let spec = store.spec(work, revision)?;
     let validation = current_validation(

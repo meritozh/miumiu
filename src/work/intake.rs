@@ -5,14 +5,45 @@ use super::{
     context::{operation, put},
     runtime::IntakeRequest,
 };
-use crate::runtime::context::{ContextCoordinator, UserTurnHandle};
+use crate::runtime::{
+    context::{ContextCoordinator, UserTurnHandle},
+    conversation::*,
+};
 use miumiu_core::WorkId;
-use mmdb::native_memory::OperationId;
+use mmdb::{context::WriteReceipt, native_memory::OperationId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
 const NS: &str = "runtime.work_front_intake_v1";
+const DIALOGUE_NS: &str = "runtime.work_dialogue_v1";
 const MAX_ITEMS: usize = 8;
+const MAX_REFERENCES: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct PresentedWork {
+    pub work_id: WorkId,
+    pub revision: u64,
+    pub cycle_no: u64,
+    pub spec_revision: u64,
+    pub delivery: Option<u64>,
+    pub attention: Option<AttentionVersion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DialogueEntry {
+    dialogue_revision: u64,
+    original: mmdb::context::RecordPin,
+    epoch: u64,
+    presentation: WriteReceipt,
+    reference: PresentedWork,
+    association: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct DialogueBasis {
+    pub associated: Vec<WorkId>,
+    pub presented: Vec<PresentedWork>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,20 +310,7 @@ impl WorkIntake {
                     anyhow::bail!("injected loss after command commit");
                 }
                 frozen.outcomes[index] = match result {
-                    Ok(receipt) => {
-                        let view = match self.runtime.query(WorkQuery::Get(receipt.work_id))? {
-                            WorkQueryResult::Work(view) => view,
-                            _ => unreachable!(),
-                        };
-                        let notice = self.receipt_text(&view, &receipt)?;
-                        IntakeOutcome::Succeeded {
-                            operation_id,
-                            receipt,
-                            view: Box::new(view),
-                            notice,
-                            at_ms: super::engine::now_ms(),
-                        }
-                    }
+                    Ok(receipt) => self.hydrate_receipt(operation_id, receipt)?,
                     Err(
                         error @ (WorkError::CommitUnknown { .. }
                         | WorkError::Storage(_)
@@ -316,13 +334,16 @@ impl WorkIntake {
                 ..
             } = &frozen.outcomes[index]
             {
-                self.present(
-                    handle,
+                self.present_original(
+                    handle.session_id(),
+                    handle.original(),
+                    handle.epoch(),
                     &format!("work-receipt-{}", frozen.resolved[index].operation()),
                     view,
                     notice.clone(),
                     true,
                     *at_ms,
+                    None,
                 )
                 .await?;
             }
@@ -365,18 +386,8 @@ impl WorkIntake {
                 IntakeOutcome::Succeeded { .. } | IntakeOutcome::Failed { .. }
             ) {
                 if let Some(receipt) = self.runtime.accepted_receipt(request.operation())? {
-                    let view = match self.runtime.query(WorkQuery::Get(receipt.work_id))? {
-                        WorkQueryResult::Work(v) => v,
-                        _ => unreachable!(),
-                    };
-                    let notice = self.receipt_text(&view, &receipt)?;
-                    frozen.outcomes[index] = IntakeOutcome::Succeeded {
-                        operation_id: request.operation(),
-                        receipt,
-                        view: Box::new(view),
-                        notice,
-                        at_ms: super::engine::now_ms(),
-                    };
+                    frozen.outcomes[index] =
+                        self.hydrate_receipt(request.operation(), receipt)?;
                     changed = true;
                 }
             }
@@ -468,22 +479,203 @@ impl WorkIntake {
             if view.spec.definition.completion==CompletionPolicy::HumanReview {"人工验收"}else{"交付即完成"},view.phase,receipt.revision,
             view.cycle_no,view.spec.revision,view.current_delivery.map(|v|format!(" delivery={v}")).unwrap_or_default()))
     }
+    fn hydrate_receipt(
+        &self,
+        operation_id: OperationId,
+        receipt: WorkReceipt,
+    ) -> WorkResult<IntakeOutcome> {
+        let view = match self.runtime.query(WorkQuery::Get(receipt.work_id))? {
+            WorkQueryResult::Work(v) => v,
+            _ => unreachable!(),
+        };
+        let notice = self.receipt_text(&view, &receipt)?;
+        Ok(IntakeOutcome::Succeeded {
+            operation_id,
+            receipt,
+            view: Box::new(view),
+            notice,
+            at_ms: super::engine::now_ms(),
+        })
+    }
+
+    pub(super) fn basis(&self, handle: &UserTurnHandle) -> WorkResult<DialogueBasis> {
+        let state = &self.runtime.store.state;
+        let entries: Vec<DialogueEntry> = state
+            .get(DIALOGUE_NS, dialogue_key(handle.session_id()))
+            .map_err(WorkError::Storage)?
+            .map(|e| serde_json::from_value(e.value))
+            .transpose()?
+            .unwrap_or_default();
+        let mut basis = DialogueBasis::default();
+        let mut associated_original = None;
+        for entry in entries {
+            if entry.dialogue_revision != handle.dialogue_revision()
+                || entry.epoch != handle.epoch()
+                || entry.presentation.history_sequence.unwrap_or(u64::MAX)
+                    > handle.presentation_boundary()
+                || self
+                    .runtime
+                    .context
+                    .validate(&entry.presentation.pin)
+                    .is_err()
+            {
+                continue;
+            }
+            if entry.association {
+                if associated_original.as_ref() != Some(&entry.original) {
+                    basis.associated.clear();
+                    associated_original = Some(entry.original.clone());
+                }
+                if !basis.associated.contains(&entry.reference.work_id) {
+                    basis.associated.push(entry.reference.work_id);
+                }
+            }
+            basis.presented.push(entry.reference);
+        }
+        Ok(basis)
+    }
+
+    pub(super) async fn present_query(
+        &self,
+        handle: &UserTurnHandle,
+        identity: &str,
+        view: &WorkView,
+        text: String,
+        attention: Option<AttentionVersion>,
+    ) -> anyhow::Result<()> {
+        self.present_original(
+            handle.session_id(),
+            handle.original(),
+            handle.epoch(),
+            identity,
+            view,
+            text,
+            false,
+            super::engine::now_ms(),
+            attention,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn present_original(
+        &self,
+        session: &str,
+        original: &mmdb::context::RecordPin,
+        epoch: u64,
+        identity: &str,
+        view: &WorkView,
+        text: String,
+        association: bool,
+        at_ts: u64,
+        attention: Option<AttentionVersion>,
+    ) -> anyhow::Result<()> {
+        let reference = PresentedWork {
+            work_id: view.work_id,
+            revision: view.revision,
+            cycle_no: view.cycle_no,
+            spec_revision: view.spec.revision,
+            delivery: view.current_delivery,
+            attention,
+        };
+        let mut turn =
+            ConversationTurnRecord::new(session, identity, crate::runtime::run::RunKind::Task, "");
+        turn.started_at_ts = at_ts;
+        turn.completed_at_ts = Some(at_ts);
+        turn.status = ConversationStatus::Completed;
+        turn.items[0].started_at_ts = at_ts;
+        turn.items[0].completed_at_ts = Some(at_ts);
+        turn.items[0].content = ConversationItemContent::Notice {
+            level: NoticeLevel::Info,
+            text,
+        };
+        let source = self
+            .context
+            .present_receipt(&turn, vec![original.clone()])
+            .await?;
+        let state = &self.runtime.store.state;
+        let key = dialogue_key(session);
+        let old = state.get(DIALOGUE_NS, &key)?;
+        let mut entries: Vec<DialogueEntry> = old
+            .as_ref()
+            .map(|e| serde_json::from_value(e.value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        if !entries.iter().any(|e| e.presentation.pin == source.pin) {
+            entries.push(DialogueEntry {
+                dialogue_revision: self.context.dialogue_revision(session)?,
+                original: original.clone(),
+                epoch,
+                presentation: source,
+                reference,
+                association,
+            });
+            if entries.len() > MAX_REFERENCES {
+                entries.drain(..entries.len() - MAX_REFERENCES);
+            }
+            state.apply(
+                DIALOGUE_NS,
+                vec![put(key, &entries, old.map_or(0, |e| e.revision))?],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_version(
+        &self,
+        handle: &UserTurnHandle,
+        basis: &DialogueBasis,
+        work: WorkId,
+        action: &IntakeAction,
+    ) -> WorkResult<()> {
+        match action {
+            IntakeAction::Accept {
+                cycle_no,
+                spec_revision,
+                delivery_version,
+            } => {
+                let presented = basis.presented.iter().any(|p| {
+                    p.work_id == work
+                        && p.cycle_no == *cycle_no
+                        && p.spec_revision == *spec_revision
+                        && p.delivery == Some(*delivery_version)
+                });
+                let exact = format!(
+                    "{work} cycle={cycle_no} spec={spec_revision} delivery={delivery_version}"
+                );
+                if !presented && !handle.text().contains(&exact) {
+                    return Err(WorkError::Invalid("acceptance needs a delivery presented before this message or its exact explicit reference"));
+                }
+            }
+            IntakeAction::FollowUp {
+                answer: Some(answer),
+                ..
+            } => {
+                let presented = basis.presented.iter().any(|p| {
+                    p.work_id == work
+                        && p.attention.as_ref().is_some_and(|a| {
+                            a.attention == answer.attention && a.revision == answer.revision
+                        })
+                });
+                let exact = format!(
+                    "{work} attention={} revision={}",
+                    answer.attention, answer.revision
+                );
+                if !presented && !handle.text().contains(&exact) {
+                    return Err(WorkError::Invalid("answer needs the question version presented before this message or its exact explicit reference"));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn read_text(
         &self,
         work: WorkId,
         pin: &mmdb::context::RecordPin,
     ) -> WorkResult<String> {
         let page = self.runtime.read(work, pin, 0, 32 * 1024)?;
-        if matches!(
-            self.runtime.content_record(work, pin)?.kind,
-            ContentKind::Note
-        ) {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&page.bytes) {
-                if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
-                    return Ok(text.to_string());
-                }
-            }
-        }
         String::from_utf8(page.bytes).map_err(|_| WorkError::Invalid("work text is not UTF-8"))
     }
 }
@@ -534,6 +726,9 @@ pub(super) fn source_origin(value: &str) -> WorkResult<String> {
         .map_err(|_| WorkError::Invalid("invalid HTTP source URL"))
 }
 
+fn dialogue_key(session: &str) -> String {
+    format!("session/{}", operation(session))
+}
 fn session_index(session: &str) -> String {
     format!("session/{}", operation(session))
 }

@@ -334,12 +334,19 @@ impl AttemptLedger {
                 .checked_add(1)
                 .context("fence exhausted")?;
             if let Some(binding) = run.work {
+                #[cfg(feature = "feature-work")]
                 tx.writes.push(crate::work::harness_dispatch_guard(
                     &self.state,
                     binding,
                     &run.run_id,
                 )?);
+                #[cfg(not(feature = "feature-work"))]
+                {
+                    let _ = binding;
+                    anyhow::bail!("work feature unavailable");
+                }
             }
+            #[cfg(feature = "feature-work")]
             if let Some(work) = run.work.filter(|_| external_work_meter(&scope, &decision)) {
                 tx.writes.push(crate::work::reserve_harness_usage(
                     &self.state,
@@ -451,11 +458,17 @@ impl AttemptLedger {
                 "model request already dispatched"
             );
             if let Some(binding) = tx.current(key)?.work {
+                #[cfg(feature = "feature-work")]
                 tx.writes.push(crate::work::harness_dispatch_guard(
                     &self.state,
                     binding,
                     &key.run_id,
                 )?);
+                #[cfg(not(feature = "feature-work"))]
+                {
+                    let _ = binding;
+                    anyhow::bail!("work feature unavailable");
+                }
             }
             let a = tx.current_mut(key)?;
             a.model_calls = a.model_calls.saturating_add(1);

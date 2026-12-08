@@ -24,11 +24,17 @@ impl AttemptCoordinator {
             decision.workspace.as_deref(),
             selected.checkout_revision.as_deref(),
         ) {
+            #[cfg(feature = "feature-work")]
             if let Some(input) = req.work {
                 let review = req.review.context("missing scoped Work reviewer")?;
                 let snapshot = req.agent.bounded_tools(Some(path), true)?;
                 Some(review.pinned_tools(snapshot, input, path, revision).await?)
             } else {
+                Some(req.agent.pinned_review_tools(path, revision).await?)
+            }
+            #[cfg(not(feature = "feature-work"))]
+            {
+                let _ = req.work;
                 Some(req.agent.pinned_review_tools(path, revision).await?)
             }
         } else if read_only || approve_writes {

@@ -139,7 +139,7 @@ impl WorkRuntime {
         run.run_id = run_id.clone();
         run.work = Some(*binding);
         let mut continuation_sources: Vec<RecordPin> = match snapshot.state.current_continuation() {
-            Some(cp) if cp.child.is_none() => {
+            Some(cp) => {
                 let report: ReportProposal = self
                     .store
                     .require::<ReportProposal>(&super::store::report_key(id, &cp.run_id))?
@@ -148,7 +148,7 @@ impl WorkRuntime {
                     .into_iter()
                     .collect()
             }
-            _ => Vec::new(),
+            None => Vec::new(),
         };
         continuation_sources.extend(snapshot.spec.definition.related_artifacts.iter().cloned());
         let mut constraints = snapshot.spec.definition.constraints.clone();
@@ -166,11 +166,7 @@ impl WorkRuntime {
                 .current_continuation()
                 .map(|cp| cp.run_id.clone()),
             continuation_sources,
-            resume_child: snapshot
-                .state
-                .current_continuation()
-                .and_then(|cp| cp.child.as_ref())
-                .map(|child| child.id.clone()),
+            resume_child: None,
             environment_id: assignment.environment_id.clone(),
             schema_version: 1,
             run,
@@ -251,13 +247,7 @@ impl WorkRuntime {
             "control commit requires reconciliation"
         );
         let context = self.database.context(self.access.clone())?;
-        let sources = spec
-            .sources()
-            .into_iter()
-            .chain(input.guard_sources())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let sources = guard_sources(&spec, &input);
         let _sources = context.validate_current_guard(&sources, None, None)?;
         // Construct and validate the restricted scope before consuming the only
         // claim. Its authority remains inactive until the claim is durable.
@@ -276,105 +266,7 @@ impl WorkRuntime {
                 .map(|max| max.saturating_sub(prior.active_ms)),
         });
         for grant in &tools {
-            match grant.operation {
-                Some(op @ (ExecutionOperation::Graph | ExecutionOperation::Delegate)) => {
-                    let mode = if op == ExecutionOperation::Graph {
-                        WorkOrchestration::Graph
-                    } else {
-                        WorkOrchestration::Delegate
-                    };
-                    anyhow::ensure!(
-                        crate::work::contracts::orchestration_compiled(mode)
-                            && spec.definition.mandate.orchestration.contains(&mode)
-                            && grant.tool.feature.as_str() == mode.feature(),
-                        "child execution outside work mandate"
-                    );
-                }
-                Some(
-                    op @ (ExecutionOperation::ProjectRead
-                    | ExecutionOperation::ProjectWrite
-                    | ExecutionOperation::ProjectShell
-                    | ExecutionOperation::CodeEvidence),
-                ) => {
-                    let project =
-                        super::CodingProject::from_resources(&spec.definition.mandate.resources)
-                            .ok_or_else(|| anyhow::anyhow!("coding project required"))?;
-                    let env: Stored<super::EnvironmentRecord> = self
-                        .store
-                        .require(&format!("environment/{}", binding.work_id))?;
-                    let (action, feature) = match op {
-                        ExecutionOperation::ProjectWrite => {
-                            (WorkAction::ModifyFiles, crate::features::WORKSPACE_WRITE)
-                        }
-                        ExecutionOperation::ProjectShell if project.shell => {
-                            (WorkAction::ExecuteShell, crate::features::PROCESS_SHELL)
-                        }
-                        ExecutionOperation::ProjectRead => {
-                            (WorkAction::Read, crate::features::WORKSPACE_READ)
-                        }
-                        ExecutionOperation::CodeEvidence => {
-                            (WorkAction::SaveArtifact, crate::features::ORCHESTRATION_WORK)
-                        }
-                        _ => anyhow::bail!("invalid coding grant"),
-                    };
-                    anyhow::ensure!(
-                        env.value.work == binding.work_id
-                            && env.value.repository == project.repository
-                            && env.value.base == project.base
-                            && input.environment_id.as_deref() == Some(&env.value.id)
-                            && spec.definition.mandate.actions.contains(&action)
-                            && grant.tool.feature.as_str() == feature
-                            && spec.definition.mandate.features.contains_feature_id(feature),
-                        "coding operation outside mandate"
-                    );
-                }
-                _ => {
-                    anyhow::ensure!(
-                        !matches!(
-                            grant.tool.feature.as_str(),
-                            crate::features::ORCHESTRATION_DELEGATE
-                                | crate::features::ORCHESTRATION_WORKFLOW
-                                | crate::features::PROCESS_SHELL
-                                | crate::features::WORKSPACE_WRITE
-                        ),
-                        "root work grant cannot start child execution or mutate the workspace"
-                    );
-                    if let Some(op) = grant.operation {
-                        anyhow::ensure!(
-                            grant.tool.feature.as_str() == crate::features::ORCHESTRATION_WORK
-                                && grant.commands.is_none()
-                                && (op != ExecutionOperation::SaveArtifact
-                                    || (spec.definition.mandate.actions.contains(&WorkAction::SaveArtifact)
-                                        && spec.definition.mandate.resources.contains(&WorkResource::WorkArtifacts))),
-                            "invalid work operation grant"
-                        );
-                    } else if grant.commands.is_none() {
-                        anyhow::ensure!(
-                            spec.definition.mandate.actions.contains(&WorkAction::Read)
-                                && matches!(
-                                    grant.tool.effect.effect_class,
-                                    crate::runtime::graph::model::EffectClass::Pure
-                                        | crate::runtime::graph::model::EffectClass::ReadOnly
-                                ),
-                            "work tool exceeds read-only mandate"
-                        );
-                    } else {
-                        for cmd in grant.commands.iter().flatten() {
-                            let req = match cmd.as_str() {
-                                "inspect" | "read" | "relations" | "recall" | "search_history"
-                                | "history" | "find_type" | "list_types" | "find_action"
-                                | "actions_for" => WorkAction::Read,
-                                "save_note" | "save" | "relate" => WorkAction::SaveArtifact,
-                                _ => anyhow::bail!("context operation is outside root work authority"),
-                            };
-                            anyhow::ensure!(
-                                spec.definition.mandate.actions.contains(&req),
-                                "context operation exceeds work mandate"
-                            );
-                        }
-                    }
-                }
-            }
+            validate_tool_grant(&self.store, &input, &spec, grant)?;
         }
         let scope = ExecutionScope::new(
             registry,
@@ -411,6 +303,124 @@ impl WorkRuntime {
     }
 }
 
+fn guard_sources(spec: &WorkSpec, input: &ExecutionInput) -> Vec<RecordPin> {
+    spec.sources()
+        .into_iter()
+        .chain(input.guard_sources())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn validate_tool_grant(
+    store: &super::store::WorkStore,
+    input: &ExecutionInput,
+    spec: &WorkSpec,
+    grant: &ExecutionTool,
+) -> anyhow::Result<()> {
+    let mandate = &spec.definition.mandate;
+    let feat = grant.tool.feature.as_str();
+    match grant.operation {
+        Some(op @ (ExecutionOperation::Graph | ExecutionOperation::Delegate)) => {
+            let mode = if op == ExecutionOperation::Graph {
+                WorkOrchestration::Graph
+            } else {
+                WorkOrchestration::Delegate
+            };
+            anyhow::ensure!(
+                crate::work::contracts::orchestration_compiled(mode)
+                    && mandate.orchestration.contains(&mode)
+                    && feat == mode.feature(),
+                "child execution outside work mandate"
+            );
+        }
+        Some(
+            op @ (ExecutionOperation::ProjectRead
+            | ExecutionOperation::ProjectWrite
+            | ExecutionOperation::ProjectShell
+            | ExecutionOperation::CodeEvidence),
+        ) => {
+            let project = super::CodingProject::from_resources(&mandate.resources)
+                .ok_or_else(|| anyhow::anyhow!("coding project required"))?;
+            let work_id = input.run.work.expect("work binding").work_id;
+            let env: Stored<super::EnvironmentRecord> =
+                store.require(&format!("environment/{work_id}"))?;
+            let (action, req_feat) = match op {
+                ExecutionOperation::ProjectWrite => {
+                    (WorkAction::ModifyFiles, crate::features::WORKSPACE_WRITE)
+                }
+                ExecutionOperation::ProjectShell if project.shell => {
+                    (WorkAction::ExecuteShell, crate::features::PROCESS_SHELL)
+                }
+                ExecutionOperation::ProjectRead => {
+                    (WorkAction::Read, crate::features::WORKSPACE_READ)
+                }
+                ExecutionOperation::CodeEvidence => {
+                    (WorkAction::SaveArtifact, crate::features::ORCHESTRATION_WORK)
+                }
+                _ => anyhow::bail!("invalid coding grant"),
+            };
+            anyhow::ensure!(
+                env.value.work == work_id
+                    && env.value.repository == project.repository
+                    && env.value.base == project.base
+                    && input.environment_id.as_deref() == Some(&env.value.id)
+                    && mandate.actions.contains(&action)
+                    && feat == req_feat
+                    && mandate.features.contains_feature_id(req_feat),
+                "coding operation outside mandate"
+            );
+        }
+        _ => {
+            anyhow::ensure!(
+                !matches!(
+                    feat,
+                    crate::features::ORCHESTRATION_DELEGATE
+                        | crate::features::ORCHESTRATION_WORKFLOW
+                        | crate::features::PROCESS_SHELL
+                        | crate::features::WORKSPACE_WRITE
+                ),
+                "root work grant cannot start child execution or mutate the workspace"
+            );
+            if let Some(op) = grant.operation {
+                anyhow::ensure!(
+                    feat == crate::features::ORCHESTRATION_WORK
+                        && grant.commands.is_none()
+                        && (op != ExecutionOperation::SaveArtifact
+                            || (mandate.actions.contains(&WorkAction::SaveArtifact)
+                                && mandate.resources.contains(&WorkResource::WorkArtifacts))),
+                    "invalid work operation grant"
+                );
+            } else if grant.commands.is_none() {
+                anyhow::ensure!(
+                    mandate.actions.contains(&WorkAction::Read)
+                        && matches!(
+                            grant.tool.effect.effect_class,
+                            crate::runtime::graph::model::EffectClass::Pure
+                                | crate::runtime::graph::model::EffectClass::ReadOnly
+                        ),
+                    "work tool exceeds read-only mandate"
+                );
+            } else {
+                for cmd in grant.commands.iter().flatten() {
+                    let req = match cmd.as_str() {
+                        "inspect" | "read" | "relations" | "recall" | "search_history"
+                        | "history" | "find_type" | "list_types" | "find_action"
+                        | "actions_for" => WorkAction::Read,
+                        "save_note" | "save" | "relate" => WorkAction::SaveArtifact,
+                        _ => anyhow::bail!("context operation is outside root work authority"),
+                    };
+                    anyhow::ensure!(
+                        mandate.actions.contains(&req),
+                        "context operation exceeds work mandate"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate(state: &WorkState, input: &ExecutionInput) -> WorkResult<()> {
     if state.binding() != input.run.work
         || state.active_run.as_deref() != Some(&input.run.run_id)
@@ -438,6 +448,32 @@ struct WorkAuthority {
 impl WorkAuthority {
     fn id(&self) -> WorkId {
         self.input.run.work.expect("work binding").work_id
+    }
+    async fn with_gate<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Self, std::sync::MutexGuard<'_, WorkControl>) -> anyhow::Result<T>
+            + Send
+            + 'static,
+    ) -> anyhow::Result<T> {
+        let owner = self.clone();
+        self.engine
+            .blocking(move || {
+                let guard = owner.gate.lock().unwrap_or_else(|e| e.into_inner());
+                op(&owner, guard)
+            })
+            .await
+    }
+    fn settle_op(
+        control: &mut WorkControl,
+        operation: mmdb::native_memory::OperationId,
+        result: WorkResult<()>,
+    ) -> anyhow::Result<()> {
+        if result.is_err() {
+            control.uncertain = Some(operation);
+        } else if control.uncertain == Some(operation) {
+            control.uncertain = None;
+        }
+        result.map_err(Into::into)
     }
     fn check(&self, control: &WorkControl) -> anyhow::Result<WorkSpec> {
         anyhow::ensure!(control.uncertain.is_none(), ExecutionStop::Revoked);
@@ -543,143 +579,102 @@ impl ExecutionAuthority for WorkAuthority {
         }
     }
     async fn admit_model(&self, call: ModelCall) -> anyhow::Result<()> {
-        let owner = self.clone();
-        self.engine
-            .blocking(move || {
-                let mut control = owner.gate.lock().unwrap_or_else(|e| e.into_inner());
-                let spec = owner.check(&control)?;
-                anyhow::ensure!(
-                    call.run_id == owner.input.run.run_id,
-                    "model call belongs to another run"
-                );
-                let context = owner.engine.database.context(owner.engine.access.clone())?;
-                let sources = spec
-                    .sources()
-                    .into_iter()
-                    .chain(owner.input.guard_sources())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                let _sources = context
-                    .validate_current_guard(&sources, None, None)
-                    .map_err(|_| ExecutionStop::SourceUnavailable)?;
-                let operation = super::usage::usage_operation(&owner.input.run.run_id, &call.id);
-                let result = owner.engine.store.reserve_model(
-                    owner.id(),
-                    call,
-                    &spec.definition.mandate.budget,
-                );
-                if matches!(result, Err(WorkError::Storage(_))) {
-                    control.uncertain = Some(operation);
-                }
-                result.map_err(|error| match error {
-                    WorkError::BudgetExhausted => ExecutionStop::Budget.into(),
-                    WorkError::UsageUncertain => ExecutionStop::UsageUncertain.into(),
-                    other => other.into(),
-                })
+        self.with_gate(move |owner, mut control| {
+            let spec = owner.check(&control)?;
+            anyhow::ensure!(
+                call.run_id == owner.input.run.run_id,
+                "model call belongs to another run"
+            );
+            let context = owner.engine.database.context(owner.engine.access.clone())?;
+            let sources = guard_sources(&spec, &owner.input);
+            let _sources = context
+                .validate_current_guard(&sources, None, None)
+                .map_err(|_| ExecutionStop::SourceUnavailable)?;
+            let operation = super::usage::usage_operation(&owner.input.run.run_id, &call.id);
+            let result = owner.engine.store.reserve_model(
+                owner.id(),
+                call,
+                &spec.definition.mandate.budget,
+            );
+            if matches!(result, Err(WorkError::Storage(_))) {
+                control.uncertain = Some(operation);
+            }
+            result.map_err(|error| match error {
+                WorkError::BudgetExhausted => ExecutionStop::Budget.into(),
+                WorkError::UsageUncertain => ExecutionStop::UsageUncertain.into(),
+                other => other.into(),
             })
-            .await
+        })
+        .await
     }
     async fn settle_model(&self, id: &str, usage: Option<TokenUsage>) -> anyhow::Result<()> {
-        let owner = self.clone();
         let id = id.to_owned();
-        self.engine
-            .blocking(move || {
-                let mut control = owner.gate.lock().unwrap_or_else(|e| e.into_inner());
-                let result =
-                    owner
-                        .engine
-                        .store
-                        .settle_model(owner.id(), &id, &owner.input.run.run_id, usage);
-                let operation = super::usage::usage_operation(&owner.input.run.run_id, &id);
-                if result.is_err() {
-                    control.uncertain = Some(operation);
-                } else if control.uncertain == Some(operation) {
-                    control.uncertain = None;
-                }
-                result.map_err(Into::into)
-            })
-            .await
+        self.with_gate(move |owner, mut control| {
+            let result = owner
+                .engine
+                .store
+                .settle_model(owner.id(), &id, &owner.input.run.run_id, usage);
+            let operation = super::usage::usage_operation(&owner.input.run.run_id, &id);
+            Self::settle_op(&mut control, operation, result)
+        })
+        .await
     }
     async fn admit_tool(&self) -> anyhow::Result<()> {
-        let owner = self.clone();
-        self.engine
-            .blocking(move || {
-                let control = owner.gate.lock().unwrap_or_else(|e| e.into_inner());
-                let spec = owner.check(&control)?;
-                let context = owner.engine.database.context(owner.engine.access.clone())?;
-                context
-                    .validate_current(
-                        &spec
-                            .sources()
-                            .into_iter()
-                            .chain(owner.input.guard_sources())
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .into_iter()
-                            .collect::<Vec<_>>(),
-                        None,
-                    )
-                    .map_err(|_| ExecutionStop::SourceUnavailable)?;
-                Ok(())
-            })
-            .await
+        self.with_gate(move |owner, control| {
+            let spec = owner.check(&control)?;
+            let context = owner.engine.database.context(owner.engine.access.clone())?;
+            context
+                .validate_current(&guard_sources(&spec, &owner.input), None)
+                .map_err(|_| ExecutionStop::SourceUnavailable)?;
+            Ok(())
+        })
+        .await
     }
     async fn inputs_delivered(&self, history: RecordPin) -> anyhow::Result<()> {
-        let owner = self.clone();
-        self.engine
-            .blocking(move || {
-                let mut control = owner.gate.lock().unwrap_or_else(|e| e.into_inner());
-                let id = owner.id();
-                let round: Stored<ExecutionRound> = owner
-                    .engine
-                    .store
-                    .require(&round_key(id, &owner.input.run.run_id))?;
-                if round.value.history.as_ref() == Some(&history) {
-                    owner.engine.store.state.confirm_durable()?;
-                    if control.uncertain == Some(owner.delivered_operation()) {
-                        control.uncertain = None;
-                    }
-                    control.state = Some(owner.engine.store.work(id)?);
-                    return Ok(());
-                }
-                let state = owner.engine.store.work(id)?;
-                let operation_id = owner.delivered_operation();
-                let result = owner.engine.internal_locked(
-                    id,
-                    state.revision,
-                    operation_id,
-                    InternalAction::DeliverInputs {
-                        binding: owner.input.run.work.expect("binding"),
-                        run_id: owner.input.run.run_id.clone(),
-                        history,
-                    },
-                );
-                owner
-                    .engine
-                    .refresh_control(&mut control, operation_id, &result);
-                result?;
-                Ok(())
-            })
-            .await
-    }
-    async fn finish_active(&self, elapsed_ms: u64) -> anyhow::Result<()> {
-        let owner = self.clone();
-        self.engine
-            .blocking(move || {
-                let mut control = owner.gate.lock().unwrap_or_else(|e| e.into_inner());
-                let result = owner.engine.store.finish_active(
-                    owner.id(),
-                    &owner.input.run.run_id,
-                    elapsed_ms,
-                );
-                let operation = super::usage::active_operation(&owner.input.run.run_id);
-                if result.is_err() {
-                    control.uncertain = Some(operation);
-                } else if control.uncertain == Some(operation) {
+        self.with_gate(move |owner, mut control| {
+            let id = owner.id();
+            let round: Stored<ExecutionRound> = owner
+                .engine
+                .store
+                .require(&round_key(id, &owner.input.run.run_id))?;
+            if round.value.history.as_ref() == Some(&history) {
+                owner.engine.store.state.confirm_durable()?;
+                if control.uncertain == Some(owner.delivered_operation()) {
                     control.uncertain = None;
                 }
-                result.map_err(Into::into)
-            })
-            .await
+                control.state = Some(owner.engine.store.work(id)?);
+                return Ok(());
+            }
+            let state = owner.engine.store.work(id)?;
+            let operation_id = owner.delivered_operation();
+            let result = owner.engine.internal_locked(
+                id,
+                state.revision,
+                operation_id,
+                InternalAction::DeliverInputs {
+                    binding: owner.input.run.work.expect("binding"),
+                    run_id: owner.input.run.run_id.clone(),
+                    history,
+                },
+            );
+            owner
+                .engine
+                .refresh_control(&mut control, operation_id, &result);
+            result?;
+            Ok(())
+        })
+        .await
+    }
+    async fn finish_active(&self, elapsed_ms: u64) -> anyhow::Result<()> {
+        self.with_gate(move |owner, mut control| {
+            let result = owner.engine.store.finish_active(
+                owner.id(),
+                &owner.input.run.run_id,
+                elapsed_ms,
+            );
+            let operation = super::usage::active_operation(&owner.input.run.run_id);
+            Self::settle_op(&mut control, operation, result)
+        })
+        .await
     }
 }

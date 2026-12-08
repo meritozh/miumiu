@@ -1,12 +1,18 @@
 use super::{contracts::*, model::*};
+#[cfg(feature = "feature-work")]
 use miumiu_core::WorkId;
+#[cfg(feature = "feature-work")]
 use mmdb::native_memory::OperationId;
-use mmdb::{StateMutation, StatePage, StateStore};
+#[cfg(feature = "feature-work")]
+use mmdb::{StateMutation, StatePage};
+use mmdb::StateStore;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(feature = "feature-work")]
 use std::sync::Arc;
 
 pub(crate) const NAMESPACE: &str = "runtime.work_v1";
 const SCHEMA_KEY: &str = "meta/schema";
+#[cfg(feature = "feature-work")]
 const CURSOR_KEY: &str = "meta/change_cursor";
 
 #[derive(Serialize, Deserialize)]
@@ -65,24 +71,28 @@ pub(super) fn require_empty_namespace(
     Ok(())
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Serialize, Deserialize)]
 struct OperationRecord {
     digest: String,
     receipt: WorkReceipt,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Serialize, Deserialize)]
 struct IndexEntry {
     work_id: WorkId,
     revision: u64,
 }
 
+#[cfg(feature = "feature-work")]
 pub(crate) enum CommitResult {
     Committed(WorkReceipt),
     CursorConflict,
     OperationConflict,
 }
 
+#[cfg(feature = "feature-work")]
 #[derive(Clone)]
 pub(crate) struct WorkStore {
     pub(super) state: Arc<StateStore>,
@@ -90,6 +100,7 @@ pub(crate) struct WorkStore {
     pub fail_commit_ack: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg(feature = "feature-work")]
 impl WorkStore {
     pub fn open(state: Arc<StateStore>, owner: &str) -> WorkResult<Self> {
         validate_existing_storage(&state)?;
@@ -469,6 +480,7 @@ impl WorkStore {
     }
 }
 
+#[cfg(feature = "feature-work")]
 fn cursor_text(cursor: Option<Vec<u8>>) -> WorkResult<Option<String>> {
     cursor
         .map(|bytes| {
@@ -477,6 +489,7 @@ fn cursor_text(cursor: Option<Vec<u8>>) -> WorkResult<Option<String>> {
         .transpose()
 }
 
+#[cfg(feature = "feature-work")]
 fn record_mutation(id: WorkId, record: &RecordChange) -> WorkResult<StateMutation> {
     match record {
         RecordChange::Spec(v) => put(numbered(id, "spec", v.revision), v, 0),
@@ -501,6 +514,7 @@ fn record_mutation(id: WorkId, record: &RecordChange) -> WorkResult<StateMutatio
     }
 }
 
+#[cfg(feature = "feature-work")]
 fn index_keys(work: &WorkState) -> Vec<String> {
     let mut keys = vec![format!(
         "list/all/{:020}/{:020}/{}",
@@ -517,18 +531,23 @@ fn index_keys(work: &WorkState) -> Vec<String> {
     keys
 }
 
+#[cfg(feature = "feature-work")]
 pub(crate) fn work_key(id: WorkId) -> String {
     format!("work/{id}/current")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn numbered(id: WorkId, kind: &str, number: u64) -> String {
     format!("work/{id}/{kind}/{number:020}")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn round_key(id: WorkId, run: &str) -> String {
     format!("work/{id}/round/{run}")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn report_key(id: WorkId, run: &str) -> String {
     format!("work/{id}/report/{run}")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn evidence_key(
     id: WorkId,
     cycle: u64,
@@ -537,10 +556,12 @@ pub(crate) fn evidence_key(
     let digest = blake3::hash(&serde_json::to_vec(pin)?).to_hex();
     Ok(format!("work/{id}/evidence/{cycle:020}/{digest}"))
 }
+#[cfg(feature = "feature-work")]
 fn operation_key(id: OperationId) -> String {
     format!("operation/{id}")
 }
 
+#[cfg(feature = "feature-work")]
 fn put<T: Serialize>(key: String, value: &T, expected_revision: u64) -> WorkResult<StateMutation> {
     let value = serde_json::to_value(value)?;
     if serde_json::to_vec(&value)?.len() > MAX_COMMAND_BYTES {
@@ -557,6 +578,7 @@ fn decode<T: DeserializeOwned>(value: serde_json::Value) -> WorkResult<T> {
     serde_json::from_value(value).map_err(|e| WorkError::Corrupt(e.to_string()))
 }
 
+#[cfg(feature = "feature-work")]
 fn page_size(limit: usize) -> WorkResult<usize> {
     match limit {
         0 => Ok(DEFAULT_PAGE_SIZE),
@@ -565,10 +587,12 @@ fn page_size(limit: usize) -> WorkResult<usize> {
     }
 }
 
+#[cfg(feature = "feature-work")]
 pub(super) fn harness_guard_key(id: WorkId) -> String {
     format!("dispatch_guard/{id}")
 }
 
+#[cfg(feature = "feature-work")]
 fn harness_guard(
     state: &StateStore,
     binding: miumiu_core::WorkBinding,
@@ -626,6 +650,7 @@ fn harness_guard(
 
 /// Read the fence before examining authority. Any Work change between these
 /// reads and the caller's commit invalidates its compare-and-swap.
+#[cfg(feature = "feature-work")]
 pub(crate) fn harness_dispatch_guard(
     state: &StateStore,
     binding: miumiu_core::WorkBinding,
@@ -636,9 +661,7 @@ pub(crate) fn harness_dispatch_guard(
     Ok(mutation)
 }
 
-/// A result remains evidence even after Work changes. Capture whether it is
-/// eligible to propose delivery and fence that observation in the same commit
-/// as the attempt outcome. The Work domain validates again before publishing.
+#[cfg(feature = "feature-work")]
 pub(crate) fn harness_result_guard(
     state: &StateStore,
     binding: miumiu_core::WorkBinding,

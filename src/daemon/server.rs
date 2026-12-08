@@ -622,6 +622,7 @@ async fn session_snapshot_handler(
         .try_create_session(&session_id)
         .await
         .map_err(|e| ApiError::graph("openSession", &e))?;
+    #[cfg(feature = "feature-work")]
     if let Some(intake) = runtime.work_intake() {
         intake
             .repair_session(&session_id)
@@ -3027,6 +3028,7 @@ async fn replay_chat_receipt(
             crate::runtime::run::RunStatus::Interrupted
         }
     });
+    #[cfg(feature = "feature-work")]
     let work_receipts = match runtime.work_intake() {
         Some(intake) => match intake.receipts(&receipt.session_id, &receipt.message_id).await {
             Ok(r) => r,
@@ -3034,6 +3036,8 @@ async fn replay_chat_receipt(
         },
         None => vec![],
     };
+    #[cfg(not(feature = "feature-work"))]
+    let work_receipts = Vec::<serde_json::Value>::new();
     let req_id = receipt.request_id.clone();
     let msg_id = receipt.message_id.clone();
     let mut response = Json(json!({

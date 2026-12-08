@@ -48,8 +48,6 @@ impl WorkTools {
     fn owned(&self, pin: &RecordPin) -> WorkResult<ContentRecord> {
         self.runtime.context.owned(self.work(), pin)
     }
-    /// Single-write tools can prove a bad source had no effect up to the
-    /// first write. Errors from the save itself retain their normal outcome.
     fn save_derived(
         &self,
         identity: String,
@@ -64,7 +62,15 @@ impl WorkTools {
                 ))
             })?;
         }
-        Ok(self.save(identity, kind, body, sources)?)
+        Ok(self.runtime.context.save(SaveContent {
+            identity,
+            work_id: Some(self.work()),
+            binding: self.input.run.work,
+            run_id: Some(self.input.run.run_id.clone()),
+            kind,
+            body,
+            sources,
+        })?)
     }
     fn save(
         &self,

@@ -13,7 +13,7 @@ fn create(f: &Fixture, budget: WorkBudget) -> WorkId {
 }
 fn reservation(f: &Fixture, id: WorkId) -> (WorkId, u64, OperationId, InternalAction) {
     if f.view(id).assignment.is_none() {
-        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: None, prior: None }).unwrap();
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: None }).unwrap();
     }
     (id, f.view(id).revision, OperationId::new(), InternalAction::ReserveRound {
         binding: f.view(id).assignment.unwrap(),
@@ -277,7 +277,7 @@ async fn usage_budgets_uncertain_reopen_and_cumulative_defaults() {
     mh.model_call(1, ModelCallKind::Task, 10, 100).await.unwrap().settle(None).await.unwrap();
     assert!(mh.model_call(2, ModelCallKind::Task, 10, 100).await.is_err());
     assert_eq!(f.view(mid).usage.unsettled_calls, 1);
-    f.internal(mid, InternalAction::FinishRound { binding: minp.run.work.unwrap(), run_id: minp.run.run_id, outcome: RoundOutcome::Interrupted, parked_child: None, unclaimed: false }).unwrap();
+    f.internal(mid, InternalAction::FinishRound { binding: minp.run.work.unwrap(), run_id: minp.run.run_id, outcome: RoundOutcome::Interrupted }).unwrap();
     drop((mh, mstart, mdel));
     f = f.reopen();
     f.command(mid, WorkUserAction::Retry).unwrap();
@@ -345,7 +345,7 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
     assert!(model.requests().iter().all(|r| r.max_tokens.is_some()) && f.view(id).outcome.is_none());
     let stored = RunEngine::new(f.runtime.clone()).get_run(&input.run.run_id).unwrap().unwrap();
     assert_eq!((stored.kind, stored.status), (RunKind::Work, crate::runtime::run::RunStatus::Completed));
-    f.internal(id, InternalAction::FinishRound { binding: input.run.work.unwrap(), run_id: input.run.run_id.clone(), outcome: RoundOutcome::Succeeded, parked_child: None, unclaimed: false }).unwrap();
+    f.internal(id, InternalAction::FinishRound { binding: input.run.work.unwrap(), run_id: input.run.run_id.clone(), outcome: RoundOutcome::Succeeded }).unwrap();
     assert!(f.view(id).recovery.contains(&RecoveryReason::MissingReport));
     f.command(id, WorkUserAction::Retry).unwrap();
     let (rid, rrev, rop, raction) = reservation(&f, id);

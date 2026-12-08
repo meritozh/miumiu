@@ -424,76 +424,8 @@ pub(crate) fn internal(
         binding,
         run_id,
         outcome,
-        parked_child,
-        unclaimed,
     } = action
     {
-        let state = &snapshot.state;
-        if *unclaimed {
-            let round = checked_round(snapshot, binding, run_id)?;
-            if state.active_run.as_deref() != Some(run_id)
-                || state.binding() != Some(*binding)
-                || state.spec_revision != round.value.spec_revision
-                || state.control_revision != round.value.control_revision
-                || state.pause.is_some()
-                || state.stop_requested
-                || !state.recovery.is_empty()
-                || state.outcome.is_some()
-                || !matches!(round.value.status, RoundStatus::Reserved)
-                || snapshot.report.is_some()
-                || round.value.history.is_some()
-                || (state.assignment.is_none() && state.current_continuation().is_none())
-            {
-                return Err(WorkError::StaleExecution);
-            }
-            let mut change = finish_round(
-                snapshot,
-                binding,
-                run_id,
-                RoundOutcome::Interrupted,
-                now,
-                sources_current,
-            )?;
-            change.state.recovery.remove(&RecoveryReason::Interrupted);
-            change.state.continuation = state.continuation.clone();
-            return Ok(change);
-        }
-        if let Some(child) = parked_child {
-            let round = checked_round(snapshot, binding, run_id)?;
-            if state.active_run.as_deref() != Some(run_id)
-                || state.binding() != Some(*binding)
-                || state.spec_revision != round.value.spec_revision
-                || state.control_revision != round.value.control_revision
-                || state.pause.is_some()
-                || state.outcome.is_some()
-                || !state.recovery.is_empty()
-                || state.stop_requested
-                || state.current_delivery.is_some()
-                || state.attention.is_some()
-                || snapshot.report.is_some()
-            {
-                return Err(WorkError::StaleExecution);
-            }
-            let mut change = finish_round(
-                snapshot,
-                binding,
-                run_id,
-                RoundOutcome::Interrupted,
-                now,
-                sources_current,
-            )?;
-            change.state.recovery.remove(&RecoveryReason::Interrupted);
-            change.state.continuation = Some(Continuation {
-                run_id: run_id.clone(),
-                binding: *binding,
-                control_revision: state.control_revision,
-                spec_revision: state.spec_revision,
-                next_action: String::new(),
-                child: Some(child.clone()),
-                recovered: None,
-            });
-            return Ok(change);
-        }
         return finish_round(snapshot, binding, run_id, *outcome, now, sources_current);
     }
     let mut change = start(snapshot, WorkEventKind::Assigned, None, now)?;
@@ -551,44 +483,18 @@ pub(crate) fn internal(
         InternalAction::Assign {
             session_id,
             environment_id,
-            prior,
         } => {
             require_open(&change.state)?;
             if !change.state.can_run() {
-                return Err(if prior.is_some() {
-                    WorkError::StaleExecution
-                } else {
-                    WorkError::Blocked("work is not ready to assign")
-                });
+                return Err(WorkError::Blocked("work is not ready to assign"));
             }
             valid_identity(session_id)?;
             if let Some(environment) = environment_id {
                 valid_identity(environment)?;
             }
-            if let Some(prior_binding) = prior {
-                if change.state.binding() != Some(*prior_binding) {
-                    return Err(WorkError::StaleExecution);
-                }
-                change.event = WorkEventKind::ContinuationRecovered;
-                if let Some(cp) = &change.state.continuation {
-                    if cp.recovered.is_some()
-                        || cp.binding != *prior_binding
-                        || cp.spec_revision != change.state.spec_revision
-                        || cp.control_revision != change.state.control_revision
-                    {
-                        return Err(WorkError::StaleExecution);
-                    }
-                    change.run_id = Some(cp.run_id.clone());
-                }
-            }
             change.state.assignment_generation = next(change.state.assignment_generation)?;
             change.state.assignment = Some(AssignmentId::new());
             let binding = change.state.binding().expect("assignment was created");
-            if prior.is_some() {
-                if let Some(cp) = change.state.continuation.as_mut() {
-                    cp.recovered = Some(binding);
-                }
-            }
             change.records.push(RecordChange::Assignment(Assignment {
                 binding,
                 session_id: session_id.clone(),
@@ -1205,8 +1111,6 @@ fn apply_report(
                 spec_revision: change.state.spec_revision,
                 control_revision: change.state.control_revision,
                 next_action: next_action.clone(),
-                recovered: None,
-                child: None,
             });
             let mut sources = proposal.new_sources.clone();
             sources.sort();

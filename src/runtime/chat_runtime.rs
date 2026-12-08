@@ -177,7 +177,8 @@ impl SessionRuntime {
         self.context.drain_storage_jobs().await;
     }
 
-    pub(crate) async fn run_work(
+    #[cfg(feature = "feature-work")]
+pub(crate) async fn run_work(
         &self,
         start: crate::work::execution::WorkExecutionStart,
     ) -> anyhow::Result<RunRecord> {
@@ -313,6 +314,7 @@ struct TurnExecutionState {
 
 struct TurnExecutionInput {
     selection: crate::harness::HarnessSelection,
+    #[cfg(feature = "feature-work")]
     review: Option<crate::work::harness::WorkReview>,
     human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
     work: Option<crate::runtime::execution::ExecutionInput>,
@@ -708,6 +710,7 @@ impl SessionAgent {
             run,
             TurnExecutionInput {
                 selection,
+                #[cfg(feature = "feature-work")]
                 review: None,
                 human_input,
                 work: None,
@@ -830,6 +833,7 @@ impl SessionAgent {
                 context: context.clone(),
                 canonical: &input.canonical_user_parts,
                 model_parts: input.model_parts,
+                #[cfg(feature = "feature-work")]
                 review: input.review.as_ref(),
                 work: input.work.as_ref(),
                 lease: self.execution.as_ref().map(|s| s.handle()),
@@ -1089,6 +1093,7 @@ pub struct Runtime {
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
     session_runtime: Arc<SessionRuntime>,
+    #[cfg(feature = "feature-work")]
     work_services: Option<Arc<crate::composition::WorkRuntimeServices>>,
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
     queue_recovered: tokio::sync::OnceCell<()>,
@@ -1099,6 +1104,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(feature = "feature-work")]
     pub fn work(&self) -> crate::work::WorkResult<&Arc<crate::work::WorkRuntime>> {
         if !self.feature_snapshot().contains_feature_id(crate::features::ORCHESTRATION_WORK) {
             return Err(crate::work::WorkError::FeatureUnavailable);
@@ -1109,6 +1115,7 @@ impl Runtime {
             .ok_or(crate::work::WorkError::FeatureUnavailable)
     }
 
+    #[cfg(feature = "feature-work")]
     pub(crate) fn work_intake(&self) -> Option<&Arc<crate::work::intake::WorkIntake>> {
         self.work_services.as_ref().map(|s| &s.intake)
     }
@@ -1231,6 +1238,7 @@ impl Runtime {
             skills,
             mcp,
             workflows: workflow_runner,
+            #[cfg(feature = "feature-work")]
             work: work_services,
             cleanup,
         } = composition;
@@ -1247,6 +1255,7 @@ impl Runtime {
         let graph_engine = graph.as_ref().map(|g| g.engine.clone());
 
         let runtime = Self {
+            #[cfg(feature = "feature-work")]
             work_services,
             composition_cleanup: Mutex::new(Some(cleanup)),
             bundle_name: B::name(),
@@ -1591,6 +1600,7 @@ impl Runtime {
 
         let started = std::time::Instant::now();
         self.abort_all_turns().await;
+        #[cfg(feature = "feature-work")]
         let work_result = if let Some(work) = &self.work_services {
             work.driver
                 .stop(std::time::Duration::min(timeout.mul_f64(0.3), std::time::Duration::from_secs(5)))
@@ -1598,6 +1608,8 @@ impl Runtime {
         } else {
             Ok(())
         };
+        #[cfg(not(feature = "feature-work"))]
+        let work_result: anyhow::Result<()> = Ok(());
         let remaining = timeout.saturating_sub(started.elapsed());
         let shutdown = async {
             let drain_timeout = std::time::Duration::min(timeout.mul_f64(0.4), std::time::Duration::from_secs(10));

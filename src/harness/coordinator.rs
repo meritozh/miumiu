@@ -22,8 +22,9 @@ use crate::{
         run::RunContext,
         store::RuntimeStore,
     },
-    work::harness::WorkReview,
 };
+#[cfg(feature = "feature-work")]
+use crate::work::harness::WorkReview;
 use anyhow::{ensure, Context, Result};
 use mmdb::native_memory::Actor;
 use serde_json::json;
@@ -40,7 +41,9 @@ pub struct AttemptCoordinator {
     pub(super) store: Arc<RuntimeStore>,
     pub(super) context:
         std::sync::OnceLock<std::sync::Weak<crate::runtime::context::ContextCoordinator>>,
+    #[cfg(feature = "feature-work")]
     pub(crate) work: std::sync::OnceLock<std::sync::Weak<crate::work::driver::WorkDriver>>,
+    #[cfg(feature = "feature-work")]
     pub(super) work_runtime: std::sync::OnceLock<std::sync::Weak<crate::work::WorkRuntime>>,
     standing_orders: String,
 }
@@ -55,6 +58,7 @@ pub(crate) struct TurnRequest<'a> {
     pub context: Arc<ContextTurn>,
     pub canonical: &'a [ChatContentPart],
     pub model_parts: Vec<ChatContentPart>,
+    #[cfg(feature = "feature-work")]
     pub review: Option<&'a WorkReview>,
     pub work: Option<&'a ExecutionInput>,
     pub lease: Option<ExecutionHandle>,
@@ -92,7 +96,9 @@ impl AttemptCoordinator {
             ledger: AttemptLedger::new(store.shared_state()),
             store,
             context: Default::default(),
+            #[cfg(feature = "feature-work")]
             work: Default::default(),
+            #[cfg(feature = "feature-work")]
             work_runtime: Default::default(),
             standing_orders: orders,
         })
@@ -205,8 +211,19 @@ impl AttemptCoordinator {
             if let Some(lease) = &req.lease {
                 lease.validate_run(&req.run)?;
             }
-            let limits = req.review.map(|w| &w.budget);
-            let exclusion = req.review.and_then(|w| w.external_exclusion).or_else(|| {
+            #[cfg(feature = "feature-work")]
+            let (limits, review_exclusion, work_root) = (
+                req.review.map(|w| &w.budget),
+                req.review.and_then(|w| w.external_exclusion),
+                req.review.and_then(|w| w.root.as_deref()),
+            );
+            #[cfg(not(feature = "feature-work"))]
+            let (limits, review_exclusion, work_root): (
+                Option<&crate::work::WorkBudget>,
+                Option<&'static str>,
+                Option<&std::path::Path>,
+            ) = (None, None, None);
+            let exclusion = review_exclusion.or_else(|| {
                 req.canonical
                     .iter()
                     .any(|p| !matches!(p, ChatContentPart::Text { .. }))
@@ -237,7 +254,7 @@ impl AttemptCoordinator {
                 .evaluate(
                     &req.selection,
                     Requirements {
-                        work_root: req.review.and_then(|w| w.root.as_deref()),
+                        work_root,
                         is_work: req.work.is_some(),
                         needs_work_mutation: req.work.is_some_and(|w| w.environment_id.is_some()),
                         hard_model_budget: hard_budget,
@@ -261,13 +278,18 @@ impl AttemptCoordinator {
             };
             let driver = self.registry.driver(id);
             let mut package = if driver.is_some() {
-                if let Some(frame) = req.work {
-                    let review = req.review.context("missing Work disclosure scope")?;
-                    Package {
-                        epoch: req.context.coordinator.availability_epoch().await?,
-                        sources: frame.guard_sources(),
-                        prompt: review.prompt(frame).await?,
+                if let Some(_frame) = req.work {
+                    #[cfg(feature = "feature-work")]
+                    {
+                        let review = req.review.context("missing Work disclosure scope")?;
+                        Package {
+                            epoch: req.context.coordinator.availability_epoch().await?,
+                            sources: _frame.guard_sources(),
+                            prompt: review.prompt(_frame).await?,
+                        }
                     }
+                    #[cfg(not(feature = "feature-work"))]
+                    anyhow::bail!("missing Work disclosure scope")
                 } else {
                     Package::chat(
                         &req.context,
@@ -459,6 +481,7 @@ impl AttemptCoordinator {
                 anyhow::bail!("harness {:?}: {}", record.phase, detail)
             }
             if driver.is_some() {
+                #[cfg(feature = "feature-work")]
                 if let (Some(review), Some(work)) = (req.review, req.work) {
                     let proposal = record
                         .report

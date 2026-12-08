@@ -121,7 +121,7 @@ impl Fixture {
     }
     fn start(&self, id: WorkId) -> Round {
         if self.view(id).assignment.is_none() {
-            self.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: None, prior: None }).unwrap();
+            self.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: None }).unwrap();
         }
         let round = Round {
             binding: self.view(id).assignment.unwrap(),
@@ -142,7 +142,7 @@ impl Fixture {
         self.internal(round.binding.work_id, InternalAction::Report { binding: round.binding, run_id: round.id.clone(), proposal })
     }
     fn finish(&self, round: &Round, outcome: RoundOutcome) -> WorkResult<WorkReceipt> {
-        self.internal(round.binding.work_id, InternalAction::FinishRound { binding: round.binding, run_id: round.id.clone(), outcome, parked_child: None, unclaimed: false })
+        self.internal(round.binding.work_id, InternalAction::FinishRound { binding: round.binding, run_id: round.id.clone(), outcome })
     }
     fn reviewable(&self, id: WorkId) -> WorkView {
         let round = self.start(id);
@@ -373,7 +373,7 @@ fn stale_and_untrusted_inputs_cannot_complete_or_authorize_work() {
     let old_report = f.report(&old, ReportNext::Deliver, vec![]);
     f.finish(&old, RoundOutcome::Interrupted).unwrap();
     f.command(id3, WorkUserAction::Retry).unwrap();
-    f.internal(id3, InternalAction::Assign { session_id: format!("worker-{id3}"), environment_id: None, prior: None }).unwrap();
+    f.internal(id3, InternalAction::Assign { session_id: format!("worker-{id3}"), environment_id: None }).unwrap();
     let cur = f.start(id3);
     assert!(cur.binding.assignment_generation > old.binding.assignment_generation);
     f.propose(&old, old_report).unwrap();

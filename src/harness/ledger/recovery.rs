@@ -252,7 +252,8 @@ impl AttemptLedger {
         store: &RuntimeStore,
         runs: &RunEngine,
         context: &ContextCoordinator,
-        work_driver: Option<&crate::work::driver::WorkDriver>,
+        #[cfg(feature = "feature-work")] work_driver: Option<&crate::work::driver::WorkDriver>,
+        #[cfg(not(feature = "feature-work"))] _work_driver: Option<&()>,
         key: &AttemptKey,
     ) -> Result<()> {
         let current = self.current(&key.run_id)?.context("attempt missing")?;
@@ -268,12 +269,18 @@ impl AttemptLedger {
             return Ok(());
         }
         self.replay_one(store, runs, context, &current).await?;
+        #[cfg(feature = "feature-work")]
         if current.work.is_some() {
             work_driver
                 .context("Work owner unavailable; projection remains pending")?
                 .reconcile_attempt(&current)
                 .await?;
         }
+        #[cfg(not(feature = "feature-work"))]
+        ensure!(
+            current.work.is_none(),
+            "Work owner unavailable; projection remains pending"
+        );
         Ok(())
     }
 
