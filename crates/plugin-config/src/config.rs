@@ -532,7 +532,7 @@ fn load_config_impl(
             let status = codex_status.as_ref().expect("Codex status must be loaded for a Codex route");
             if !status.chatgpt_logged_in {
                 return Err(ConfigError::Validation(format!(
-                    "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; run `codex login` or `miumiu setup`",
+                    "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; run `codex login`",
                     status.detail
                 )));
             }

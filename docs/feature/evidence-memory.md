@@ -191,7 +191,6 @@ Exact snapshot uploads and artifact/source downloads use dedicated bounded raw-b
 routes rather than base64 fields in the generic JSON protocol. Downloads are streamed
 to a `0600` no-overwrite staging file and accepted only after their declared length
 and BLAKE3 digest verify. Ordinary memory commands connect to the daemon and start it if necessary. Reset requires stopping the service.
-TUI recall uses `/memory <query>` and retraction uses `/memory retract <typed-id>`.
 
 Passage files are strict snake_case JSON arrays. Ordinals are increasing and unique
 for the whole snapshot; ranges are non-empty half-open intervals:

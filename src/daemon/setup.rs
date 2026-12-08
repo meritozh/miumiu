@@ -35,7 +35,7 @@ pub(crate) fn setup_provider_options() -> Vec<SetupProviderOption> {
                 label: meta.label.to_string(),
                 uses_subscription: pid.uses_subscription(),
                 default_base_url: meta.default_base_url.to_string(),
-                default_model: crate::transport::setup::default_model_for(pid).to_string(),
+                default_model: meta.default_model.to_string(),
             }
         })
         .collect()
@@ -185,11 +185,6 @@ where
         let _ = std::fs::remove_file(&staging);
     }
     result
-}
-
-#[cfg(test)]
-pub(crate) fn persist_choices(paths: &RuntimePaths, request: &SetupRequest) -> anyhow::Result<()> {
-    persist_choices_impl(paths, request, false)
 }
 
 fn persist_choices_impl(

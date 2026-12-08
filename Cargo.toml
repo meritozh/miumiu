@@ -118,10 +118,6 @@ sse-stream = "0.2"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
-ratatui = { version = "0.30", default-features = false, features = ["all-widgets", "crossterm_0_28", "layout-cache", "macros", "underline-color"] }
-crossterm = "0.28"
-pulldown-cmark = "0.13.4"
-unicode-width = "0.2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

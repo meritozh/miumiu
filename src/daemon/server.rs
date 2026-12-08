@@ -1505,7 +1505,7 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
                 label: meta.label.to_string(),
                 uses_subscription: pid.uses_subscription(),
                 default_base_url: meta.default_base_url.to_string(),
-                default_model: crate::transport::setup::default_model_for(*pid).to_string(),
+                default_model: meta.default_model.to_string(),
                 base_url,
                 has_api_key,
                 api_key_masked: config_key.as_deref().map(mask_api_key),
@@ -1774,7 +1774,7 @@ async fn settings_update_handler(
                 apply_chat_route_update(llm, has_existing_routes, route)?;
             } else if providers_changed && !has_existing_routes {
                 if let Some(pid) = first_authenticated_patched_provider(llm, &normalized_providers) {
-                    let model_id = crate::transport::setup::default_model_for(pid);
+                    let model_id = pid.meta().default_model;
                     let routing = super::setup::ensure_obj(llm, "routing", "llm.routing")?;
                     for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
                         routing.insert(task.into(), json!({ "provider": pid.as_route_name(), "model": model_id }));
@@ -3988,7 +3988,7 @@ mod tests {
 
         let providers = [("openai".to_string(), ProviderSettingsPatch { api_key: Some("sk-live-configured-1234".into()), ..Default::default() })].into_iter().collect();
         let res: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { providers, ..Default::default() }).await.unwrap();
-        let expected_model = crate::transport::setup::default_model_for(ProviderId::OpenAi);
+        let expected_model = ProviderId::OpenAi.meta().default_model;
         let route = res.settings.chat_route.expect("auto-populated chat route");
         assert!(res.saved && !res.restart_required && route.provider == "openai" && route.model == expected_model);
 

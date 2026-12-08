@@ -97,34 +97,15 @@ async fn run(cli: Cli) -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    // In TUI mode raw alternate-screen owns stdout, so redirect tracing to a log file.
-    if matches!(cli.command, Commands::Chat { plain: false } | Commands::Setup) {
-        let paths = resolve_paths();
-        paths.bootstrap_directories()?;
-        let log_path = Path::new(&paths.root).join("miumiu.log");
-        let file = std::fs::File::create(&log_path)?;
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(false)
-            .with_ansi(false)
-            .with_writer(std::sync::Arc::new(file))
-            .init();
-        return match cli.command {
-            Commands::Chat { .. } => miumiu::transport::tui::run(paths).await,
-            Commands::Setup => miumiu::transport::tui::run_setup(&paths).await,
-            _ => unreachable!(),
-        };
-    }
-
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .init();
 
     match cli.command {
-        Commands::Chat { .. } => run_chat().await,
-        Commands::Setup | Commands::Desktop => {
-            unreachable!("handled before tokio subscriber or runtime starts")
+        Commands::Chat => run_chat().await,
+        Commands::Desktop => {
+            unreachable!("handled before tokio runtime starts")
         }
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
