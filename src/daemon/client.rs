@@ -132,8 +132,7 @@ fn spawn_sse_connection<T: Send + 'static>(
     let task = tokio::spawn(async move {
         let mut stream = response.bytes_stream();
         let mut decoder = SseDecoder::default();
-        let mut terminal = false;
-        let mut failure_reported = false;
+        let (mut terminal, mut failure_reported) = (false, false);
         'stream: while let Some(chunk) = tokio::select! {
             _ = tx.closed() => None,
             chunk = stream.next() => chunk,
@@ -178,17 +177,12 @@ fn spawn_sse_connection<T: Send + 'static>(
                 break;
             }
         }
-        if let Some(message) = eof_error {
-            if !terminal && !failure_reported && !tx.is_closed() {
-                let _ = tx.send(Err(message.to_string())).await;
-            }
+        if let Some(message) = eof_error.filter(|_| !terminal && !failure_reported && !tx.is_closed()) {
+            let _ = tx.send(Err(message.to_string())).await;
         }
         on_close();
     });
-    OwnedEvents {
-        receiver: Some(rx),
-        task: Some(task),
-    }
+    OwnedEvents { receiver: Some(rx), task: Some(task) }
 }
 
 #[derive(Clone)]
@@ -219,9 +213,7 @@ async fn verify_daemon_health_identity(
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         match tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            http.get(&url)
-                .header(DAEMON_HEALTH_NONCE_HEADER, &nonce)
-                .send(),
+            http.get(&url).header(DAEMON_HEALTH_NONCE_HEADER, &nonce).send(),
         )
         .await
         {
@@ -237,10 +229,9 @@ async fn verify_daemon_health_identity(
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("")
                     .to_string();
-                let _health_body =
-                    collect_response_bytes(response, DAEMON_MAX_HEALTH_BODY_BYTES)
-                        .await
-                        .context("failed to read daemon /health payload")?;
+                let _health_body = collect_response_bytes(response, DAEMON_MAX_HEALTH_BODY_BYTES)
+                    .await
+                    .context("failed to read daemon /health payload")?;
                 let capability = read_capability(&paths.memory_operator_capability()).ok();
                 let proof_valid = capability.as_deref().is_some_and(|cap| {
                     verify_daemon_identity_proof(cap, DAEMON_API_VERSION, &paths.root, &nonce, &proof)
@@ -252,8 +243,7 @@ async fn verify_daemon_health_identity(
                 return Ok(capability.expect("proof_valid implies capability"));
             }
             Ok(Err(error)) if tokio::time::Instant::now() >= deadline => {
-                return Err(error)
-                    .with_context(|| format!("failed to verify daemon identity on 127.0.0.1:{port}"));
+                return Err(error).with_context(|| format!("failed to verify daemon identity on 127.0.0.1:{port}"));
             }
             Err(_) if tokio::time::Instant::now() >= deadline => {
                 anyhow::bail!("timed out verifying daemon identity on 127.0.0.1:{port}");
@@ -289,8 +279,7 @@ impl DaemonClient {
 
     pub async fn connect_for_setup(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let client = Self::connect_control(paths).await?;
-        let status: crate::daemon::protocol::ControlStatus =
-            client.get_json("/v1/setup/status", &[]).await?;
+        let status: crate::daemon::protocol::ControlStatus = client.get_json("/v1/setup/status", &[]).await?;
         anyhow::ensure!(
             status.api_version == DAEMON_API_VERSION && status.data_root == paths.root,
             "daemon setup endpoint belongs to a different data root or API version"
@@ -302,12 +291,9 @@ impl DaemonClient {
         &self,
         request: &crate::daemon::protocol::SetupRequest,
     ) -> anyhow::Result<crate::daemon::protocol::SetupResponse> {
-        let response: crate::daemon::protocol::SetupResponse =
-            self.post_json("/v1/setup", request).await?;
+        let response: crate::daemon::protocol::SetupResponse = self.post_json("/v1/setup", request).await?;
         if response.saved && !response.restart_required {
-            self.wait_for_bootstrap(false)
-                .await
-                .context("configuration saved, but daemon runtime did not become ready")?;
+            self.wait_for_bootstrap(false).await.context("configuration saved, but daemon runtime did not become ready")?;
         }
         Ok(response)
     }
@@ -315,10 +301,7 @@ impl DaemonClient {
     pub async fn connect_or_start(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let client = Self::connect_control(paths).await?;
         let bootstrap = client.wait_for_bootstrap(true).await?;
-        anyhow::ensure!(
-            bootstrap.api_version == DAEMON_API_VERSION,
-            "daemon API version mismatch"
-        );
+        anyhow::ensure!(bootstrap.api_version == DAEMON_API_VERSION, "daemon API version mismatch");
         anyhow::ensure!(
             bootstrap.data_root == paths.root,
             "daemon owns data root `{}`, expected `{}`",
@@ -333,28 +316,20 @@ impl DaemonClient {
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(2), self.bootstrap()).await {
                 Ok(Ok(bootstrap)) => {
-                    anyhow::ensure!(
-                        bootstrap.api_version == DAEMON_API_VERSION,
-                        "daemon API version mismatch"
-                    );
+                    anyhow::ensure!(bootstrap.api_version == DAEMON_API_VERSION, "daemon API version mismatch");
                     return Ok(bootstrap);
                 }
                 Ok(Err(error)) if fail_on_setup => {
                     if let Ok(resp) = self.client.get(format!("{}/health", self.base_url)).send().await {
                         if let Ok(val) = resp.json::<serde_json::Value>().await {
-                            anyhow::ensure!(
-                                val["status"] != "setup",
-                                "daemon requires configuration; run miumiu setup"
-                            );
+                            anyhow::ensure!(val["status"] != "setup", "daemon requires configuration; run miumiu setup");
                         }
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(error);
                     }
                 }
-                Err(_) if tokio::time::Instant::now() >= deadline => {
-                    anyhow::bail!("timed out waiting for daemon bootstrap");
-                }
+                Err(_) if tokio::time::Instant::now() >= deadline => anyhow::bail!("timed out waiting for daemon bootstrap"),
                 Ok(Err(error)) if tokio::time::Instant::now() >= deadline => return Err(error),
                 _ => {}
             }
@@ -370,14 +345,11 @@ impl DaemonClient {
             anyhow::ensure!(
                 started.started,
                 "failed to start required miumiu daemon: {}",
-                started
-                    .reason
-                    .unwrap_or_else(|| "unknown startup failure".to_string())
+                started.reason.unwrap_or_else(|| "unknown startup failure".to_string())
             );
         }
         let http = build_daemon_http_client();
-        let memory_operator_capability =
-            verify_daemon_health_identity(&http, config.port, paths).await?;
+        let memory_operator_capability = verify_daemon_health_identity(&http, config.port, paths).await?;
         Ok(Self {
             client: http,
             base_url: format!("http://127.0.0.1:{}", config.port),
@@ -390,10 +362,7 @@ impl DaemonClient {
     fn request(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let builder = builder
             .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
-            .header(
-                MEMORY_OPERATOR_CAPABILITY_HEADER,
-                &self.memory_operator_capability,
-            );
+            .header(MEMORY_OPERATOR_CAPABILITY_HEADER, &self.memory_operator_capability);
         match &self.auth_token {
             Some(token) => builder.bearer_auth(token),
             None => builder,
@@ -417,12 +386,17 @@ impl DaemonClient {
         serde_json::from_slice(&bytes).context("daemon returned invalid control-plane JSON")
     }
 
-    async fn decode_json<T: serde::de::DeserializeOwned>(
+    async fn decode_json<T: serde::de::DeserializeOwned>(&self, response: reqwest::Response) -> anyhow::Result<T> {
+        self.decode_json_limited(response, MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    async fn send_json<T: serde::de::DeserializeOwned>(
         &self,
-        response: reqwest::Response,
+        builder: reqwest::RequestBuilder,
+        max_bytes: usize,
     ) -> anyhow::Result<T> {
-        self.decode_json_limited(response, MAX_CONTROL_RESPONSE_BYTES)
-            .await
+        let response = self.request(builder).send().await?;
+        self.decode_json_limited(response, max_bytes).await
     }
 
     pub async fn bootstrap(&self) -> anyhow::Result<DaemonBootstrap> {
@@ -447,20 +421,13 @@ impl DaemonClient {
                     req = req.query(&[("cursor", c)]);
                 }
                 let response = self.request(req).send().await?;
-                if response.status() == reqwest::StatusCode::CONFLICT
-                    && cursor.is_some()
-                    && attempt < 2
-                {
+                if response.status() == reqwest::StatusCode::CONFLICT && cursor.is_some() && attempt < 2 {
                     break;
                 }
                 if !response.status().is_success() {
                     return self.decode_json(response).await;
                 }
-                let bytes = collect_response_bytes(
-                    response,
-                    crate::daemon::protocol::MAX_SESSION_PAGE_BYTES,
-                )
-                .await?;
+                let bytes = collect_response_bytes(response, crate::daemon::protocol::MAX_SESSION_PAGE_BYTES).await?;
                 let page: SessionSnapshot = serde_json::from_slice(&bytes)?;
                 anyhow::ensure!(page.session_id == session_id, "session page identity changed");
                 cursor = page.next_cursor.clone();
@@ -468,10 +435,7 @@ impl DaemonClient {
                 let Some(next) = &cursor else {
                     return Ok(snapshot);
                 };
-                anyhow::ensure!(
-                    seen_cursors.insert(next.clone()),
-                    "daemon repeated a session cursor"
-                );
+                anyhow::ensure!(seen_cursors.insert(next.clone()), "daemon repeated a session cursor");
             }
         }
         anyhow::bail!("session kept changing during pagination; retry opening it")
@@ -578,16 +542,8 @@ impl DaemonClient {
             .await
     }
 
-    pub async fn prefer_harness(
-        &self,
-        session: &str,
-        profile: Option<&str>,
-    ) -> anyhow::Result<serde_json::Value> {
-        self.post_json(
-            &format!("/v1/sessions/{}/harness", path_segment(session)?),
-            &serde_json::json!({ "profile": profile }),
-        )
-        .await
+    pub async fn prefer_harness(&self, session: &str, profile: Option<&str>) -> anyhow::Result<serde_json::Value> {
+        self.post_json(&format!("/v1/sessions/{}/harness", path_segment(session)?), &serde_json::json!({ "profile": profile })).await
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> anyhow::Result<()> {
@@ -595,47 +551,29 @@ impl DaemonClient {
         if self.base_url == "test://disconnected" {
             return Ok(());
         }
-        let Some(request_id) = self
-            .active_chat_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .cloned()
-        else {
+        let Some(request_id) = self.active_chat_requests.lock().unwrap_or_else(|e| e.into_inner()).get(session_id).cloned() else {
             return Ok(());
         };
-        let response = self
-            .request(
+        let _: serde_json::Value = self
+            .send_json(
                 self.client
                     .post(format!("{}/chat/{}/cancel", self.base_url, path_segment(session_id)?))
                     .header(DAEMON_REQUEST_ID_HEADER, request_id),
+                MAX_CONTROL_RESPONSE_BYTES,
             )
-            .send()
             .await?;
-        let _: serde_json::Value = self.decode_json(response).await?;
         Ok(())
     }
 
     fn clear_chat_request(&self, session_id: &str, request_id: &str) {
-        let mut active = self
-            .active_chat_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self.active_chat_requests.lock().unwrap_or_else(|e| e.into_inner());
         if active.get(session_id).is_some_and(|id| id == request_id) {
             active.remove(session_id);
         }
     }
 
-    pub async fn execute_memory(
-        &self,
-        command: &OperatorMemoryCommand,
-    ) -> anyhow::Result<MemoryResponse> {
-        let response = self
-            .request(self.client.post(format!("{}/memory/operator", self.base_url)).json(command))
-            .send()
-            .await?;
-        self.decode_json_limited(response, MAX_OPERATOR_RESPONSE_BYTES)
-            .await
+    pub async fn execute_memory(&self, command: &OperatorMemoryCommand) -> anyhow::Result<MemoryResponse> {
+        self.send_json(self.client.post(format!("{}/memory/operator", self.base_url)).json(command), MAX_OPERATOR_RESPONSE_BYTES).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -648,71 +586,37 @@ impl DaemonClient {
         media_type: &str,
         file_path: &Path,
     ) -> anyhow::Result<MemoryResponse> {
-        let file =
-            open_bounded_regular_file(file_path, MAX_ARTIFACT_SNAPSHOT_BYTES, "artifact snapshot")?;
+        let file = open_bounded_regular_file(file_path, MAX_ARTIFACT_SNAPSHOT_BYTES, "artifact snapshot")?;
         let byte_len = file.metadata()?.len();
         let query = crate::daemon::protocol::ArtifactUploadQuery {
             operation_id,
-            collection_id: crate::runtime::memory_record::record_ref_label(
-                RecordRef::ArtifactCollection(collection_id),
-            ),
+            collection_id: crate::runtime::memory_record::record_ref_label(RecordRef::ArtifactCollection(collection_id)),
             expected_collection_revision,
             observed_at_ms,
             media_type: media_type.to_string(),
         };
-        let request = self
-            .request(
-                self.client
-                    .post(format!("{}/memory/artifacts/snapshots", self.base_url))
-                    .query(&query)
-                    .header(reqwest::header::CONTENT_TYPE, media_type)
-                    .header(reqwest::header::CONTENT_LENGTH, byte_len)
-                    .body(reqwest::Body::wrap_stream(ReaderStream::new(
-                        tokio::fs::File::from_std(file),
-                    ))),
-            )
-            .send()
-            .await?;
-        self.decode_json_limited(request, MAX_OPERATOR_RESPONSE_BYTES)
-            .await
-    }
-
-    pub async fn download_artifact_snapshot(
-        &self,
-        snapshot_id: ArtifactSnapshotId,
-        output: &Path,
-    ) -> anyhow::Result<MemoryDownloadReceipt> {
-        self.download_memory_file(
-            &format!("/memory/artifacts/snapshots/{snapshot_id}/content"),
-            output,
-            MAX_ARTIFACT_SNAPSHOT_BYTES,
+        self.send_json(
+            self.client
+                .post(format!("{}/memory/artifacts/snapshots", self.base_url))
+                .query(&query)
+                .header(reqwest::header::CONTENT_TYPE, media_type)
+                .header(reqwest::header::CONTENT_LENGTH, byte_len)
+                .body(reqwest::Body::wrap_stream(ReaderStream::new(tokio::fs::File::from_std(file)))),
+            MAX_OPERATOR_RESPONSE_BYTES,
         )
         .await
     }
 
-    pub async fn download_evidence_source(
-        &self,
-        evidence_id: EvidenceId,
-        output: &Path,
-    ) -> anyhow::Result<MemoryDownloadReceipt> {
-        self.download_memory_file(
-            &format!("/memory/evidence/{evidence_id}/source"),
-            output,
-            MAX_EVIDENCE_TEXT_BYTES,
-        )
-        .await
+    pub async fn download_artifact_snapshot(&self, snapshot_id: ArtifactSnapshotId, output: &Path) -> anyhow::Result<MemoryDownloadReceipt> {
+        self.download_memory_file(&format!("/memory/artifacts/snapshots/{snapshot_id}/content"), output, MAX_ARTIFACT_SNAPSHOT_BYTES).await
     }
 
-    async fn download_memory_file(
-        &self,
-        path: &str,
-        output: &Path,
-        max_bytes: usize,
-    ) -> anyhow::Result<MemoryDownloadReceipt> {
-        let response = self
-            .request(self.client.get(format!("{}{}", self.base_url, path)))
-            .send()
-            .await?;
+    pub async fn download_evidence_source(&self, evidence_id: EvidenceId, output: &Path) -> anyhow::Result<MemoryDownloadReceipt> {
+        self.download_memory_file(&format!("/memory/evidence/{evidence_id}/source"), output, MAX_EVIDENCE_TEXT_BYTES).await
+    }
+
+    async fn download_memory_file(&self, path: &str, output: &Path, max_bytes: usize) -> anyhow::Result<MemoryDownloadReceipt> {
+        let response = self.request(self.client.get(format!("{}{path}", self.base_url))).send().await?;
         stream_verified_download(response, output, max_bytes).await
     }
 
@@ -722,11 +626,7 @@ impl DaemonClient {
 
     pub async fn runtime_events(&self, session_id: &str) -> anyhow::Result<OwnedRuntimeEvents> {
         let response = self
-            .request(
-                self.client
-                    .get(format!("{}/v1/events", self.base_url))
-                    .query(&[("sessionId", session_id), ("harness", "true")]),
-            )
+            .request(self.client.get(format!("{}/v1/events", self.base_url)).query(&[("sessionId", session_id), ("harness", "true")]))
             .send()
             .await?;
         if !response.status().is_success() {
@@ -740,10 +640,7 @@ impl DaemonClient {
                 };
                 match Self::parse_runtime_event(data) {
                     Ok(event) => SseAction::Emit(event, false),
-                    Err(error) => SseAction::Error {
-                        message: error.to_string(),
-                        stop: false,
-                    },
+                    Err(error) => SseAction::Error { message: error.to_string(), stop: false },
                 }
             },
             None,
@@ -751,85 +648,34 @@ impl DaemonClient {
         ))
     }
 
-    pub async fn work_create(
-        &self,
-        body: &crate::work::WorkCreateRequest,
-    ) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.work_post("/v1/work-items", body.operation_id, body)
-            .await
+    pub async fn work_create(&self, body: &crate::work::WorkCreateRequest) -> anyhow::Result<crate::work::WorkReceipt> {
+        self.work_post("/v1/work-items", body.operation_id, body).await
     }
 
-    pub async fn work_command(
-        &self,
-        id: miumiu_core::WorkId,
-        body: &crate::work::WorkCommandRequest,
-    ) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.work_post(
-            &format!("/v1/work-items/{id}/commands"),
-            body.operation_id,
-            body,
+    pub async fn work_command(&self, id: miumiu_core::WorkId, body: &crate::work::WorkCommandRequest) -> anyhow::Result<crate::work::WorkReceipt> {
+        self.work_post(&format!("/v1/work-items/{id}/commands"), body.operation_id, body).await
+    }
+
+    async fn work_post(&self, path: &str, operation: OperationId, body: &impl serde::Serialize) -> anyhow::Result<crate::work::WorkReceipt> {
+        self.send_json(
+            self.client.post(format!("{}{path}", self.base_url)).header(DAEMON_REQUEST_ID_HEADER, operation.to_string()).json(body),
+            MAX_CONTROL_RESPONSE_BYTES,
         )
         .await
     }
 
-    async fn work_post(
-        &self,
-        path: &str,
-        operation: OperationId,
-        body: &impl serde::Serialize,
-    ) -> anyhow::Result<crate::work::WorkReceipt> {
-        let response = self
-            .request(self.client.post(format!("{}{}", self.base_url, path)))
-            .header(DAEMON_REQUEST_ID_HEADER, operation.to_string())
-            .json(body)
-            .send()
-            .await?;
-        self.decode_json(response).await
+    pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> anyhow::Result<T> {
+        self.send_json(self.client.get(format!("{}{path}", self.base_url)).query(query), MAX_CONTROL_RESPONSE_BYTES).await
     }
 
-    pub async fn get_json<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        query: &[(&str, String)],
-    ) -> anyhow::Result<T> {
-        let response = self
-            .request(
-                self.client
-                    .get(format!("{}{}", self.base_url, path))
-                    .query(query),
-            )
-            .send()
-            .await?;
-        self.decode_json(response).await
-    }
-
-    pub async fn post_json<T, B>(&self, path: &str, body: &B) -> anyhow::Result<T>
-    where
-        T: serde::de::DeserializeOwned,
-        B: serde::Serialize + ?Sized,
-    {
-        let response = self
-            .request(
-                self.client
-                    .post(format!("{}{}", self.base_url, path))
-                    .json(body),
-            )
-            .send()
-            .await?;
-        self.decode_json(response).await
+    pub async fn post_json<T: serde::de::DeserializeOwned, B: serde::Serialize + ?Sized>(&self, path: &str, body: &B) -> anyhow::Result<T> {
+        self.send_json(self.client.post(format!("{}{path}", self.base_url)).json(body), MAX_CONTROL_RESPONSE_BYTES).await
     }
 }
 
-fn merge_session_page(
-    snapshot: &mut SessionSnapshot,
-    page: SessionSnapshot,
-) -> anyhow::Result<()> {
+fn merge_session_page(snapshot: &mut SessionSnapshot, page: SessionSnapshot) -> anyhow::Result<()> {
     for mut turn in page.conversations {
-        if let Some(previous) = snapshot
-            .conversations
-            .last_mut()
-            .filter(|last| last.run_id == turn.run_id)
-        {
+        if let Some(previous) = snapshot.conversations.last_mut().filter(|last| last.run_id == turn.run_id) {
             anyhow::ensure!(
                 previous.session_id == turn.session_id
                     && previous.status == turn.status
@@ -838,20 +684,11 @@ fn merge_session_page(
                 "session turn changed between pages"
             );
             if let (Some(last), Some(first)) = (previous.items.last(), turn.items.first()) {
-                anyhow::ensure!(
-                    first.sequence > last.sequence,
-                    "session page repeated or reordered items"
-                );
+                anyhow::ensure!(first.sequence > last.sequence, "session page repeated or reordered items");
             }
             previous.items.append(&mut turn.items);
         } else {
-            anyhow::ensure!(
-                !snapshot
-                    .conversations
-                    .iter()
-                    .any(|last| last.run_id == turn.run_id),
-                "session page repeated a turn"
-            );
+            anyhow::ensure!(!snapshot.conversations.iter().any(|last| last.run_id == turn.run_id), "session page repeated a turn");
             snapshot.conversations.push(turn);
         }
     }
@@ -861,9 +698,7 @@ fn merge_session_page(
 
 pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEvent> {
     #[derive(serde::Deserialize)]
-    struct TurnStartData {
-        turn: usize,
-    }
+    struct TurnStartData { turn: usize }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct ProgressData {
@@ -892,26 +727,14 @@ pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEv
         "text_delta" => AgentEvent::TextDelta { delta: data.into() },
         "reasoning" => AgentEvent::Reasoning { delta: data.into() },
         "error" => AgentEvent::Error { message: data.into() },
-        "harness_draft" => AgentEvent::HarnessDraft {
-            draft: serde_json::from_str(data).context("invalid harness draft event")?,
-        },
-        "turn_start" => AgentEvent::TurnStart {
-            turn: serde_json::from_str::<TurnStartData>(data)
-                .context("invalid turn_start event")?
-                .turn,
-        },
+        "harness_draft" => AgentEvent::HarnessDraft { draft: serde_json::from_str(data).context("invalid harness draft event")? },
+        "turn_start" => AgentEvent::TurnStart { turn: serde_json::from_str::<TurnStartData>(data).context("invalid turn_start event")?.turn },
         "progress" => {
             let p: ProgressData = serde_json::from_str(data).context("invalid progress event")?;
-            AgentEvent::Progress {
-                epoch: p.epoch,
-                model_iterations: p.model_iterations,
-                compacted_messages: p.compacted_messages,
-                usage: p.usage,
-            }
+            AgentEvent::Progress { epoch: p.epoch, model_iterations: p.model_iterations, compacted_messages: p.compacted_messages, usage: p.usage }
         }
         "tool_start" => {
-            let p: ToolStartData =
-                serde_json::from_str(data).context("invalid tool_start event")?;
+            let p: ToolStartData = serde_json::from_str(data).context("invalid tool_start event")?;
             AgentEvent::ToolStart {
                 tool_name: p.tool_name,
                 tool_call_id: p.tool_call_id,
@@ -949,24 +772,16 @@ pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEv
     })
 }
 
-async fn collect_response_bytes(
-    response: reqwest::Response,
-    max_bytes: usize,
-) -> anyhow::Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > max_bytes as u64)
-    {
-        anyhow::bail!("daemon response exceeds {max_bytes} bytes");
-    }
+async fn collect_response_bytes(response: reqwest::Response, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        !response.content_length().is_some_and(|length| length > max_bytes as u64),
+        "daemon response exceeds {max_bytes} bytes"
+    );
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= max_bytes,
-            "daemon response exceeds {max_bytes} bytes"
-        );
+        anyhow::ensure!(bytes.len().saturating_add(chunk.len()) <= max_bytes, "daemon response exceeds {max_bytes} bytes");
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -979,20 +794,14 @@ async fn stream_verified_download(
 ) -> anyhow::Result<MemoryDownloadReceipt> {
     let status = response.status();
     if !status.is_success() {
-        let error = String::from_utf8_lossy(
-            &collect_response_bytes(response, MAX_DAEMON_ERROR_BYTES).await?,
-        )
-        .into_owned();
+        let error = String::from_utf8_lossy(&collect_response_bytes(response, MAX_DAEMON_ERROR_BYTES).await?).into_owned();
         anyhow::bail!("memory download failed with HTTP {status}: {error}");
     }
     let headers = response.headers();
     let byte_len = header_value(headers, reqwest::header::CONTENT_LENGTH.as_str())?
         .parse::<u64>()
         .context("invalid memory download content length")?;
-    anyhow::ensure!(
-        byte_len > 0 && byte_len <= max_bytes as u64,
-        "memory download length exceeds its route limit"
-    );
+    anyhow::ensure!(byte_len > 0 && byte_len <= max_bytes as u64, "memory download length exceeds its route limit");
     let expected_digest = header_value(headers, MEMORY_CONTENT_DIGEST_HEADER)?.to_string();
     anyhow::ensure!(
         expected_digest.len() == 64 && expected_digest.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -1014,21 +823,13 @@ async fn stream_verified_download(
     let transfer = async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            observed = observed
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("memory download length overflow"))?;
-            anyhow::ensure!(
-                observed <= byte_len && observed <= max_bytes as u64,
-                "memory download exceeded its declared length"
-            );
+            observed = observed.checked_add(chunk.len() as u64).ok_or_else(|| anyhow::anyhow!("memory download length overflow"))?;
+            anyhow::ensure!(observed <= byte_len && observed <= max_bytes as u64, "memory download exceeded its declared length");
             hasher.update(&chunk);
             file.write_all(&chunk).await?;
         }
         anyhow::ensure!(observed == byte_len, "memory download was truncated");
-        anyhow::ensure!(
-            hasher.finalize().to_hex().as_str() == expected_digest.to_ascii_lowercase(),
-            "memory download digest mismatch"
-        );
+        anyhow::ensure!(hasher.finalize().to_hex().as_str() == expected_digest.to_ascii_lowercase(), "memory download digest mismatch");
         file.sync_all().await?;
         anyhow::Ok(())
     }
@@ -1039,21 +840,10 @@ async fn stream_verified_download(
         return Err(error);
     }
     install_staging_file(&staging, output)?;
-    Ok(MemoryDownloadReceipt {
-        byte_len,
-        content_digest: expected_digest,
-        media_type,
-        source_session_id,
-        source_run_id,
-        source_state_revision,
-    })
+    Ok(MemoryDownloadReceipt { byte_len, content_digest: expected_digest, media_type, source_session_id, source_run_id, source_state_revision })
 }
 
-fn open_bounded_regular_file(
-    path: &Path,
-    max_bytes: usize,
-    label: &str,
-) -> anyhow::Result<std::fs::File> {
+fn open_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> anyhow::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -1061,34 +851,15 @@ fn open_bounded_regular_file(
         .with_context(|| format!("cannot open {label} file `{}`", path.display()))?;
     let metadata = file.metadata()?;
     anyhow::ensure!(metadata.is_file(), "{label} path is not a regular file");
-    anyhow::ensure!(
-        metadata.len() > 0 && metadata.len() <= max_bytes as u64,
-        "{label} file has an invalid length"
-    );
+    anyhow::ensure!(metadata.len() > 0 && metadata.len() <= max_bytes as u64, "{label} file has an invalid length");
     Ok(file)
 }
 
-fn create_secure_staging_file(
-    output: &Path,
-) -> anyhow::Result<(std::path::PathBuf, std::fs::File)> {
-    let parent = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = output
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("export path must name a file"))?;
-    let staging = parent.join(format!(
-        ".{}.miumiu-{}.tmp",
-        file_name.to_string_lossy(),
-        ulid::Ulid::new()
-    ));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&staging)?;
+fn create_secure_staging_file(output: &Path) -> anyhow::Result<(std::path::PathBuf, std::fs::File)> {
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = output.file_name().ok_or_else(|| anyhow::anyhow!("export path must name a file"))?;
+    let staging = parent.join(format!(".{}.miumiu-{}.tmp", file_name.to_string_lossy(), ulid::Ulid::new()));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&staging)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok((staging, file))
 }
@@ -1096,23 +867,16 @@ fn create_secure_staging_file(
 fn install_staging_file(staging: &Path, output: &Path) -> anyhow::Result<()> {
     if let Err(error) = std::fs::hard_link(staging, output) {
         let _ = std::fs::remove_file(staging);
-        return Err(error)
-            .with_context(|| format!("refusing to overwrite export path `{}`", output.display()));
+        return Err(error).with_context(|| format!("refusing to overwrite export path `{}`", output.display()));
     }
     std::fs::remove_file(staging)?;
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
 
-fn header_value<'a>(
-    headers: &'a reqwest::header::HeaderMap,
-    name: &str,
-) -> anyhow::Result<&'a str> {
+fn header_value<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> anyhow::Result<&'a str> {
     headers
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("memory download is missing header `{name}`"))?
@@ -1120,18 +884,10 @@ fn header_value<'a>(
         .with_context(|| format!("memory download header `{name}` is invalid"))
 }
 
-fn optional_header(
-    headers: &reqwest::header::HeaderMap,
-    name: &str,
-) -> anyhow::Result<Option<String>> {
+fn optional_header(headers: &reqwest::header::HeaderMap, name: &str) -> anyhow::Result<Option<String>> {
     headers
         .get(name)
-        .map(|value| {
-            value
-                .to_str()
-                .map(str::to_owned)
-                .with_context(|| format!("memory download header `{name}` is invalid"))
-        })
+        .map(|v| v.to_str().map(str::to_owned).with_context(|| format!("memory download header `{name}` is invalid")))
         .transpose()
 }
 
@@ -1162,11 +918,7 @@ mod tests {
         assert!(matches!(&events[2], AgentEvent::Reasoning { delta } if delta.is_empty()));
         assert!(matches!(&events[3], AgentEvent::Reasoning { delta } if delta.is_empty()));
         assert!(matches!(&events[4], AgentEvent::TurnStart { turn: 2 }));
-        assert!(matches!(
-            &events[5],
-            AgentEvent::Progress { epoch: 3, model_iterations: 4, compacted_messages: 5, usage }
-            if usage.total_tokens == 13
-        ));
+        assert!(matches!(&events[5], AgentEvent::Progress { epoch: 3, model_iterations: 4, compacted_messages: 5, usage } if usage.total_tokens == 13));
     }
 
     #[test]
@@ -1174,48 +926,29 @@ mod tests {
         let start = parse_agent_event(
             "tool_start",
             r#"{"tool_name":"write","tool_call_id":"call-1","arguments":{},"effect_contract":{"effectClass":"idempotentWrite","supportsIdempotencyKey":true,"supportsReconciliation":false,"supportsCompensation":false}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            start,
-            AgentEvent::ToolStart { effect_contract, .. }
-            if effect_contract == ToolEffectContract::idempotent_write().with_idempotency_key_support()
-        ));
-
+        ).unwrap();
+        assert!(matches!(start, AgentEvent::ToolStart { effect_contract, .. } if effect_contract == ToolEffectContract::idempotent_write().with_idempotency_key_support()));
         let end = parse_agent_event(
             "tool_end",
             r#"{"tool_name":"write","tool_call_id":"call-1","result":"failed","success":true,"outcome":"effectUnknown","error":"timeout"}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            end,
-            AgentEvent::ToolEnd { success: false, outcome: ToolOutcome::EffectUnknown, .. }
-        ));
+        ).unwrap();
+        assert!(matches!(end, AgentEvent::ToolEnd { success: false, outcome: ToolOutcome::EffectUnknown, .. }));
     }
 
     #[tokio::test]
     async fn connect_for_setup_rejects_impostor_without_sending_secrets() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
         let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        std::fs::write(&cap_path, "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef\n").unwrap();
         std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::fs::write(
-            &paths.config,
-            serde_json::json!({
-                "daemon": { "port": port, "authToken": "secret-bearer-token" }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        std::fs::write(&paths.config, serde_json::json!({ "daemon": { "port": port, "authToken": "secret-bearer-token" } }).to_string()).unwrap();
 
         let leaked_secret = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let leaked_secret_srv = leaked_secret.clone();
@@ -1224,29 +957,15 @@ mod tests {
             let mut buf = [0u8; 4096];
             let n = socket.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-            if req.contains("x-miumiu-memory-capability")
-                || req.contains("authorization:")
-                || req.contains("/v1/setup")
-            {
+            if req.contains("x-miumiu-memory-capability") || req.contains("authorization:") || req.contains("/v1/setup") {
                 leaked_secret_srv.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let body = r#"{"status":"setup"}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
         });
 
-        let err = DaemonClient::connect_for_setup(&paths)
-            .await
-            .err()
-            .expect("impostor without identity proof must be rejected");
-        assert!(
-            err.to_string().contains("identity proof"),
-            "unexpected error: {err}"
-        );
+        let err = DaemonClient::connect_for_setup(&paths).await.err().expect("impostor without identity proof must be rejected");
+        assert!(err.to_string().contains("identity proof"), "unexpected error: {err}");
         server.await.unwrap();
         assert!(!leaked_secret.load(std::sync::atomic::Ordering::SeqCst));
     }
