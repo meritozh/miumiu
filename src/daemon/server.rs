@@ -3961,12 +3961,12 @@ mod tests {
         let server = TestServer::start(runtime.clone()).await;
         let config_path = std::path::PathBuf::from(&runtime.paths().config);
         let mut disk: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-        disk["llm"]["providers"]["openai"]["apiKey"] = json!("sk-secret-key-9876");
+        disk["llm"]["providers"]["openrouter"]["apiKey"] = json!("sk-secret-key-9876");
         std::fs::write(&config_path, serde_json::to_string_pretty(&disk).unwrap()).unwrap();
 
         let initial: SettingsSnapshot = server.client.get_json("/v1/settings", &[]).await.unwrap();
-        let openai = initial.providers.iter().find(|p| p.id == "openai").unwrap();
-        assert!(openai.has_api_key && openai.api_key_masked.as_deref() == Some("••••9876"));
+        let openrouter = initial.providers.iter().find(|p| p.id == "openrouter").unwrap();
+        assert!(openrouter.has_api_key && openrouter.api_key_masked.as_deref() == Some("••••9876"));
         assert!(!serde_json::to_string(&initial).unwrap().contains("sk-secret-key-9876"));
 
         let res: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { appearance: Some("dark".into()), ..Default::default() }).await.unwrap();
@@ -3975,7 +3975,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(server.client.post_json::<UpdateSettingsResponse, _>("/v1/settings", &UpdateSettingsRequest { appearance: Some("neon".into()), ..Default::default() }).await.unwrap_err().to_string().contains("400"));
 
-        let providers = [("openai".to_string(), ProviderSettingsPatch { base_url: Some(Some("https://example.invalid/v1".to_string())), ..Default::default() })].into_iter().collect();
+        let providers = [("openrouter".to_string(), ProviderSettingsPatch { base_url: Some(Some("https://example.invalid/v1".to_string())), ..Default::default() })].into_iter().collect();
         let res2: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { providers, ..Default::default() }).await.unwrap();
         assert!(res2.saved && !res2.restart_required && !serde_json::to_string(&res2).unwrap().contains("sk-secret-key-9876"));
         drop(server);
