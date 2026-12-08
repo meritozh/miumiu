@@ -1,4 +1,4 @@
-//! Durable per-session admission. A queue entry belongs to one turn or native model request.
+//! Durable per-session admission. InputEnvelope owns Delivery; SessionQueue tracks pending slots.
 use crate::{
     harness::HarnessSelection,
     llm::types::{content_parts_text, ChatContentPart},
@@ -54,11 +54,20 @@ pub(crate) struct InputEnvelope {
     pub selection: HarnessSelection,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingSlot {
+    session_id: String,
+    message_id: String,
+    request_id: String,
+    sequence: u64,
+    kind: InputKind,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct SessionQueue {
     last: u64,
     started: Option<ChatRequestReceipt>,
-    queue: Vec<InputReceipt>,
+    queue: Vec<PendingSlot>,
 }
 
 fn hash(s: &str) -> String {
@@ -113,9 +122,29 @@ fn cas<T>(mut op: impl FnMut() -> Result<T>, busy: &str) -> Result<T> {
     anyhow::bail!("{busy}")
 }
 
+fn cas_session<T>(
+    state: &StateStore,
+    session: &str,
+    busy: &str,
+    mut op: impl FnMut(&mut SessionQueue, u64) -> Result<(Option<T>, Vec<NamespacedStateMutation>)>,
+) -> Result<T> {
+    cas(
+        || {
+            let (mut q, q_rev) = read_queue(state, session)?;
+            let (done, writes) = op(&mut q, q_rev)?;
+            if !writes.is_empty() {
+                state.apply_namespaced(writes)?;
+            }
+            Ok(done.expect("op returned None with empty writes or failed contract"))
+        },
+        busy,
+    )
+}
+
 pub(crate) fn receipt(state: &StateStore, session: &str, id: &str) -> Result<Option<InputReceipt>> {
     Ok(read(state, session, id)?.map(|(r, _)| r.receipt))
 }
+
 pub(crate) fn replay(
     state: &StateStore,
     session: &str,
@@ -125,13 +154,11 @@ pub(crate) fn replay(
     let Some((row, _)) = read(state, session, id)? else {
         return Ok(None);
     };
-    ensure!(
-        row.admission.content_digest == digest,
-        "idempotency_conflict"
-    );
+    ensure!(row.admission.content_digest == digest, "idempotency_conflict");
     state.confirm_durable()?;
     Ok(Some(row.receipt))
 }
+
 pub(crate) fn digest(
     kind: InputKind,
     canonical: &[ChatContentPart],
@@ -167,10 +194,7 @@ pub(crate) fn enqueue(
         "invalid messageId"
     );
     if kind != InputKind::Followup {
-        ensure!(
-            selection.is_default(),
-            "steer and inject use the current native profile"
-        );
+        ensure!(selection.is_default(), "steer and inject use the current native profile");
         ensure!(
             matches!(canonical.as_slice(), [ChatContentPart::Text { .. }])
                 && matches!(model.as_slice(), [ChatContentPart::Text { .. }])
@@ -180,63 +204,46 @@ pub(crate) fn enqueue(
         );
     }
     let session = &admission.session_id;
-    ensure!(
-        admission.run.thread_id == *session && !admission.request_id.is_empty(),
-        "invalid human admission"
-    );
-    cas(
-        || {
-            if let Some((row, _)) = read(state, session, &admission.message_id)? {
-                ensure!(
-                    row.admission.content_digest == admission.content_digest,
-                    "idempotency_conflict"
-                );
-                state.confirm_durable()?;
-                return Ok(Admission {
-                    record: row,
-                    fresh: false,
-                });
-            }
-            let (mut q, rev) = read_queue(state, session)?;
-            ensure!(q.queue.len() < CAPACITY, "session input queue full");
-            let sequence = q.last.checked_add(1).context("input sequence exhausted")?;
-            let record = InputEnvelope {
-                receipt: InputReceipt {
-                    session_id: session.clone(),
-                    message_id: admission.message_id.clone(),
-                    request_id: admission.request_id.clone(),
-                    sequence,
-                    kind,
-                    delivery: Delivery::Pending,
-                },
-                admission: admission.clone(),
-                canonical: canonical.clone(),
-                model: model.clone(),
-                selection: selection.clone(),
-            };
-            q.last = sequence;
-            q.queue.push(record.receipt.clone());
-            let mut writes = vec![
-                put(queue_key(session), &q, rev)?,
-                put(id_key(session, &admission.message_id), &record, 0)?,
-            ];
-            if kind == InputKind::Followup {
-                writes.extend(chat_requests::receipt_mutations(state, &admission)?);
-            }
-            state.apply_namespaced(writes)?;
-            Ok(Admission {
-                record,
-                fresh: true,
-            })
-        },
-        "input queue changed repeatedly",
-    )
+    ensure!(admission.run.thread_id == *session && !admission.request_id.is_empty(), "invalid human admission");
+    cas_session(state, session, "input queue changed repeatedly", |q, rev| {
+        if let Some((row, _)) = read(state, session, &admission.message_id)? {
+            ensure!(row.admission.content_digest == admission.content_digest, "idempotency_conflict");
+            state.confirm_durable()?;
+            return Ok((Some(Admission { record: row, fresh: false }), vec![]));
+        }
+        ensure!(q.queue.len() < CAPACITY, "session input queue full");
+        let sequence = q.last.checked_add(1).context("input sequence exhausted")?;
+        let record = InputEnvelope {
+            receipt: InputReceipt {
+                session_id: session.clone(),
+                message_id: admission.message_id.clone(),
+                request_id: admission.request_id.clone(),
+                sequence,
+                kind,
+                delivery: Delivery::Pending,
+            },
+            admission: admission.clone(),
+            canonical: canonical.clone(),
+            model: model.clone(),
+            selection: selection.clone(),
+        };
+        q.last = sequence;
+        q.queue.push(PendingSlot {
+            session_id: session.clone(),
+            message_id: admission.message_id.clone(),
+            request_id: admission.request_id.clone(),
+            sequence,
+            kind,
+        });
+        let mut writes = vec![put(queue_key(session), &*q, rev)?, put(id_key(session, &admission.message_id), &record, 0)?];
+        if kind == InputKind::Followup {
+            writes.extend(chat_requests::receipt_mutations(state, &admission)?);
+        }
+        Ok((Some(Admission { record, fresh: true }), writes))
+    })
 }
 
-pub(crate) fn latest_started(
-    state: &StateStore,
-    session: &str,
-) -> Result<Option<ChatRequestReceipt>> {
+pub(crate) fn latest_started(state: &StateStore, session: &str) -> Result<Option<ChatRequestReceipt>> {
     Ok(read_queue(state, session)?.0.started)
 }
 
@@ -247,57 +254,32 @@ pub(crate) enum Claim {
     Start(HumanInputReceipt),
 }
 
-/// The caller holds the session execution lock; only the oldest wake-capable input claims a turn.
 pub(crate) fn claim_turn(state: Arc<StateStore>, input: &InputEnvelope) -> Result<Claim> {
-    cas(
-        || {
-            let r = &input.receipt;
-            let (mut row, rev) = read(&state, &r.session_id, &r.message_id)?.context("input lost")?;
-            if row.receipt.delivery == Delivery::Withdrawn {
-                return Ok(Claim::Withdrawn);
-            }
-            if row.receipt.delivery != Delivery::Pending {
-                return Ok(Claim::Delivered);
-            }
-            let (mut q, q_rev) = read_queue(&state, &r.session_id)?;
-            let Some(pos) = q
-                .queue
-                .iter()
-                .position(|p| p.delivery == Delivery::Pending && p.kind != InputKind::Inject)
-            else {
-                return Ok(Claim::Wait);
-            };
-            if q.queue[pos].message_id != r.message_id {
-                return Ok(Claim::Wait);
-            }
-            row.receipt.delivery = Delivery::Turn {
-                run_id: row.admission.run.run_id.clone(),
-            };
-            q.queue[pos].delivery = row.receipt.delivery.clone();
-            q.started = Some(row.admission.clone());
-            let mut writes = vec![
-                put(id_key(&r.session_id, &r.message_id), &row, rev)?,
-                put(queue_key(&r.session_id), &q, q_rev)?,
-            ];
-            if r.kind != InputKind::Followup
-                && chat_requests::lookup(
-                    &state,
-                    &r.session_id,
-                    &r.message_id,
-                    &row.admission.content_digest,
-                )?
-                .is_none()
-            {
-                writes.extend(chat_requests::receipt_mutations(&state, &row.admission)?);
-            }
-            state.apply_namespaced(writes)?;
-            Ok(Claim::Start(chat_requests::admitted(
-                state.clone(),
-                row.admission,
-            )))
-        },
-        "input turn claim changed repeatedly",
-    )
+    let r = &input.receipt;
+    cas_session(&state, &r.session_id, "input turn claim changed repeatedly", |q, q_rev| {
+        let (mut row, rev) = read(&state, &r.session_id, &r.message_id)?.context("input lost")?;
+        if row.receipt.delivery == Delivery::Withdrawn {
+            return Ok((Some(Claim::Withdrawn), vec![]));
+        }
+        if row.receipt.delivery != Delivery::Pending {
+            return Ok((Some(Claim::Delivered), vec![]));
+        }
+        let Some(pos) = q.queue.iter().position(|p| p.kind != InputKind::Inject) else {
+            return Ok((Some(Claim::Wait), vec![]));
+        };
+        if q.queue[pos].message_id != r.message_id {
+            return Ok((Some(Claim::Wait), vec![]));
+        }
+        row.receipt.delivery = Delivery::Turn { run_id: row.admission.run.run_id.clone() };
+        q.started = Some(row.admission.clone());
+        let mut writes = vec![put(id_key(&r.session_id, &r.message_id), &row, rev)?, put(queue_key(&r.session_id), &*q, q_rev)?];
+        if r.kind != InputKind::Followup
+            && chat_requests::lookup(&state, &r.session_id, &r.message_id, &row.admission.content_digest)?.is_none()
+        {
+            writes.extend(chat_requests::receipt_mutations(&state, &row.admission)?);
+        }
+        Ok((Some(Claim::Start(chat_requests::admitted(state.clone(), row.admission))), writes))
+    })
 }
 
 pub(crate) struct StepBatch {
@@ -307,19 +289,14 @@ pub(crate) struct StepBatch {
     records: Vec<(InputEnvelope, u64)>,
     pub step: u64,
 }
+
 impl StepBatch {
     pub fn select(state: &StateStore, session: &str, step: u64) -> Result<Self> {
         let (queue, queue_rev) = read_queue(state, session)?;
         let mut records = Vec::new();
         let mut bytes = 0;
-        for p in queue
-            .queue
-            .iter()
-            .filter(|p| p.kind != InputKind::Followup && p.delivery == Delivery::Pending)
-            .take(8)
-        {
-            let (row, rev) =
-                read(state, session, &p.message_id)?.context("queued step input missing")?;
+        for p in queue.queue.iter().filter(|p| p.kind != InputKind::Followup).take(8) {
+            let (row, rev) = read(state, session, &p.message_id)?.context("queued step input missing")?;
             if row.receipt.delivery != Delivery::Pending {
                 continue;
             }
@@ -329,13 +306,7 @@ impl StepBatch {
             }
             records.push((row, rev));
         }
-        Ok(Self {
-            queue_key: queue_key(session),
-            queue,
-            queue_rev,
-            records,
-            step,
-        })
+        Ok(Self { queue_key: queue_key(session), queue, queue_rev, records, step })
     }
     pub fn rows(&self) -> impl Iterator<Item = &InputEnvelope> {
         self.records.iter().map(|(row, _)| row)
@@ -351,19 +322,12 @@ impl StepBatch {
         let mut writes = Vec::with_capacity(self.records.len() * 2 + 1);
         for (item, rev) in &self.records {
             let mut item = item.clone();
-            item.receipt.delivery = Delivery::Step {
-                run_id: run.run_id.clone(),
-                step: self.step,
-            };
+            item.receipt.delivery = Delivery::Step { run_id: run.run_id.clone(), step: self.step };
             let r = &item.receipt;
             ensure!(r.session_id == run.thread_id, "step crosses session");
             claimed.insert(r.sequence);
             writes.push(put(id_key(&r.session_id, &r.message_id), &item, *rev)?);
-            writes.push(put(
-                projection_key(r),
-                Projection::new(run, r, &item.canonical),
-                0,
-            )?);
+            writes.push(put(projection_key(r), Projection::new(run, r, &item.canonical), 0)?);
         }
         let mut next = self.queue.clone();
         next.queue.retain(|p| !claimed.contains(&p.sequence));
@@ -380,11 +344,7 @@ pub(crate) struct Projection {
 }
 impl Projection {
     pub(crate) fn new(run: &RunContext, input: &InputReceipt, parts: &[ChatContentPart]) -> Self {
-        Self {
-            run: run.clone(),
-            input: input.clone(),
-            text: content_parts_text(parts),
-        }
+        Self { run: run.clone(), input: input.clone(), text: content_parts_text(parts) }
     }
     pub(crate) fn event_id(&self) -> String {
         format!("{}:input:{}", self.run.run_id, self.input.sequence)
@@ -415,19 +375,13 @@ pub(crate) fn projected(state: &StateStore, r: &InputReceipt) -> Result<()> {
     if let Some(entry) = state.get(NS, &key)? {
         state.apply_namespaced(vec![NamespacedStateMutation::new(
             NS,
-            StateMutation::Delete {
-                key: key.into_bytes(),
-                expected_revision: Some(entry.revision),
-            },
+            StateMutation::Delete { key: key.into_bytes(), expected_revision: Some(entry.revision) },
         )])?;
     }
     Ok(())
 }
 
-pub(crate) fn pending_page(
-    state: &StateStore,
-    after: Option<&[u8]>,
-) -> Result<(Vec<InputEnvelope>, Option<Vec<u8>>)> {
+pub(crate) fn pending_page(state: &StateStore, after: Option<&[u8]>) -> Result<(Vec<InputEnvelope>, Option<Vec<u8>>)> {
     let page = state.scan_page_after(NS, "queue/", after, 32, 128)?;
     let mut rows = Vec::new();
     for e in page.entries {
@@ -442,72 +396,44 @@ pub(crate) fn pending_page(
 }
 
 pub(crate) fn withdraw(state: &StateStore, session: &str, request: &str) -> Result<bool> {
-    cas(
-        || {
-            let (mut q, q_rev) = read_queue(state, session)?;
-            let Some(pos) = q.queue.iter().position(|r| r.request_id == request) else {
-                return Ok(false);
-            };
-            let msg_id = q.queue[pos].message_id.clone();
-            let (mut row, rev) = read(state, session, &msg_id)?.context("missing pending input")?;
-            if row.receipt.delivery != Delivery::Pending {
-                return Ok(false);
-            }
-            row.receipt.delivery = Delivery::Withdrawn;
-            row.model.clear();
-            row.canonical.clear();
-            q.queue.remove(pos);
-            state.apply_namespaced(vec![
-                put(id_key(session, &msg_id), &row, rev)?,
-                put(queue_key(session), &q, q_rev)?,
-            ])?;
-            Ok(true)
-        },
-        "input withdrawal changed repeatedly",
-    )
+    cas_session(state, session, "input withdrawal changed repeatedly", |q, q_rev| {
+        let Some(pos) = q.queue.iter().position(|r| r.request_id == request) else {
+            return Ok((Some(false), vec![]));
+        };
+        let msg_id = q.queue[pos].message_id.clone();
+        let (mut row, rev) = read(state, session, &msg_id)?.context("missing pending input")?;
+        if row.receipt.delivery != Delivery::Pending {
+            return Ok((Some(false), vec![]));
+        }
+        row.receipt.delivery = Delivery::Withdrawn;
+        row.model.clear();
+        row.canonical.clear();
+        q.queue.remove(pos);
+        Ok((Some(true), vec![put(id_key(session, &msg_id), &row, rev)?, put(queue_key(session), &*q, q_rev)?]))
+    })
 }
 
-pub(crate) fn projection_page(
-    state: &StateStore,
-    after: Option<&[u8]>,
-) -> Result<(Vec<Projection>, Option<Vec<u8>>)> {
+pub(crate) fn projection_page(state: &StateStore, after: Option<&[u8]>) -> Result<(Vec<Projection>, Option<Vec<u8>>)> {
     let page = state.scan_page_after(NS, "project/", after, 32, 128)?;
-    Ok((
-        page.entries
-            .into_iter()
-            .map(|e| serde_json::from_value(e.value))
-            .collect::<Result<_, _>>()?,
-        page.next_after,
-    ))
+    Ok((page.entries.into_iter().map(|e| serde_json::from_value(e.value)).collect::<Result<_, _>>()?, page.next_after))
 }
 
 pub(crate) fn entered_run(state: &StateStore, session: &str, message_id: &str) -> Result<()> {
-    cas(
-        || {
-            let Some(r) = receipt(state, session, message_id)? else {
-                return Ok(());
-            };
-            let (mut q, q_rev) = read_queue(state, session)?;
-            if let Some(pos) = q.queue.iter().position(|p| p.message_id == message_id) {
-                ensure!(
-                    matches!(r.delivery, Delivery::Turn { .. }),
-                    "unclaimed turn start"
-                );
-                q.queue.remove(pos);
-                state.apply_namespaced(vec![put(queue_key(session), &q, q_rev)?])?;
-            }
-            Ok(())
-        },
-        "input run entry changed repeatedly",
-    )
+    cas_session(state, session, "input run entry changed repeatedly", |q, q_rev| {
+        let Some(r) = receipt(state, session, message_id)? else {
+            return Ok((Some(()), vec![]));
+        };
+        if let Some(pos) = q.queue.iter().position(|p| p.message_id == message_id) {
+            ensure!(matches!(r.delivery, Delivery::Turn { .. }), "unclaimed turn start");
+            q.queue.remove(pos);
+            return Ok((Some(()), vec![put(queue_key(session), &*q, q_rev)?]));
+        }
+        Ok((Some(()), vec![]))
+    })
 }
 
 /// Called before opening daemon ingress; only claims without a created Run return to pending.
-pub(crate) fn recover_claim(
-    state: &StateStore,
-    row: &InputEnvelope,
-    run_exists: bool,
-) -> Result<()> {
+pub(crate) fn recover_claim(state: &StateStore, row: &InputEnvelope, run_exists: bool) -> Result<()> {
     let r = &row.receipt;
     if !matches!(r.delivery, Delivery::Turn { .. }) {
         return Ok(());
@@ -515,28 +441,11 @@ pub(crate) fn recover_claim(
     if run_exists {
         return entered_run(state, &r.session_id, &r.message_id);
     }
-    cas(
-        || {
-            let (mut q, q_rev) = read_queue(state, &r.session_id)?;
-            let pos = q
-                .queue
-                .iter()
-                .position(|p| p.sequence == r.sequence)
-                .context("claim lacks its admission slot")?;
-            let (mut current, rev) =
-                read(state, &r.session_id, &r.message_id)?.context("claim lacks its input")?;
-            ensure!(
-                current.receipt.delivery == r.delivery,
-                "claim changed during recovery"
-            );
-            current.receipt.delivery = Delivery::Pending;
-            q.queue[pos].delivery = Delivery::Pending;
-            state.apply_namespaced(vec![
-                put(queue_key(&r.session_id), &q, q_rev)?,
-                put(id_key(&r.session_id, &r.message_id), &current, rev)?,
-            ])?;
-            Ok(())
-        },
-        "input recovery changed repeatedly",
-    )
+    cas_session(state, &r.session_id, "input recovery changed repeatedly", |q, q_rev| {
+        ensure!(q.queue.iter().any(|p| p.sequence == r.sequence), "claim lacks its admission slot");
+        let (mut current, rev) = read(state, &r.session_id, &r.message_id)?.context("claim lacks its input")?;
+        ensure!(current.receipt.delivery == r.delivery, "claim changed during recovery");
+        current.receipt.delivery = Delivery::Pending;
+        Ok((Some(()), vec![put(queue_key(&r.session_id), &*q, q_rev)?, put(id_key(&r.session_id, &r.message_id), &current, rev)?]))
+    })
 }

@@ -179,15 +179,24 @@ impl NativeAttempt {
                 &self.key,
                 &format!("effect-unknown-{id}"),
                 "action_unconfirmed",
-                json!({"id":id,"outcome":outcome,"source":source}),
+                json!({ "id": id, "outcome": outcome, "source": source }),
             )?;
-            self.ledger.finish(&self.key, AttemptPhase::NeedsReconciliation,
-                json!({"projection":"builtin","error":"tool effect could not be verified", "action_id":id,"source":source}))?;
+            self.ledger.finish(
+                &self.key,
+                AttemptPhase::NeedsReconciliation,
+                super::ledger::AttemptReport {
+                    projection: Some("builtin".into()),
+                    error: Some("tool effect could not be verified".into()),
+                    action_id: Some(id.into()),
+                    source,
+                    ..Default::default()
+                },
+            )?;
         } else {
             self.ledger.action_finished(
                 &self.key,
                 id,
-                json!({"outcome":outcome,"source":source}),
+                json!({ "outcome": outcome, "source": source }),
             )?;
         }
         Ok(())

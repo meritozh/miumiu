@@ -3,7 +3,7 @@
 use super::server::ApiError;
 use crate::{
     harness::{ledger::*, HarnessSelection, RoutingDecision},
-    runtime::{chat_requests, chat_runtime::Runtime, conversation::ConversationDisposition},
+    runtime::{chat_requests, chat_runtime::Runtime},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -84,19 +84,19 @@ impl HarnessRunView {
         result.cursor = view.last_cursor;
         if let Some(a) = view.current {
             result.phase = serde_json::from_value(serde_json::to_value(a.phase)?)?;
-            result.decision = Some(serde_json::from_value(a.decision)?);
-            result.grants = Some(serde_json::from_value(a.scope)?);
+            result.decision = Some(a.decision);
+            result.grants = Some(HarnessGrantView {
+                read_only: a.scope.read_only,
+                approve_writes: a.scope.approve_writes,
+                disclose_history: a.scope.disclose_history,
+                disclose_preferences: a.scope.disclose_preferences,
+                checkout_revision: a.scope.checkout_revision,
+                workspace: a.scope.workspace,
+            });
             result.key = Some(a.key);
             result.previous = a.previous;
             result.control_revision = a.control_revision;
-            result.usage = a
-                .report
-                .as_ref()
-                .and_then(|r| r.get("usage"))
-                .filter(|v| !v.is_null())
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?;
+            result.usage = a.report.and_then(|r| r.usage);
             result.completed_effects = a.completed_effects;
             result.recent_effects = a.recent_effects;
             result.work_report_applicable = a.work_report_applicable;
@@ -107,7 +107,7 @@ impl HarnessRunView {
         }
         if let Some(reason) = view.blocked {
             result.phase = "blocked".into();
-            result.decision = Some(serde_json::from_value(reason)?);
+            result.decision = Some(reason);
         }
         Ok(result)
     }
@@ -389,58 +389,34 @@ async fn artifact(
     State(runtime): State<Arc<Runtime>>,
     Json(pin): Json<ArtifactRef>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let ledger = runtime.harness().ledger();
-    let attempt = ledger
+    let harness = runtime.harness();
+    let attempt = harness
+        .ledger()
         .attempt(&pin.key)
         .map_err(internal)?
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "attempt not found"))?;
     if !attempt.artifacts.contains(&pin) {
         return Err(fail(StatusCode::NOT_FOUND, "artifact revision not found"));
     }
-    let reader = runtime
-        .context
-        .session_reader(&attempt.session_id)
-        .await
-        .map_err(internal)?;
-    match reader.find(&pin.key.run_id).await.map_err(internal)? {
-        Some(turn) if turn.disposition == ConversationDisposition::Visible => {}
-        _ => return Err(fail(StatusCode::GONE, "artifact source no longer visible")),
-    }
-    let mut sources: Vec<mmdb::context::RecordPin> = attempt
-        .scope
-        .get("sources")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| internal(e.into()))?
-        .unwrap_or_default();
-    if let Some(fact) = attempt.report.as_ref().and_then(|r| r.get("sources")) {
-        let used: Vec<mmdb::context::RecordPin> =
-            serde_json::from_value(fact.clone()).map_err(|e| internal(e.into()))?;
-        sources.extend(used);
-    }
-    sources.sort();
-    sources.dedup();
     let bound = pin.clone();
-    let ledger_ref = ledger.clone();
-    let access = runtime
-        .context
-        .access(None, mmdb::native_memory::Actor::System);
-    let text = runtime
-        .context
-        .call(access, move |store| {
-            let _sources = store.validate_current_guard(&sources, None, None)?;
-            Ok(ledger_ref.read_artifact(&bound))
-        })
+    let (text, _) = harness
+        .with_verified_attempt_sources(
+            &runtime.context,
+            None,
+            mmdb::native_memory::Actor::System,
+            &attempt,
+            move |ledger| ledger.read_artifact(&bound),
+        )
         .await
-        .map_err(|_| fail(StatusCode::GONE, "artifact sources are no longer current"))?
-        .map_err(internal)?;
-    if !reader.current().await.map_err(internal)? {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "conversation visibility changed; refresh the run",
-        ));
-    }
+        .map_err(|err| match err {
+            crate::harness::evidence::ArtifactReadError::SourceGone(msg) => {
+                fail(StatusCode::GONE, msg)
+            }
+            crate::harness::evidence::ArtifactReadError::VisibilityConflict(msg) => {
+                fail(StatusCode::CONFLICT, msg)
+            }
+            crate::harness::evidence::ArtifactReadError::Internal(e) => internal(e),
+        })?;
     Ok(Json(json!({ "reference": pin, "text": text })))
 }
 

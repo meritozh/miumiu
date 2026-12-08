@@ -343,23 +343,14 @@ impl WorkRuntime {
         &self,
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
-        if let Some(draft) = attempt
-            .report
-            .as_ref()
-            .and_then(|r| r.get("work_proposal"))
-            .filter(|v| !v.is_null())
-        {
+        if let Some(draft) = attempt.report.as_ref().and_then(|r| r.work_proposal.clone()) {
             let runs = crate::runtime::run::RunEngine::new(self.runtime.clone());
             let frame = runs.reserved_input(&attempt.key.run_id)?;
             anyhow::ensure!(
                 frame.run.thread_id == attempt.session_id,
                 "work attempt owner changed"
             );
-            self.submit_review(
-                &frame,
-                &attempt.key.attempt_id,
-                serde_json::from_value(draft.clone())?,
-            )?;
+            self.submit_review(&frame, &attempt.key.attempt_id, draft)?;
         }
         Ok(())
     }

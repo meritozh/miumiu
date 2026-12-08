@@ -2,8 +2,7 @@
 use super::{coordinator::AttemptCoordinator, drivers::*, ledger::*};
 use crate::runtime::{context::ContextCoordinator, run::RunEngine};
 use anyhow::{Context, Result};
-use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 impl AttemptCoordinator {
     pub(crate) async fn restore(
@@ -85,17 +84,18 @@ impl AttemptCoordinator {
         #[cfg(feature = "feature-work")] work: Option<&Arc<crate::work::WorkRuntime>>,
         #[cfg_attr(not(feature = "feature-work"), allow(unused_variables))] runs: &RunEngine,
     ) -> Result<()> {
-        let Some(driver) = record.decision["selected"]
-            .as_str()
+        let Some(driver) = record
+            .decision
+            .selected
+            .as_deref()
             .and_then(|id| self.registry.driver(id))
         else {
             return Ok(());
         };
-        let Some(native) = record.native.clone() else {
+        let Some(binding) = record.native.clone() else {
             return Ok(());
         };
-        let binding = serde_json::from_value(native)?;
-        let workspace: PathBuf = serde_json::from_value(record.scope["workspace"].clone())?;
+        let workspace = record.scope.workspace.clone().context("missing workspace scope")?;
         let observed = driver
             .observe(&self.registry.state_root, &workspace, &binding)
             .await;
@@ -105,7 +105,10 @@ impl AttemptCoordinator {
                     self.ledger().finish(
                         &record.key,
                         AttemptPhase::NeedsReconciliation,
-                        json!({"error":"original execution can no longer be observed"}),
+                        AttemptReport {
+                            error: Some("original execution can no longer be observed".into()),
+                            ..Default::default()
+                        },
                     )?;
                 }
                 return Ok(());
@@ -151,18 +154,34 @@ impl AttemptCoordinator {
                 };
                 (
                     AttemptPhase::Settled,
-                    json!({"projection":"external","artifact":artifact,"work_proposal":proposal,"observed":true}),
+                    AttemptReport {
+                        projection: Some("external".into()),
+                        artifact: Some(artifact),
+                        work_proposal: proposal,
+                        observed: true,
+                        ..Default::default()
+                    },
                 )
             }
             Some(ExternalOutcome::Failed { reason } | ExternalOutcome::NotStarted { reason }) => {
                 (
                     AttemptPhase::Failed,
-                    json!({"projection":"external","error":reason,"observed":true}),
+                    AttemptReport {
+                        projection: Some("external".into()),
+                        error: Some(reason),
+                        observed: true,
+                        ..Default::default()
+                    },
                 )
             }
             Some(ExternalOutcome::Cancelled) => (
                 AttemptPhase::Cancelled,
-                json!({"projection":"external","error":"driver confirmed cancellation","observed":true}),
+                AttemptReport {
+                    projection: Some("external".into()),
+                    error: Some("driver confirmed cancellation".into()),
+                    observed: true,
+                    ..Default::default()
+                },
             ),
             Some(ExternalOutcome::NeedsReconciliation { .. }) => return Ok(()),
         };
@@ -172,16 +191,18 @@ impl AttemptCoordinator {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .context("restored context unavailable")?;
-            let pins: Vec<mmdb::context::RecordPin> =
-                serde_json::from_value(record.scope["sources"].clone())?;
             let store = context
                 .database
                 .context(context.access(None, mmdb::native_memory::Actor::System))?;
-            if store.validate_current_guard(&pins, None, None).is_err() {
+            if store.validate_current_guard(&record.scope.sources, None, None).is_err() {
                 self.ledger().finish(
                     &record.key,
                     AttemptPhase::Cancelled,
-                    json!({"error":"original source authorization expired","observed":true}),
+                    AttemptReport {
+                        error: Some("original source authorization expired".into()),
+                        observed: true,
+                        ..Default::default()
+                    },
                 )?;
                 return Ok(());
             }

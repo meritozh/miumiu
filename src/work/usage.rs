@@ -236,28 +236,14 @@ pub(crate) fn reserve_harness_usage(
 pub(crate) fn settle_harness_usage(
     state: &mmdb::StateStore,
     id: WorkId,
-    report: &serde_json::Value,
+    report: &crate::harness::ledger::AttemptReport,
 ) -> WorkResult<NamespacedStateMutation> {
-    let not_started = report
-        .get("not_started")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    let tokens = if not_started {
+    let tokens = if report.not_started {
         Some(TokenUsage::default())
     } else {
-        report
-            .get("usage")
-            .filter(|v| !v.is_null())
-            .map(|v| serde_json::from_value::<TokenUsage>(v.clone()))
-            .transpose()?
+        report.usage.clone()
     };
-    let calls = if not_started {
-        Some(0)
-    } else {
-        report
-            .get("model_calls")
-            .and_then(serde_json::Value::as_u64)
-    };
+    let calls = if report.not_started { Some(0) } else { report.model_calls };
     harness_usage(state, id, |u| {
         if let Some(usage) = tokens {
             if usage.total_tokens < usage.input_tokens || usage.total_tokens < usage.output_tokens {

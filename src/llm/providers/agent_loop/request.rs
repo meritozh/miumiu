@@ -149,8 +149,14 @@ impl ModelRequest {
         usage: Option<&TokenUsage>,
         pin: Option<mmdb::context::RecordPin>,
     ) -> Result<()> {
-        self.native.ledger.record_event(&self.native.key,&format!("{}:result",self.id),"model_response",
-            json!({"request_id":self.id,"message_digest":hash_json(message)?,"source":pin,"actual_usage":usage}))?;
+        self.native.ledger.record_model_response(
+            &self.native.key,
+            &format!("{}:result", self.id),
+            &self.id,
+            &hash_json(message)?,
+            pin.as_ref(),
+            usage,
+        )?;
         self.recorded = true;
         Ok(())
     }

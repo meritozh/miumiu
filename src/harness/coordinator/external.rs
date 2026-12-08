@@ -44,7 +44,7 @@ impl AttemptCoordinator {
             tokio::select! {
                 event=rx.recv(),if events_open=>match event {
                     Some(ExternalEvent::Accepted{binding})=>{
-                        if let Err(error)=self.ledger.accepted(key,Some(serde_json::to_value(binding)?)) {cancel.cancel();ingress_error=Some(error);}
+                        if let Err(error)=self.ledger.accepted(key,Some(binding)) {cancel.cancel();ingress_error=Some(error);}
                     }
                     Some(ExternalEvent::Evidence{path,commit,blob,offset,text,ack})=>{
                         let saved=(||->Result<()>{
@@ -94,14 +94,13 @@ impl AttemptCoordinator {
         }
         let (phase, report) = match outcome.context("driver outcome missing")? {
             ExternalOutcome::Completed { text, binding } => {
-                self.ledger
-                    .accepted(key, Some(serde_json::to_value(binding)?))?;
+                self.ledger.accepted(key, Some(binding))?;
                 let available = req.context.coordinator.availability_epoch().await?;
                 if available != pkg.epoch {
                     return self.ledger.finish(
                         key,
                         AttemptPhase::Cancelled,
-                        json!({"error":"disclosure changed before settlement","usage":usage}),
+                        AttemptReport { error: Some("disclosure changed before settlement".into()), usage, ..Default::default() },
                     );
                 }
                 let artifact = self.ledger.artifact(key, "answer", &text)?;
@@ -113,16 +112,11 @@ impl AttemptCoordinator {
                         .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
                         .and_then(|c| c.checkout_revision.as_deref());
                     let prepared: std::result::Result<_, String> = async {
-                        let checkout = checkout::Checkout::open(root)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        let checkout = checkout::Checkout::open(root).await.map_err(|e| e.to_string())?;
                         if expected_commit != Some(checkout.commit.as_str()) {
                             return Err("checkout changed since dispatch".into());
                         }
-                        review
-                            .prepare_report(work, &key.attempt_id, &text, &checkout)
-                            .await
-                            .map_err(|e| e.to_string())
+                        review.prepare_report(work, &key.attempt_id, &text, &checkout).await.map_err(|e| e.to_string())
                     }
                     .await;
                     match prepared {
@@ -131,8 +125,14 @@ impl AttemptCoordinator {
                             return self.ledger.finish(
                                 key,
                                 AttemptPhase::Failed,
-                                json!({"error":format!("invalid work report: {err}"),"artifact":artifact,"projection":"external","usage":usage}),
-                            )
+                                AttemptReport {
+                                    error: Some(format!("invalid work report: {err}")),
+                                    artifact: Some(artifact),
+                                    projection: Some("external".into()),
+                                    usage,
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
                 } else {
@@ -144,30 +144,43 @@ impl AttemptCoordinator {
                         return self.ledger.finish(
                             key,
                             AttemptPhase::Failed,
-                            json!({"error":"invalid work report: work feature unavailable","artifact":artifact,"projection":"external","usage":usage}),
+                            AttemptReport {
+                                error: Some("invalid work report: work feature unavailable".into()),
+                                artifact: Some(artifact),
+                                projection: Some("external".into()),
+                                usage: usage.clone(),
+                                ..Default::default()
+                            },
                         );
                     }
                     None
                 };
                 (
                     AttemptPhase::Settled,
-                    json!({"artifact":artifact,"work_proposal":proposal,"usage":usage,"projection":"external"}),
+                    AttemptReport {
+                        artifact: Some(artifact),
+                        work_proposal: proposal,
+                        usage: usage.clone(),
+                        projection: Some("external".into()),
+                        ..Default::default()
+                    },
                 )
             }
             ExternalOutcome::NotStarted { reason } => (
                 AttemptPhase::Failed,
-                json!({"error":reason,"not_started":true}),
+                AttemptReport { error: Some(reason), not_started: true, ..Default::default() },
             ),
-            ExternalOutcome::Failed { reason } => {
-                (AttemptPhase::Failed, json!({"error":reason,"usage":usage}))
-            }
+            ExternalOutcome::Failed { reason } => (
+                AttemptPhase::Failed,
+                AttemptReport { error: Some(reason), usage: usage.clone(), ..Default::default() },
+            ),
             ExternalOutcome::Cancelled => (
                 AttemptPhase::Cancelled,
-                json!({"error":"cancelled by driver","usage":usage}),
+                AttemptReport { error: Some("cancelled by driver".into()), usage: usage.clone(), ..Default::default() },
             ),
             ExternalOutcome::NeedsReconciliation { reason } => (
                 AttemptPhase::NeedsReconciliation,
-                json!({"error":reason,"usage":usage}),
+                AttemptReport { error: Some(reason), usage: usage.clone(), ..Default::default() },
             ),
         };
         if phase == AttemptPhase::Settled {
@@ -182,7 +195,7 @@ impl AttemptCoordinator {
                 return self.ledger.finish(
                     key,
                     AttemptPhase::Cancelled,
-                    json!({"error":"authorization changed before settlement","usage":usage}),
+                    AttemptReport { error: Some("authorization changed before settlement".into()), usage, ..Default::default() },
                 );
             }
         }

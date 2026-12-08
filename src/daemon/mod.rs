@@ -12,3 +12,10 @@ pub mod work;
 /// Sealed proof that the authenticated root chat adapter received human input.
 /// Internal agents and generic tool HTTP endpoints cannot construct it.
 pub(crate) struct HumanMessageOrigin(());
+
+#[cfg(test)]
+impl HumanMessageOrigin {
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}

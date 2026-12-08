@@ -112,7 +112,7 @@ impl AttemptCoordinator {
     ) {
         self.registry
             .components
-            .get_or_init(|| super::profiles::Components {
+            .get_or_init(|| super::routing::Components {
                 model: router,
                 tools,
                 features,
@@ -123,7 +123,7 @@ impl AttemptCoordinator {
     fn known(&self, id: &str) -> Result<bool> {
         Ok(id == BUILTIN
             || self.registry.driver(id).is_some()
-            || super::profiles::catalog(self.store.state())?
+            || super::routing::catalog(self.store.state())?
                 .0
                 .contains_key(id))
     }
@@ -201,9 +201,7 @@ impl AttemptCoordinator {
             req.selection.preference = self.preference(&req.run.thread_id)?;
         }
         let recent = self.ledger.recent_success(&req.run.thread_id)?;
-        let recent_id = recent
-            .as_ref()
-            .and_then(|r| r.decision["selected"].as_str());
+        let recent_id = recent.as_ref().and_then(|r| r.decision.selected.as_deref());
         let mut prior: Option<AttemptRecord> = None;
         let mut refreshes = 0;
         loop {
@@ -272,8 +270,7 @@ impl AttemptCoordinator {
                 )
                 .await?;
             let Some(id) = decision.selected.as_deref() else {
-                self.ledger
-                    .blocked(&req.run, serde_json::to_value(&decision)?)?;
+                self.ledger.blocked(&req.run, decision.clone())?;
                 anyhow::bail!("harness admission blocked: {}", decision.reason);
             };
             let driver = self.registry.driver(id);
@@ -318,29 +315,16 @@ impl AttemptCoordinator {
                 }
             }
             let mut resume = None;
-            if driver.is_some()
-                && prior.is_none()
-                && req.selection.disclose_history
-                && req.work.is_none()
-            {
+            if driver.is_some() && prior.is_none() && req.selection.disclose_history && req.work.is_none() {
                 if let Some(last) = &recent {
-                    let old_scope = &last.scope;
-                    if last.decision["selected"] == id
-                        && last.decision["profile_rev"] == json!(decision.profile_rev)
-                        && old_scope["epoch"] == package.epoch
-                        && old_scope["preferences_digest"]
-                            == json!(self.orders_digest(&req.selection))
-                        && old_scope["disclose_preferences"] == req.selection.disclose_preferences
+                    if last.decision.selected.as_deref() == Some(id)
+                        && last.decision.profile_rev == decision.profile_rev
+                        && last.scope.epoch == package.epoch
+                        && last.scope.preferences_digest == self.orders_digest(&req.selection)
+                        && last.scope.disclose_preferences == req.selection.disclose_preferences
+                        && last.scope.sources.iter().all(|p| package.sources.contains(p))
                     {
-                        let previous_sources: Vec<mmdb::context::RecordPin> =
-                            serde_json::from_value(old_scope["sources"].clone())?;
-                        if previous_sources.iter().all(|p| package.sources.contains(p)) {
-                            resume = last
-                                .native
-                                .clone()
-                                .map(serde_json::from_value)
-                                .transpose()?;
-                        }
+                        resume = last.native.clone();
                     }
                 }
             }
@@ -374,12 +358,28 @@ impl AttemptCoordinator {
                 driver.is_some(),
                 prior.is_some() && req.work.is_some(),
             )?;
-            let scope = json!({"run":req.run,"external_driver":driver.is_some(),"checkout_revision":selected.checkout_revision,"host":decision.host,"effective_grant":grant,"read_only":grant.read_only,"approve_writes":grant.approve_writes,
-                "sources":package.sources,"epoch":package.epoch,"disclose_history":req.selection.disclose_history,
-                "disclose_preferences":req.selection.disclose_preferences,"preferences_digest":self.orders_digest(&req.selection),
-                "workspace":decision.workspace,"work":req.run.work,"spec_revision":req.work.map(|w|w.spec_revision),
-                "control_revision":req.work.map(|w|w.control_revision),"input_digest":blake3::hash(&serde_json::to_vec(req.canonical)?).to_hex().to_string(),
-                "context_digest":blake3::hash(package.prompt.as_bytes()).to_hex().to_string()});
+            let read_only = grant.read_only;
+            let approve_writes = grant.approve_writes;
+            let scope = AttemptScope {
+                run: Some(req.run.clone()),
+                external_driver: driver.is_some(),
+                checkout_revision: selected.checkout_revision.clone(),
+                host: decision.host.clone(),
+                effective_grant: Some(grant),
+                read_only,
+                approve_writes,
+                sources: package.sources.clone(),
+                epoch: package.epoch,
+                disclose_history: req.selection.disclose_history,
+                disclose_preferences: req.selection.disclose_preferences,
+                preferences_digest: self.orders_digest(&req.selection),
+                workspace: decision.workspace.clone(),
+                work: req.run.work,
+                spec_revision: req.work.map(|w| w.spec_revision),
+                control_revision: req.work.map(|w| w.control_revision),
+                input_digest: Some(blake3::hash(&serde_json::to_vec(req.canonical)?).to_hex().to_string()),
+                context_digest: Some(blake3::hash(package.prompt.as_bytes()).to_hex().to_string()),
+            };
             let attempt = {
                 let owner = &req.context.coordinator;
                 let store = owner
@@ -391,12 +391,12 @@ impl AttemptCoordinator {
                 match self.ledger.dispatch(
                     &req.run,
                     prior.as_ref().map(|p| &p.key),
-                    serde_json::to_value(&decision)?,
+                    decision.clone(),
                     scope,
                 ) {
                     Ok(attempt) => attempt,
                     Err(error) => {
-                        if error.is::<super::profiles::ProfileChanged>() && refreshes < 2 {
+                        if error.is::<super::routing::ProfileChanged>() && refreshes < 2 {
                             refreshes += 1;
                             continue;
                         }
@@ -404,8 +404,7 @@ impl AttemptCoordinator {
                             decision.reason = conflict.reason.into();
                             decision.selected = None;
                             decision.profile_rev = None;
-                            self.ledger
-                                .blocked(&req.run, serde_json::to_value(&decision)?)?;
+                            self.ledger.blocked(&req.run, decision.clone())?;
                         }
                         return Err(error);
                     }
@@ -416,7 +415,11 @@ impl AttemptCoordinator {
                 self.ledger.finish(
                     key,
                     AttemptPhase::Cancelled,
-                    json!({"error":"cancelled before dispatch","not_started":true}),
+                    AttemptReport {
+                        error: Some("cancelled before dispatch".into()),
+                        not_started: true,
+                        ..Default::default()
+                    },
                 )
             } else if let Some(external) = driver {
                 self.external(&req, external, &decision, key, package, resume)
@@ -427,8 +430,6 @@ impl AttemptCoordinator {
             let record = match execution {
                 Ok(record) => record,
                 Err(e) => {
-                    // A storage or protocol failure after dispatch cannot be classified as
-                    // a failed model call. Prevent another attempt until there is evidence.
                     let current = self
                         .ledger
                         .current(&key.run_id)?
@@ -444,7 +445,11 @@ impl AttemptCoordinator {
                         self.ledger.finish(
                             key,
                             phase,
-                            json!({"error":e.to_string(),"not_started":never_started}),
+                            AttemptReport {
+                                error: Some(e.to_string()),
+                                not_started: never_started,
+                                ..Default::default()
+                            },
                         )?;
                     }
                     return Err(e);
@@ -459,15 +464,7 @@ impl AttemptCoordinator {
                 }
             }
             if driver.is_none() && record.phase.is_terminal() {
-                let event: Option<AgentEvent> = record
-                    .report
-                    .as_ref()
-                    .and_then(|r| r.get("terminal"))
-                    .filter(|v| !v.is_null())
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?;
-                if let Some(event) = event {
+                if let Some(event) = record.report.as_ref().and_then(|r| r.terminal.clone()) {
                     req.context.emit(event.clone()).await?;
                     req.turn.publish(event);
                 }
@@ -476,7 +473,7 @@ impl AttemptCoordinator {
                 let detail = record
                     .report
                     .as_ref()
-                    .and_then(|r| r["error"].as_str())
+                    .and_then(|r| r.error.as_deref())
                     .unwrap_or("driver stopped");
                 anyhow::bail!("harness {:?}: {}", record.phase, detail)
             }
@@ -486,15 +483,9 @@ impl AttemptCoordinator {
                     let proposal = record
                         .report
                         .as_ref()
-                        .and_then(|r| r.get("work_proposal"))
+                        .and_then(|r| r.work_proposal.clone())
                         .context("missing Work proposal")?;
-                    review
-                        .submit(
-                            work,
-                            &key.attempt_id,
-                            serde_json::from_value(proposal.clone())?,
-                        )
-                        .await?;
+                    review.submit(work, &key.attempt_id, proposal).await?;
                 }
                 let turn = self
                     .ledger
@@ -505,14 +496,7 @@ impl AttemptCoordinator {
                         delta: self.ledger.read_artifact(artifact)?,
                     });
                 }
-                let usage = record
-                    .report
-                    .as_ref()
-                    .and_then(|r| r.get("usage"))
-                    .filter(|v| !v.is_null())
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?;
+                let usage = record.report.as_ref().and_then(|r| r.usage.clone());
                 req.turn.publish(AgentEvent::Done {
                     stop_reason: crate::llm::types::StopReason::Stop,
                     usage,

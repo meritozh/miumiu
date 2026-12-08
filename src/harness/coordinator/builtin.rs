@@ -91,7 +91,11 @@ impl AttemptCoordinator {
             return self.ledger.finish(
                 key,
                 AttemptPhase::Cancelled,
-                json!({"error":"cancelled before native model","not_started":true}),
+                AttemptReport {
+                    error: Some("cancelled before native model".into()),
+                    not_started: true,
+                    ..Default::default()
+                },
             );
         }
         self.ledger.accepted(key, None)?;
@@ -130,20 +134,15 @@ impl AttemptCoordinator {
         if let Some(error) = watch_error {
             return Err(error);
         }
-        let (mut phase, mut report) = match result {
-            Ok(()) => (AttemptPhase::Settled, json!({"projection":"builtin"})),
-            Err(e) if local.is_aborted() => (
-                AttemptPhase::Cancelled,
-                json!({"projection":"builtin","error":format!("cancelled: {e}")}),
-            ),
-            Err(e) => (
-                AttemptPhase::Failed,
-                json!({"projection":"builtin","error":e.to_string()}),
-            ),
+        let (mut phase, error) = match result {
+            Ok(()) => (AttemptPhase::Settled, None),
+            Err(e) if local.is_aborted() => (AttemptPhase::Cancelled, Some(format!("cancelled: {e}"))),
+            Err(e) => (AttemptPhase::Failed, Some(e.to_string())),
         };
+        let mut report = AttemptReport { projection: Some("builtin".into()), error, ..Default::default() };
         if grant.unresolved(self, &self.ledger.attempt(key)?.context("missing attempt")?)? {
             phase = AttemptPhase::NeedsReconciliation;
-            report["error"] = "model usage requires reconciliation".into();
+            report.error = Some("model usage requires reconciliation".into());
         }
         if phase == AttemptPhase::Settled {
             let (turn, _) = req.context.projected_turn().await;
@@ -154,19 +153,23 @@ impl AttemptCoordinator {
                 .rev()
                 .filter(|i| i.status == crate::runtime::conversation::ConversationStatus::Completed)
                 .find_map(|i| match &i.content {
-                    crate::runtime::conversation::ConversationItemContent::AssistantMessage {
-                        text,
-                    } if !text.is_empty() => Some(text),
+                    crate::runtime::conversation::ConversationItemContent::AssistantMessage { text }
+                        if !text.is_empty() =>
+                    {
+                        Some(text)
+                    }
                     _ => None,
                 })
             {
-                report["artifact"] =
-                    serde_json::to_value(self.ledger.artifact(key, "answer", text)?)?;
+                report.artifact = Some(self.ledger.artifact(key, "answer", text)?);
             }
         }
-        report["terminal"] = serde_json::to_value(local.take_terminal())?;
-        report["usage"] = report["terminal"]["usage"].clone();
-        report["sources"] = serde_json::to_value(req.context.context_sources().await)?;
+        report.terminal = local.take_terminal();
+        report.usage = report.terminal.as_ref().and_then(|ev| match ev {
+            AgentEvent::Done { usage, .. } => usage.clone(),
+            _ => None,
+        });
+        report.sources = Some(req.context.context_sources().await);
         self.ledger.finish(key, phase, report)
     }
 }

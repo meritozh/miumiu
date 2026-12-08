@@ -112,10 +112,8 @@ impl AttemptCoordinator {
             .database
             .context(context.access(None, mmdb::native_memory::Actor::System))
             .ok()?;
-        let sources: Vec<mmdb::context::RecordPin> =
-            serde_json::from_value(attempt.scope.get("sources")?.clone()).ok()?;
         let _current = store
-            .validate_current_guard(&sources, None, Some(epoch))
+            .validate_current_guard(&attempt.scope.sources, None, Some(epoch))
             .ok()?;
         Some(draft)
     }

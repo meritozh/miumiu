@@ -11,7 +11,6 @@ use crate::{
     work::{WorkBudget, WorkUsage},
 };
 use anyhow::{ensure, Context, Result};
-use mmdb::context::RecordPin;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -67,8 +66,7 @@ pub(crate) struct EffectiveGrant {
 
 impl EffectiveGrant {
     pub(super) fn from_attempt(attempt: &AttemptRecord) -> Result<Self> {
-        serde_json::from_value(attempt.scope["effective_grant"].clone())
-            .context("attempt has no transferable grant")
+        attempt.scope.effective_grant.clone().context("attempt has no transferable grant")
     }
 
     pub(super) fn initial(
@@ -80,8 +78,14 @@ impl EffectiveGrant {
         let budget = req.agent.run_budget();
         let now = chrono::Utc::now().timestamp_millis();
         let mut prior = Spend::zero();
-        if let Some(advice) = &decision.advice {
-            prior.add(Some(1), usage_tokens(&advice["usage"]));
+        if let Some(usage) = decision
+            .advice
+            .as_ref()
+            .and_then(|a| a.get("usage"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<crate::agent::types::TokenUsage>(v.clone()).ok())
+        {
+            prior.add(Some(1), usage_tokens(&usage));
         }
         Self {
             read_only: req.selection.read_only,
@@ -263,11 +267,10 @@ impl EffectiveGrant {
         candidate: &Candidate,
     ) -> Result<()> {
         ensure!(
-            target.host == prior.scope["host"]
-                && serde_json::to_value(&target.workspace)? == prior.scope["workspace"],
+            target.host == prior.scope.host && target.workspace == prior.scope.workspace,
             "handoff workspace or host changed"
         );
-        if let Some(rev) = prior.scope["checkout_revision"].as_str() {
+        if let Some(rev) = prior.scope.checkout_revision.as_deref() {
             ensure!(
                 candidate.checkout_revision.as_deref() == Some(rev),
                 "handoff checkout revision changed"
@@ -279,14 +282,14 @@ impl EffectiveGrant {
 
 impl AttemptLedger {
     fn handoff_spend(&self, a: &AttemptRecord) -> Spend {
-        if a.scope["external_driver"] == true {
-            let report = a.report.as_ref().unwrap_or(&Value::Null);
-            return if report["not_started"] == true {
+        if a.scope.external_driver {
+            let report = a.report.as_ref();
+            return if report.is_some_and(|r| r.not_started) {
                 Spend::zero()
             } else {
                 Spend {
                     calls: None,
-                    tokens: usage_tokens(&report["usage"]),
+                    tokens: report.and_then(|r| r.usage.as_ref()).and_then(usage_tokens),
                 }
             };
         }
@@ -312,12 +315,10 @@ impl Package {
             "handoff has unresolved effects"
         );
         let report = prior.report.as_ref();
-        let used: Vec<RecordPin> = serde_json::from_value(
-            report
-                .and_then(|r| r.get("sources"))
-                .unwrap_or(&prior.scope["sources"])
-                .clone(),
-        )?;
+        let used = report
+            .and_then(|r| r.sources.as_ref())
+            .unwrap_or(&prior.scope.sources)
+            .clone();
         let share = !external || used.iter().all(|p| self.sources.contains(p));
         if !external {
             self.sources.extend(used);
@@ -329,9 +330,9 @@ impl Package {
             .iter()
             .find(|c| Some(&c.profile_id) == target.selected.as_ref())
             .and_then(|c| c.checkout_revision.as_deref());
-        let same_tree = prior.scope["workspace"] == json!(target.workspace)
+        let same_tree = prior.scope.workspace == target.workspace
             && revision.is_some()
-            && prior.scope["checkout_revision"] == json!(revision);
+            && prior.scope.checkout_revision.as_deref() == revision;
         let mut evidence = Vec::new();
         if share && same_tree {
             for pin in prior.artifacts.iter().filter(|a| a.id.starts_with("git-")) {
@@ -413,11 +414,7 @@ impl AttemptCoordinator {
                 "attempt unavailable for handoff"
             );
             let mut grant = EffectiveGrant::after(self, &attempt)?;
-            let workspace = if grant.explicit_workspace {
-                serde_json::from_value(attempt.scope["workspace"].clone())?
-            } else {
-                None
-            };
+            let workspace = if grant.explicit_workspace { attempt.scope.workspace.clone() } else { None };
             let selection = HarnessSelection {
                 fixed: Some(profile.to_owned()),
                 read_only: grant.read_only,
@@ -461,5 +458,135 @@ impl AttemptCoordinator {
             tracing::info!(run=%key.run_id,%profile,%error,"handoff preflight blocked");
         }
         Ok(Some((snapshot.last_cursor, evaluate.ok())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{ledger::AttemptKey, routing::Capabilities};
+
+    fn grant_with(read_only: bool, calls: Option<u64>, tokens: Option<u64>) -> EffectiveGrant {
+        EffectiveGrant {
+            read_only,
+            approve_writes: false,
+            tools: Some(["read_file", "list_files", "edit_file"].into_iter().map(str::to_owned).collect()),
+            calls,
+            tokens,
+            deadline_ms: None,
+            prior: Spend { calls: Some(1), tokens: Some(100) },
+            explicit_workspace: false,
+            work_root: None,
+            work_mutation: false,
+            work_budget: WorkBudget::default(),
+            work_usage_at_dispatch: None,
+            external_exclusion: None,
+        }
+    }
+
+    fn candidate(id: &str, read_only: bool, rev: Option<&str>, tools: Option<&[&str]>) -> Candidate {
+        Candidate {
+            capabilities: Capabilities { read_only, ..Default::default() },
+            checkout_revision: rev.map(str::to_owned),
+            model: None,
+            profile: tools.map(|t| crate::harness::HarnessProfile {
+                id: id.into(),
+                revision: 1,
+                read_only,
+                approve_writes: false,
+                model: None,
+                tools: Some(t.iter().map(|s| (*s).to_owned()).collect()),
+                model_call_limit: None,
+                token_limit: None,
+            }),
+            profile_id: id.into(),
+            version: "1".into(),
+            profile_rev: "rev-1".into(),
+            available: true,
+            reason: None,
+            detail: None,
+            probed_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn narrow_enforces_monotonic_scope_tools_and_external_limits() {
+        let mut g = grant_with(true, None, None);
+        assert!(g.narrow(&candidate("w", false, None, None), false, false).is_err());
+        g.narrow(&candidate("p", true, None, Some(&["read_file", "list_files", "shell"])), false, false).unwrap();
+        assert_eq!(g.tools.as_ref().unwrap().len(), 2);
+        assert!(grant_with(true, Some(5), None).narrow(&candidate("codex", true, None, None), true, false).is_err());
+        assert!(grant_with(false, None, None).narrow(&candidate("codex", false, None, None), true, false).is_err());
+    }
+
+    #[test]
+    fn remaining_budget_deducts_spend_and_fails_closed() {
+        let g = grant_with(false, Some(4), Some(250));
+        let b = g.remaining_budget().unwrap();
+        assert_eq!(b.max_model_iterations.unwrap().get(), 3);
+        assert_eq!(b.max_total_tokens.unwrap().get(), 150);
+
+        let mut unresolved = grant_with(false, Some(4), None);
+        unresolved.prior.calls = None;
+        assert!(unresolved.remaining_budget().is_err());
+
+        let mut exhausted = grant_with(false, Some(2), None);
+        exhausted.prior.calls = Some(2);
+        assert!(exhausted.remaining_budget().is_err());
+    }
+
+    #[test]
+    fn check_binding_rejects_host_workspace_or_checkout_drift() {
+        let mut prior = AttemptRecord {
+            schema_version: 1,
+            key: AttemptKey { run_id: "r1".into(), attempt_id: "a1".into(), fence: 1 },
+            session_id: "s1".into(),
+            previous: None,
+            work: None,
+            work_report_applicable: None,
+            phase: AttemptPhase::Settled,
+            decision: RoutingDecision {
+                policy_version: 1,
+                host: "local".into(),
+                advice: None,
+                selected: Some("p".into()),
+                reason: "fixed".into(),
+                candidates: vec![],
+                workspace: None,
+                profile_rev: None,
+            },
+            scope: crate::harness::ledger::AttemptScope {
+                host: "local".into(),
+                workspace: Some(PathBuf::from("/tmp/ws")),
+                checkout_revision: Some("abc123".into()),
+                ..Default::default()
+            },
+            native: None,
+            acknowledged: true,
+            control_revision: 1,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            report: None,
+            artifacts: vec![],
+            pending_actions: vec![],
+            completed_effects: 0,
+            recent_effects: vec![],
+            approvals: vec![],
+            handoff: None,
+            stop_requested: false,
+            model_calls: 0,
+            model_tokens: Some(0),
+            open_model_requests: 0,
+        };
+        let decision = prior.decision.clone();
+        let mut moved = decision;
+        moved.workspace = Some(PathBuf::from("/tmp/ws"));
+        assert!(EffectiveGrant::check_binding(&prior, &moved, &candidate("p", true, Some("abc123"), None)).is_ok());
+        assert!(EffectiveGrant::check_binding(&prior, &moved, &candidate("p", true, Some("def456"), None)).is_err());
+        moved.workspace = Some(PathBuf::from("/tmp/other"));
+        assert!(EffectiveGrant::check_binding(&prior, &moved, &candidate("p", true, Some("abc123"), None)).is_err());
+        prior.scope.host = "remote".into();
+        moved.workspace = Some(PathBuf::from("/tmp/ws"));
+        assert!(EffectiveGrant::check_binding(&prior, &moved, &candidate("p", true, Some("abc123"), None)).is_err());
     }
 }

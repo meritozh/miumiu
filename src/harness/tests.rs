@@ -1,0 +1,260 @@
+use super::drivers::NativeBinding;
+use super::inbox::{self, Claim, Delivery, InputKind, StepBatch};
+use super::ledger::{
+    AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
+    ControlStatus, LeaseConflict,
+};
+use super::{HarnessSelection, RoutingDecision};
+use crate::daemon::HumanMessageOrigin;
+use crate::llm::types::ChatContentPart;
+use crate::runtime::chat_requests::{self, ChatRequestReceipt};
+use crate::runtime::run::{RunContext, RunKind};
+use crate::runtime::store::RuntimeStore;
+use miumiu_core::FeatureSnapshot;
+use std::path::Path;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+struct HarnessEnv {
+    _dir: TempDir,
+    _store: Arc<RuntimeStore>,
+    state: Arc<mmdb::StateStore>,
+}
+
+impl HarnessEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RuntimeStore::open(dir.path().join("state")).unwrap());
+        let state = store.shared_state();
+        Self { _dir: dir, _store: store, state }
+    }
+
+    fn ws(&self, name: &str) -> std::path::PathBuf {
+        let p = self._dir.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+fn run_ctx(run_id: &str, session: &str) -> RunContext {
+    let mut ctx = RunContext::root(session, RunKind::Chat, &FeatureSnapshot::default());
+    ctx.run_id = run_id.into();
+    ctx.profile_revision = 1;
+    ctx
+}
+
+fn decision_builtin() -> RoutingDecision {
+    RoutingDecision {
+        policy_version: 1,
+        host: "local".into(),
+        advice: None,
+        selected: Some("builtin".into()),
+        reason: "builtin_default".into(),
+        candidates: vec![],
+        workspace: None,
+        profile_rev: None,
+    }
+}
+
+fn scope_ws(ws: Option<&Path>, read_only: bool) -> AttemptScope {
+    AttemptScope {
+        read_only,
+        workspace: ws.map(Path::to_path_buf),
+        ..Default::default()
+    }
+}
+
+fn native_binding(thread_id: &str) -> NativeBinding {
+    NativeBinding {
+        thread_id: thread_id.into(),
+        turn_id: "turn-1".into(),
+        profile_rev: "rev".into(),
+        storage_id: "0".repeat(64),
+    }
+}
+
+fn receipt(run_id: &str, session: &str, msg: &str, req: &str, text: &str) -> ChatRequestReceipt {
+    let parts = vec![ChatContentPart::text(text)];
+    let digest = chat_requests::content_digest(&parts, &parts).unwrap();
+    ChatRequestReceipt {
+        schema_version: 1,
+        session_id: session.into(),
+        message_id: msg.into(),
+        request_id: req.into(),
+        run: run_ctx(run_id, session),
+        content_digest: digest,
+    }
+}
+
+#[test]
+fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone());
+    let ws1 = env.ws("ws1");
+    let ws2 = env.ws("ws2");
+
+    let run1 = run_ctx("run-1", "sess-1");
+    let a1 = ledger
+        .dispatch(&run1, None, decision_builtin(), scope_ws(Some(&ws1), false))
+        .unwrap();
+    assert_eq!(a1.key.fence, 1);
+    assert!(ledger
+        .dispatch(&run1, None, decision_builtin(), scope_ws(Some(&ws1), false))
+        .unwrap_err()
+        .to_string()
+        .contains("stale_fence"));
+
+    let a1 = ledger.accepted(&a1.key, Some(native_binding("t1"))).unwrap();
+    assert_eq!(a1.phase, AttemptPhase::Running);
+    assert!(ledger.accepted(&a1.key, Some(native_binding("t2"))).is_err());
+
+    let err = ledger
+        .dispatch(&run_ctx("run-1b", "sess-1"), None, decision_builtin(), scope_ws(Some(&ws2), false))
+        .unwrap_err();
+    assert_eq!(err.downcast_ref::<LeaseConflict>().unwrap().reason, "session_busy");
+
+    let err = ledger
+        .dispatch(&run_ctx("run-2", "sess-2"), None, decision_builtin(), scope_ws(Some(&ws1), false))
+        .unwrap_err();
+    assert_eq!(err.downcast_ref::<LeaseConflict>().unwrap().reason, "workspace_busy");
+
+    let future = chrono::Utc::now().timestamp_millis() + 60_000;
+    ledger.request_approval(&a1.key, "ap-1", "dig-1", "write file", future).unwrap();
+    let rec = ledger
+        .control(
+            &a1.key,
+            &ControlCommand {
+                command_id: "cmd-app".into(),
+                control_revision: a1.control_revision,
+                action: ControlAction::Approve { approval_id: "ap-1".into(), action_digest: "dig-1".into() },
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.status, ControlStatus::Accepted);
+    ledger.release_approval(&a1.key, "ap-1", "dig-1").unwrap();
+    assert!(ledger.release_approval(&a1.key, "ap-1", "dig-1").is_err());
+
+    let ext = AttemptReport { projection: Some("external".into()), ..Default::default() };
+    let recon = ledger.finish(&a1.key, AttemptPhase::Settled, ext).unwrap();
+    assert_eq!(recon.phase, AttemptPhase::NeedsReconciliation);
+    assert_eq!(
+        ledger
+            .control(
+                &a1.key,
+                &ControlCommand {
+                    command_id: "cmd-bad-rec".into(),
+                    control_revision: recon.control_revision,
+                    action: ControlAction::Reconcile {
+                        outcome: AttemptPhase::Settled,
+                        evidence: "missing answer".into(),
+                        actor: "op".into(),
+                    },
+                },
+            )
+            .unwrap()
+            .status,
+        ControlStatus::Blocked
+    );
+
+    let run3 = run_ctx("run-3", "sess-3");
+    let a3 = ledger.dispatch(&run3, None, decision_builtin(), scope_ws(Some(&ws2), true)).unwrap();
+    let a3 = ledger.accepted(&a3.key, None).unwrap();
+    ledger.action_started(&a3.key, "act-1", "d-1").unwrap();
+    assert!(ledger.action_started(&a3.key, "act-1", "d-1").is_err());
+    let pin = ledger.artifact(&a3.key, "answer", "final answer").unwrap();
+    let a3 = ledger
+        .finish(
+            &a3.key,
+            AttemptPhase::Settled,
+            AttemptReport { projection: Some("external".into()), artifact: Some(pin), ..Default::default() },
+        )
+        .unwrap();
+    assert_eq!(a3.phase, AttemptPhase::NeedsReconciliation);
+
+    let ctrl = ledger
+        .control(
+            &a3.key,
+            &ControlCommand {
+                command_id: "cmd-rec".into(),
+                control_revision: a3.control_revision,
+                action: ControlAction::Reconcile { outcome: AttemptPhase::Settled, evidence: "ok".into(), actor: "op".into() },
+            },
+        )
+        .unwrap();
+    assert_eq!(ctrl.status, ControlStatus::Accepted);
+    assert_eq!(ledger.pending_projections().unwrap().len(), 1);
+    ledger.ack_projection(&a3.key).unwrap();
+    assert!(ledger.pending_projections().unwrap().is_empty());
+
+    let run4 = run_ctx("run-4", "sess-4");
+    let a4 = ledger.dispatch(&run4, None, decision_builtin(), scope_ws(Some(&ws2), false)).unwrap();
+    let recovered = ledger.recover().unwrap();
+    assert!(recovered.iter().any(|r| r.key == a4.key && r.phase == AttemptPhase::NeedsReconciliation));
+}
+
+#[test]
+fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
+    let env = HarnessEnv::new();
+    let default_sel = HarnessSelection::default();
+
+    let inj = receipt("r-inj", "s1", "m-inj", "req-inj", "steer text");
+    let mut non_default = default_sel.clone();
+    non_default.read_only = true;
+    assert!(inbox::enqueue(
+        HumanMessageOrigin::for_test(),
+        &env.state,
+        InputKind::Inject,
+        inj.clone(),
+        vec![ChatContentPart::text("steer text")],
+        vec![ChatContentPart::text("steer text")],
+        non_default,
+    )
+    .is_err());
+
+    let adm_inj = inbox::enqueue(
+        HumanMessageOrigin::for_test(),
+        &env.state,
+        InputKind::Inject,
+        inj,
+        vec![ChatContentPart::text("steer text")],
+        vec![ChatContentPart::text("steer text")],
+        default_sel.clone(),
+    )
+    .unwrap();
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm_inj.record).unwrap(), Claim::Wait));
+
+    let r1 = receipt("r1", "s1", "m1", "req-1", "hello");
+    let r2 = receipt("r2", "s1", "m2", "req-2", "second");
+    let p1 = vec![ChatContentPart::text("hello")];
+    let p2 = vec![ChatContentPart::text("second")];
+    let adm1 = inbox::enqueue(HumanMessageOrigin::for_test(), &env.state, InputKind::Followup, r1.clone(), p1.clone(), p1, default_sel.clone()).unwrap();
+    assert!(adm1.fresh);
+    assert!(inbox::replay(&env.state, "s1", "m1", &r1.content_digest).unwrap().is_some());
+    assert!(inbox::replay(&env.state, "s1", "m1", "wrong-digest").is_err());
+
+    let adm2 = inbox::enqueue(HumanMessageOrigin::for_test(), &env.state, InputKind::Followup, r2, p2.clone(), p2, default_sel).unwrap();
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record).unwrap(), Claim::Wait));
+
+    assert!(inbox::withdraw(&env.state, "s1", "req-1").unwrap());
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record).unwrap(), Claim::Withdrawn));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record).unwrap(), Claim::Start(_)));
+    assert!(!inbox::withdraw(&env.state, "s1", "req-2").unwrap());
+
+    let batch = StepBatch::select(&env.state, "s1", 1).unwrap();
+    assert_eq!(batch.rows().count(), 1);
+    env.state.apply_namespaced(batch.mutations(&run_ctx("r2", "s1")).unwrap()).unwrap();
+    let (projs, _) = inbox::projection_page(&env.state, None).unwrap();
+    assert_eq!(projs.len(), 1);
+    inbox::projected(&env.state, &projs[0].input).unwrap();
+    assert!(inbox::projection_page(&env.state, None).unwrap().0.is_empty());
+
+    let claimed_m2 = inbox::pending_page(&env.state, None)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.receipt.message_id == "m2")
+        .unwrap();
+    assert!(matches!(claimed_m2.receipt.delivery, Delivery::Turn { .. }));
+    inbox::recover_claim(&env.state, &claimed_m2, false).unwrap();
+    assert_eq!(inbox::receipt(&env.state, "s1", "m2").unwrap().unwrap().delivery, Delivery::Pending);
+}

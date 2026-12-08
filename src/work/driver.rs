@@ -376,8 +376,7 @@ impl WorkDriver {
                 current
                     .report
                     .as_ref()
-                    .and_then(|r| r.get("error"))
-                    .and_then(|v| v.as_str()),
+                    .and_then(|r| r.error.as_deref()),
             )
             .await?;
         self.settle(binding.work_id)?;
@@ -421,10 +420,7 @@ impl WorkDriver {
                         && a.work_report_applicable == Some(true)
                 })
                 .and_then(|a| a.report.as_ref())
-                .and_then(|r| r.get("work_proposal"))
-                .filter(|v| !v.is_null())
-                .map(|v| serde_json::from_value::<ReportDraft>(v.clone()))
-                .transpose()?;
+                .and_then(|r| r.work_proposal.as_ref());
             if let (Some(outcome), Some(_)) = (&attempt, &proposal) {
                 if work.spec_revision == round.spec_revision
                     && work.control_revision == round.control_revision
@@ -464,7 +460,7 @@ impl WorkDriver {
                     .as_ref()
                     .zip(report.as_ref())
                     .is_some_and(|(proposal, row)| {
-                        row.binding == round.binding && row.draft == *proposal
+                        row.binding == round.binding && row.draft == **proposal
                     });
             let mut unknown = false;
             let mut after = None;
