@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context;
 use base64::Engine;
@@ -55,18 +56,95 @@ struct EnrichedTurn {
     artifacts: Vec<ArtifactRef>,
 }
 
+pub(crate) fn validate_daemon_path(path: &str) -> anyhow::Result<&str> {
+    anyhow::ensure!(
+        path.starts_with('/')
+            && !path.starts_with("//")
+            && !path.contains("://")
+            && !path.contains('\\')
+            && !path.contains('#')
+            && !path.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "invalid daemon path"
+    );
+    let path_only = path.split('?').next().unwrap_or(path);
+    for seg in path_only.split('/') {
+        let lower = seg.to_ascii_lowercase();
+        let norm = lower.replace("%2e", ".");
+        anyhow::ensure!(
+            norm != "." && norm != "..",
+            "path traversal is not allowed in daemon request"
+        );
+    }
+    Ok(path)
+}
+
+pub(crate) fn parse_http_method(method: &str) -> anyhow::Result<reqwest::Method> {
+    match method {
+        "GET" => Ok(reqwest::Method::GET),
+        "POST" => Ok(reqwest::Method::POST),
+        "PATCH" => Ok(reqwest::Method::PATCH),
+        "DELETE" => Ok(reqwest::Method::DELETE),
+        _ => anyhow::bail!("unsupported daemon HTTP method `{method}`"),
+    }
+}
+
+pub(crate) fn build_http_client(timeout: Option<Duration>) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    builder.build().context("failed to build daemon HTTP client")
+}
+
+pub(crate) async fn decode_json_response(resp: reqwest::Response) -> anyhow::Result<Value> {
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        anyhow::bail!("{}", format_http_error(status, &text));
+    }
+    if text.trim().is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    serde_json::from_str(&text).with_context(|| format!("invalid JSON response: {text}"))
+}
+
+fn format_http_error(status: reqwest::StatusCode, text: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(text) {
+        if let Some(msg) = val
+            .get("error")
+            .or_else(|| val.get("code"))
+            .and_then(Value::as_str)
+        {
+            return format!("HTTP {}: {msg}", status.as_u16());
+        }
+    }
+    format!("HTTP {}: {}", status.as_u16(), text.trim())
+}
+
 impl DaemonHttpClient {
     pub(crate) fn new(conn: DaemonConnection) -> Self {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .expect("daemon HTTP client");
-        Self {
-            http,
+        Self::with_timeout(conn, None).expect("daemon HTTP client")
+    }
+
+    pub(crate) fn with_timeout(
+        conn: DaemonConnection,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            http: build_http_client(timeout)?,
             conn,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
-        }
+        })
+    }
+
+    pub(crate) fn raw(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub(crate) fn conn(&self) -> &DaemonConnection {
+        &self.conn
     }
 
     fn url(&self, path: &str) -> String {
@@ -78,7 +156,7 @@ impl DaemonHttpClient {
         }
     }
 
-    fn authorize(&self, mut builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    pub(crate) fn authorize(&self, mut builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         builder = builder
             .header(DAEMON_API_VERSION_HEADER, DAEMON_API_VERSION)
             .header(
@@ -93,54 +171,22 @@ impl DaemonHttpClient {
         builder
     }
 
-    async fn decode_value(&self, response: reqwest::Response) -> anyhow::Result<Value> {
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(msg) = val.get("error").and_then(Value::as_str) {
-                    anyhow::bail!("HTTP {}: {msg}", status.as_u16());
-                }
-            }
-            anyhow::bail!("HTTP {}: {}", status.as_u16(), text.trim());
-        }
-        if text.trim().is_empty() {
-            return Ok(json!({ "ok": true }));
-        }
-        serde_json::from_str(&text).with_context(|| format!("invalid JSON response: {text}"))
-    }
-
     pub(crate) async fn get_json(&self, path: &str) -> anyhow::Result<Value> {
-        let resp = self
-            .authorize(self.http.get(self.url(path)))
-            .send()
-            .await?;
-        self.decode_value(resp).await
+        self.request_json(reqwest::Method::GET, path, None).await
     }
 
-    pub(crate) async fn get_json_query(
-        &self,
-        path: &str,
-        query: &[(&str, String)],
-    ) -> anyhow::Result<Value> {
-        let resp = self
-            .authorize(self.http.get(self.url(path)).query(query))
-            .send()
-            .await?;
-        self.decode_value(resp).await
-    }
-
-    pub(crate) async fn send_json(
+    pub(crate) async fn request_json(
         &self,
         method: reqwest::Method,
         path: &str,
-        body: &Value,
+        body: Option<&Value>,
     ) -> anyhow::Result<Value> {
-        let resp = self
-            .authorize(self.http.request(method, self.url(path)).json(body))
-            .send()
-            .await?;
-        self.decode_value(resp).await
+        let mut req = self.authorize(self.http.request(method, self.url(path)));
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        let resp = req.send().await?;
+        decode_json_response(resp).await
     }
 
     pub(crate) async fn load_session(
@@ -157,18 +203,15 @@ impl DaemonHttpClient {
             let mut seen_cursors = HashSet::new();
 
             loop {
-                let resp = if let Some(ref c) = cursor {
-                    self.authorize(self.http.get(self.url(&path)).query(&[("cursor", c)]))
-                        .send()
-                        .await?
-                } else {
-                    self.authorize(self.http.get(self.url(&path))).send().await?
-                };
+                let mut builder = self.authorize(self.http.get(self.url(&path)));
+                if let Some(ref c) = cursor {
+                    builder = builder.query(&[("cursor", c)]);
+                }
+                let resp = builder.send().await?;
                 if resp.status() == reqwest::StatusCode::CONFLICT && cursor.is_some() {
                     continue '_attempts;
                 }
-                let raw = self.decode_value(resp).await?;
-                let page: RawSessionPage = serde_json::from_value(raw)?;
+                let page: RawSessionPage = serde_json::from_value(decode_json_response(resp).await?)?;
                 anyhow::ensure!(page.session_id == session_id, "session identity changed");
                 merge_turns(&mut merged_turns, page.conversations)?;
                 if merged_tools.is_empty() && !page.tools.is_empty() {
@@ -211,35 +254,25 @@ impl DaemonHttpClient {
             .as_object_mut()
             .context("chat payload must be a JSON object")?;
         map.insert("sessionId".into(), Value::String(session_id.to_owned()));
-        let has_non_empty_message = map
+        let has_msg = map
             .get("message")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
-        if let Some(text) = map
-            .remove("text")
-            .and_then(|v| v.as_str().map(str::to_owned))
-        {
-            if !has_non_empty_message {
+        if let Some(text) = map.remove("text").and_then(|v| v.as_str().map(str::to_owned)) {
+            if !has_msg {
                 map.insert("message".into(), Value::String(text));
             }
         }
         if let Some(message) = map.get("message").and_then(Value::as_str).map(str::to_owned) {
-            if !map.contains_key("canonicalMessage") {
-                map.insert("canonicalMessage".into(), Value::String(message.clone()));
-            }
-            if !map.contains_key("modelMessage") {
-                map.insert("modelMessage".into(), Value::String(message));
-            }
+            map.entry("canonicalMessage")
+                .or_insert_with(|| Value::String(message.clone()));
+            map.entry("modelMessage")
+                .or_insert_with(|| Value::String(message));
         }
-        if !map.contains_key("messageId") {
-            map.insert(
-                "messageId".into(),
-                Value::String(uuid::Uuid::new_v4().to_string()),
-            );
-        }
-        if !map.contains_key("inputKind") {
-            map.insert("inputKind".into(), Value::String("followup".into()));
-        }
+        map.entry("messageId")
+            .or_insert_with(|| Value::String(uuid::Uuid::new_v4().to_string()));
+        map.entry("inputKind")
+            .or_insert_with(|| Value::String("followup".into()));
 
         let resp = self
             .authorize(
@@ -259,49 +292,33 @@ impl DaemonHttpClient {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(msg) = val.get("error").or_else(|| val.get("code")).and_then(Value::as_str) {
-                    anyhow::bail!("HTTP {}: {msg}", status.as_u16());
-                }
-            }
-            anyhow::bail!("HTTP {}: {}", status.as_u16(), text.trim());
+            anyhow::bail!("{}", format_http_error(status, &text));
         }
 
-        let content_type = resp
+        let is_json = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if content_type.contains("application/json") {
-            let val = self.decode_value(resp).await?;
+            .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"));
+        if is_json {
+            let val = decode_json_response(resp).await?;
             let _ = tx.send(
-                json!({
-                    "type": "replay",
-                    "sessionId": session_id,
-                    "requestId": req_id,
-                    "data": val,
-                })
-                .to_string(),
+                json!({ "type": "replay", "sessionId": session_id, "requestId": req_id, "data": val })
+                    .to_string(),
             );
             return Ok(json!({ "requestId": req_id, "replay": true }));
         }
 
-        {
-            let mut active = self.active_requests.lock().unwrap_or_else(|e| e.into_inner());
-            active.insert(session_id.to_owned(), req_id.clone());
-        }
+        self.active_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_owned(), req_id.clone());
         let _ = tx.send(
-            json!({
-                "type": "request_started",
-                "sessionId": session_id,
-                "requestId": req_id,
-            })
-            .to_string(),
+            json!({ "type": "request_started", "sessionId": session_id, "requestId": req_id })
+                .to_string(),
         );
 
-        let result = pump_sse_response(resp, |event_type, data| {
+        let result = pump_sse_response(resp, None, |event_type, data| {
             let parsed_data = if matches!(event_type, "text_delta" | "reasoning" | "done" | "error") {
                 Value::String(data.to_owned())
             } else {
@@ -320,12 +337,11 @@ impl DaemonHttpClient {
         })
         .await;
 
-        {
-            let mut active = self.active_requests.lock().unwrap_or_else(|e| e.into_inner());
-            if active.get(session_id).is_some_and(|id| id == &req_id) {
-                active.remove(session_id);
-            }
+        let mut active = self.active_requests.lock().unwrap_or_else(|e| e.into_inner());
+        if active.get(session_id).is_some_and(|id| id == &req_id) {
+            active.remove(session_id);
         }
+        drop(active);
         result?;
         Ok(json!({ "requestId": req_id, "replay": false }))
     }
@@ -355,35 +371,18 @@ impl DaemonHttpClient {
             )
             .send()
             .await?;
-        self.decode_value(resp).await
-    }
-
-    pub(crate) async fn edit_and_resubmit(
-        &self,
-        session_id: &str,
-        run_id: &str,
-        payload: Value,
-        tx: mpsc::UnboundedSender<String>,
-    ) -> anyhow::Result<Value> {
-        let encoded = encode_segment(session_id)?;
-        self.send_json(
-            reqwest::Method::POST,
-            &format!("/v1/sessions/{encoded}/history"),
-            &json!({
-                "operation": "truncate_from",
-                "runId": run_id,
-            }),
-        )
-        .await?;
-        self.stream_chat(session_id, payload, tx).await
+        decode_json_response(resp).await
     }
 
     pub(crate) async fn stream_events(
         &self,
         session_id: &str,
         tx: mpsc::UnboundedSender<String>,
-        mut cancel_rx: oneshot::Receiver<()>,
+        cancel_rx: oneshot::Receiver<()>,
     ) {
+        let send_err = |msg: String| {
+            let _ = tx.send(json!({ "type": "stream_error", "message": msg }).to_string());
+        };
         let resp = match self
             .authorize(
                 self.http
@@ -395,66 +394,24 @@ impl DaemonHttpClient {
         {
             Ok(resp) if resp.status().is_success() => resp,
             Ok(resp) => {
-                let _ = tx.send(
-                    json!({
-                        "type": "stream_error",
-                        "message": format!("events stream returned HTTP {}", resp.status().as_u16()),
-                    })
-                    .to_string(),
-                );
+                send_err(format!("events stream returned HTTP {}", resp.status().as_u16()));
                 return;
             }
             Err(error) => {
-                let _ = tx.send(
-                    json!({
-                        "type": "stream_error",
-                        "message": error.to_string(),
-                    })
-                    .to_string(),
-                );
+                send_err(error.to_string());
                 return;
             }
         };
-
-        let mut stream = resp.bytes_stream();
-        let mut decoder = SseDecoder::default();
-        loop {
-            let next = tokio::select! {
-                _ = &mut cancel_rx => return,
-                chunk = stream.next() => chunk,
-            };
-            let Some(chunk) = next else {
-                return;
-            };
-            let chunk = match chunk {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            for byte in chunk {
-                let frame = match decoder.push(byte) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => continue,
-                    Err(_) => return,
-                };
-                let (event_type, data) = sse_fields(&frame);
-                if event_type != "runtime" {
-                    continue;
-                }
-                let Some(data) = data else {
-                    continue;
-                };
-                let parsed = serde_json::from_str::<Value>(&data)
-                    .unwrap_or_else(|_| Value::String(data));
-                let msg = json!({
-                    "type": "runtime",
-                    "data": parsed,
-                })
-                .to_string();
-                if tx.send(msg).is_err() {
-                    return;
-                }
+        let _ = pump_sse_response(resp, Some(cancel_rx), |event_type, data| {
+            if event_type != "runtime" {
+                return true;
             }
-        }
+            let parsed =
+                serde_json::from_str::<Value>(data).unwrap_or_else(|_| Value::String(data.to_owned()));
+            tx.send(json!({ "type": "runtime", "data": parsed }).to_string())
+                .is_ok()
+        })
+        .await;
     }
 }
 
@@ -500,8 +457,7 @@ pub(crate) fn read_image_data_url(
     path: &str,
     workspace_root: &str,
 ) -> anyhow::Result<Option<String>> {
-    let trimmed = path.trim();
-    let ws_trimmed = workspace_root.trim();
+    let (trimmed, ws_trimmed) = (path.trim(), workspace_root.trim());
     if trimmed.is_empty() || ws_trimmed.is_empty() {
         return Ok(None);
     }
@@ -511,18 +467,16 @@ pub(crate) fn read_image_data_url(
     ) else {
         return Ok(None);
     };
-    let meta = match std::fs::metadata(&canonical) {
-        Ok(m) if m.is_file() && m.len() <= MAX_IMAGE_DATA_URL_BYTES => m,
-        _ => return Ok(None),
-    };
-    let _ = meta;
-    let (mime_type, is_image) = mime_type_for_path(&canonical);
-    let Some(mime) = mime_type else {
+    let Ok(meta) = std::fs::metadata(&canonical) else {
         return Ok(None);
     };
-    if !is_image && mime != "image/svg+xml" {
+    if !meta.is_file() || meta.len() > MAX_IMAGE_DATA_URL_BYTES {
         return Ok(None);
     }
+    let (mime_type, is_image) = mime_type_for_path(&canonical);
+    let Some(mime) = mime_type.filter(|m| is_image || *m == "image/svg+xml") else {
+        return Ok(None);
+    };
     let bytes = std::fs::read(&canonical)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(Some(format!("data:{mime};base64,{encoded}")))
@@ -548,15 +502,28 @@ fn merge_turns(
     Ok(())
 }
 
-async fn pump_sse_response<F>(resp: reqwest::Response, mut on_event: F) -> anyhow::Result<()>
+async fn pump_sse_response<F>(
+    resp: reqwest::Response,
+    mut cancel_rx: Option<oneshot::Receiver<()>>,
+    mut on_event: F,
+) -> anyhow::Result<()>
 where
     F: FnMut(&str, &str) -> bool,
 {
     let mut stream = resp.bytes_stream();
     let mut decoder = SseDecoder::default();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        for byte in chunk {
+    loop {
+        let next = match cancel_rx.as_mut() {
+            Some(rx) => tokio::select! {
+                _ = rx => return Ok(()),
+                chunk = stream.next() => chunk,
+            },
+            None => stream.next().await,
+        };
+        let Some(chunk) = next else {
+            return Ok(());
+        };
+        for byte in chunk? {
             if let Some(frame) = decoder.push(byte)? {
                 let (event_type, data) = sse_fields(&frame);
                 if let Some(data) = data.filter(|_| !event_type.is_empty()) {
@@ -567,7 +534,6 @@ where
             }
         }
     }
-    Ok(())
 }
 
 #[derive(Default)]

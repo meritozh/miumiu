@@ -25,6 +25,7 @@ import {
   SettingsIcon,
   SidebarIcon,
 } from "./Icons";
+import { IconButton } from "./ui";
 
 function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) {
   const isSelected = () => !settingsOpen() && activeSessionId() === props.session.session_id;
@@ -36,9 +37,7 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
       class={`flex-row items-center rounded-lg px-2.5 py-1.5 ${
         props.indented ? "ml-4" : ""
       } ${
-        isSelected()
-          ? "bg-[#007AFF] dark:bg-[#0A84FF]"
-          : "hover:bg-sidebar-accent active:bg-sidebar-accent"
+        isSelected() ? "bg-primary" : "hover:bg-sidebar-accent active:bg-sidebar-accent"
       }`}
       onPress={() => void selectSession(props.session.session_id)}
     >
@@ -54,9 +53,8 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
 }
 
 function ProjectGroup(props: { project: ProjectRecord }) {
-  const projectSessions = () =>
-    sessions().filter((s) => s.project_id === props.project.id);
-
+  const projectSessions = () => sessions().filter((s) => s.project_id === props.project.id);
+  const btnCls = "p-1 rounded hover:bg-background/60";
   return (
     <View class="gap-0.5 mb-2">
       <View class="flex-row items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-sidebar-accent">
@@ -68,32 +66,27 @@ function ProjectGroup(props: { project: ProjectRecord }) {
           onPress={() => toggleProjectExpanded(props.project.id)}
         >
           <FolderIcon size={15} />
-          <Text
-            class="line-clamp-1 text-[13px] font-medium text-sidebar-foreground flex-1"
-          >
+          <Text class="line-clamp-1 text-[13px] font-medium text-sidebar-foreground flex-1">
             {props.project.name}
           </Text>
         </View>
-        <View
+        <IconButton
           testID={`project-new-chat-${props.project.id}`}
-          role="button"
           accessibilityLabel={`New chat in ${props.project.name}`}
-          class="p-1 rounded hover:bg-background/60"
+          class={btnCls}
           onPress={() => void createNewChat(props.project.id)}
         >
           <PlusIcon size={12} />
-        </View>
-        <View
+        </IconButton>
+        <IconButton
           testID={`project-edit-${props.project.id}`}
-          role="button"
           accessibilityLabel={`Edit project ${props.project.name}`}
-          class="p-1 rounded hover:bg-background/60"
+          class={btnCls}
           onPress={() => projectModal.set({ mode: "edit", project: props.project })}
         >
           <MoreIcon size={12} />
-        </View>
+        </IconButton>
       </View>
-
       <If when={isProjectExpanded(props.project.id)}>
         <View class="gap-0.5">
           <Each of={projectSessions()} key={(s) => s.session_id}>
@@ -108,40 +101,34 @@ function ProjectGroup(props: { project: ProjectRecord }) {
 export function Sidebar() {
   const barHeight = () => Math.max(44, titleBar().height);
   const leftInset = () => Math.max(76, titleBar().left + 10);
+  const topBtnCls = "p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent";
 
   return (
     <View class="w-[250px] h-full bg-sidebar border-r border-sidebar-border flex-col">
-      {/* Top window controls spacing + sidebar collapse & quick compose */}
       <View
         class="flex-row items-center justify-between pr-3"
         style={{ height: barHeight(), paddingLeft: leftInset() }}
       >
-        <View
+        <IconButton
           testID="sidebar-collapse-btn"
-          role="button"
           accessibilityLabel="Hide sidebar"
-          class="p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent"
+          class={topBtnCls}
           onPress={() => sidebarOpen.set(false)}
         >
           <SidebarIcon size={16} />
-        </View>
-        <View
+        </IconButton>
+        <IconButton
           testID="sidebar-compose-btn"
-          role="button"
           accessibilityLabel="Quick new chat"
-          class="p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent"
+          class={topBtnCls}
           onPress={() => void createNewChat(null)}
         >
           <ComposeIcon size={16} />
-        </View>
+        </IconButton>
       </View>
 
       <Scroll class="flex-1 px-2.5 py-2" scrollbar={true}>
-        {/* Projects section */}
-        <Text class="px-2 pb-1 text-[11px] font-medium text-muted-foreground">
-          Projects
-        </Text>
-
+        <Text class="px-2 pb-1 text-[11px] font-medium text-muted-foreground">Projects</Text>
         <View
           testID="new-project-btn"
           role="button"
@@ -157,7 +144,6 @@ export function Sidebar() {
           {(project) => <ProjectGroup project={project()} />}
         </Each>
 
-        {/* Chats section */}
         <View class="mt-3 gap-0.5">
           <View
             testID="chats-section-toggle"
@@ -166,9 +152,7 @@ export function Sidebar() {
             class="flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-sidebar-accent"
             onPress={() => chatsExpanded.update((v) => !v)}
           >
-            <Text class="text-[11px] font-medium text-muted-foreground">
-              Chats
-            </Text>
+            <Text class="text-[11px] font-medium text-muted-foreground">Chats</Text>
             <If when={chatsExpanded()} else={<ChevronRightIcon size={12} />}>
               <ChevronDownIcon size={12} />
             </If>
@@ -186,7 +170,6 @@ export function Sidebar() {
                 <ComposeIcon size={14} />
                 <Text class="text-[13px] text-sidebar-foreground">New Chat</Text>
               </View>
-
               <Each of={ungroupedSessions()} key={(s) => s.session_id}>
                 {(sess) => <SessionRow session={sess()} />}
               </Each>
@@ -195,7 +178,6 @@ export function Sidebar() {
         </View>
       </Scroll>
 
-      {/* Bottom pinned Settings button */}
       <View class="px-2.5 py-3 border-t border-sidebar-border/60">
         <View
           testID="settings-btn"
@@ -209,9 +191,7 @@ export function Sidebar() {
           onPress={() => settingsOpen.update((open) => !open)}
         >
           <SettingsIcon size={15} />
-          <Text class="text-[13px] font-medium text-sidebar-foreground">
-            Settings
-          </Text>
+          <Text class="text-[13px] font-medium text-sidebar-foreground">Settings</Text>
         </View>
       </View>
     </View>

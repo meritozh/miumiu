@@ -7,10 +7,10 @@ import type {
   ChatSessionSummary,
   ChatStreamEvent,
   ConversationEvent,
+  DaemonBootstrap,
   EnrichedTurn,
   ModelSummary,
   ProjectRecord,
-  ProviderSettingsPatch,
   ProviderSummary,
   ReasoningEffort,
   RouteConfig,
@@ -22,19 +22,20 @@ import type {
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
-
-export type ProjectModalState =
-  | { mode: "create" }
-  | { mode: "edit"; project: ProjectRecord }
-  | null;
+export type ProjectModalState = { mode: "create" } | { mode: "edit"; project: ProjectRecord } | null;
 
 const VALID_APPEARANCES: readonly AppearanceMode[] = ["system", "light", "dark"];
+const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  max: "Max",
+};
 
-function normalizeAppearance(raw: string | undefined | null): AppearanceMode {
-  if (raw && (VALID_APPEARANCES as readonly string[]).includes(raw)) {
-    return raw as AppearanceMode;
-  }
-  return "system";
+function normalizeAppearance(raw?: string | null): AppearanceMode {
+  return raw && (VALID_APPEARANCES as readonly string[]).includes(raw)
+    ? (raw as AppearanceMode)
+    : "system";
 }
 
 function asRecord(val: unknown): Record<string, unknown> | null {
@@ -51,24 +52,12 @@ function extractString(obj: Record<string, unknown> | null, ...keys: string[]): 
 }
 
 export function formatReasoningEffort(effort?: ReasoningEffort | null): string {
-  switch (effort) {
-    case "low":
-      return "Low";
-    case "medium":
-      return "Medium";
-    case "high":
-      return "High";
-    case "max":
-      return "Max";
-    default:
-      return "Auto";
-  }
+  return (effort && EFFORT_LABELS[effort]) || "Auto";
 }
 
 export function formatElapsedSeconds(ms?: number | null): string {
   if (ms == null || ms < 0) return "";
-  if (ms < 500) return "<1s";
-  return `${Math.max(1, Math.round(ms / 1000))}s`;
+  return ms < 500 ? "<1s" : `${Math.max(1, Math.round(ms / 1000))}s`;
 }
 
 // ── Reactive application state ────────────────────────────────────────
@@ -77,8 +66,8 @@ export const phase = signal<AppPhase>("loading");
 export const bootError = signal<string | null>(null);
 export const toastError = signal<string | null>(null);
 
-export const dataRoot = signal<string>("");
-export const workspaceRoot = signal<string>("");
+export const dataRoot = signal("");
+export const workspaceRoot = signal("");
 export const appearance = signal<AppearanceMode>("system");
 export const setupProviders = signal<SetupProviderOption[]>([]);
 
@@ -91,81 +80,60 @@ export const settingsSnapshot = signal<SettingsSnapshot | null>(null);
 
 export const activeSessionId = signal<string | null>(null);
 export const turns = signal<EnrichedTurn[]>([]);
-export const toolsCatalog = signal<unknown[]>([]);
 export const imageDataUrls = signal<Record<string, string | null>>({});
 
-// Streaming turn state (active when sending / editing in active session)
+// Dedicated streaming signals for fine-grained reactivity during token deltas
 export const streamingSessionId = signal<string | null>(null);
 export const activeRequestId = signal<string | null>(null);
-export const streamingRunId = signal<string | null>(null);
-export const streamingPromptText = signal<string>("");
+export const streamingPromptText = signal("");
 export const streamingAttachments = signal<AttachmentRef[]>([]);
-export const streamingText = signal<string>("");
-export const streamingReasoning = signal<string>("");
+export const streamingText = signal("");
+export const streamingReasoning = signal("");
 export const streamingTools = signal<StreamingToolEntry[]>([]);
-export const streamingElapsedSec = signal<number>(0);
+export const streamingElapsedSec = signal(0);
 
 // Composer & inline edit state
-export const composerText = signal<string>("");
+export const composerText = signal("");
 export const pendingAttachments = signal<AttachmentRef[]>([]);
 export const editingRunId = signal<string | null>(null);
-export const editingText = signal<string>("");
+export const editingText = signal("");
 
 // Layout & drawers
-export const sidebarOpen = signal<boolean>(true);
-export const inspectorOpen = signal<boolean>(false);
-export const settingsOpen = signal<boolean>(false);
+export const sidebarOpen = signal(true);
+export const inspectorOpen = signal(false);
+export const settingsOpen = signal(false);
 export const projectModal = signal<ProjectModalState>(null);
 export const expandedProjects = signal<Record<string, boolean>>({});
-export const chatsExpanded = signal<boolean>(true);
+export const chatsExpanded = signal(true);
 export const expandedWorkedRuns = signal<Record<string, boolean>>({});
 export const copiedId = signal<string | null>(null);
-
-// Workspace inspector data
 export const workspaceFiles = signal<string[]>([]);
-export const workspaceFileQuery = signal<string>("");
+export const workspaceFileQuery = signal("");
 
 // Derived selectors
 export const activeSession = computed<ChatSessionSummary | null>(() => {
   const sid = activeSessionId();
-  if (!sid) return null;
-  return sessions().find((s) => s.session_id === sid) ?? null;
+  return sid ? sessions().find((s) => s.session_id === sid) ?? null : null;
 });
 
 export const activeProject = computed<ProjectRecord | null>(() => {
-  const sess = activeSession();
-  if (!sess?.project_id) return null;
-  return projects().find((p) => p.id === sess.project_id) ?? null;
+  const pid = activeSession()?.project_id;
+  return pid ? projects().find((p) => p.id === pid) ?? null : null;
 });
 
-export const activeWorkspaceRoot = computed<string>(() => {
-  return activeProject()?.workspaceRoot || workspaceRoot() || ".";
-});
+export const activeWorkspaceRoot = computed(() => activeProject()?.workspaceRoot || workspaceRoot() || ".");
+export const ungroupedSessions = computed(() => sessions().filter((s) => !s.project_id));
+export const selectableModels = computed(() => models().filter((m) => m.selectable));
 
-export const ungroupedSessions = computed<ChatSessionSummary[]>(() => {
-  return sessions().filter((s) => !s.project_id);
-});
-
-export const selectableModels = computed<ModelSummary[]>(() => {
-  return models().filter((m) => m.selectable);
-});
-
-export const hasConfiguredProvider = computed<boolean>(() => {
-  return (
-    providers().some((p) => p.enabled && p.authenticated) ||
-    selectableModels().length > 0
-  );
-});
+export const hasConfiguredProvider = computed(
+  () => providers().some((p) => p.enabled && p.authenticated) || selectableModels().length > 0,
+);
 
 export const selectedModelSummary = computed<ModelSummary | null>(() => {
   const route = chatRoute();
-  if (!route) return null;
-  const list = models();
-  return (
-    list.find(
-      (m) => m.info.provider === route.provider && m.info.id === route.model,
-    ) ?? null
-  );
+  return route
+    ? models().find((m) => m.info.provider === route.provider && m.info.id === route.model) ?? null
+    : null;
 });
 
 export function missingChatRouteError(): string | null {
@@ -175,13 +143,13 @@ export function missingChatRouteError(): string | null {
     : "No model provider configured yet. Open Settings to configure a provider.";
 }
 
-export const selectedModelSupportsReasoning = computed<boolean>(() => {
-  return Boolean(selectedModelSummary()?.info.capabilities.reasoning);
-});
+export const selectedModelSupportsReasoning = computed(() =>
+  Boolean(selectedModelSummary()?.info.capabilities.reasoning),
+);
 
-export const isStreamingActive = computed<boolean>(() => {
-  return streamingSessionId() !== null && streamingSessionId() === activeSessionId();
-});
+export const isStreamingActive = computed(
+  () => streamingSessionId() !== null && streamingSessionId() === activeSessionId(),
+);
 
 export const sessionArtifacts = computed<ArtifactRef[]>(() => {
   const out: ArtifactRef[] = [];
@@ -202,10 +170,7 @@ export const sessionRunActivity = computed<
 >(() => {
   const rows: { runId: string; status: string; label: string; elapsedMs?: number | null }[] = [];
   for (const turn of turns()) {
-    const calls = turn.items.filter(
-      (it) => it.content.type === "tool_call" || it.content.type === "command",
-    );
-    for (const call of calls) {
+    for (const call of turn.items) {
       if (call.content.type === "tool_call") {
         rows.push({
           runId: turn.runId,
@@ -235,8 +200,7 @@ let toastTimer: number | null = null;
 const imageLoadingPaths = new Set<string>();
 
 function showError(err: unknown): void {
-  const msg = err instanceof Error ? err.message : String(err);
-  toastError.set(msg);
+  toastError.set(err instanceof Error ? err.message : String(err));
   if (toastTimer !== null) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastError.set(null);
@@ -246,6 +210,36 @@ function showError(err: unknown): void {
 
 export function dismissError(): void {
   toastError.set(null);
+}
+
+async function withErrorToast<T>(fn: () => Promise<T>): Promise<T | null> {
+  try {
+    return await fn();
+  } catch (err) {
+    showError(err);
+    return null;
+  }
+}
+
+function applyAppearance(raw?: string | null): AppearanceMode {
+  const mode = normalizeAppearance(raw);
+  appearance.set(mode);
+  setColorScheme(mode);
+  return mode;
+}
+
+function applySharedBootstrap(bootstrap: DaemonBootstrap, settings: SettingsSnapshot | null): void {
+  const mode = applyAppearance(settings?.appearance);
+  batch(() => {
+    appearance.set(mode);
+    if (settings?.workspaceRoot || bootstrap.workspaceRoot) {
+      workspaceRoot.set(settings?.workspaceRoot || bootstrap.workspaceRoot);
+    }
+    providers.set(bootstrap.providers ?? []);
+    models.set(bootstrap.models ?? []);
+    chatRoute.set(bootstrap.chatRoute ?? settings?.chatRoute ?? null);
+    settingsSnapshot.set(settings);
+  });
 }
 
 function stopElapsedTicker(): void {
@@ -260,8 +254,7 @@ function startElapsedTicker(): void {
   const startedAt = Date.now();
   streamingElapsedSec.set(0);
   elapsedTimer = setInterval(() => {
-    const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-    streamingElapsedSec.set(sec);
+    streamingElapsedSec.set(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
   }, 1000);
 }
 
@@ -270,7 +263,6 @@ function resetStreamingState(): void {
   batch(() => {
     streamingSessionId.set(null);
     activeRequestId.set(null);
-    streamingRunId.set(null);
     streamingPromptText.set("");
     streamingAttachments.set([]);
     streamingText.set("");
@@ -280,39 +272,36 @@ function resetStreamingState(): void {
   });
 }
 
-function sortSessions(list: ChatSessionSummary[]): ChatSessionSummary[] {
-  return [...list].sort((a, b) => (b.updated_at_ts || 0) - (a.updated_at_ts || 0));
+const sortSessions = (list: ChatSessionSummary[]) =>
+  [...list].sort((a, b) => (b.updated_at_ts || 0) - (a.updated_at_ts || 0));
+
+const sortProjects = (list: ProjectRecord[]) =>
+  [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
+
+function upsertSorted<T>(
+  sig: { update: (fn: (prev: T[]) => T[]) => void },
+  item: T,
+  idOf: (x: T) => string,
+  sort: (list: T[]) => T[],
+): void {
+  const id = idOf(item);
+  sig.update((prev) => sort([item, ...prev.filter((x) => idOf(x) !== id)]));
 }
 
-function sortProjects(list: ProjectRecord[]): ProjectRecord[] {
-  return [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
-}
-
-async function ensureImageDataUrlsForTurns(
-  turnList: EnrichedTurn[],
-  wsRoot: string,
-): Promise<void> {
-  const paths: string[] = [];
+function ensureImageDataUrlsForTurns(turnList: EnrichedTurn[], wsRoot: string): void {
+  const cache = imageDataUrls();
   for (const turn of turnList) {
     for (const art of turn.artifacts ?? []) {
-      if (art.isImage && art.exists) paths.push(art.path);
+      if (!art.isImage || !art.exists || art.path in cache || imageLoadingPaths.has(art.path)) {
+        continue;
+      }
+      imageLoadingPaths.add(art.path);
+      bridge
+        .readImageDataUrl(art.path, wsRoot)
+        .then((url) => imageDataUrls.update((prev) => ({ ...prev, [art.path]: url })))
+        .catch(() => imageDataUrls.update((prev) => ({ ...prev, [art.path]: null })))
+        .finally(() => imageLoadingPaths.delete(art.path));
     }
-  }
-  const cache = imageDataUrls();
-  for (const path of paths) {
-    if (path in cache || imageLoadingPaths.has(path)) continue;
-    imageLoadingPaths.add(path);
-    bridge
-      .readImageDataUrl(path, wsRoot)
-      .then((url) => {
-        imageDataUrls.update((prev) => ({ ...prev, [path]: url }));
-      })
-      .catch(() => {
-        imageDataUrls.update((prev) => ({ ...prev, [path]: null }));
-      })
-      .finally(() => {
-        imageLoadingPaths.delete(path);
-      });
   }
 }
 
@@ -323,32 +312,17 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
 
   if (payload.event === "projects_changed" && Array.isArray(payload.value)) {
     projects.set(sortProjects(payload.value as ProjectRecord[]));
-    return;
-  }
-  if (payload.event === "sessions_changed" && Array.isArray(payload.value)) {
+  } else if (payload.event === "sessions_changed" && Array.isArray(payload.value)) {
     sessions.set(sortSessions(payload.value as ChatSessionSummary[]));
-    return;
-  }
-  if (payload.event === "resync_required") {
+  } else if (payload.event === "resync_required") {
     const sid = activeSessionId();
     if (sid) void loadSessionTurns(sid);
-    return;
-  }
-  if (payload.event === "conversation" && payload.value) {
+  } else if (payload.event === "conversation" && payload.value) {
     const conv = payload.value as ConversationEvent;
-    if (conv.session_id !== activeSessionId()) return;
-    if (conv.event === "turn_completed" && streamingSessionId() !== conv.session_id) {
+    if (conv.session_id === activeSessionId() && conv.event === "turn_completed" && streamingSessionId() !== conv.session_id) {
       void loadSessionTurns(conv.session_id);
     }
   }
-}
-
-function subscribeToSessionEvents(sessionId: string): void {
-  if (stopEventStream) {
-    stopEventStream();
-    stopEventStream = null;
-  }
-  stopEventStream = bridge.subscribeEvents(sessionId, handleRuntimeBridgeEvent);
 }
 
 async function loadSessionTurns(sessionId: string): Promise<void> {
@@ -357,16 +331,13 @@ async function loadSessionTurns(sessionId: string): Promise<void> {
   const res = await bridge.loadSession(sessionId, wsRoot);
   if (seq !== sessionLoadSeq || activeSessionId() !== sessionId) return;
   turns.set(res.turns ?? []);
-  toolsCatalog.set(res.tools ?? []);
-  void ensureImageDataUrlsForTurns(res.turns ?? [], wsRoot);
+  ensureImageDataUrlsForTurns(res.turns ?? [], wsRoot);
 }
 
 export function cleanupStore(): void {
   stopElapsedTicker();
-  if (stopEventStream) {
-    stopEventStream();
-    stopEventStream = null;
-  }
+  stopEventStream?.();
+  stopEventStream = null;
 }
 
 export async function initApp(): Promise<void> {
@@ -374,19 +345,15 @@ export async function initApp(): Promise<void> {
     phase.set("loading");
     bootError.set(null);
     const launch = await bridge.getLaunchState();
-    const initialMode = normalizeAppearance(launch.appearance);
+    applyAppearance(launch.appearance);
     batch(() => {
-      appearance.set(initialMode);
       dataRoot.set(launch.dataRoot);
       setupProviders.set(launch.setupProviders ?? []);
     });
-    setColorScheme(initialMode);
-
     if (launch.needsSetup) {
       phase.set("onboarding");
       return;
     }
-
     await connectAndLoadWorkspace();
   } catch (err) {
     bootError.set(err instanceof Error ? err.message : String(err));
@@ -396,9 +363,6 @@ export async function initApp(): Promise<void> {
 
 export async function connectAndLoadWorkspace(): Promise<void> {
   const { bootstrap, settings } = await bridge.connectBootstrap();
-  const mode = normalizeAppearance(settings?.appearance);
-  setColorScheme(mode);
-
   const sortedProjects = sortProjects(bootstrap.projects ?? []);
   const sortedSessions = sortSessions(bootstrap.sessions ?? []);
   const initialSessionId =
@@ -406,43 +370,29 @@ export async function connectAndLoadWorkspace(): Promise<void> {
     sortedSessions[0]?.session_id ??
     bootstrap.defaultSessionId;
 
+  applySharedBootstrap(bootstrap, settings ?? null);
   batch(() => {
-    appearance.set(mode);
     dataRoot.set(bootstrap.dataRoot);
-    workspaceRoot.set(settings?.workspaceRoot || bootstrap.workspaceRoot);
     projects.set(sortedProjects);
     sessions.set(sortedSessions);
-    providers.set(bootstrap.providers ?? []);
-    models.set(bootstrap.models ?? []);
-    chatRoute.set(bootstrap.chatRoute ?? settings?.chatRoute ?? null);
-    settingsSnapshot.set(settings ?? null);
     activeSessionId.set(initialSessionId);
     settingsOpen.set(false);
     phase.set("ready");
   });
 
   if (initialSessionId) {
-    subscribeToSessionEvents(initialSessionId);
+    stopEventStream?.();
+    stopEventStream = bridge.subscribeEvents(initialSessionId, handleRuntimeBridgeEvent);
     await loadSessionTurns(initialSessionId);
   }
 }
 
-export async function completeOnboarding(input: {
-  provider: string;
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-}): Promise<void> {
+async function finishOnboarding(action: () => Promise<void>): Promise<void> {
   try {
     phase.set("loading");
     bootError.set(null);
     toastError.set(null);
-    await bridge.submitSetup({
-      provider: input.provider,
-      apiKey: input.apiKey,
-      baseUrl: input.baseUrl,
-      model: input.model,
-    });
+    await action();
     await connectAndLoadWorkspace();
   } catch (err) {
     showError(err);
@@ -450,18 +400,14 @@ export async function completeOnboarding(input: {
   }
 }
 
-export async function skipOnboarding(): Promise<void> {
-  try {
-    phase.set("loading");
-    bootError.set(null);
-    toastError.set(null);
-    await bridge.skipSetup();
-    await connectAndLoadWorkspace();
-  } catch (err) {
-    showError(err);
-    phase.set("onboarding");
-  }
-}
+export const completeOnboarding = (input: {
+  provider: string;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}) => finishOnboarding(() => bridge.submitSetup(input));
+
+export const skipOnboarding = () => finishOnboarding(() => bridge.skipSetup());
 
 export async function selectSession(sessionId: string): Promise<void> {
   if (!sessionId) return;
@@ -471,173 +417,93 @@ export async function selectSession(sessionId: string): Promise<void> {
     settingsOpen.set(false);
     editingRunId.set(null);
     editingText.set("");
-    if (changed) {
-      turns.set([]);
-    }
+    if (changed) turns.set([]);
   });
   if (changed) {
-    subscribeToSessionEvents(sessionId);
+    stopEventStream?.();
+    stopEventStream = bridge.subscribeEvents(sessionId, handleRuntimeBridgeEvent);
   }
-  try {
+  await withErrorToast(async () => {
     await loadSessionTurns(sessionId);
-    if (inspectorOpen()) {
-      await refreshWorkspaceFiles();
-    }
-  } catch (err) {
-    showError(err);
-  }
+    if (inspectorOpen()) await refreshWorkspaceFiles();
+  });
 }
 
 export async function createNewChat(projectId?: string | null): Promise<void> {
-  try {
+  await withErrorToast(async () => {
     const res = await bridge.createSession({ projectId: projectId ?? null });
-    const created = res.session;
-    if (projectId) {
-      expandedProjects.update((prev) => ({ ...prev, [projectId]: true }));
-    }
-    sessions.update((prev) => {
-      const rest = prev.filter((s) => s.session_id !== created.session_id);
-      return sortSessions([created, ...rest]);
-    });
-    await selectSession(created.session_id);
-  } catch (err) {
-    showError(err);
-  }
+    if (projectId) expandedProjects.update((prev) => ({ ...prev, [projectId]: true }));
+    upsertSorted(sessions, res.session, (s) => s.session_id, sortSessions);
+    await selectSession(res.session.session_id);
+  });
 }
 
-export async function renameSession(sessionId: string, title: string): Promise<void> {
-  try {
-    const updated = await bridge.updateSession(sessionId, { title });
-    sessions.update((prev) =>
-      sortSessions(prev.map((s) => (s.session_id === sessionId ? updated : s))),
-    );
-  } catch (err) {
-    showError(err);
-  }
-}
-
-export async function deleteSession(sessionId: string): Promise<void> {
-  try {
-    await bridge.deleteSession(sessionId);
-    const remaining = sessions().filter((s) => s.session_id !== sessionId);
-    sessions.set(remaining);
-    if (activeSessionId() === sessionId) {
-      const next = remaining[0]?.session_id ?? null;
-      if (next) {
-        await selectSession(next);
-      } else {
-        await createNewChat(null);
-      }
-    }
-  } catch (err) {
-    showError(err);
-  }
-}
-
-export async function createProject(input: {
+export function createProject(input: {
   name: string;
   workspaceRoot?: string | null;
   instructions?: string | null;
 }): Promise<ProjectRecord | null> {
-  try {
+  return withErrorToast(async () => {
     const created = await bridge.createProject({
       name: input.name.trim(),
       workspaceRoot: input.workspaceRoot?.trim() || null,
       instructions: input.instructions?.trim() || null,
     });
-    projects.update((prev) => sortProjects([created, ...prev]));
+    upsertSorted(projects, created, (p) => p.id, sortProjects);
     expandedProjects.update((prev) => ({ ...prev, [created.id]: true }));
     projectModal.set(null);
     return created;
-  } catch (err) {
-    showError(err);
-    return null;
-  }
-}
-
-export async function updateProject(
-  projectId: string,
-  input: {
-    name?: string;
-    workspaceRoot?: string | null;
-    instructions?: string | null;
-  },
-): Promise<ProjectRecord | null> {
-  try {
-    const updated = await bridge.updateProject(projectId, {
-      name: input.name?.trim(),
-      workspaceRoot:
-        input.workspaceRoot !== undefined ? input.workspaceRoot?.trim() || null : undefined,
-      instructions:
-        input.instructions !== undefined ? input.instructions?.trim() || null : undefined,
-    });
-    projects.update((prev) =>
-      sortProjects(prev.map((p) => (p.id === projectId ? updated : p))),
-    );
-    projectModal.set(null);
-    if (inspectorOpen() && activeProject()?.id === projectId) {
-      await refreshWorkspaceFiles();
-    }
-    return updated;
-  } catch (err) {
-    showError(err);
-    return null;
-  }
-}
-
-export async function deleteProject(projectId: string): Promise<void> {
-  try {
-    await bridge.deleteProject(projectId);
-    projects.update((prev) => prev.filter((p) => p.id !== projectId));
-    sessions.update((prev) =>
-      prev.map((s) => (s.project_id === projectId ? { ...s, project_id: null } : s)),
-    );
-    projectModal.set(null);
-  } catch (err) {
-    showError(err);
-  }
-}
-
-export function toggleProjectExpanded(projectId: string): void {
-  expandedProjects.update((prev) => {
-    const currentlyOpen = prev[projectId] !== false;
-    return { ...prev, [projectId]: !currentlyOpen };
   });
 }
 
-export function isProjectExpanded(projectId: string): boolean {
-  return expandedProjects()[projectId] !== false;
+export function updateProject(
+  projectId: string,
+  input: { name?: string; workspaceRoot?: string | null; instructions?: string | null },
+): Promise<ProjectRecord | null> {
+  return withErrorToast(async () => {
+    const updated = await bridge.updateProject(projectId, {
+      name: input.name?.trim(),
+      workspaceRoot: input.workspaceRoot !== undefined ? input.workspaceRoot?.trim() || null : undefined,
+      instructions: input.instructions !== undefined ? input.instructions?.trim() || null : undefined,
+    });
+    upsertSorted(projects, updated, (p) => p.id, sortProjects);
+    projectModal.set(null);
+    if (inspectorOpen() && activeProject()?.id === projectId) await refreshWorkspaceFiles();
+    return updated;
+  });
 }
 
-export function toggleWorkedRun(runId: string): void {
-  expandedWorkedRuns.update((prev) => ({ ...prev, [runId]: !prev[runId] }));
+export async function deleteProject(projectId: string): Promise<void> {
+  await withErrorToast(async () => {
+    await bridge.deleteProject(projectId);
+    projects.update((prev) => prev.filter((p) => p.id !== projectId));
+    sessions.update((prev) => prev.map((s) => (s.project_id === projectId ? { ...s, project_id: null } : s)));
+    projectModal.set(null);
+  });
 }
+
+export const toggleProjectExpanded = (projectId: string) =>
+  expandedProjects.update((prev) => ({ ...prev, [projectId]: prev[projectId] === false }));
+
+export const isProjectExpanded = (projectId: string) => expandedProjects()[projectId] !== false;
+
+export const toggleWorkedRun = (runId: string) =>
+  expandedWorkedRuns.update((prev) => ({ ...prev, [runId]: !prev[runId] }));
 
 function handleChatStreamEvent(ev: ChatStreamEvent): void {
   if (ev.sessionId !== streamingSessionId()) return;
-
+  const obj = asRecord(ev.data);
   switch (ev.type) {
     case "request_started":
       activeRequestId.set(ev.requestId);
       break;
-    case "turn_start": {
-      const obj = asRecord(ev.data);
-      const runId = extractString(obj, "runId", "run_id");
-      if (runId) streamingRunId.set(runId);
-      break;
-    }
     case "text_delta":
-      if (typeof ev.data === "string") {
-        streamingText.update((t) => t + ev.data);
-      }
+      if (typeof ev.data === "string") streamingText.update((t) => t + ev.data);
       break;
     case "reasoning":
-      if (typeof ev.data === "string") {
-        streamingReasoning.update((r) => r + ev.data);
-      }
+      if (typeof ev.data === "string") streamingReasoning.update((r) => r + ev.data);
       break;
     case "tool_start": {
-      const obj = asRecord(ev.data);
       const id = extractString(obj, "toolCallId", "tool_call_id", "id") ?? `tool-${Date.now()}`;
       const name = extractString(obj, "toolName", "tool_name", "name") ?? "Tool";
       const summary = extractString(obj, "summary", "text", "message") ?? "";
@@ -645,7 +511,6 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
       break;
     }
     case "tool_end": {
-      const obj = asRecord(ev.data);
       const id = extractString(obj, "toolCallId", "tool_call_id", "id");
       const summary = extractString(obj, "summary", "text", "message");
       streamingTools.update((prev) =>
@@ -658,50 +523,37 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
       break;
     }
     case "progress": {
-      const obj = asRecord(ev.data);
-      const text =
-        typeof ev.data === "string"
-          ? ev.data
-          : extractString(obj, "message", "summary", "stage");
+      const text = typeof ev.data === "string" ? ev.data : extractString(obj, "message", "summary", "stage");
       if (text) {
         streamingTools.update((prev) => {
-          if (prev.length > 0 && prev[prev.length - 1].id === "progress") {
-            return [...prev.slice(0, -1), { id: "progress", name: "Status", summary: text, done: true }];
-          }
-          return [...prev, { id: "progress", name: "Status", summary: text, done: true }];
+          const entry = { id: "progress", name: "Status", summary: text, done: true };
+          return prev[prev.length - 1]?.id === "progress" ? [...prev.slice(0, -1), entry] : [...prev, entry];
         });
       }
       break;
     }
-    case "error": {
-      const msg =
-        typeof ev.data === "string"
-          ? ev.data
-          : extractString(asRecord(ev.data), "error", "message") ?? "Stream failed";
-      showError(msg);
-      break;
-    }
-    default:
+    case "error":
+      showError(
+        typeof ev.data === "string" ? ev.data : extractString(obj, "error", "message") ?? "Stream failed",
+      );
       break;
   }
 }
 
-export async function sendMessage(): Promise<void> {
-  const sid = activeSessionId();
-  const text = composerText().trim();
-  const attachments = pendingAttachments();
-  if (!sid || (!text && attachments.length === 0) || streamingSessionId() !== null) {
-    return;
-  }
+async function runStreamingTurn(
+  sid: string,
+  text: string,
+  attachments: AttachmentRef[],
+  beforeStart: () => void,
+  run: () => Promise<void>,
+): Promise<void> {
   const routeError = missingChatRouteError();
   if (routeError) {
     showError(routeError);
     return;
   }
-
   batch(() => {
-    composerText.set("");
-    pendingAttachments.set([]);
+    beforeStart();
     streamingSessionId.set(sid);
     streamingPromptText.set(text);
     streamingAttachments.set(attachments);
@@ -710,58 +562,60 @@ export async function sendMessage(): Promise<void> {
     streamingTools.set([]);
   });
   startElapsedTicker();
-
   try {
-    await bridge.sendMessage(
-      sid,
-      { text, attachments },
-      handleChatStreamEvent,
-    );
-    const now = Date.now();
-    sessions.update((prev) =>
-      sortSessions(
-        prev.map((s) =>
-          s.session_id === sid
-            ? {
-                ...s,
-                preview: text || s.preview,
-                turn_count: s.turn_count + 1,
-                updated_at_ts: now,
-                title:
-                  s.title === "New Chat" && text
-                    ? text.slice(0, 48)
-                    : s.title,
-              }
-            : s,
-        ),
-      ),
-    );
+    await run();
   } catch (err) {
     showError(err);
   } finally {
     resetStreamingState();
     if (activeSessionId() === sid) {
-      try {
+      await withErrorToast(async () => {
         await loadSessionTurns(sid);
-        if (inspectorOpen()) {
-          await refreshWorkspaceFiles();
-        }
-      } catch (err) {
-        showError(err);
-      }
+        if (inspectorOpen()) await refreshWorkspaceFiles();
+      });
     }
   }
 }
 
+export async function sendMessage(): Promise<void> {
+  const sid = activeSessionId();
+  const text = composerText().trim();
+  const attachments = pendingAttachments();
+  if (!sid || (!text && attachments.length === 0) || streamingSessionId() !== null) return;
+
+  await runStreamingTurn(
+    sid,
+    text,
+    attachments,
+    () => {
+      composerText.set("");
+      pendingAttachments.set([]);
+    },
+    async () => {
+      await bridge.sendMessage(sid, { text, attachments }, handleChatStreamEvent);
+      const now = Date.now();
+      sessions.update((prev) =>
+        sortSessions(
+          prev.map((s) =>
+            s.session_id === sid
+              ? {
+                  ...s,
+                  preview: text || s.preview,
+                  turn_count: s.turn_count + 1,
+                  updated_at_ts: now,
+                  title: s.title === "New Chat" && text ? text.slice(0, 48) : s.title,
+                }
+              : s,
+          ),
+        ),
+      );
+    },
+  );
+}
+
 export async function cancelActiveRun(): Promise<void> {
   const sid = streamingSessionId();
-  const reqId = activeRequestId();
-  if (!sid) return;
-  try {
-    await bridge.cancelTurn(sid, reqId);
-  } catch (err) {
-    showError(err);
-  }
+  if (sid) await withErrorToast(() => bridge.cancelTurn(sid, activeRequestId()));
 }
 
 export function startEditTurn(turn: EnrichedTurn, existingText: string): void {
@@ -778,66 +632,37 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
   const sid = activeSessionId();
   const nextText = editingText().trim();
   if (!sid || !nextText || streamingSessionId() !== null) return;
-  const routeError = missingChatRouteError();
-  if (routeError) {
-    showError(routeError);
-    return;
-  }
 
   const userItem = turn.items.find((it) => it.content.type === "user_message");
-  const originalAttachments =
+  const attachments =
     userItem?.content.type === "user_message" ? userItem.content.attachments ?? [] : [];
 
-  batch(() => {
-    editingRunId.set(null);
-    editingText.set("");
-    turns.update((prev) => {
-      const idx = prev.findIndex((t) => t.runId === turn.runId);
-      return idx >= 0 ? prev.slice(0, idx) : prev;
-    });
-    streamingSessionId.set(sid);
-    streamingPromptText.set(nextText);
-    streamingAttachments.set(originalAttachments);
-    streamingText.set("");
-    streamingReasoning.set("");
-    streamingTools.set([]);
-  });
-  startElapsedTicker();
-
-  try {
-    await bridge.editAndResubmit(
-      sid,
-      turn.runId,
-      { text: nextText, attachments: originalAttachments },
-      handleChatStreamEvent,
-    );
-  } catch (err) {
-    showError(err);
-  } finally {
-    resetStreamingState();
-    if (activeSessionId() === sid) {
-      try {
-        await loadSessionTurns(sid);
-      } catch (err) {
-        showError(err);
-      }
-    }
-  }
+  await runStreamingTurn(
+    sid,
+    nextText,
+    attachments,
+    () => {
+      cancelEditTurn();
+      turns.update((prev) => {
+        const idx = prev.findIndex((t) => t.runId === turn.runId);
+        return idx >= 0 ? prev.slice(0, idx) : prev;
+      });
+    },
+    async () => {
+      await bridge.truncateSession(sid, turn.runId);
+      await bridge.sendMessage(sid, { text: nextText, attachments }, handleChatStreamEvent);
+    },
+  );
 }
 
 export async function forkFromTurn(turn: EnrichedTurn): Promise<void> {
   const sid = activeSessionId();
   if (!sid || streamingSessionId() !== null) return;
-  try {
+  await withErrorToast(async () => {
     const forked = await bridge.forkSession(sid, { upToRunId: turn.runId });
-    sessions.update((prev) => {
-      const rest = prev.filter((s) => s.session_id !== forked.session_id);
-      return sortSessions([forked, ...rest]);
-    });
+    upsertSorted(sessions, forked, (s) => s.session_id, sortSessions);
     await selectSession(forked.session_id);
-  } catch (err) {
-    showError(err);
-  }
+  });
 }
 
 export async function setModelAndEffort(
@@ -845,14 +670,11 @@ export async function setModelAndEffort(
   modelId: string,
   effort: ReasoningEffort | null | undefined,
 ): Promise<void> {
-  const model = models().find(
-    (m) => m.info.provider === provider && m.info.id === modelId,
-  );
+  const model = models().find((m) => m.info.provider === provider && m.info.id === modelId);
   const supportsReasoning = Boolean(model?.info.capabilities.reasoning);
   const nextEffort: ReasoningEffort | null = supportsReasoning
     ? effort ?? chatRoute()?.reasoningEffort ?? "high"
     : null;
-
   const previous = chatRoute();
   chatRoute.set({
     provider,
@@ -862,21 +684,12 @@ export async function setModelAndEffort(
   });
 
   try {
-    const payload: {
-      provider: string;
-      model: string;
-      reasoningEffort?: ReasoningEffort | null;
-    } = {
-      provider,
-      model: modelId,
-    };
-    if (supportsReasoning && nextEffort) {
-      payload.reasoningEffort = nextEffort;
-    }
+    const payload =
+      supportsReasoning && nextEffort
+        ? { provider, model: modelId, reasoningEffort: nextEffort }
+        : { provider, model: modelId };
     const res = await bridge.setChatRoute(payload);
-    if (res.route) {
-      chatRoute.set(res.route);
-    }
+    if (res.route) chatRoute.set(res.route);
   } catch (err) {
     chatRoute.set(previous);
     showError(err);
@@ -884,25 +697,21 @@ export async function setModelAndEffort(
 }
 
 export async function pickAttachments(): Promise<void> {
-  try {
+  await withErrorToast(async () => {
     const picked = await bridge.pickFiles(true);
     if (picked.length === 0) return;
     pendingAttachments.update((prev) => {
       const seen = new Set(prev.map((p) => p.path));
-      const added = picked.filter((item) => !seen.has(item.path));
-      return [...prev, ...added];
+      return [...prev, ...picked.filter((item) => !seen.has(item.path))];
     });
-  } catch (err) {
-    showError(err);
-  }
+  });
 }
 
-export function removePendingAttachment(path: string): void {
+export const removePendingAttachment = (path: string) =>
   pendingAttachments.update((prev) => prev.filter((a) => a.path !== path));
-}
 
 export async function copyMessageText(id: string, text: string): Promise<void> {
-  try {
+  await withErrorToast(async () => {
     await bridge.copyText(text);
     copiedId.set(id);
     if (copyResetTimer !== null) clearTimeout(copyResetTimer);
@@ -910,114 +719,60 @@ export async function copyMessageText(id: string, text: string): Promise<void> {
       if (copiedId() === id) copiedId.set(null);
       copyResetTimer = null;
     }, 1500);
-  } catch (err) {
-    showError(err);
-  }
+  });
 }
 
-export async function openArtifact(path: string, reveal = false): Promise<void> {
-  try {
-    await bridge.openPath(path, reveal, activeWorkspaceRoot());
-  } catch (err) {
-    showError(err);
-  }
-}
+export const openArtifact = (path: string, reveal = false) =>
+  withErrorToast(() => bridge.openPath(path, reveal, activeWorkspaceRoot()));
 
 export async function toggleInspector(): Promise<void> {
   const next = !inspectorOpen();
   inspectorOpen.set(next);
-  if (next) {
-    await refreshWorkspaceFiles();
-  }
+  if (next) await refreshWorkspaceFiles();
 }
 
 export async function refreshWorkspaceFiles(queryOverride?: string): Promise<void> {
-  if (queryOverride !== undefined) {
-    workspaceFileQuery.set(queryOverride);
-  }
-  try {
-    const files = await bridge.listWorkspaceFiles(
-      activeProject()?.id ?? null,
-      activeSessionId(),
-      workspaceFileQuery().trim() || null,
+  if (queryOverride !== undefined) workspaceFileQuery.set(queryOverride);
+  await withErrorToast(async () => {
+    workspaceFiles.set(
+      await bridge.listWorkspaceFiles(
+        activeProject()?.id ?? null,
+        activeSessionId(),
+        workspaceFileQuery().trim() || null,
+      ),
     );
-    workspaceFiles.set(files);
-  } catch (err) {
-    showError(err);
-  }
+  });
 }
 
 export async function updateAppearance(mode: AppearanceMode): Promise<void> {
   const prev = appearance();
-  appearance.set(mode);
-  setColorScheme(mode);
+  applyAppearance(mode);
   try {
     const res = await bridge.updateSettings({ appearance: mode });
     settingsSnapshot.set(res.settings);
-    const confirmed = normalizeAppearance(res.settings.appearance);
-    appearance.set(confirmed);
-    setColorScheme(confirmed);
+    applyAppearance(res.settings.appearance);
   } catch (err) {
-    appearance.set(prev);
-    setColorScheme(prev);
+    applyAppearance(prev);
     showError(err);
   }
 }
 
-export async function saveSettingsPatch(input: {
-  appearance?: AppearanceMode;
-  workspaceRoot?: string;
-  chatRoute?: {
-    provider: string;
-    model: string;
-    reasoningEffort?: ReasoningEffort | null;
-  };
-  providers?: Record<string, ProviderSettingsPatch>;
-}): Promise<{ restartRequired: boolean } | null> {
-  try {
-    const payload: UpdateSettingsRequest = {
-      appearance: input.appearance,
-      providers: input.providers,
-    };
-    if (input.workspaceRoot !== undefined) {
-      payload.workspaceRoot = input.workspaceRoot;
-    }
-    if (input.chatRoute !== undefined) {
-      payload.chatRoute = input.chatRoute;
-    }
-    const res = await bridge.updateSettings(payload);
+export function saveSettingsPatch(
+  input: UpdateSettingsRequest,
+): Promise<{ restartRequired: boolean } | null> {
+  return withErrorToast(async () => {
+    const res = await bridge.updateSettings(input);
     const hasProviderOrRouteUpdate =
       Object.keys(input.providers ?? {}).length > 0 || input.chatRoute !== undefined;
 
     if (hasProviderOrRouteUpdate) {
       const { bootstrap, settings } = await bridge.connectBootstrap();
-      const confirmedSettings = settings ?? res.settings;
-      const mode = normalizeAppearance(confirmedSettings.appearance);
-      setColorScheme(mode);
-      batch(() => {
-        appearance.set(mode);
-        if (confirmedSettings.workspaceRoot || bootstrap.workspaceRoot) {
-          workspaceRoot.set(confirmedSettings.workspaceRoot || bootstrap.workspaceRoot);
-        }
-        providers.set(bootstrap.providers ?? []);
-        models.set(bootstrap.models ?? []);
-        chatRoute.set(bootstrap.chatRoute ?? confirmedSettings.chatRoute ?? null);
-        settingsSnapshot.set(confirmedSettings);
-      });
+      applySharedBootstrap(bootstrap, settings ?? res.settings);
     } else {
       settingsSnapshot.set(res.settings);
-      if (res.settings.appearance) {
-        const mode = normalizeAppearance(res.settings.appearance);
-        appearance.set(mode);
-        setColorScheme(mode);
-      }
-      if (res.settings.workspaceRoot) {
-        workspaceRoot.set(res.settings.workspaceRoot);
-      }
+      if (res.settings.appearance) applyAppearance(res.settings.appearance);
+      if (res.settings.workspaceRoot) workspaceRoot.set(res.settings.workspaceRoot);
     }
     return { restartRequired: res.restartRequired };
-  } catch (err) {
-    showError(err);
-    return null;
-  }
+  });
 }

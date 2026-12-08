@@ -8,6 +8,14 @@ import { SettingsView } from "./src/components/SettingsView";
 import { Sidebar } from "./src/components/Sidebar";
 import { TopBar } from "./src/components/TopBar";
 import {
+  Button,
+  CenteredErrorView,
+  ErrorBanner,
+  Field,
+  INPUT_CLASS,
+  PillOption,
+} from "./src/components/ui";
+import {
   bootError,
   cleanupStore,
   completeOnboarding,
@@ -66,128 +74,80 @@ function OnboardingScreen() {
     <Scroll class="flex-1 bg-background" contentClass="flex-1 items-center justify-center p-8">
       <View class="w-full max-w-[480px] rounded-2xl border border-border bg-card p-6 gap-4 shadow-md">
         <View>
-          <Text class="text-[20px] font-semibold text-foreground">
-            Welcome to MiuMiu
-          </Text>
+          <Text class="text-[20px] font-semibold text-foreground">Welcome to MiuMiu</Text>
           <Text class="text-[13px] text-muted-foreground mt-1">
             Configure a model provider now, or skip and set it up later in Settings ({dataRoot()}).
           </Text>
         </View>
 
         <If when={toastError()}>
-          {(err) => (
-            <View class="flex-row items-center justify-between rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2">
-              <Text class="text-[12px] text-destructive flex-1 pr-3">{err()}</Text>
-              <View
-                role="button"
-                accessibilityLabel="Dismiss error"
-                onPress={() => dismissError()}
-              >
-                <Text class="text-[12px] font-medium text-destructive">Dismiss</Text>
-              </View>
-            </View>
-          )}
+          {(err) => <ErrorBanner message={err()} onDismiss={dismissError} />}
         </If>
 
-        <View class="gap-1.5">
-          <Text class="text-[12px] font-medium text-muted-foreground">
-            Provider
-          </Text>
+        <Field label="Provider">
           <View class="flex-row flex-wrap gap-1.5">
             <Each of={setupProviders()} key={(p) => p.id}>
-              {(p) => {
-                const active = () => currentProvider()?.id === p().id;
-                return (
-                  <View
-                    testID={`onboarding-provider-${p().id}`}
-                    role="button"
-                    accessibilityLabel={p().label}
-                    class={`rounded-lg border px-3 py-1.5 ${
-                      active()
-                        ? "border-[#007AFF] bg-[#007AFF] dark:border-[#0A84FF] dark:bg-[#0A84FF]"
-                        : "border-border bg-background hover:bg-secondary"
-                    }`}
-                    onPress={() => handleSelectProvider(p().id)}
-                  >
-                    <Text
-                      class={`text-[12px] font-medium ${
-                        active() ? "text-white" : "text-foreground"
-                      }`}
-                    >
-                      {p().label}
-                    </Text>
-                  </View>
-                );
-              }}
+              {(p) => (
+                <PillOption
+                  testID={`onboarding-provider-${p().id}`}
+                  label={p().label}
+                  active={currentProvider()?.id === p().id}
+                  onPress={() => handleSelectProvider(p().id)}
+                />
+              )}
             </Each>
           </View>
-        </View>
+        </Field>
 
         <If when={!currentProvider()?.usesSubscription}>
-          <View class="gap-1.5">
-            <Text class="text-[12px] font-medium text-muted-foreground">
-              API Key
-            </Text>
+          <Field label="API Key">
             <Input
               testID="onboarding-apikey-input"
               masked={true}
               placeholder="sk-..."
               value={apiKey()}
               onChange={(e) => apiKey.set(e.value)}
-              class="rounded-lg border border-input bg-background px-3 py-2 text-[13px] text-foreground"
+              class={INPUT_CLASS}
             />
-          </View>
+          </Field>
         </If>
 
-        <View class="gap-1.5">
-          <Text class="text-[12px] font-medium text-muted-foreground">
-            Base URL (Optional)
-          </Text>
+        <Field label="Base URL (Optional)">
           <Input
             testID="onboarding-baseurl-input"
             placeholder="https://..."
             value={baseUrl()}
             onChange={(e) => baseUrl.set(e.value)}
-            class="rounded-lg border border-input bg-background px-3 py-2 text-[13px] text-foreground"
+            class={INPUT_CLASS}
           />
-        </View>
+        </Field>
 
-        <View class="gap-1.5">
-          <Text class="text-[12px] font-medium text-muted-foreground">
-            Default Model
-          </Text>
+        <Field label="Default Model">
           <Input
             testID="onboarding-model-input"
             value={model()}
             onChange={(e) => model.set(e.value)}
             onSubmit={handleSubmit}
-            class="rounded-lg border border-input bg-background px-3 py-2 text-[13px] text-foreground"
+            class={INPUT_CLASS}
           />
-        </View>
+        </Field>
 
         <View class="flex-row items-center gap-2.5 mt-2">
-          <View
+          <Button
             testID="onboarding-skip-btn"
-            role="button"
-            accessibilityLabel="Skip for now"
+            label="Skip for now"
             class="flex-1 rounded-xl border border-border bg-background py-2.5 items-center hover:bg-secondary"
+            textClass="text-[14px] font-medium text-foreground"
             onPress={() => void skipOnboarding()}
-          >
-            <Text class="text-[14px] font-medium text-foreground">
-              Skip for now
-            </Text>
-          </View>
-          <View
+          />
+          <Button
             testID="onboarding-submit-btn"
-            role="button"
+            label="Save & Continue"
             accessibilityLabel="Save and Continue"
-            class="flex-1 rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] py-2.5 items-center"
+            class="flex-1 rounded-xl bg-primary py-2.5 items-center"
+            textClass="text-[14px] font-semibold text-white"
             onPress={handleSubmit}
-          >
-            <Text class="text-[14px] font-semibold text-white">
-              Save & Continue
-            </Text>
-          </View>
+          />
         </View>
       </View>
     </Scroll>
@@ -206,16 +166,7 @@ function MainWorkspace() {
 
         <If when={toastError()}>
           {(err) => (
-            <View class="mx-6 my-2 flex-row items-center justify-between rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-2">
-              <Text class="text-[12px] text-destructive flex-1 pr-3">{err()}</Text>
-              <View
-                role="button"
-                accessibilityLabel="Dismiss error"
-                onPress={() => dismissError()}
-              >
-                <Text class="text-[12px] font-medium text-destructive">Dismiss</Text>
-              </View>
-            </View>
+            <ErrorBanner message={err()} onDismiss={dismissError} class="mx-6 my-2 px-4" />
           )}
         </If>
 
@@ -245,51 +196,31 @@ export function App() {
   return (
     <ErrorBoundary
       fallback={(error, reset) => (
-        <View class="flex-1 items-center justify-center bg-background p-8 gap-3">
-          <Text class="text-[16px] font-semibold text-destructive">
-            MiuMiu Desktop encountered an error
-          </Text>
-          <Text class="text-[13px] text-muted-foreground">
-            {error instanceof Error ? error.message : String(error)}
-          </Text>
-          <View
-            role="button"
-            accessibilityLabel="Retry"
-            class="rounded-lg bg-[#007AFF] px-4 py-2"
-            onPress={() => reset()}
-          >
-            <Text class="text-[13px] font-medium text-white">Reload</Text>
-          </View>
-        </View>
+        <CenteredErrorView
+          title="MiuMiu Desktop encountered an error"
+          message={error instanceof Error ? error.message : String(error)}
+          buttonLabel="Reload"
+          accessibilityLabel="Retry"
+          onRetry={() => reset()}
+        />
       )}
     >
       <View class="flex-1 bg-background">
         <If when={phase() === "loading"}>
           <View class="flex-1 items-center justify-center bg-background">
-            <Text class="text-[14px] text-muted-foreground">
-              Starting MiuMiu...
-            </Text>
+            <Text class="text-[14px] text-muted-foreground">Starting MiuMiu...</Text>
           </View>
         </If>
 
         <If when={phase() === "error"}>
-          <View class="flex-1 items-center justify-center bg-background p-8 gap-3">
-            <Text class="text-[16px] font-semibold text-destructive">
-              Failed to start MiuMiu
-            </Text>
-            <Text class="text-[13px] text-muted-foreground">
-              {bootError() ?? "Unknown startup error"}
-            </Text>
-            <View
-              testID="retry-boot-btn"
-              role="button"
-              accessibilityLabel="Retry startup"
-              class="rounded-lg bg-[#007AFF] px-4 py-2"
-              onPress={() => void initApp()}
-            >
-              <Text class="text-[13px] font-medium text-white">Retry</Text>
-            </View>
-          </View>
+          <CenteredErrorView
+            title="Failed to start MiuMiu"
+            message={bootError() ?? "Unknown startup error"}
+            buttonLabel="Retry"
+            accessibilityLabel="Retry startup"
+            testID="retry-boot-btn"
+            onRetry={() => void initApp()}
+          />
         </If>
 
         <If when={phase() === "onboarding"}>
