@@ -503,7 +503,7 @@ impl ChatContentPart {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "sourceType", rename_all = "camelCase")]
 pub enum ImageSource {
     LocalPath { path: String },

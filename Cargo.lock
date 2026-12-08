@@ -3569,6 +3569,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "futures-core",
  "libc",
  "miumiu-core",
  "mmdb",

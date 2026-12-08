@@ -1,7 +1,16 @@
 pub mod agent_loop;
+#[allow(dead_code, unused_imports)]
+pub mod anthropic;
 mod builtin;
 pub mod convert;
 pub mod helpers;
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+pub mod mock;
+#[allow(dead_code, unused_imports)]
+pub mod openai_responses;
+#[allow(dead_code, unused_imports)]
+pub mod sse;
 use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
 use crate::llm::registry::RoutedModel;
 use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId};
