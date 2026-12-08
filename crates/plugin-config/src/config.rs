@@ -372,7 +372,7 @@ pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigEr
 
 pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile) -> serde_json::Value {
     let route = |model: &str| RouteConfig {
-        provider: "openrouter".into(),
+        provider: "openai".into(),
         model: model.into(),
         fallback: None,
         reasoning_effort: None,
@@ -383,17 +383,17 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
         shadow_planner_enabled: false,
         llm: LlmConfig {
             providers: HashMap::from([(
-                "openrouter".into(),
+                "openai".into(),
                 LlmProviderConfig {
                     api_key: Some("".into()),
                     ..Default::default()
                 },
             )]),
             routing: HashMap::from([
-                (TaskType::Chat, route("nvidia/nemotron-3-super-120b-a12b:free")),
-                (TaskType::MemoryDream, route("meta-llama/llama-3.1-8b-instruct:free")),
-                (TaskType::MemoryLawyer, route("meta-llama/llama-3.1-8b-instruct:free")),
-                (TaskType::General, route("nvidia/nemotron-3-super-120b-a12b:free")),
+                (TaskType::Chat, route("gpt-4o")),
+                (TaskType::MemoryDream, route("gpt-4o")),
+                (TaskType::MemoryLawyer, route("gpt-4o")),
+                (TaskType::General, route("gpt-4o")),
             ]),
             enabled_providers: None,
             disabled_providers: Vec::new(),
@@ -525,7 +525,6 @@ fn load_config_impl(
         .values()
         .any(|route| ProviderId::from_route_name(&route.provider) == Some(ProviderId::Codex))
         .then(crate::codex::status);
-    llm.validate_endpoints().map_err(ConfigError::Validation)?;
     for (&task_type, route) in &llm.routing {
         validate_route(route, task_type, &paths.config)?;
         let provider = &route.provider;
@@ -548,9 +547,7 @@ fn load_config_impl(
             .unwrap_or("");
         if api_key.is_empty() {
             let env_key = env_key_name(provider);
-            let authenticated = std::iter::once(env_key.as_str())
-                .chain(id.into_iter().flat_map(|p| p.api_key_env_var_aliases().iter().copied()))
-                .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
+            let authenticated = std::env::var(&env_key).is_ok_and(|v| !v.is_empty());
             if !authenticated {
                 return Err(ConfigError::Validation(format!(
                     "missing API key for provider '{}' (used by routing.{:?}), set llm.providers.{}.apiKey in {} or export {}",
@@ -631,8 +628,8 @@ mod tests {
     fn stub_env_and_run_budget_helpers() {
         let stub = stub_config_json(&crate::compiled_default_profile());
         let config: LlmConfig = serde_json::from_value(stub["llm"].clone()).unwrap();
-        assert_eq!((config.routing.len(), config.providers.contains_key("openrouter"), config.memory_inference.trusted_providers.is_empty()), (4, true, true));
-        assert_eq!((env_key_name("openrouter"), env_key_name("my-cool-provider")), ("OPENROUTER_API_KEY".into(), "MY_COOL_PROVIDER_API_KEY".into()));
+        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (4, true, true));
+        assert_eq!((env_key_name("openai"), env_key_name("my-cool-provider")), ("OPENAI_API_KEY".into(), "MY_COOL_PROVIDER_API_KEY".into()));
 
         let default = AgentProfilesConfig::default();
         assert_eq!((default.run_budget.max_model_iterations, default.run_budget.max_total_tokens, default.run_budget.max_duration_secs), (None, None, None));

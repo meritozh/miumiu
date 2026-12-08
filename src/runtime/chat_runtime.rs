@@ -1775,12 +1775,12 @@ mod tests {
     fn write_test_config(paths: &RuntimePaths, extra_plugins: Option<&str>) {
         let mut root = serde_json::json!({
             "llm": {
-                "providers": { "openrouter": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
+                "providers": { "openai": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
                 "routing": {
-                    "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
-                    "memory_dream": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
-                    "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
-                    "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
+                    "chat": { "provider": "openai", "model": "gpt-4o" },
+                    "memory_dream": { "provider": "openai", "model": "gpt-4o" },
+                    "memory_lawyer": { "provider": "openai", "model": "gpt-4o" },
+                    "general": { "provider": "openai", "model": "gpt-4o" }
                 }
             },
             "agents": crate::runtime::config::AgentProfilesConfig::default()

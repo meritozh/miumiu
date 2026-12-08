@@ -1331,10 +1331,10 @@ mod tests {
             let default_model = models.first().map_or("stub-model", |(id, _)| *id);
             let mut provider = json!({ "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" });
             if !models_json.is_empty() { provider["models"] = Value::Object(models_json); }
-            let route = json!({ "provider": "openrouter", "model": default_model });
+            let route = json!({ "provider": "openai", "model": default_model });
             let cfg = json!({
                 "workspaceRoot": tmp.path().to_string_lossy(),
-                "llm": { "providers": { "openrouter": provider }, "routing": { "chat": &route, "memory_dream": &route, "memory_lawyer": &route, "general": &route } },
+                "llm": { "providers": { "openai": provider }, "routing": { "chat": &route, "memory_dream": &route, "memory_lawyer": &route, "general": &route } },
                 "agents": crate::runtime::config::AgentProfilesConfig::default()
             });
             std::fs::write(&paths.config, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
@@ -1468,10 +1468,10 @@ mod tests {
 
         assert!(h.app.apply_selected_slash_completion());
         let selected = h.app.input.clone();
-        assert_eq!(selected, "/model openrouter/vendor/model-two");
+        assert_eq!(selected, "/model openai/vendor/model-two");
 
         h.app.handle_command(&selected).await;
-        assert_eq!(h.app.active_chat_model().as_deref(), Some("openrouter/vendor/model-two"));
+        assert_eq!(h.app.active_chat_model().as_deref(), Some("openai/vendor/model-two"));
         h.shutdown().await;
     }
 

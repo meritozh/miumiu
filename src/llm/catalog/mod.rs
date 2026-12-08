@@ -89,12 +89,7 @@ mod tests {
         let entries = parse_and_validate(BUNDLED_SEED).expect("bundled seed must be valid");
         assert!(!entries.is_empty(), "bundled seed should not be empty");
         // Sanity: at least one entry per first-class provider we ship.
-        for required in [
-            ProviderId::Anthropic,
-            ProviderId::OpenAi,
-            ProviderId::DeepSeek,
-            ProviderId::ZAi,
-        ] {
+        for required in [ProviderId::Anthropic, ProviderId::OpenAi] {
             assert!(
                 entries.iter().any(|m| m.provider == required),
                 "bundled seed missing {required:?}",

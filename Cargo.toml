@@ -41,13 +41,8 @@ default = ["bundle-standard"]
 bundle-standard = [
     "plugin-config/bundle-standard",
     "provider-codex",
-    "provider-custom",
     "provider-anthropic",
     "provider-openai",
-    "provider-openrouter",
-    "provider-deepseek",
-    "provider-zai",
-    "provider-zai-anthropic",
     "feature-workspace-read",
     "feature-workspace-write",
     "feature-shell",
@@ -61,27 +56,24 @@ bundle-standard = [
 ]
 bundle-minimal = [
     "plugin-config/bundle-minimal",
-    "provider-openrouter",
+    "provider-anthropic",
+    "provider-openai",
     "feature-workspace-read",
     "feature-workspace-write",
 ]
 bundle-research = [
     "plugin-config/bundle-research",
-    "provider-openrouter",
+    "provider-anthropic",
+    "provider-openai",
     "feature-workspace-read",
     "feature-web",
     "feature-memory",
     "feature-skills",
     "feature-work",
 ]
-provider-custom = []
 provider-codex = []
 provider-anthropic = []
 provider-openai = []
-provider-openrouter = []
-provider-deepseek = []
-provider-zai = []
-provider-zai-anthropic = []
 feature-workspace-read = []
 feature-workspace-write = []
 feature-shell = []

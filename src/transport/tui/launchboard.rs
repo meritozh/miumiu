@@ -238,7 +238,7 @@ impl Launchboard {
             setup_providers()
                 .iter()
                 .copied()
-                .find(|&p| p == ProviderId::OpenRouter)
+                .find(|&p| p == ProviderId::OpenAi)
                 .unwrap_or(setup_providers()[0])
         })
     }
@@ -405,9 +405,6 @@ impl Launchboard {
         if self.base_url_editing {
             match key.code {
                 KeyCode::Esc => self.base_url_editing = false,
-                KeyCode::Enter
-                    if self.chosen_provider() == ProviderId::Custom
-                        && self.base_url.value.trim().is_empty() => {}
                 KeyCode::Enter => {
                     self.base_url.set(self.base_url.value.trim().to_owned());
                     self.base_url_editing = false;
@@ -425,7 +422,7 @@ impl Launchboard {
             KeyCode::Down => self.selected_provider = (self.selected_provider + 1).min(total - 1),
             KeyCode::Enter => {
                 self.select_credentials();
-                if self.is_custom_base_url_selected() || self.chosen_provider() == ProviderId::Custom {
+                if self.is_custom_base_url_selected() {
                     self.base_url_editing = true;
                 } else {
                     self.next_step();
@@ -433,11 +430,7 @@ impl Launchboard {
             }
             KeyCode::Esc => {
                 self.select_credentials();
-                if self.chosen_provider() == ProviderId::Custom && self.base_url.value.trim().is_empty() {
-                    self.base_url_editing = true;
-                } else {
-                    self.next_step();
-                }
+                self.next_step();
             }
             _ => {}
         }
@@ -580,7 +573,7 @@ impl Launchboard {
                 p.as_route_name(),
                 p.api_key_env_var().unwrap_or("provider API key")
             ),
-            Step::Model => "Choose a model for chat. The list is filtered by your chosen provider. You can also enter a custom model ID (e.g. for OpenRouter SKUs not in the catalog).".into(),
+            Step::Model => "Choose a model for chat. The list is filtered by your chosen provider. You can also enter a custom model ID if needed.".into(),
             Step::ComputerUse if self.cua_path.is_some() => "cua-driver was detected. Enable it to let miumiu control native desktop apps in the background (without stealing focus).".into(),
             Step::ComputerUse => "cua-driver was not found. Computer use lets miumiu control native desktop apps. Install cua-driver to enable it, or skip this step.".into(),
             Step::Ready => "Setup complete. Here's what was configured. Press Enter to start chatting.".into(),
@@ -598,11 +591,7 @@ impl Launchboard {
             .enumerate()
             .map(|(i, provider)| {
                 let auth = provider.api_key_env_var().unwrap_or("ChatGPT subscription");
-                let name = if *provider == ProviderId::Custom {
-                    "Custom Responses API"
-                } else {
-                    provider.as_route_name()
-                };
+                let name = provider.as_route_name();
                 selectable_line(&format!("{name}  ({auth})"), i == self.selected_provider, width)
             })
             .collect();
@@ -829,7 +818,7 @@ mod tests {
         for provider in ProviderId::ALL {
             let model = default_model_for(provider);
             let config: crate::llm::types::LlmConfig = serde_json::from_value(serde_json::json!({
-                "providers":{"custom":{"baseUrl":"http://127.0.0.1:1/v1"}},
+                "providers":{},
                 "routing":{"chat":{"provider":provider.as_route_name(),"model":model}}
             }))
             .unwrap();
@@ -895,41 +884,17 @@ mod tests {
         term.draw(|f| nav.draw_provider_content(f, f.area())).unwrap();
         let rendered = crate::transport::tui::support::buffer_text(term.backend().buffer());
         for p in ProviderId::ALL {
-            let label = if p == ProviderId::Custom { "Custom Responses API" } else { p.as_route_name() };
+            let label = p.as_route_name();
             assert_eq!(rendered.contains(&format!(" {label}  (")), providers.contains(&p));
         }
-    }
-
-    #[cfg(feature = "provider-custom")]
-    #[test]
-    fn custom_responses_collects_its_own_endpoint_and_credentials() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut board = Launchboard::new(RuntimePaths::resolve(tmp.path().to_str().unwrap()));
-        board.step = Step::Provider;
-        board.credential_provider = ProviderId::OpenRouter;
-        board.api_key.set("prior-provider-key".into());
-        board.base_url.set("https://old.invalid/v1".into());
-        board.selected_provider = setup_providers().iter().position(|p| *p == ProviderId::Custom).unwrap();
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        board.handle_provider_key(enter);
-        assert!(board.base_url_editing && board.api_key.value.is_empty() && board.base_url.value.is_empty());
-        board.handle_provider_key(enter);
-        assert!(board.base_url_editing);
-        for c in "http://127.0.0.1:4321/v1".chars() {
-            board.handle_provider_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-        board.handle_provider_key(enter);
-        assert_eq!(board.step, Step::ApiKey);
-        assert_eq!(board.chosen_provider(), ProviderId::Custom);
-        assert_eq!(board.base_url.value, "http://127.0.0.1:4321/v1");
     }
 
     #[cfg(all(not(feature = "bundle-standard"), any(feature = "bundle-minimal", feature = "bundle-research")))]
     #[test]
     fn unsupported_config_does_not_prefill_another_providers_credentials() {
         let (_tmp, paths) = write_stub_paths(&serde_json::json!({"llm":{
-            "providers":{"openai":{"apiKey":"other-provider-key","baseUrl":"http://127.0.0.1:1"}},
-            "routing":{"chat":{"provider":"openai","model":"other-provider-model"}}
+            "providers":{"codex":{"baseUrl":"http://127.0.0.1:1"}},
+            "routing":{"chat":{"provider":"codex","model":"gpt-5.4"}}
         }}));
         let board = Launchboard::new(paths);
         assert_eq!(board.chosen_provider(), setup_providers()[0]);
@@ -941,11 +906,11 @@ mod tests {
     fn setup_readiness_and_stub_config() {
         let mut cfg = stub_config_json();
         assert!(needs_setup(&cfg));
-        assert_eq!(cfg.pointer("/llm/routing/chat/provider").and_then(|v| v.as_str()), Some("openrouter"));
-        assert_eq!(cfg.pointer("/llm/providers/openrouter/apiKey").and_then(|v| v.as_str()), Some(""));
+        assert_eq!(cfg.pointer("/llm/routing/chat/provider").and_then(|v| v.as_str()), Some("openai"));
+        assert_eq!(cfg.pointer("/llm/providers/openai/apiKey").and_then(|v| v.as_str()), Some(""));
         assert!(cfg.pointer("/mcp/servers").is_some() && cfg.pointer("/plugins/paths").is_some() && cfg.get("database").is_none());
 
-        *cfg.pointer_mut("/llm/providers/openrouter/apiKey").unwrap() = serde_json::json!("sk-test123");
+        *cfg.pointer_mut("/llm/providers/openai/apiKey").unwrap() = serde_json::json!("sk-test123");
         assert!(!needs_setup(&cfg));
         assert!(needs_setup(&serde_json::json!({"llm":{"providers":{},"routing":{"chat":{"provider":"openai","model":"gpt-4o"}}}})));
 
@@ -963,15 +928,15 @@ mod tests {
         let (_tmp, paths) = write_stub_paths(&cfg);
 
         let mut board = Launchboard::new(paths.clone());
-        let p1 = if setup_providers().contains(&ProviderId::OpenAi) { ProviderId::OpenAi } else { ProviderId::OpenRouter };
+        let p1 = ProviderId::OpenAi;
         board.selected_provider = setup_providers().iter().position(|&p| p == p1).unwrap();
         board.api_key.set("sk-openai-456".into());
-        board.model_id.set("openai/gpt-4o".into());
+        board.model_id.set("gpt-4o".into());
         board.add_cua_mcp = false;
         crate::daemon::setup::persist_choices(&board.paths, &board.setup_choices()).unwrap();
         let written = read_cfg(&paths);
         assert_eq!(cfg_str(&written, &format!("/llm/providers/{}/apiKey", p1.as_route_name())), "sk-openai-456");
-        assert_eq!(cfg_str(&written, "/llm/routing/chat/model"), "openai/gpt-4o");
+        assert_eq!(cfg_str(&written, "/llm/routing/chat/model"), "gpt-4o");
         for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
             assert_eq!(cfg_str(&written, &format!("/llm/routing/{task}/provider")), p1.as_route_name());
         }
@@ -982,7 +947,7 @@ mod tests {
         // Unselected model uses provider default.
         let (_tmp2, paths2) = write_stub_paths(&stub_config_json());
         let mut b2 = Launchboard::new(paths2.clone());
-        let p2 = if setup_providers().contains(&ProviderId::Anthropic) { ProviderId::Anthropic } else { ProviderId::OpenRouter };
+        let p2 = ProviderId::Anthropic;
         b2.selected_provider = setup_providers().iter().position(|&p| p == p2).unwrap();
         b2.api_key.set("sk-ant-999".into());
         b2.model_id.clear();

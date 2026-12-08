@@ -1543,20 +1543,7 @@ fn first_authenticated_patched_provider(
         }) {
             continue;
         }
-        let provider_entry = llm.get("providers").and_then(Value::as_object).and_then(|map| {
-            map.get(key).or_else(|| match pid {
-                ProviderId::Custom => map.get("openai-responses"),
-                ProviderId::ZAiAnthropic => map.get("zai_anthropic"),
-                _ => None,
-            })
-        });
-        if *pid == ProviderId::Custom
-            && !provider_entry
-                .and_then(|v| v.get("baseUrl").and_then(Value::as_str))
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            continue;
-        }
+        let provider_entry = llm.get("providers").and_then(Value::as_object).and_then(|map| map.get(key));
         if pid.uses_subscription() {
             if crate::llm::codex::status().chatgpt_logged_in {
                 return Some(*pid);
@@ -1568,9 +1555,7 @@ fn first_authenticated_patched_provider(
             .is_some_and(|s| !s.trim().is_empty());
         let has_env_key = pid
             .api_key_env_var()
-            .into_iter()
-            .chain(pid.api_key_env_var_aliases().iter().copied())
-            .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
+            .is_some_and(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
         if has_config_key || has_env_key {
             return Some(*pid);
         }
@@ -3147,14 +3132,14 @@ mod tests {
             p
         }
         fn compiled_features() -> &'static [&'static str] { &[crate::features::WORKSPACE_READ] }
-        fn compiled_providers() -> &'static [ProviderId] { &[ProviderId::OpenRouter] }
+        fn compiled_providers() -> &'static [ProviderId] { &[ProviderId::Anthropic] }
     }
 
     async fn transport_test_runtime() -> (tempfile::TempDir, Arc<Runtime>) {
         let temp = tempfile::tempdir().unwrap();
         let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let orig = json!({ "provider": "openrouter", "model": "transport-original" });
+        let orig = json!({ "provider": "anthropic", "model": "transport-original" });
         std::fs::write(
             &paths.config,
             json!({
@@ -3164,7 +3149,13 @@ mod tests {
                 ),
                 "llm": {
                     "providers": {
-                        "openrouter": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" },
+                        "anthropic": {
+                            "apiKey": "stub", "baseUrl": "http://127.0.0.1:1",
+                            "models": {
+                                "transport-original": { "name": "Transport Original", "limit": { "context": 32768, "output": 1024 } },
+                                "transport-supported": { "name": "Transport Supported", "limit": { "context": 32768, "output": 1024 }, "capabilities": { "tools": true, "reasoning": true, "attachment": false, "modalities": { "input": ["text"], "output": ["text"] } } }
+                            }
+                        },
                         "openai": {
                             "apiKey": "stub", "baseUrl": "http://127.0.0.1:1",
                             "models": { "transport-openai": { "name": "Transport OpenAI", "limit": { "context": 32768, "output": 1024 } } }
@@ -3184,12 +3175,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let route = json!({ "provider": "openrouter", "model": "openai/gpt-5-chat" });
+        let route = json!({ "provider": "openai", "model": "gpt-4o" });
         std::fs::write(
             &paths.config,
             json!({
                 "llm": {
-                    "providers": { "openrouter": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
+                    "providers": { "openai": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
                     "routing": { "chat": &route, "memory_dream": &route, "memory_lawyer": &route, "general": &route }
                 },
                 "agents": crate::runtime::config::AgentProfilesConfig::default()
@@ -3377,7 +3368,7 @@ mod tests {
         let (_temp, runtime) = transport_test_runtime().await;
         let server = TestServer::start(runtime.clone()).await;
         assert!(runtime.llm_registry.provider(ProviderId::OpenAi).unwrap().is_authenticated());
-        assert!(!runtime.router().has_provider(ProviderId::OpenAi) && runtime.router().has_provider(ProviderId::OpenRouter));
+        assert!(!runtime.router().has_provider(ProviderId::OpenAi) && runtime.router().has_provider(ProviderId::Anthropic));
         assert!(runtime.llm_registry.get_model(ProviderId::OpenAi, "transport-openai").is_some());
 
         let denied: anyhow::Result<Value> = server.client.post_json("/v1/models/chat-route", &ModelRouteRequest {
@@ -3387,17 +3378,17 @@ mod tests {
         assert_eq!(runtime.llm_registry.route_for(TaskType::Chat).unwrap().model, "transport-original");
 
         let bootstrap = server.client.bootstrap().await.unwrap();
-        assert!(bootstrap.providers.iter().any(|p| p.id == ProviderId::OpenRouter));
+        assert!(bootstrap.providers.iter().any(|p| p.id == ProviderId::Anthropic));
         assert!(bootstrap.providers.iter().all(|p| p.id != ProviderId::OpenAi));
         assert!(bootstrap.models.iter().all(|m| m.info.provider != ProviderId::OpenAi));
 
         let catalog: Value = server.client.get_json("/v1/catalog", &[]).await.unwrap();
         let catalog_models = catalog["models"].as_array().unwrap();
         assert!(catalog_models.iter().all(|m| m["info"]["provider"] != "openai"));
-        assert!(catalog_models.iter().any(|m| m["info"]["provider"] == "openrouter"));
+        assert!(catalog_models.iter().any(|m| m["info"]["provider"] == "anthropic"));
 
         let accepted: Value = server.client.post_json("/v1/models/chat-route", &ModelRouteRequest {
-            provider: "openrouter".into(), model: "transport-supported".into(),
+            provider: "anthropic".into(), model: "transport-supported".into(),
             reasoning_effort: Some(crate::llm::types::ReasoningEffort::High),
         }).await.unwrap();
         assert_eq!(accepted["ok"], true);
@@ -3961,12 +3952,12 @@ mod tests {
         let server = TestServer::start(runtime.clone()).await;
         let config_path = std::path::PathBuf::from(&runtime.paths().config);
         let mut disk: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-        disk["llm"]["providers"]["openrouter"]["apiKey"] = json!("sk-secret-key-9876");
+        disk["llm"]["providers"]["anthropic"]["apiKey"] = json!("sk-secret-key-9876");
         std::fs::write(&config_path, serde_json::to_string_pretty(&disk).unwrap()).unwrap();
 
         let initial: SettingsSnapshot = server.client.get_json("/v1/settings", &[]).await.unwrap();
-        let openrouter = initial.providers.iter().find(|p| p.id == "openrouter").unwrap();
-        assert!(openrouter.has_api_key && openrouter.api_key_masked.as_deref() == Some("••••9876"));
+        let anthropic = initial.providers.iter().find(|p| p.id == "anthropic").unwrap();
+        assert!(anthropic.has_api_key && anthropic.api_key_masked.as_deref() == Some("••••9876"));
         assert!(!serde_json::to_string(&initial).unwrap().contains("sk-secret-key-9876"));
 
         let res: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { appearance: Some("dark".into()), ..Default::default() }).await.unwrap();
@@ -3975,7 +3966,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(server.client.post_json::<UpdateSettingsResponse, _>("/v1/settings", &UpdateSettingsRequest { appearance: Some("neon".into()), ..Default::default() }).await.unwrap_err().to_string().contains("400"));
 
-        let providers = [("openrouter".to_string(), ProviderSettingsPatch { base_url: Some(Some("https://example.invalid/v1".to_string())), ..Default::default() })].into_iter().collect();
+        let providers = [("anthropic".to_string(), ProviderSettingsPatch { base_url: Some(Some("https://example.invalid/v1".to_string())), ..Default::default() })].into_iter().collect();
         let res2: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { providers, ..Default::default() }).await.unwrap();
         assert!(res2.saved && !res2.restart_required && !serde_json::to_string(&res2).unwrap().contains("sk-secret-key-9876"));
         drop(server);
@@ -3995,11 +3986,11 @@ mod tests {
         assert!(!server.client.get_json::<ControlStatus>("/v1/setup/status", &[]).await.unwrap().needs_setup);
         assert!(server.client.bootstrap().await.unwrap().chat_route.is_none());
 
-        let providers = [("openrouter".to_string(), ProviderSettingsPatch { api_key: Some("sk-live-configured-1234".into()), ..Default::default() })].into_iter().collect();
+        let providers = [("openai".to_string(), ProviderSettingsPatch { api_key: Some("sk-live-configured-1234".into()), ..Default::default() })].into_iter().collect();
         let res: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { providers, ..Default::default() }).await.unwrap();
-        let expected_model = crate::transport::setup::default_model_for(ProviderId::OpenRouter);
+        let expected_model = crate::transport::setup::default_model_for(ProviderId::OpenAi);
         let route = res.settings.chat_route.expect("auto-populated chat route");
-        assert!(res.saved && !res.restart_required && route.provider == "openrouter" && route.model == expected_model);
+        assert!(res.saved && !res.restart_required && route.provider == "openai" && route.model == expected_model);
 
         let skip_again: SetupResponse = server.client.post_json("/v1/setup/skip", &json!({})).await.unwrap();
         assert!(skip_again.saved && !skip_again.restart_required);
@@ -4011,9 +4002,9 @@ mod tests {
     #[test]
     fn apply_chat_route_update_preserves_independent_routes_and_only_adjusts_trust_broken_memory_routes() {
         let mut empty = json!({});
-        apply_chat_route_update(empty.as_object_mut().unwrap(), false, &ModelRouteRequest { provider: "openrouter".into(), model: "m1".into(), reasoning_effort: None }).unwrap();
+        apply_chat_route_update(empty.as_object_mut().unwrap(), false, &ModelRouteRequest { provider: "openai".into(), model: "m1".into(), reasoning_effort: None }).unwrap();
         for role in ["chat", "general", "memory_dream", "memory_lawyer"] {
-            assert_eq!(empty["routing"][role]["provider"], "openrouter");
+            assert_eq!(empty["routing"][role]["provider"], "openai");
             assert_eq!(empty["routing"][role]["model"], "m1");
         }
 
@@ -4026,10 +4017,10 @@ mod tests {
                 "memory_lawyer": { "provider": "anthropic", "model": "claude-law" }
             }
         });
-        apply_chat_route_update(llm.as_object_mut().unwrap(), true, &ModelRouteRequest { provider: "openrouter".into(), model: "new-chat".into(), reasoning_effort: None }).unwrap();
+        apply_chat_route_update(llm.as_object_mut().unwrap(), true, &ModelRouteRequest { provider: "codex".into(), model: "new-chat".into(), reasoning_effort: None }).unwrap();
         assert_eq!(llm["routing"]["general"]["provider"], "anthropic");
         assert_eq!(llm["routing"]["memory_lawyer"]["provider"], "anthropic");
-        assert_eq!(llm["routing"]["memory_dream"]["provider"], "openrouter");
+        assert_eq!(llm["routing"]["memory_dream"]["provider"], "codex");
         assert_eq!(llm["routing"]["memory_dream"]["model"], "new-chat");
     }
 }

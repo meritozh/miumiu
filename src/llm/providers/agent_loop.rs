@@ -1329,9 +1329,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "provider-custom")]
+    #[cfg(feature = "provider-openai")]
     #[tokio::test]
-    async fn registered_custom_provider_runs_with_an_independent_loop() {
+    async fn registered_openai_provider_runs_with_an_independent_loop() {
         use crate::llm::{
             providers::PROVIDERS,
             registry::Registry,
@@ -1340,8 +1340,8 @@ mod tests {
         };
         let mut server = mockito::Server::new_async().await;
         let config = serde_json::from_value(json!({
-            "providers": {"custom": {"apiKey":"test-key", "baseUrl":format!("{}/v1",server.url())}},
-            "routing":{"chat":{"provider":"custom", "model":"ark/seed-evolving"}}
+            "providers": {"openai": {"apiKey":"test-key", "baseUrl":format!("{}/v1",server.url())}},
+            "routing":{"chat":{"provider":"openai", "model":"gpt-4o"}}
         }))
         .unwrap();
         let registry = Registry::build(
@@ -1349,9 +1349,9 @@ mod tests {
             &config,
         )
         .unwrap();
-        let custom = PROVIDERS
+        let openai = PROVIDERS
             .iter()
-            .find(|p| p.id == ProviderId::Custom)
+            .find(|p| p.id == ProviderId::OpenAi)
             .unwrap();
         struct SingleCompletion(Arc<AtomicBool>);
         #[async_trait::async_trait]
@@ -1368,14 +1368,14 @@ mod tests {
         let observed = Arc::new(AtomicBool::new(false));
         let router = LlmRouter::with_agent_loop(
             Arc::new(registry),
-            [(custom.adapter)()],
+            [(openai.adapter)()],
             Arc::new(SingleCompletion(observed.clone())),
         );
-        assert!(router.has_provider(ProviderId::Custom));
+        assert!(router.has_provider(ProviderId::OpenAi));
         let delta = json!({"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"delta":"wire reply"});
         let done = json!({"type":"response.completed","sequence_number":1,"response":{
             "id":"resp_local", "object":"response", "created_at":0, "status":"completed",
-            "model":"ark/seed-evolving","output":[],"usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17,
+            "model":"gpt-4o","output":[],"usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17,
                "input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}
         }});
         let endpoint = server

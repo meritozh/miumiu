@@ -3,96 +3,85 @@ use miumiu_contracts::llm::ProviderId;
 use miumiu_contracts::model::{ProviderModel, RoutedModel};
 use rig_core::client::CompletionClient;
 
-#[cfg(any(feature = "provider-openai", feature = "provider-openrouter"))]
+#[cfg(feature = "provider-openai")]
+use reqwest::header::{HeaderMap, HeaderValue};
+#[cfg(feature = "provider-openai")]
 use rig_core::providers::openai;
-#[cfg(any(feature = "provider-zai", feature = "provider-zai-anthropic"))]
-use rig_core::providers::zai;
+#[cfg(feature = "provider-openai")]
+use rig_core::providers::openai::responses_api::ResponsesCompletionModel;
 
-macro_rules! provider_adapter {
-    ($feature:literal, $adapter:ident, $client:ty, $id:expr, $label:literal, $default_base:expr) => {
-        #[cfg(feature = $feature)]
-        pub struct $adapter;
-        #[cfg(feature = $feature)]
-        impl ProviderModel for $adapter {
-            type Model = <$client as CompletionClient>::CompletionModel;
-            const ID: ProviderId = $id;
-            fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
-                let builder = <$client>::builder().api_key(api_key);
-                let builder = match routed.provider.base_url.as_deref().or($default_base) {
-                    Some(base) => builder.base_url(base),
-                    None => builder,
-                };
-                Ok(builder
-                    .build()
-                    .map_err(|e| anyhow::anyhow!(concat!("failed to build ", $label, " client: {}"), e))?
-                    .completion_model(&routed.route.model))
-            }
-        }
-    };
-}
-
-provider_adapter!(
-    "provider-anthropic",
-    AnthropicAdapter,
-    rig_core::providers::anthropic::Client,
-    ProviderId::Anthropic,
-    "Anthropic",
-    None::<&str>
-);
-provider_adapter!(
-    "provider-openai",
-    OpenAiAdapter,
-    openai::CompletionsClient,
-    ProviderId::OpenAi,
-    "OpenAI",
-    None::<&str>
-);
-provider_adapter!(
-    "provider-openrouter",
-    OpenRouterAdapter,
-    openai::CompletionsClient,
-    ProviderId::OpenRouter,
-    "OpenRouter",
-    Some("https://openrouter.ai/api/v1")
-);
-provider_adapter!(
-    "provider-deepseek",
-    DeepSeekAdapter,
-    rig_core::providers::deepseek::Client,
-    ProviderId::DeepSeek,
-    "DeepSeek",
-    None::<&str>
-);
-provider_adapter!(
-    "provider-zai-anthropic",
-    ZAiAnthropicAdapter,
-    zai::AnthropicClient,
-    ProviderId::ZAiAnthropic,
-    "z.ai Anthropic-compat",
-    None::<&str>
-);
-
-#[cfg(feature = "provider-zai")]
-pub struct ZAiAdapter;
-#[cfg(feature = "provider-zai")]
-impl ProviderModel for ZAiAdapter {
-    type Model = <zai::Client as CompletionClient>::CompletionModel;
-    const ID: ProviderId = ProviderId::ZAi;
+#[cfg(feature = "provider-anthropic")]
+pub struct AnthropicAdapter;
+#[cfg(feature = "provider-anthropic")]
+impl ProviderModel for AnthropicAdapter {
+    type Model = <rig_core::providers::anthropic::Client as CompletionClient>::CompletionModel;
+    const ID: ProviderId = ProviderId::Anthropic;
     fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
-        let http_client = rig_core::http_client::ReqwestClient::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(30))
-            .build()?;
-        let mut builder = zai::Client::builder()
-            .api_key(api_key)
-            .http_client(http_client);
-        if let Some(base) = routed.provider.base_url.as_deref() {
-            builder = builder.base_url(base);
-        }
+        let builder = rig_core::providers::anthropic::Client::builder().api_key(api_key);
+        let builder = match routed.provider.base_url.as_deref() {
+            Some(base) => builder.base_url(base),
+            None => builder,
+        };
         Ok(builder
             .build()
-            .map_err(|e| anyhow::anyhow!("failed to build z.ai client: {e}"))?
+            .map_err(|e| anyhow::anyhow!("failed to build Anthropic client: {e}"))?
             .completion_model(&routed.route.model))
+    }
+}
+
+#[cfg(feature = "provider-openai")]
+const SESSION_ID_ENV: &str = "MIUMIU_CUSTOM_SESSION_ID";
+
+#[cfg(feature = "provider-openai")]
+fn resolve_session_id(routed: &RoutedModel) -> Option<String> {
+    let from_config = routed
+        .provider
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if from_config.is_some() {
+        return from_config;
+    }
+    std::env::var(SESSION_ID_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(feature = "provider-openai")]
+pub struct OpenAiAdapter;
+#[cfg(feature = "provider-openai")]
+impl ProviderModel for OpenAiAdapter {
+    type Model = ResponsesCompletionModel;
+    const ID: ProviderId = ProviderId::OpenAi;
+    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Self::Model> {
+        let mut headers = HeaderMap::new();
+        if let Some(session_id) = resolve_session_id(routed) {
+            let value = HeaderValue::from_str(&session_id)
+                .map_err(|error| anyhow::anyhow!("invalid x-session-id value: {error}"))?;
+            headers.insert("x-session-id", value);
+        }
+        let mut builder = openai::Client::builder()
+            .api_key(api_key)
+            .http_headers(headers);
+        if let Some(base) = routed
+            .provider
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            builder = builder.base_url(base);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to build OpenAI Responses client: {e}"))?;
+        Ok(ResponsesCompletionModel::new(
+            client,
+            routed.route.model.clone(),
+        ))
     }
 }
 

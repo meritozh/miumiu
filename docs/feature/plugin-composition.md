@@ -27,14 +27,9 @@ cargo build --no-default-features --features bundle-research
 Provider and feature implementations are separately gated:
 
 ```text
-provider-custom
 provider-codex
 provider-anthropic
 provider-openai
-provider-openrouter
-provider-deepseek
-provider-zai
-provider-zai-anthropic
 
 feature-workspace-read
 feature-workspace-write

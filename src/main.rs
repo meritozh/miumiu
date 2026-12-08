@@ -925,12 +925,12 @@ mod tests {
             "agents": miumiu::runtime::config::AgentProfilesConfig::default(),
             "workspaceRoot": temp.path(),
             "llm": {
-                "providers": {"openrouter":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1"}},
+                "providers": {"openai":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1"}},
                 "routing": {
-                    "chat":{"provider":"openrouter","model":"stub-model"},
-                    "memory_dream":{"provider":"openrouter","model":"stub-model"},
-                    "memory_lawyer":{"provider":"openrouter","model":"stub-model"},
-                    "general":{"provider":"openrouter","model":"stub-model"}
+                    "chat":{"provider":"openai","model":"gpt-4o"},
+                    "memory_dream":{"provider":"openai","model":"gpt-4o"},
+                    "memory_lawyer":{"provider":"openai","model":"gpt-4o"},
+                    "general":{"provider":"openai","model":"gpt-4o"}
                 }
             }
         });

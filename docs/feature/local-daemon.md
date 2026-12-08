@@ -88,13 +88,13 @@ built-in profile.
 {
   "llm": {
     "providers": {
-      "openrouter": { "apiKey": "sk-..." }
+      "openai": { "apiKey": "sk-..." }
     },
     "routing": {
-      "chat": { "provider": "openrouter", "model": "..." },
-      "memory_dream": { "provider": "openrouter", "model": "..." },
-      "memory_lawyer": { "provider": "openrouter", "model": "..." },
-      "general": { "provider": "openrouter", "model": "..." }
+      "chat": { "provider": "openai", "model": "..." },
+      "memory_dream": { "provider": "openai", "model": "..." },
+      "memory_lawyer": { "provider": "openai", "model": "..." },
+      "general": { "provider": "openai", "model": "..." }
     }
   },
   "agents": {

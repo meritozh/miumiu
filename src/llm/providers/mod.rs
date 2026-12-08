@@ -1,8 +1,6 @@
 pub mod agent_loop;
 mod builtin;
 pub mod convert;
-#[cfg(feature = "provider-custom")]
-mod custom;
 pub mod helpers;
 use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
 use crate::llm::registry::RoutedModel;
@@ -135,21 +133,6 @@ provider_table!(
         AnthropicAdapter
     ),
     ("provider-openai", "openai", builtin, OpenAiAdapter),
-    (
-        "provider-openrouter",
-        "openrouter",
-        builtin,
-        OpenRouterAdapter
-    ),
-    ("provider-deepseek", "deepseek", builtin, DeepSeekAdapter),
-    ("provider-zai", "zai", builtin, ZAiAdapter),
-    (
-        "provider-zai-anthropic",
-        "zai-anthropic",
-        builtin,
-        ZAiAnthropicAdapter
-    ),
-    ("provider-custom", "custom", custom, CustomAdapter),
 );
 
 pub fn builtin_adapters() -> Vec<Arc<dyn LlmAdapter>> {

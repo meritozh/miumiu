@@ -66,16 +66,7 @@ pub(crate) fn detect_cua_driver() -> Option<PathBuf> {
 /// The shared setup validator checks the user's catalog and overrides before
 /// these defaults can be saved.
 pub(crate) fn default_model_for(provider: ProviderId) -> &'static str {
-    match provider {
-        ProviderId::Codex => "gpt-5.4",
-        ProviderId::Custom => "ark/seed-evolving",
-        ProviderId::Anthropic => "claude-sonnet-4-5",
-        ProviderId::OpenAi => "gpt-4o",
-        ProviderId::OpenRouter => "z-ai/glm-4.5-air:free",
-        ProviderId::DeepSeek => "deepseek-chat",
-        ProviderId::ZAi => "glm-4.7",
-        ProviderId::ZAiAnthropic => "glm-4.7",
-    }
+    provider.meta().default_model
 }
 
 pub(crate) fn config_needs_setup(paths: &RuntimePaths) -> bool {

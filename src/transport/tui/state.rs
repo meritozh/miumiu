@@ -296,7 +296,7 @@ pub(crate) fn stub_app() -> ChatTuiApp {
         tasks: Vec::new(),
         sub_agents: Vec::new(),
         providers: vec![ProviderSummary {
-            id: ProviderId::OpenRouter,
+            id: ProviderId::OpenAi,
             key_source: KeySource::Config,
             enabled: true,
             authenticated: true,
@@ -306,7 +306,7 @@ pub(crate) fn stub_app() -> ChatTuiApp {
             info: ModelInfo {
                 id: "vendor/model".to_string(),
                 name: "Model".to_string(),
-                provider: ProviderId::OpenRouter,
+                provider: ProviderId::OpenAi,
                 family: None,
                 limit: ModelLimit {
                     context: 4096,
@@ -328,7 +328,7 @@ pub(crate) fn stub_app() -> ChatTuiApp {
             selectable: true,
         }],
         chat_route: Some(RouteConfig {
-            provider: "openrouter".to_string(),
+            provider: "openai".to_string(),
             model: "vendor/model".to_string(),
             fallback: None,
             reasoning_effort: None,
