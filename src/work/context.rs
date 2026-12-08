@@ -1,5 +1,5 @@
 //! Original text and artifacts live in MMDB; this module indexes receipts and work ownership.
-use super::{contracts::*, engine::now_ms, store::WorkStore};
+use super::{model::*, runtime::now_ms, store::WorkStore};
 use crate::runtime::store::RuntimeStore;
 use miumiu_core::{WorkBinding, WorkId};
 use mmdb::{

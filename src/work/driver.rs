@@ -44,16 +44,6 @@ pub(crate) struct WorkDriver {
 }
 
 impl WorkDriver {
-    #[cfg(test)]
-    pub async fn start(
-        runtime: Arc<WorkRuntime>,
-        runs: Arc<RunEngine>,
-        sessions: Arc<SessionRuntime>,
-        tools: Arc<ToolRegistry>,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::start_with_limits(1, false, runtime, runs, sessions, tools).await
-    }
-
     pub async fn start_with_limits(
         max_active: usize,
         graph_recovered: bool,
@@ -202,11 +192,10 @@ impl WorkDriver {
     }
 
     fn prepare(&self, id: WorkId) -> WorkResult<Option<WorkExecutionStart>> {
-        let work_gate = self.runtime.intake.named(format!("work/{id}"));
+        let work_gate = self.runtime.prepare_gate(id);
         let initial = {
             let _admit = self
                 .runtime
-                .intake
                 .barrier
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
@@ -224,7 +213,6 @@ impl WorkDriver {
             .map_err(|e| WorkError::Rejected(e.to_string()))?;
         let _admit = self
             .runtime
-            .intake
             .barrier
             .read()
             .unwrap_or_else(|e| e.into_inner());
@@ -407,8 +395,7 @@ impl WorkDriver {
             let round: ExecutionRound = self
                 .runtime
                 .store
-                .require::<ExecutionRound>(&round_key(id, run_id))?
-                .value;
+                .require(&round_key(id, run_id))?;
             if matches!(round.status, RoundStatus::Settled { .. }) {
                 anyhow::bail!("settled round is still active");
             }
@@ -477,7 +464,7 @@ impl WorkDriver {
                     .as_ref()
                     .zip(report.as_ref())
                     .is_some_and(|(proposal, row)| {
-                        row.value.binding == round.binding && row.value.draft == *proposal
+                        row.binding == round.binding && row.draft == *proposal
                     });
             let mut unknown = false;
             let mut after = None;
@@ -498,7 +485,7 @@ impl WorkDriver {
                         if let Some(report) = &report {
                             report_succeeded |= self.runtime.context.matches_receipt(
                                 &format!("tool/{run_id}/{}/body", call.id),
-                                &report.value.draft.report,
+                                &report.draft.report,
                             )?;
                         }
                     }
@@ -662,7 +649,7 @@ impl WorkDriver {
     async fn schedule(self: &Arc<Self>, slots: &mut Slots) -> anyhow::Result<()> {
         let mut ordinary_turn = false;
         let mut goal_cursor = None;
-        let running_since_ms = crate::work::engine::now_ms();
+        let running_since_ms = crate::work::runtime::now_ms();
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -823,8 +810,7 @@ impl WorkDriver {
         let assignment = self
             .runtime
             .store
-            .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?
-            .value;
+            .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?;
         let session_owner = self
             .runs
             .work_session_owner(&assignment.session_id)
@@ -849,13 +835,11 @@ impl WorkDriver {
             let round = self
                 .runtime
                 .store
-                .require::<ExecutionRound>(&round_key(id, &cp.run_id))?
-                .value;
+                .require::<ExecutionRound>(&round_key(id, &cp.run_id))?;
             let report = self
                 .runtime
                 .store
-                .require::<ReportProposal>(&report_key(id, &cp.run_id))?
-                .value;
+                .require::<ReportProposal>(&report_key(id, &cp.run_id))?;
             if round.binding != cp.binding
                 || round.spec_revision != cp.spec_revision
                 || round.control_revision != cp.control_revision

@@ -598,17 +598,7 @@ impl ToolHandler for ReportTool {
                     let question = input
                         .question
                         .ok_or_else(|| anyhow::anyhow!("question is required"))?;
-                    anyhow::ensure!(
-                        input.next.is_none()
-                            && input.choices.len() <= 8
-                            && !question.trim().is_empty()
-                            && question.len() <= 32 * 1024
-                            && input
-                                .choices
-                                .iter()
-                                .all(|c| !c.trim().is_empty() && c.len() <= 32 * 1024),
-                        "invalid decision report"
-                    );
+                    anyhow::ensure!(input.next.is_none(), "next is not used for a decision");
                     ReportNext::NeedDecision {
                         question,
                         choices: input.choices,
@@ -621,16 +611,11 @@ impl ToolHandler for ReportTool {
                     );
                     match input.next.as_deref() {
                         Some("deliver") => ReportNext::Deliver,
-                        Some("continue") => {
-                            let next_action = input
+                        Some("continue") => ReportNext::Continue {
+                            next_action: input
                                 .next_action
-                                .ok_or_else(|| anyhow::anyhow!("next_action is required"))?;
-                            anyhow::ensure!(
-                                !next_action.trim().is_empty() && next_action.len() <= 32 * 1024,
-                                "next_action is invalid"
-                            );
-                            ReportNext::Continue { next_action }
-                        }
+                                .ok_or_else(|| anyhow::anyhow!("next_action is required"))?,
+                        },
                         _ => anyhow::bail!("next must be deliver or continue"),
                     }
                 };
@@ -646,8 +631,7 @@ impl ToolHandler for ReportTool {
                 let round: ExecutionRound = owner
                     .runtime
                     .store
-                    .require::<ExecutionRound>(&round_key(binding.work_id, &run_id))?
-                    .value;
+                    .require(&round_key(binding.work_id, &run_id))?;
                 // The report is tied to the original round; a concurrent user
                 // update may only make it historical, never silently rebind it.
                 anyhow::ensure!(round.binding == binding, "report round identity changed");

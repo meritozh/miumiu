@@ -15,6 +15,38 @@ pub(super) fn features() -> FeatureSnapshot {
 pub(super) fn runtime(f: &Fixture) -> Arc<WorkRuntime> {
     f.work_runtime()
 }
+async fn start_driver<M>(
+    f: &Fixture,
+    rt: &Arc<WorkRuntime>,
+    ctx: Arc<ContextCoordinator>,
+    runs: Arc<RunEngine>,
+    reg: Arc<ToolRegistry>,
+    max_active: usize,
+    model: M,
+) -> Arc<WorkDriver>
+where
+    M: rig_core::completion::CompletionModel + 'static,
+    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+{
+    let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), model).await;
+    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, Arc::new(sess), reg).await.unwrap()
+}
+async fn boot_driver<M>(
+    f: &Fixture,
+    max_active: usize,
+    model: M,
+) -> (Arc<WorkRuntime>, Arc<ContextCoordinator>, Arc<ToolRegistry>, Arc<RunEngine>, Arc<WorkDriver>)
+where
+    M: rig_core::completion::CompletionModel + 'static,
+    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+{
+    let rt = runtime(f);
+    let ctx = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let reg = Arc::new(ToolRegistry::new());
+    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+    let driver = start_driver(f, &rt, ctx.clone(), runs.clone(), reg.clone(), max_active, model).await;
+    (rt, ctx, reg, runs, driver)
+}
 pub(super) fn create_request(f: &Fixture) -> WorkCreateRequest {
     WorkCreateRequest {
         related_artifacts: vec![],
@@ -126,8 +158,7 @@ fn ready_order_work_context_and_intake_boundaries() {
     let f = f.reopen();
     assert_eq!(f.work.context.owned(id, &first.pin).unwrap().pin, first.pin);
     let replacement = Arc::new(MemoryDatabase::create_context(f.dir.path().join("new-era")).unwrap());
-    let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
-    let switched = WorkRuntime::new(f.runtime.clone(), replacement, "local-user", sandbox).unwrap();
+    let switched = super::open_runtime(f.dir.path(), f.runtime.clone(), replacement, "local-user").unwrap();
     assert!(matches!(switched.context.owned(id, &first.pin), Err(WorkError::SourceUnavailable(_))));
 
     let f = Fixture::new();
@@ -194,8 +225,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
     let tools = Arc::new(ToolRegistry::new());
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let sessions = super::execution_tests::sessions(&f, &rt, context, tools.clone(), model.clone()).await;
-    let driver = WorkDriver::start(rt.clone(), runs, Arc::new(sessions), tools).await.unwrap();
+    let driver = start_driver(&f, &rt, context, runs, tools.clone(), 1, model.clone()).await;
     let waiting = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
     assert_eq!(model.request_count(), 1);
     let WorkQueryResult::Attention(att) = rt.query(WorkQuery::Attention { work_id: id, after: 0, limit: 50 }).unwrap() else { panic!() };
@@ -242,8 +272,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     h.finish_active(1).await.unwrap();
     drop((h, start));
     let m2 = MockCompletionModel::default();
-    let sess2 = super::execution_tests::sessions(&f2, &rt2, ctx2, reg.clone(), m2.clone()).await;
-    let d2 = WorkDriver::start(rt2, runs2, Arc::new(sess2), reg).await.unwrap();
+    let d2 = start_driver(&f2, &rt2, ctx2, runs2, reg, 1, m2.clone()).await;
     let v2 = f2.view(wid);
     assert!(v2.attention.is_none() && v2.current_delivery.is_none() && v2.recovery.contains(&RecoveryReason::Interrupted) && m2.request_count() == 0);
     d2.stop(Duration::from_secs(1)).await.unwrap();
@@ -252,13 +281,8 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
 #[tokio::test]
 async fn shutdown_timeout_reconcile_and_writer_draining() {
     let f = Fixture::new();
-    let rt = runtime(&f);
-    let ctx = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     let model = GateModel { inner: MockCompletionModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
-    let sess = super::execution_tests::sessions(&f, &rt, ctx.clone(), reg.clone(), model.clone()).await;
-    let driver = WorkDriver::start(rt.clone(), runs.clone(), Arc::new(sess), reg.clone()).await.unwrap();
+    let (rt, ctx, reg, runs, driver) = boot_driver(&f, 1, model.clone()).await;
     let mut req = create_request(&f);
     req.spec.budget.max_tokens = Some(1_000_000);
     let id = rt.create(features(), req).unwrap().work_id;
@@ -273,8 +297,7 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     ledger.recover().unwrap();
     runs.recover_incomplete().await.unwrap();
     let quiet = MockCompletionModel::default();
-    let sess2 = super::execution_tests::sessions(&f, &rt, ctx, reg.clone(), quiet.clone()).await;
-    let restarted = WorkDriver::start(rt.clone(), runs, Arc::new(sess2), reg).await.unwrap();
+    let restarted = start_driver(&f, &rt, ctx, runs, reg, 1, quiet.clone()).await;
     command(&rt, &f, id, WorkUserAction::Resume);
     let unresolved = ledger.current(&run).unwrap().unwrap();
     assert_eq!((unresolved.key.clone(), unresolved.phase, quiet.request_count()), (original.key, AttemptPhase::NeedsReconciliation, 0));
@@ -289,12 +312,8 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     restarted.stop(Duration::from_secs(1)).await.unwrap();
 
     let f_fail = Fixture::new();
-    let rt_fail = runtime(&f_fail);
-    let ctx_fail = ContextCoordinator::new(f_fail.db.clone(), f_fail.runtime.clone()).unwrap();
-    let reg_fail = Arc::new(ToolRegistry::new());
     let m_fail = GateModel { inner: MockCompletionModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
-    let s_fail = super::execution_tests::sessions(&f_fail, &rt_fail, ctx_fail, reg_fail.clone(), m_fail.clone()).await;
-    let d_fail = WorkDriver::start(rt_fail.clone(), Arc::new(RunEngine::new(f_fail.runtime.clone())), Arc::new(s_fail), reg_fail).await.unwrap();
+    let (rt_fail, _, _, _, d_fail) = boot_driver(&f_fail, 1, m_fail.clone()).await;
     rt_fail.create(features(), create_request(&f_fail)).unwrap();
     tokio::time::timeout(Duration::from_secs(15), m_fail.entered.notified()).await.unwrap();
     f_fail.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
@@ -308,12 +327,8 @@ async fn shutdown_drains_disconnected_work_and_context_writers() {
     use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};
     use mmdb::native_memory::Actor;
     let f = Fixture::new();
-    let rt = runtime(&f);
+    let (rt, ctx, _, _, driver) = boot_driver(&f, 1, MockCompletionModel::default()).await;
     let wid = rt.create(features(), create_request(&f)).unwrap().work_id;
-    let ctx = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let sess = super::execution_tests::sessions(&f, &rt, ctx.clone(), reg.clone(), MockCompletionModel::default()).await;
-    let driver = WorkDriver::start(rt.clone(), Arc::new(RunEngine::new(f.runtime.clone())), Arc::new(sess), reg).await.unwrap();
     let (w_in_tx, w_in_rx) = tokio::sync::oneshot::channel();
     let (w_rel_tx, w_rel_rx) = std::sync::mpsc::channel();
     let owner = rt.clone();
@@ -345,16 +360,12 @@ async fn shutdown_drains_disconnected_work_and_context_writers() {
 #[tokio::test]
 async fn two_works_rotate_and_answer_priority_cannot_starve_the_other_work() {
     let f = Fixture::new();
-    let rt = runtime(&f);
-    let (a, b) = (rt.create(features(), create_request(&f)).unwrap().work_id, rt.create(features(), create_request(&f)).unwrap().work_id);
-    let ctx = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let reg = Arc::new(ToolRegistry::new());
     let model = GateModel {
         inner: MockCompletionModel::from_stream_turns([continue_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![]), continue_turn(vec![2]), decision_turn(vec![]), decision_turn(vec![2])]),
         entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Default::default(), calls: Default::default(),
     };
-    let sess = super::execution_tests::sessions(&f, &rt, ctx, reg.clone(), model.clone()).await;
-    let driver = WorkDriver::start(rt.clone(), Arc::new(RunEngine::new(f.runtime.clone())), Arc::new(sess), reg).await.unwrap();
+    let (rt, _, _, _, driver) = boot_driver(&f, 1, model.clone()).await;
+    let (a, b) = (rt.create(features(), create_request(&f)).unwrap().work_id, rt.create(features(), create_request(&f)).unwrap().work_id);
     tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.unwrap();
     model.release.add_permits(3);
     wait_for(&f, a, WorkPhase::NeedsAnswer).await;
@@ -379,7 +390,11 @@ async fn two_works_rotate_and_answer_priority_cannot_starve_the_other_work() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn b3_two_slots_overlap_and_a_waiter_releases_its_slot() {
     let f = Fixture::new();
-    let rt = runtime(&f);
+    let model = GateModel {
+        inner: MockCompletionModel::from_stream_turns([decision_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![1])]),
+        active: Default::default(), calls: Default::default(), entered: Default::default(), release: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let (rt, _, _, _, driver) = boot_driver(&f, 2, model.clone()).await;
     let [a, b, c] = ["first", "second", "third"].map(|name| {
         let root = f.dir.path().join(name);
         std::fs::create_dir(&root).unwrap();
@@ -387,14 +402,6 @@ async fn b3_two_slots_overlap_and_a_waiter_releases_its_slot() {
         req.spec.directories = vec![root];
         rt.create(features(), req).unwrap().work_id
     });
-    let reg = Arc::new(ToolRegistry::new());
-    let ctx = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let model = GateModel {
-        inner: MockCompletionModel::from_stream_turns([decision_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![1])]),
-        active: Default::default(), calls: Default::default(), entered: Default::default(), release: Arc::new(tokio::sync::Semaphore::new(0)),
-    };
-    let sess = super::execution_tests::sessions(&f, &rt, ctx, reg.clone(), model.clone()).await;
-    let driver = WorkDriver::start_with_limits(2, false, rt, Arc::new(RunEngine::new(f.runtime.clone())), Arc::new(sess), reg).await.unwrap();
     let wait_calls = |n| {
         let model = model.clone();
         async move { tokio::time::timeout(Duration::from_secs(30), async { while model.calls.load(Ordering::SeqCst) != n { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap(); }
@@ -504,7 +511,7 @@ mod b1 {
         fs::create_dir(&env.directory).unwrap();
         fs::write(env.directory.join("private"), "keep").unwrap();
         assert!(rt2.prepare_environment(work, &proj).is_err());
-        assert_eq!((fs::read(env.directory.join("private")).unwrap(), rt2.store.require::<EnvironmentRecord>(&key).unwrap().value.id), (b"keep".to_vec(), env.id));
+        assert_eq!((fs::read(env.directory.join("private")).unwrap(), rt2.store.require::<EnvironmentRecord>(&key).unwrap().id), (b"keep".to_vec(), env.id));
     }
 
     #[cfg(feature = "feature-shell")]

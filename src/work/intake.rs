@@ -494,7 +494,7 @@ impl WorkIntake {
             receipt,
             view: Box::new(view),
             notice,
-            at_ms: super::engine::now_ms(),
+            at_ms: super::runtime::now_ms(),
         })
     }
 
@@ -551,7 +551,7 @@ impl WorkIntake {
             view,
             text,
             false,
-            super::engine::now_ms(),
+            super::runtime::now_ms(),
             attention,
         )
         .await

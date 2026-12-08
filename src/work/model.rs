@@ -1,14 +1,143 @@
-use super::contracts::*;
 #[cfg(feature = "feature-work")]
 use crate::agent::types::TokenUsage;
 #[cfg(feature = "feature-work")]
 use crate::runtime::execution::ModelCall;
-use miumiu_core::{WorkBinding, WorkId};
 #[cfg(feature = "feature-work")]
-use miumiu_core::AssignmentId;
+use miumiu_core::{AssignmentId, FeatureSnapshot};
+use miumiu_core::{WorkBinding, WorkId};
 use mmdb::context::RecordPin;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub use miumiu_contracts::work::{
+    ArtifactEvidence, ChildDecision, ChildEffectObservation, CompletionPolicy,
+    DeliveryRequirement, InputPurpose, Mandate, Page, RecoveryReason, SpecDraft, WorkAction,
+    WorkBudget, WorkError, WorkOrchestration, WorkPhase, WorkReceipt, WorkResource, WorkResult,
+    WorkUserAction, DEFAULT_PAGE_SIZE, MAX_COMMAND_BYTES, MAX_DELIVERABLES, MAX_PAGE_SIZE,
+    MAX_ROUND_INPUTS,
+};
+
+#[cfg(feature = "feature-work")]
+#[derive(Debug, Clone)]
+pub struct UserAuthority {
+    pub(crate) source: RecordPin,
+    pub(crate) features: FeatureSnapshot,
+}
+
+#[cfg(feature = "feature-work")]
+impl UserAuthority {
+    pub(crate) fn from_local_input(source: RecordPin, features: FeatureSnapshot) -> Self {
+        Self { source, features }
+    }
+}
+
+#[cfg(feature = "feature-work")]
+pub(crate) fn orchestration_compiled(mode: WorkOrchestration) -> bool {
+    match mode {
+        WorkOrchestration::Graph => cfg!(feature = "feature-workflow"),
+        WorkOrchestration::Delegate => cfg!(feature = "feature-delegate"),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkQuery {
+    PendingAttention { after: Option<String>, limit: usize },
+    Get(WorkId),
+    List {
+        phase: Option<WorkPhase>,
+        after: Option<String>,
+        limit: usize,
+    },
+    Events { work_id: WorkId, after: u64, limit: usize },
+    Changes { after: u64, limit: usize },
+    Inputs { work_id: WorkId, after: u64, limit: usize },
+    Deliveries { work_id: WorkId, after: u64, limit: usize },
+    Cycles { work_id: WorkId, after: u64, limit: usize },
+    Attention { work_id: WorkId, after: u64, limit: usize },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum WorkQueryResult {
+    Work(WorkView),
+    List(Page<WorkView>),
+    Events(Page<WorkEvent, u64>),
+    Inputs(Page<WorkInput, u64>),
+    Deliveries(Page<Delivery, u64>),
+    Cycles(Page<WorkCycle, u64>),
+    Attention(Page<Attention, u64>),
+}
+
+#[cfg(feature = "feature-work")]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) enum InternalAction {
+    DeliverScheduled {
+        due_ms: u64,
+        observed_at_ms: u64,
+        running_since_ms: u64,
+    },
+    Assign {
+        session_id: String,
+        environment_id: Option<String>,
+    },
+    ReserveRound {
+        binding: WorkBinding,
+        run_id: String,
+        inputs: Vec<u64>,
+    },
+    DeliverInputs {
+        binding: WorkBinding,
+        run_id: String,
+        history: RecordPin,
+    },
+    Report {
+        binding: WorkBinding,
+        run_id: String,
+        proposal: ReportDraft,
+    },
+    FinishRound {
+        binding: WorkBinding,
+        run_id: String,
+        outcome: RoundOutcome,
+    },
+    RequireRecovery {
+        reason: RecoveryReason,
+    },
+}
+
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReportDraft {
+    pub report: RecordPin,
+    pub processed_inputs: Vec<u64>,
+    pub artifacts: Vec<ArtifactEvidence>,
+    pub new_sources: Vec<RecordPin>,
+    pub next: ReportNext,
+}
+
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ReportNext {
+    Continue {
+        next_action: String,
+    },
+    NeedDecision {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child: Option<ChildDecision>,
+        question: String,
+        choices: Vec<String>,
+    },
+    Deliver,
+}
+
+#[cfg(feature = "feature-work")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RoundOutcome {
+    Succeeded,
+    Interrupted,
+    Failed,
+    EffectUnknown,
+}
 
 pub(crate) const SCHEMA_VERSION: u64 = 1;
 
@@ -464,6 +593,23 @@ impl WorkState {
         })
     }
 
+    pub fn is_round_current(
+        &self,
+        binding: WorkBinding,
+        run_id: &str,
+        spec_revision: u64,
+        control_revision: u64,
+    ) -> bool {
+        self.binding() == Some(binding)
+            && self.active_run.as_deref() == Some(run_id)
+            && self.spec_revision == spec_revision
+            && self.control_revision == control_revision
+            && self.pause.is_none()
+            && self.outcome.is_none()
+            && self.recovery.is_empty()
+            && !self.stop_requested
+    }
+
     pub fn view(&self, spec: WorkSpec) -> WorkView {
         WorkView {
             core: self.core.clone(),
@@ -527,21 +673,14 @@ pub(crate) struct ProgressEvidence {
 }
 
 #[cfg(feature = "feature-work")]
-#[derive(Debug, Clone)]
-pub(crate) struct Stored<T> {
-    pub value: T,
-    pub revision: u64,
-}
-
-#[cfg(feature = "feature-work")]
 pub(crate) struct Snapshot {
     pub state: WorkState,
     pub spec: WorkSpec,
-    pub cycle: Stored<WorkCycle>,
-    pub attention: Option<Stored<Attention>>,
-    pub round: Option<Stored<ExecutionRound>>,
+    pub cycle: WorkCycle,
+    pub attention: Option<Attention>,
+    pub round: Option<ExecutionRound>,
     pub report: Option<ReportProposal>,
-    pub inputs: Vec<Stored<WorkInput>>,
+    pub inputs: Vec<WorkInput>,
     pub delivery: Option<Delivery>,
     pub seen_evidence: BTreeSet<RecordPin>,
 }
@@ -549,11 +688,11 @@ pub(crate) struct Snapshot {
 #[cfg(feature = "feature-work")]
 pub(crate) enum RecordChange {
     Spec(WorkSpec),
-    Cycle(Stored<WorkCycle>),
-    Input(Stored<WorkInput>),
-    Attention(Stored<Attention>),
+    Cycle(WorkCycle),
+    Input(WorkInput),
+    Attention(Attention),
     Assignment(Assignment),
-    Round(Stored<ExecutionRound>),
+    Round(ExecutionRound),
     Report(ReportProposal),
     Delivery(Delivery),
     ProgressEvidence(ProgressEvidence),

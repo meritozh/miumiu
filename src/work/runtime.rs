@@ -1,22 +1,24 @@
-//! The transport-facing work interface. Adapters provide text and intent;
+//! The transport-facing work interface and execution engine. Adapters provide text and intent;
 //! trusted authority, durable originals and domain commands are coordinated here.
 use super::environment::resolve_coding_project;
 use super::{
     context::{SaveContent, WorkContext},
     execution::WorkControl,
-    store::WorkStore,
+    model::*,
+    store::*,
+    transition,
     *,
 };
 use crate::{runtime::store::RuntimeStore, tools::sandbox::Sandbox};
 use miumiu_core::{FeatureSnapshot, WorkId};
 use mmdb::{
-    context::{ContextAccess, RecordPin},
+    context::{ContextAccess, HistoryKind, InformationKind, RecordPin, MAX_CONTEXT_SOURCES},
     native_memory::{Actor, MemoryDatabase, OperationId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, RwLock,
@@ -24,7 +26,8 @@ use std::{
 };
 
 pub use miumiu_contracts::work::{
-    ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkUserAction,
+    AttentionVersion, BudgetAmendment, ResearchSpec, SpecAmendment, TextAmendment,
+    WorkCommandRequest, WorkCreateRequest, WorkUserAction,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,24 +51,6 @@ struct FrontInput {
     message_id: String,
 }
 
-#[derive(Default)]
-pub(super) struct IntakeGates {
-    pub barrier: RwLock<()>,
-    keyed: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
-}
-impl IntakeGates {
-    pub fn named(&self, key: String) -> Arc<Mutex<()>> {
-        let mut gates = self.keyed.lock().unwrap_or_else(|e| e.into_inner());
-        gates.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(g) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
-            return g;
-        }
-        let g = Arc::new(Mutex::new(()));
-        gates.insert(key, Arc::downgrade(&g));
-        g
-    }
-}
-
 pub struct WorkRuntime {
     pub(super) graph_services: std::sync::OnceLock<super::graphs::GraphServices>,
     pub(crate) store: WorkStore,
@@ -73,37 +58,19 @@ pub struct WorkRuntime {
     pub(crate) database: Arc<MemoryDatabase>,
     pub(crate) access: ContextAccess,
     pub(super) control: Mutex<HashMap<WorkId, Arc<Mutex<WorkControl>>>>,
+    prepare_gates: Mutex<HashMap<WorkId, std::sync::Weak<Mutex<()>>>>,
+    pub(super) barrier: RwLock<()>,
     pub(super) defaults: WorkBudget,
     pub(super) activity: Arc<crate::runtime::blocking::BlockingTasks>,
     pub(crate) context: Arc<WorkContext>,
     sandbox: Arc<Sandbox>,
     pub(super) environment_root: PathBuf,
     pub(super) host_features: Option<FeatureSnapshot>,
-    pub(super) intake: IntakeGates,
     accepting: AtomicBool,
     pub(crate) wake: tokio::sync::Notify,
 }
 
 impl WorkRuntime {
-    #[cfg(test)]
-    pub(crate) fn new(
-        runtime: Arc<RuntimeStore>,
-        database: Arc<MemoryDatabase>,
-        owner: &str,
-        sandbox: Arc<Sandbox>,
-    ) -> WorkResult<Arc<Self>> {
-        let root = sandbox.root().join(".test-work-environments");
-        Self::with_options(
-            runtime,
-            database,
-            owner,
-            WorkBudget::default(),
-            sandbox,
-            root,
-            None,
-        )
-    }
-
     pub fn with_options(
         runtime: Arc<RuntimeStore>,
         database: Arc<MemoryDatabase>,
@@ -131,16 +98,28 @@ impl WorkRuntime {
             database,
             access,
             control: Mutex::new(Default::default()),
+            prepare_gates: Mutex::new(Default::default()),
+            barrier: RwLock::new(()),
             defaults,
             activity: Arc::default(),
             context,
             sandbox,
             environment_root,
             host_features,
-            intake: IntakeGates::default(),
             accepting: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
         }))
+    }
+
+    pub(super) fn prepare_gate(&self, work: WorkId) -> Arc<Mutex<()>> {
+        let mut gates = self.prepare_gates.lock().unwrap_or_else(|e| e.into_inner());
+        gates.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(g) = gates.get(&work).and_then(std::sync::Weak::upgrade) {
+            return g;
+        }
+        let g = Arc::new(Mutex::new(()));
+        gates.insert(work, Arc::downgrade(&g));
+        g
     }
 
     pub(crate) async fn blocking<T: Send + 'static>(
@@ -164,11 +143,7 @@ impl WorkRuntime {
 
     pub(crate) fn close_admission(&self) {
         self.accepting.store(false, Ordering::Release);
-        let _settled = self
-            .intake
-            .barrier
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let _settled = self.barrier.write().unwrap_or_else(|e| e.into_inner());
     }
 
     pub(crate) fn sandbox(&self) -> &Arc<Sandbox> {
@@ -254,43 +229,51 @@ impl WorkRuntime {
         Ok(())
     }
 
+    fn save_original(
+        &self,
+        op: OperationId,
+        work_id: Option<WorkId>,
+        raw: &impl Serialize,
+    ) -> WorkResult<ContentRecord> {
+        self.context.save(SaveContent {
+            identity: format!("intake/{op}/original"),
+            work_id,
+            binding: None,
+            run_id: None,
+            kind: ContentKind::Input,
+            body: serde_json::to_string(raw)?,
+            sources: vec![],
+        })
+    }
+
+    fn check_payload_size(value: &impl Serialize) -> WorkResult<()> {
+        if serde_json::to_vec(value)?.len() > MAX_COMMAND_BYTES {
+            return Err(WorkError::LimitExceeded);
+        }
+        Ok(())
+    }
+
     fn create_with_origin(
         &self,
         features: FeatureSnapshot,
         mut request: WorkCreateRequest,
         origin: Option<FrontInput>,
     ) -> WorkResult<WorkReceipt> {
-        let _exclusive = self
-            .intake
-            .barrier
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let _exclusive = self.barrier.write().unwrap_or_else(|e| e.into_inner());
         self.ensure_admitting(&features)?;
-        let raw_len = match &origin {
-            Some(source) => serde_json::to_vec(&(&request, source))?.len(),
-            None => serde_json::to_vec(&request)?.len(),
-        };
-        if raw_len > MAX_COMMAND_BYTES {
-            return Err(WorkError::LimitExceeded);
+        match &origin {
+            Some(source) => Self::check_payload_size(&(&request, source))?,
+            None => Self::check_payload_size(&request)?,
         }
         let op = request.operation_id;
         let (original_pin, saved_original) = match &origin {
             Some(o) => (o.source.clone(), None),
             None => {
-                let record = self.context.save(SaveContent {
-                    identity: format!("intake/{op}/original"),
-                    work_id: None,
-                    binding: None,
-                    run_id: None,
-                    kind: ContentKind::Input,
-                    body: serde_json::to_string(&request)?,
-                    sources: vec![],
-                })?;
-                let pin = record.pin.clone();
-                (pin, Some(record))
+                let record = self.save_original(op, None, &request)?;
+                (record.pin.clone(), Some(record))
             }
         };
-        let digest = engine::digest(&("create", &original_pin, &request))?;
+        let digest = digest(&("create", &original_pin, &request))?;
         let associate_all =
             |work_id: WorkId, related_records: &[ContentRecord]| -> WorkResult<()> {
                 if let Some(o) = &origin {
@@ -322,7 +305,9 @@ impl WorkRuntime {
         self.verify_user(&user)?;
         let related_records =
             self.validate_related_artifacts(request.related_work, &request.related_artifacts)?;
-        request.spec = self.normalize_spec(request.spec, &user.features)?;
+        if origin.is_none() {
+            request.spec = self.normalize_spec(request.spec, &user.features)?;
+        }
         let spec = self.build_spec(&request.spec, request.related_artifacts, &user.features)?;
         let receipt = self.create_work_with_digest(&user, op, spec, request.related_work, &digest)?;
         associate_all(receipt.work_id, &related_records)?;
@@ -340,18 +325,11 @@ impl WorkRuntime {
         if request.text.trim().is_empty() {
             return Err(WorkError::Invalid("command text is required"));
         }
-        let _shared = self
-            .intake
-            .barrier
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let _shared = self.barrier.read().unwrap_or_else(|e| e.into_inner());
         self.ensure_admitting(&features)?;
-        let raw_len = match &origin {
-            Some(source) => serde_json::to_vec(&(&work, &request, source))?.len(),
-            None => serde_json::to_vec(&(&work, &request))?.len(),
-        };
-        if raw_len > MAX_COMMAND_BYTES {
-            return Err(WorkError::LimitExceeded);
+        match &origin {
+            Some(source) => Self::check_payload_size(&(&work, &request, source))?,
+            None => Self::check_payload_size(&(&work, &request))?,
         }
         let op = request.operation_id;
         let gate = self.gate(work);
@@ -362,20 +340,10 @@ impl WorkRuntime {
                 if self.store.receipt(op)?.is_none() {
                     self.store.work(work)?;
                 }
-                self.context
-                    .save(SaveContent {
-                        identity: format!("intake/{op}/original"),
-                        work_id: Some(work),
-                        binding: None,
-                        run_id: None,
-                        kind: ContentKind::Input,
-                        body: serde_json::to_string(&request)?,
-                        sources: vec![],
-                    })?
-                    .pin
+                self.save_original(op, Some(work), &request)?.pin
             }
         };
-        let digest = engine::digest(&("user_command", &original_pin, work, &request))?;
+        let digest = digest(&("user_command", &original_pin, work, &request))?;
         if let Some(receipt) = self.store.replay(op, &digest)? {
             self.refresh_control(&mut control, op, &Ok(receipt.clone()));
             if let Some(o) = &origin {
@@ -391,7 +359,11 @@ impl WorkRuntime {
             } => Some(self.apply_amendment(work, patch.clone(), &user.features)?),
             WorkUserAction::Revise { spec }
             | WorkUserAction::Reopen { spec: Some(spec) } => {
-                let normalized = self.normalize_spec(spec.clone(), &user.features)?;
+                let normalized = if origin.is_some() {
+                    spec.clone()
+                } else {
+                    self.normalize_spec(spec.clone(), &user.features)?
+                };
                 Some(self.build_spec(&normalized, vec![], &user.features)?)
             }
             _ => None,
@@ -491,16 +463,31 @@ impl WorkRuntime {
         })
     }
 
+    fn validate_personal_goal(&self, plan: &GoalPlan) -> WorkResult<()> {
+        plan.validate()?;
+        self.runtime
+            .assert_chat_session(&plan.session)
+            .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))
+    }
+
+    fn jail_directory(&self, path: &Path) -> WorkResult<PathBuf> {
+        let jailed = self
+            .sandbox
+            .jail(path.to_str().ok_or(WorkError::Invalid("directory is not UTF-8"))?)
+            .map_err(|_| WorkError::Invalid("directory is outside daemon sandbox"))?;
+        if !jailed.is_dir() {
+            return Err(WorkError::Invalid("source directory does not exist"));
+        }
+        Ok(jailed)
+    }
+
     fn normalize_spec(
         &self,
         mut spec: ResearchSpec,
         features: &FeatureSnapshot,
     ) -> WorkResult<ResearchSpec> {
         if let Some(plan) = &spec.personal_goal {
-            plan.validate()?;
-            self.runtime
-                .assert_chat_session(&plan.session)
-                .map_err(|_| WorkError::Invalid("a personal goal requires a chat session"))?;
+            self.validate_personal_goal(plan)?;
         }
         if spec.goal.trim().is_empty()
             || spec.goal.len() > 32 * 1024
@@ -547,27 +534,14 @@ impl WorkRuntime {
                 .map_err(|e| WorkError::Rejected(e.to_string()))?;
         }
         for directory in &mut spec.directories {
-            *directory = self
-                .sandbox
-                .jail(
-                    directory
-                        .to_str()
-                        .ok_or(WorkError::Invalid("directory is not UTF-8"))?,
-                )
-                .map_err(|_| WorkError::Invalid("directory is outside daemon sandbox"))?;
-            if !directory.is_dir() {
-                return Err(WorkError::Invalid("source directory does not exist"));
-            }
+            *directory = self.jail_directory(directory)?;
         }
         spec.directories.sort();
         spec.directories.dedup();
         if let Some(root) = &mut spec.harness.workspace {
             let path = self
                 .sandbox
-                .jail(
-                    root.to_str()
-                        .ok_or(WorkError::Invalid("checkout is not UTF-8"))?,
-                )
+                .jail(root.to_str().ok_or(WorkError::Invalid("checkout is not UTF-8"))?)
                 .map_err(|_| WorkError::Invalid("checkout is outside daemon sandbox"))?;
             if !spec.directories.contains(&path)
                 && !spec.coding.as_ref().is_some_and(|p| p.repository == path)
@@ -591,6 +565,200 @@ impl WorkRuntime {
         }
         spec.web_origins.sort();
         spec.web_origins.dedup();
+        Ok(spec)
+    }
+
+    fn apply_amendment(
+        &self,
+        work: WorkId,
+        mut patch: SpecAmendment,
+        features: &FeatureSnapshot,
+    ) -> WorkResult<SpecDraft> {
+        let mut spec = self.store.spec(work, patch.base_spec_revision)?.definition;
+        let state = self.store.work(work)?;
+        if state.spec_revision != patch.base_spec_revision {
+            return Err(WorkError::RevisionConflict {
+                expected: patch.base_spec_revision,
+                actual: state.spec_revision,
+            });
+        }
+        if let Some(plan) = &patch.personal_goal {
+            self.validate_personal_goal(plan)?;
+        }
+        if patch
+            .goal
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 32 * 1024)
+            || patch.requirements.len() > 32
+            || patch.constraints.len() > 64
+        {
+            return Err(WorkError::Invalid("empty goal or too many text amendments"));
+        }
+        if patch.add_directories.len()
+            + patch.remove_directories.len()
+            + patch.add_web_origins.len()
+            + patch.remove_web_origins.len()
+            > 64
+        {
+            return Err(WorkError::LimitExceeded);
+        }
+        for path in &mut patch.add_directories {
+            if !features.contains_feature_id(crate::features::WORKSPACE_READ)
+                || !spec
+                    .mandate
+                    .features
+                    .contains_feature_id(crate::features::WORKSPACE_READ)
+            {
+                return Err(WorkError::Unauthorized);
+            }
+            *path = self.jail_directory(path)?;
+        }
+        for origin in &mut patch.add_web_origins {
+            if !features.contains_feature_id(crate::features::NETWORK_WEB)
+                || !spec
+                    .mandate
+                    .features
+                    .contains_feature_id(crate::features::NETWORK_WEB)
+            {
+                return Err(WorkError::Unauthorized);
+            }
+            *origin = exact_origin(origin)?;
+        }
+        for origin in &mut patch.remove_web_origins {
+            *origin = exact_origin(origin)?;
+        }
+        for path in &patch.remove_directories {
+            if !spec
+                .mandate
+                .resources
+                .iter()
+                .any(|r| matches!(r, WorkResource::Directory { path: p, .. } if p == path))
+            {
+                return Err(WorkError::Invalid(
+                    "removed directory does not name an existing grant",
+                ));
+            }
+        }
+        for origin in &patch.remove_web_origins {
+            if !spec
+                .mandate
+                .resources
+                .iter()
+                .any(|r| matches!(r, WorkResource::WebOrigin { origin: o } if o == origin))
+            {
+                return Err(WorkError::Invalid(
+                    "removed origin does not name an existing grant",
+                ));
+            }
+        }
+        if let Some(plan) = patch.personal_goal {
+            spec.personal_goal = Some(plan);
+        }
+        if let Some(goal) = patch.goal {
+            spec.goal = goal;
+        }
+        let mut next_requirement_id = spec.requirements.len() + 1;
+        apply_text_amendments(
+            patch.requirements,
+            &mut spec.requirements,
+            |r, target| r.key == target || r.description == target,
+            |reqs, description| {
+                while reqs
+                    .iter()
+                    .any(|r| r.key == format!("requirement-{next_requirement_id}"))
+                {
+                    next_requirement_id += 1;
+                }
+                let key = format!("requirement-{next_requirement_id}");
+                next_requirement_id += 1;
+                DeliveryRequirement { key, description }
+            },
+            |item, text| item.description = text,
+        )?;
+        if spec.requirements.is_empty() || spec.requirements.len() > MAX_DELIVERABLES {
+            return Err(WorkError::Invalid(
+                "a bounded delivery agreement must remain",
+            ));
+        }
+        apply_text_amendments(
+            patch.constraints,
+            &mut spec.constraints,
+            |c, target| c == target,
+            |_, text| text,
+            |item, text| *item = text,
+        )?;
+        if spec.constraints.len() > 64 {
+            return Err(WorkError::Invalid("too many constraints"));
+        }
+        spec.mandate.resources.retain(|r| match r {
+            WorkResource::Directory { path, .. } => !patch.remove_directories.contains(path),
+            WorkResource::WebOrigin { origin } => !patch.remove_web_origins.contains(origin),
+            _ => true,
+        });
+        for resource in patch
+            .add_directories
+            .into_iter()
+            .map(|p| WorkResource::Directory {
+                path: p,
+                writable: false,
+            })
+            .chain(
+                patch
+                    .add_web_origins
+                    .into_iter()
+                    .map(|o| WorkResource::WebOrigin { origin: o }),
+            )
+        {
+            if !spec.mandate.resources.contains(&resource) {
+                spec.mandate.resources.push(resource);
+            }
+        }
+        if !spec.mandate.resources.iter().any(|r| {
+            matches!(
+                r,
+                WorkResource::Directory { .. }
+                    | WorkResource::WebOrigin { .. }
+                    | WorkResource::CodingProject(_)
+            )
+        }) {
+            return Err(WorkError::Invalid("bounded research sources must remain"));
+        }
+        if let Some(shell) = patch.shell {
+            let project = spec
+                .mandate
+                .resources
+                .iter_mut()
+                .find_map(|r| match r {
+                    WorkResource::CodingProject(p) => Some(p),
+                    _ => None,
+                })
+                .ok_or(WorkError::Invalid("no coding environment"))?;
+            if shell
+                && (!features.contains_feature_id(crate::features::PROCESS_SHELL)
+                    || !spec
+                        .mandate
+                        .features
+                        .contains_feature_id(crate::features::PROCESS_SHELL))
+            {
+                return Err(WorkError::Unauthorized);
+            }
+            project.shell = shell;
+            if shell {
+                spec.mandate.actions.insert(WorkAction::ExecuteShell);
+            } else {
+                spec.mandate.actions.remove(&WorkAction::ExecuteShell);
+            }
+        }
+        if let Some(policy) = patch.completion {
+            spec.completion = policy;
+        }
+        patch
+            .max_model_calls
+            .apply(&mut spec.mandate.budget.max_model_calls);
+        patch.max_tokens.apply(&mut spec.mandate.budget.max_tokens);
+        patch
+            .max_active_ms
+            .apply(&mut spec.mandate.budget.max_active_ms);
         Ok(spec)
     }
 
@@ -647,7 +815,7 @@ impl WorkRuntime {
                     .into_iter()
                     .filter(|way| {
                         self.graph_services.get().is_some()
-                            && crate::work::contracts::orchestration_compiled(*way)
+                            && orchestration_compiled(*way)
                             && features.contains_feature_id(way.feature())
                     })
                     .collect(),
@@ -658,6 +826,681 @@ impl WorkRuntime {
             },
         })
     }
+
+    pub(super) fn create_work_with_digest(
+        &self,
+        user: &UserAuthority,
+        operation_id: OperationId,
+        mut spec: SpecDraft,
+        related_work: Option<WorkId>,
+        digest: &str,
+    ) -> WorkResult<WorkReceipt> {
+        if let Some(receipt) = self.store.replay(operation_id, digest)? {
+            return Ok(receipt);
+        }
+        self.verify_user(user)?;
+        if let Some(related) = related_work {
+            self.store.work(related)?;
+        }
+        spec.mandate.budget.inherit(&self.defaults);
+        let change = transition::create(&spec, related_work, user, now_ms())?;
+        self.commit(None, &change, operation_id, digest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn command_work_locked(
+        &self,
+        user: &UserAuthority,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: &WorkUserAction,
+        spec: Option<&SpecDraft>,
+        digest: &str,
+    ) -> WorkResult<WorkReceipt> {
+        if let Some(receipt) = self.store.replay(operation_id, digest)? {
+            return Ok(receipt);
+        }
+        self.verify_user(user)?;
+        let snapshot = self.snapshot(work_id, expected_revision)?;
+        let mut change = transition::user(&snapshot, action, spec, user, now_ms())?;
+        let mut reconciliation = None;
+        for record in &mut change.records {
+            if let RecordChange::Attention(attention) = record {
+                if let (Some(child), AttentionStatus::Answered { source, .. }) =
+                    (&attention.child, &attention.status)
+                {
+                    let answer = super::graphs::read_decision(self, source, child)?;
+                    attention.child_answer = Some(answer);
+                    if child.reason
+                        == crate::runtime::graph::model::GraphSuspensionReason::EffectUnknown
+                    {
+                        reconciliation = Some((
+                            child.clone(),
+                            if answer {
+                                ChildEffectObservation::Occurred
+                            } else {
+                                ChildEffectObservation::Absent
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if change.state.spec_revision != snapshot.state.spec_revision
+            || matches!(action, WorkUserAction::Cancel)
+        {
+            self.retire_withdrawn_children(&mut change)?;
+        }
+        if let Some((child, observation)) = reconciliation {
+            change.child_checkpoint = crate::runtime::graph::engine::reconcile_work_child(
+                &crate::runtime::graph::GraphStore::new(self.runtime.clone()),
+                snapshot.state.work_id,
+                snapshot.state.cycle_no,
+                &child,
+                &observation,
+                &user.source,
+            )
+            .map_err(|_| {
+                WorkError::Invalid("child no longer matches the unresolved work attempt")
+            })?;
+            if change
+                .state
+                .recovery
+                .contains(&RecoveryReason::UnknownEffects)
+                && self.child_explains_unknown(&snapshot.state, &child)?
+            {
+                change
+                    .state
+                    .recovery
+                    .remove(&RecoveryReason::UnknownEffects);
+            }
+        }
+        if matches!(action, WorkUserAction::Accept { .. })
+            && super::CodingProject::from_resources(&snapshot.spec.definition.mandate.resources)
+                .is_some()
+        {
+            let delivery = snapshot.delivery.as_ref().ok_or(WorkError::NotFound)?;
+            super::coding_tools::check_delivery(&self.store, work_id, &delivery.artifacts)?;
+        }
+        self.commit(Some(&snapshot.state), &change, operation_id, digest)
+    }
+
+    pub(crate) fn internal(
+        &self,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: InternalAction,
+    ) -> WorkResult<WorkReceipt> {
+        let gate = self.gate(work_id);
+        let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.internal_locked(work_id, expected_revision, operation_id, action);
+        self.refresh_control(&mut control, operation_id, &result);
+        result
+    }
+
+    pub(super) fn internal_locked(
+        &self,
+        work_id: WorkId,
+        expected_revision: u64,
+        operation_id: OperationId,
+        action: InternalAction,
+    ) -> WorkResult<WorkReceipt> {
+        let digest = if matches!(action, InternalAction::Report { .. }) {
+            digest(&("runtime_report", operation_id, work_id, &action))?
+        } else {
+            digest(&(
+                "runtime_fact",
+                work_id,
+                expected_revision,
+                operation_id,
+                &action,
+            ))?
+        };
+        if let Some(receipt) = self.store.replay(operation_id, &digest)? {
+            return Ok(receipt);
+        }
+        let mut snapshot = self.snapshot(work_id, expected_revision)?;
+        self.load_execution(&mut snapshot, &action)?;
+        self.verify_execution_sources(&snapshot, &action)?;
+        if matches!(&action, InternalAction::Report { proposal, .. } if !matches!(proposal.next, ReportNext::NeedDecision { child: Some(_), .. }))
+        {
+            self.check_child_settlement(&snapshot.state)?;
+        }
+        let mut current = true;
+        if super::CodingProject::from_resources(&snapshot.spec.definition.mandate.resources)
+            .is_some()
+        {
+            if let InternalAction::Report { proposal, .. } = &action {
+                if matches!(proposal.next, ReportNext::Deliver) {
+                    super::coding_tools::check_delivery(
+                        &self.store,
+                        work_id,
+                        &proposal.artifacts,
+                    )?;
+                }
+            }
+            if matches!(&action, InternalAction::FinishRound { .. }) {
+                if let Some(report) = &snapshot.report {
+                    if matches!(report.draft.next, ReportNext::Deliver) {
+                        current = super::coding_tools::check_delivery(
+                            &self.store,
+                            work_id,
+                            &report.draft.artifacts,
+                        )
+                        .is_ok();
+                    }
+                }
+            }
+        }
+        let mut change = transition::internal(&snapshot, &action, now_ms(), current)?;
+        if matches!(action, InternalAction::FinishRound { .. }) {
+            self.retire_withdrawn_children(&mut change)?;
+        }
+        if !current
+            && change
+                .state
+                .recovery
+                .remove(&RecoveryReason::SourceUnavailable)
+        {
+            change
+                .state
+                .recovery
+                .insert(RecoveryReason::EnvironmentChanged);
+        }
+        let result = self.commit(Some(&snapshot.state), &change, operation_id, &digest);
+        if matches!(action, InternalAction::FinishRound { .. })
+            && matches!(
+                result,
+                Err(WorkError::SourceUnavailable(_) | WorkError::LimitExceeded)
+            )
+        {
+            let change = transition::internal(&snapshot, &action, now_ms(), false)?;
+            return self.commit(Some(&snapshot.state), &change, operation_id, &digest);
+        }
+        result
+    }
+
+    pub fn query(&self, query: WorkQuery) -> WorkResult<WorkQueryResult> {
+        match query {
+            WorkQuery::PendingAttention { after, limit } => {
+                let page = self.store.list(after.as_deref(), limit)?;
+                let items = page
+                    .items
+                    .into_iter()
+                    .filter(|s| s.attention.is_some() && s.outcome.is_none())
+                    .map(|s| self.view(s))
+                    .collect::<WorkResult<Vec<_>>>()?;
+                Ok(WorkQueryResult::List(Page {
+                    items,
+                    next: page.next,
+                }))
+            }
+            WorkQuery::Get(id) => Ok(WorkQueryResult::Work(self.view(self.store.work(id)?)?)),
+            WorkQuery::List {
+                phase,
+                after,
+                limit,
+            } => {
+                let tag = phase_tag(phase);
+                let after = after
+                    .map(|token| {
+                        if token.len() > 1024 {
+                            return Err(WorkError::LimitExceeded);
+                        }
+                        token
+                            .strip_prefix(&tag)
+                            .map(str::to_owned)
+                            .ok_or(WorkError::Invalid("cursor belongs to another query"))
+                    })
+                    .transpose()?;
+                let page = self.store.list(after.as_deref(), limit)?;
+                let mut items = Vec::new();
+                for state in page.items {
+                    let view = self.view(state)?;
+                    if phase.is_none_or(|p| p == view.phase) {
+                        items.push(view);
+                    }
+                }
+                let next = page.next.map(|key| format!("{tag}{key}"));
+                Ok(WorkQueryResult::List(Page { items, next }))
+            }
+            WorkQuery::Changes { after, limit } => Ok(WorkQueryResult::Events(sequence_page(
+                self.store
+                    .page("change/", Some(&format!("change/{after:020}")), limit)?,
+            )?)),
+            WorkQuery::Events {
+                work_id,
+                after,
+                limit,
+            } => Ok(WorkQueryResult::Events(
+                self.numbered_page(work_id, "event", after, limit)?,
+            )),
+            WorkQuery::Inputs {
+                work_id,
+                after,
+                limit,
+            } => Ok(WorkQueryResult::Inputs(
+                self.numbered_page(work_id, "input", after, limit)?,
+            )),
+            WorkQuery::Deliveries {
+                work_id,
+                after,
+                limit,
+            } => Ok(WorkQueryResult::Deliveries(
+                self.numbered_page(work_id, "delivery", after, limit)?,
+            )),
+            WorkQuery::Cycles {
+                work_id,
+                after,
+                limit,
+            } => Ok(WorkQueryResult::Cycles(
+                self.numbered_page(work_id, "cycle", after, limit)?,
+            )),
+            WorkQuery::Attention {
+                work_id,
+                after,
+                limit,
+            } => Ok(WorkQueryResult::Attention(
+                self.numbered_page(work_id, "attention", after, limit)?,
+            )),
+        }
+    }
+
+    fn numbered_page<T: serde::de::DeserializeOwned>(
+        &self,
+        id: WorkId,
+        kind: &str,
+        after: u64,
+        limit: usize,
+    ) -> WorkResult<Page<T, u64>> {
+        self.store.work(id)?;
+        let prefix = format!("work/{id}/{kind}/");
+        sequence_page(
+            self.store
+                .page(&prefix, Some(&numbered(id, kind, after)), limit)?,
+        )
+    }
+
+    pub(super) fn snapshot(&self, id: WorkId, expected_revision: u64) -> WorkResult<Snapshot> {
+        let state = self.store.work(id)?;
+        if state.revision != expected_revision {
+            return Err(WorkError::RevisionConflict {
+                expected: expected_revision,
+                actual: state.revision,
+            });
+        }
+        let spec = self.store.spec(id, state.spec_revision)?;
+        let cycle: WorkCycle = self.store.require(&numbered(id, "cycle", state.cycle_no))?;
+        let attention = state
+            .attention
+            .map(|number| self.store.require(&numbered(id, "attention", number)))
+            .transpose()?;
+        let delivery = state
+            .current_delivery
+            .map(|number| self.store.require(&numbered(id, "delivery", number)))
+            .transpose()?;
+        Ok(Snapshot {
+            state,
+            spec,
+            cycle,
+            attention,
+            delivery,
+            round: None,
+            report: None,
+            inputs: Vec::new(),
+            seen_evidence: BTreeSet::new(),
+        })
+    }
+
+    pub(super) fn load_execution(
+        &self,
+        snapshot: &mut Snapshot,
+        action: &InternalAction,
+    ) -> WorkResult<()> {
+        let id = snapshot.state.work_id;
+        let (run, requested_inputs) = match action {
+            InternalAction::ReserveRound { run_id, inputs, .. } => (run_id, Some(inputs)),
+            InternalAction::DeliverInputs { run_id, .. }
+            | InternalAction::Report { run_id, .. }
+            | InternalAction::FinishRound { run_id, .. } => (run_id, None),
+            _ => return Ok(()),
+        };
+        transition::valid_identity(run)?;
+        snapshot.round = self.store.get(&round_key(id, run))?;
+        snapshot.report = self.store.get(&report_key(id, run))?;
+        let inputs = requested_inputs.or_else(|| snapshot.round.as_ref().map(|r| &r.inputs));
+        if let Some(inputs) = inputs {
+            transition::bounded_unique(inputs, MAX_ROUND_INPUTS)?;
+            snapshot.inputs = inputs
+                .iter()
+                .map(|n| self.store.require(&numbered(id, "input", *n)))
+                .collect::<WorkResult<_>>()?;
+        }
+        if let (Some(round), Some(report)) = (&snapshot.round, &snapshot.report) {
+            if round.binding != report.binding
+                || round.spec_revision != report.spec_revision
+                || round.run_id != report.run_id
+            {
+                return Err(WorkError::Corrupt(
+                    "report does not belong to its round".into(),
+                ));
+            }
+            let mut candidates = report
+                .draft
+                .new_sources
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            candidates.extend(report.draft.artifacts.iter().map(|a| a.artifact.clone()));
+            if candidates.len() > MAX_CONTEXT_SOURCES {
+                return Err(WorkError::LimitExceeded);
+            }
+            for pin in candidates {
+                if self
+                    .store
+                    .get::<ProgressEvidence>(&evidence_key(id, round.binding.cycle_no, &pin)?)?
+                    .is_some()
+                {
+                    snapshot.seen_evidence.insert(pin);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_user(&self, user: &UserAuthority) -> WorkResult<()> {
+        let context = self
+            .database
+            .context(self.access.clone())
+            .map_err(WorkError::SourceUnavailable)?;
+        let header = context
+            .inspect_header(&user.source)
+            .map_err(WorkError::SourceUnavailable)?;
+        let is_user_message = header
+            .history
+            .as_ref()
+            .is_some_and(|h| h.kind == HistoryKind::UserMessage)
+            && matches!(
+                header.provenance.actor,
+                Actor::System | Actor::User | Actor::Operator
+            );
+        let is_user_instruction = header.information == InformationKind::Instruction
+            && matches!(header.provenance.actor, Actor::User | Actor::Operator);
+        if !is_user_message && !is_user_instruction {
+            return Err(WorkError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_execution_sources(
+        &self,
+        snapshot: &Snapshot,
+        action: &InternalAction,
+    ) -> WorkResult<()> {
+        let context = self
+            .database
+            .context(self.access.clone())
+            .map_err(WorkError::SourceUnavailable)?;
+        match action {
+            InternalAction::ReserveRound { binding, .. } => {
+                let assignment: Assignment = self.store.require(&format!(
+                    "work/{}/assignment/{}",
+                    binding.work_id, binding.assignment_id
+                ))?;
+                if assignment.binding != *binding
+                    || assignment.feature_digest != snapshot.spec.definition.mandate.features.digest
+                {
+                    return Err(WorkError::StaleExecution);
+                }
+            }
+            InternalAction::DeliverInputs {
+                binding,
+                run_id,
+                history,
+            } => {
+                let header = context
+                    .inspect_header(history)
+                    .map_err(WorkError::SourceUnavailable)?;
+                let assignment: Assignment = self.store.require(&format!(
+                    "work/{}/assignment/{}",
+                    binding.work_id, binding.assignment_id
+                ))?;
+                if assignment.binding != *binding
+                    || header.provenance.run.as_deref() != Some(run_id)
+                    || !header.history.as_ref().is_some_and(|h| {
+                        h.kind == HistoryKind::Notice && h.session == assignment.session_id
+                    })
+                    || snapshot
+                        .inputs
+                        .iter()
+                        .any(|input| !header.sources.contains(&input.source))
+                {
+                    return Err(WorkError::Invalid(
+                        "input history does not match this execution manifest",
+                    ));
+                }
+            }
+            InternalAction::Report {
+                run_id, proposal, ..
+            } => {
+                let header = context
+                    .inspect_header(&proposal.report)
+                    .map_err(WorkError::SourceUnavailable)?;
+                if header.provenance.run.as_deref() != Some(run_id) {
+                    return Err(WorkError::Invalid("report was not saved by this execution"));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &self,
+        previous: Option<&WorkState>,
+        change: &Change,
+        operation: OperationId,
+        digest: &str,
+    ) -> WorkResult<WorkReceipt> {
+        self.commit_reserved(previous, change, operation, digest, None)
+    }
+
+    pub(super) fn commit_reserved(
+        &self,
+        previous: Option<&WorkState>,
+        change: &Change,
+        operation: OperationId,
+        digest: &str,
+        reservation: Option<&crate::runtime::run::ReservedRunCommit>,
+    ) -> WorkResult<WorkReceipt> {
+        if change.required_sources.len() > MAX_CONTEXT_SOURCES {
+            return Err(WorkError::LimitExceeded);
+        }
+        let sources = change.required_sources.iter().cloned().collect::<Vec<_>>();
+        for _ in 0..8 {
+            let context = self
+                .database
+                .context(self.access.clone())
+                .map_err(WorkError::SourceUnavailable)?;
+            let guard = context
+                .validate_current_guard(&sources, None, None)
+                .map_err(WorkError::SourceUnavailable)?;
+            let result = self
+                .store
+                .commit(previous, change, operation, digest, reservation)?;
+            drop(guard);
+            match result {
+                CommitResult::Committed(receipt) => return Ok(receipt),
+                CommitResult::CursorConflict => continue,
+                CommitResult::OperationConflict => {
+                    return self.store.replay(operation, digest)?.ok_or_else(|| {
+                        WorkError::Corrupt("committed operation receipt disappeared".into())
+                    });
+                }
+            }
+        }
+        Err(WorkError::Busy)
+    }
+
+    pub(super) fn view(&self, state: WorkState) -> WorkResult<WorkView> {
+        let spec = self.store.spec(state.work_id, state.spec_revision)?;
+        let mut sources: BTreeSet<RecordPin> = spec.sources();
+        sources.extend(
+            state
+                .personal_goal
+                .iter()
+                .filter_map(|g| g.review_source.clone()),
+        );
+        if let Some(version) = state.current_delivery {
+            let delivery: Delivery = self
+                .store
+                .require(&numbered(state.work_id, "delivery", version))?;
+            sources.extend(delivery.sources());
+        }
+        let mut view = state.view(spec);
+        view.usage = self.store.usage(state.work_id)?;
+        let mut usage = view.usage.clone();
+        if state.active_run.is_some() {
+            usage.open_segments = 0;
+        }
+        if state.outcome.is_none()
+            && state.active_run.is_none()
+            && state.current_delivery.is_none()
+            && state.attention.is_none()
+        {
+            if let Some(reason) = usage.blocked(&view.spec.definition.mandate.budget) {
+                view.recovery.insert(reason);
+                if view.pause.is_none() {
+                    view.phase = WorkPhase::NeedsRecovery;
+                }
+            }
+        }
+        let context = self
+            .database
+            .context(self.access.clone())
+            .map_err(WorkError::SourceUnavailable)?;
+        match context.validate_current(&sources.into_iter().collect::<Vec<_>>(), None) {
+            Ok(()) => {}
+            Err(
+                mmdb::context::ContextError::Unavailable(_)
+                | mmdb::context::ContextError::NotFound(_)
+                | mmdb::context::ContextError::AccessDenied,
+            ) => {
+                view.sources_available = false;
+                if view.outcome.is_none() {
+                    view.recovery.insert(RecoveryReason::SourceUnavailable);
+                    if view.pause.is_none() {
+                        view.phase = WorkPhase::NeedsRecovery;
+                    }
+                }
+            }
+            Err(error) => return Err(WorkError::SourceUnavailable(error)),
+        }
+        Ok(view)
+    }
+}
+
+fn apply_text_amendments<T>(
+    changes: Vec<TextAmendment>,
+    items: &mut Vec<T>,
+    matches: impl Fn(&T, &str) -> bool,
+    mut make_added: impl FnMut(&Vec<T>, String) -> T,
+    set_text: impl Fn(&mut T, String),
+) -> WorkResult<()> {
+    enum Step {
+        Add(String),
+        Replace(usize, String),
+        Remove(usize),
+    }
+    let mut edited = BTreeSet::new();
+    let mut steps = Vec::with_capacity(changes.len());
+    for change in changes {
+        let (target, text) = match &change {
+            TextAmendment::Add { text } => (None, Some(text)),
+            TextAmendment::Replace { target, text } => (Some(target.as_str()), Some(text)),
+            TextAmendment::Remove { target } => (Some(target.as_str()), None),
+        };
+        if text.is_some_and(|s| s.trim().is_empty() || s.len() > 32 * 1024) {
+            return Err(WorkError::Invalid("invalid amendment text"));
+        }
+        let idx = target
+            .map(|t| {
+                let idx = items
+                    .iter()
+                    .position(|item| matches(item, t))
+                    .ok_or(WorkError::Invalid(
+                        "amendment needs a unique exact prior reference",
+                    ))?;
+                if !edited.insert(idx) {
+                    return Err(WorkError::Invalid(
+                        "amendment needs a unique exact prior reference",
+                    ));
+                }
+                Ok(idx)
+            })
+            .transpose()?;
+        steps.push(match change {
+            TextAmendment::Add { text } => Step::Add(text),
+            TextAmendment::Replace { text, .. } => Step::Replace(idx.unwrap(), text),
+            TextAmendment::Remove { .. } => Step::Remove(idx.unwrap()),
+        });
+    }
+    let mut removed = Vec::new();
+    for step in steps {
+        match step {
+            Step::Add(text) => items.push(make_added(items, text)),
+            Step::Replace(idx, text) => set_text(&mut items[idx], text),
+            Step::Remove(idx) => removed.push(idx),
+        }
+    }
+    let mut idx = 0usize;
+    items.retain(|_| {
+        let keep = !removed.contains(&idx);
+        idx += 1;
+        keep
+    });
+    Ok(())
+}
+
+fn phase_tag(phase: Option<WorkPhase>) -> String {
+    match phase {
+        Some(p) => format!("{p:?}|"),
+        None => "*|".into(),
+    }
+}
+
+pub(super) fn digest<T: Serialize>(value: &T) -> WorkResult<String> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > MAX_COMMAND_BYTES {
+        return Err(WorkError::LimitExceeded);
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"miumiu.work.command.v1\0");
+    hash.update(&bytes);
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+pub(super) fn now_ms() -> u64 {
+    mmdb::now_ms().max(0) as u64
+}
+
+fn sequence_page<T>(page: Page<T>) -> WorkResult<Page<T, u64>> {
+    let next = page
+        .next
+        .map(|key| {
+            key.rsplit('/')
+                .next()
+                .unwrap_or("")
+                .parse::<u64>()
+                .map_err(|_| WorkError::Corrupt("invalid sequence cursor".into()))
+        })
+        .transpose()?;
+    Ok(Page {
+        items: page.items,
+        next,
+    })
 }
 
 pub(crate) fn exact_origin(value: &str) -> WorkResult<String> {

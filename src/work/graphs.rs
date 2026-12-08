@@ -1,6 +1,6 @@
 //! Work is the sole issuer of child execution leases. Serialized graph
 //! provenance names the creator; only a live root invocation can drive it.
-use super::{contracts::*, runtime::WorkRuntime};
+use super::{model::*, runtime::WorkRuntime};
 use crate::{
     llm::router::LlmRouter,
     runtime::{
@@ -75,7 +75,7 @@ pub(super) fn tools(
     steps.push(json!({"type":"object","properties":{"approval":{"type":"string"}},"required":["approval"],"additionalProperties":false}));
     let mut result = Vec::new();
     for &mode in &mandate.orchestration {
-        if !crate::work::contracts::orchestration_compiled(mode)
+        if !crate::work::model::orchestration_compiled(mode)
             || runtime.graph_services.get().is_none()
             || !runtime
                 .host_features
@@ -239,7 +239,7 @@ impl ChildTool {
         }
         let id = format!(
             "wg-{}",
-            super::engine::digest(&(&self.input.run.run_id, invocation))?
+            super::runtime::digest(&(&self.input.run.run_id, invocation))?
         );
         let (child, engine, contracts) = self.open_child(&id, &req.tools, root, ctx)?;
         let owner = WorkGraphOwner {
@@ -257,7 +257,7 @@ impl ChildTool {
             spec_revision: self.input.spec_revision,
             control_revision: self.input.control_revision,
             environment_id: self.input.environment_id.clone(),
-            request_digest: super::engine::digest(&(self.mode, raw))?,
+            request_digest: super::runtime::digest(&(self.mode, raw))?,
         };
         let engine = engine.with_work(owner.clone(), child);
         if let Some(found) = engine.store().get_run(&id)? {
@@ -360,8 +360,7 @@ impl ChildTool {
                 .runtime
                 .store
                 .get::<super::Attention>(&key)?
-                .and_then(|row| {
-                    let a = row.value;
+                .and_then(|a| {
                     match (a.status, a.child_answer) {
                         (super::AttentionStatus::Answered { source, .. }, Some(answer))
                             if a.child.as_ref() == Some(&decision)

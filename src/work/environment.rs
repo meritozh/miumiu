@@ -286,10 +286,7 @@ impl EnvironmentRecord {
 
 impl WorkRuntime {
     pub fn environment(&self, work: WorkId) -> WorkResult<Option<EnvironmentRecord>> {
-        Ok(self
-            .store
-            .get(&format!("environment/{work}"))?
-            .map(|s| s.value))
+        self.store.get(&format!("environment/{work}"))
     }
     fn save_environment(&self, record: &EnvironmentRecord, revision: u64) -> WorkResult<()> {
         self.store.persist_intent(
@@ -322,24 +319,24 @@ impl WorkRuntime {
             "bound repository identity has changed"
         );
         let key = format!("environment/{work}");
-        let existing = self.store.get::<EnvironmentRecord>(&key)?;
+        let existing = self.store.get_rev::<EnvironmentRecord>(&key)?;
         let (mut record, rev) = match existing {
-            Some(s) => {
+            Some((record, rev)) => {
                 anyhow::ensure!(
-                    s.value.repository == project.repository
-                        && s.value.base == project.base
-                        && s.value.work == work,
+                    record.repository == project.repository
+                        && record.base == project.base
+                        && record.work == work,
                     "bound project or base changed"
                 );
-                if s.value.status != EnvironmentStatus::Preparing {
-                    let digest = s.value.digest()?;
+                if record.status != EnvironmentStatus::Preparing {
+                    let digest = record.digest()?;
                     anyhow::ensure!(
-                        s.value.confirmed_version.as_ref() == Some(&digest),
+                        record.confirmed_version.as_ref() == Some(&digest),
                         "checkout differs from its last confirmed effect; inspect and restore the recorded version before resuming"
                     );
-                    return Ok(s.value);
+                    return Ok(record);
                 }
-                (s.value, s.revision)
+                (record, rev)
             }
             None => {
                 std::fs::DirBuilder::new()

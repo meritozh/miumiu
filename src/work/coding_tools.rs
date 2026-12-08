@@ -122,8 +122,8 @@ impl Bound {
         let rev = self
             .runtime
             .store
-            .get::<Value>(&key)?
-            .map_or(0, |s| s.revision);
+            .get_rev::<Value>(&key)?
+            .map_or(0, |(_, rev)| rev);
         self.apply(vec![put(key, result, rev)?])
     }
 }
@@ -261,20 +261,21 @@ impl Bound {
         let op = super::context::operation(&format!("{}:{invocation}", self.input.run.run_id));
         let key = format!("environment-call/{}/{op}", self.env.work);
         let env_key = format!("environment/{}", self.env.work);
-        let mut stored = self
+        let (mut env, rev) = self
             .runtime
             .store
-            .require::<EnvironmentRecord>(&env_key)?;
-        stored.value.check_confirmed().map_err(NoToolEffect::new)?;
+            .get_rev::<EnvironmentRecord>(&env_key)?
+            .ok_or(WorkError::NotFound)?;
+        env.check_confirmed().map_err(NoToolEffect::new)?;
         let mut declare = |path: &str| -> anyhow::Result<()> {
             environment::validate(Path::new(path))?;
             anyhow::ensure!(
                 path.len() <= 4096 && !path.contains(char::is_control),
                 "invalid validation input"
             );
-            stored.value.validation_inputs.insert(path.to_owned());
+            env.validation_inputs.insert(path.to_owned());
             anyhow::ensure!(
-                stored.value.validation_inputs.len() <= 8192,
+                env.validation_inputs.len() <= 8192,
                 "too many validation inputs"
             );
             Ok(())
@@ -344,14 +345,14 @@ impl Bound {
                 self.runtime
                     .store
                     .mark_external_write(binding.work_id, binding.cycle_no)?;
-                self.shell(&stored.value, &key, args, executor, stopped)
+                self.shell(&env, &key, args, executor, stopped)
             }
-            Kind::Evidence => self.freeze(&stored.value, &key),
+            Kind::Evidence => self.freeze(&env, &key),
             _ => unreachable!("reads have no effect intent"),
         };
         if result.is_ok() && matches!(self.kind, Kind::Write | Kind::Edit | Kind::Shell) {
-            stored.value.confirm_effect()?;
-            self.apply(vec![put(env_key, &stored.value, stored.revision)?])?;
+            env.confirm_effect()?;
+            self.apply(vec![put(env_key, &env, rev)?])?;
         }
         result
     }
@@ -454,7 +455,7 @@ impl Bound {
 fn evidence_key(work: WorkId, pin: &mmdb::context::RecordPin) -> WorkResult<String> {
     Ok(format!(
         "code-evidence/{work}/{}",
-        super::engine::digest(pin)?
+        super::runtime::digest(pin)?
     ))
 }
 fn evidence_binding(spec: u64, digest: &str, validation: Option<&Value>) -> Value {
@@ -472,7 +473,6 @@ fn current_validation(
     }
     let receipt = store
         .get::<Value>(&format!("validation/{work}"))?
-        .map(|record| record.value)
         .filter(|v| v["verified"] == true && v["after"] == version && v["spec_revision"] == spec_revision);
     receipt.map(Some).ok_or(WorkError::Invalid(
         "run shell with verify=true for this specification and checkout version",
@@ -483,7 +483,7 @@ pub(super) fn check_delivery(
     work: WorkId,
     artifacts: &[ArtifactEvidence],
 ) -> WorkResult<()> {
-    let env: EnvironmentRecord = store.require(&format!("environment/{work}"))?.value;
+    let env: EnvironmentRecord = store.require(&format!("environment/{work}"))?;
     let current = env
         .digest()
         .map_err(|e| WorkError::Rejected(e.to_string()))?;
@@ -500,7 +500,7 @@ pub(super) fn check_delivery(
     for a in artifacts {
         if store
             .get::<Value>(&evidence_key(work, &a.artifact)?)?
-            .is_some_and(|s| s.value == binding)
+            .is_some_and(|s| s == binding)
         {
             return Ok(());
         }

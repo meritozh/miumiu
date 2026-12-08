@@ -1,6 +1,6 @@
 //! A personal goal binds a reviewed plan to a Work. All actual execution,
 //! pause, input consumption and delivery still belong to that Work.
-use super::{contracts::*, model::WorkState, *};
+use super::{model::*, *};
 use std::collections::BTreeSet;
 
 pub use super::model::{GoalState, GoalTodo, PlanReview, SessionGoal};
@@ -80,13 +80,11 @@ impl WorkRuntime {
                 let delivery = work
                     .current_delivery
                     .map(|number| {
-                        self.store
-                            .require::<Delivery>(&super::store::numbered(
-                                work.work_id,
-                                "delivery",
-                                number,
-                            ))
-                            .map(|v| v.value)
+                        self.store.require::<Delivery>(&super::store::numbered(
+                            work.work_id,
+                            "delivery",
+                            number,
+                        ))
                     })
                     .transpose()?;
                 if self.store.work(work.work_id)?.revision != work.revision {
@@ -140,7 +138,7 @@ impl WorkRuntime {
         after: Option<&str>,
         running_since_ms: u64,
     ) -> WorkResult<Option<String>> {
-        let now = super::engine::now_ms();
+        let now = super::runtime::now_ms();
         let page = self.store.list(after, 32)?;
         for work in page.items {
             let Some(due) = work.scheduled_at() else {

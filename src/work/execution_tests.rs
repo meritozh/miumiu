@@ -9,7 +9,7 @@ fn create(f: &Fixture, budget: WorkBudget) -> WorkId {
     user.features = crate::features::standard_snapshot();
     let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);
     spec.mandate.budget = budget;
-    f.work.create_work(&user, OperationId::new(), spec, None).unwrap().work_id
+    create_work(&f.work, &user, OperationId::new(), spec, None).unwrap().work_id
 }
 fn reservation(f: &Fixture, id: WorkId) -> (WorkId, u64, OperationId, InternalAction) {
     if f.view(id).assignment.is_none() {
@@ -139,7 +139,7 @@ async fn input_notice_recovers_lost_ack_and_uncertain_grants_cannot_start_model(
     let turn = crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap();
     f.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
     assert!(context.begin_execution(&input, &start.scope.handle(), turn, None).await.is_err());
-    start.scope.handle().inputs_delivered(f.work.store.require::<ExecutionRound>(&super::super::store::round_key(id, &input.run.run_id)).unwrap().value.history.unwrap()).await.unwrap();
+    start.scope.handle().inputs_delivered(f.work.store.require::<ExecutionRound>(&super::super::store::round_key(id, &input.run.run_id)).unwrap().history.unwrap()).await.unwrap();
     let history = context.history(&input.run.thread_id, 0, 10).await.unwrap();
     assert_eq!(history.entries[0].history.as_ref().unwrap().kind, HistoryKind::Notice);
     let worker_user = UserAuthority::from_local_input(history.entries[0].pin.clone(), crate::features::standard_snapshot());
@@ -188,7 +188,7 @@ struct PauseThenNested { work: Arc<WorkRuntime>, user: UserAuthority, id: WorkId
 impl ToolHandler for PauseThenNested {
     async fn execute(&self, input: &serde_json::Value, invocation: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
         let state = self.work.store.work(self.id)?;
-        self.work.command_work(&self.user, self.id, state.revision, OperationId::new(), &WorkUserAction::Pause, None)?;
+        command_work(&self.work, &self.user, self.id, state.revision, OperationId::new(), &WorkUserAction::Pause, None)?;
         let nested = invocation.tool_snapshot().unwrap().execute("read", input, invocation).await;
         Ok(json!({"nested_dispatched": nested.success}))
     }
@@ -427,7 +427,7 @@ async fn child_lease_creation_replay_and_graph_plan_revision() {
     user.features = crate::features::standard_snapshot();
     let mut spec = f2.spec(&user, CompletionPolicy::HumanReview);
     spec.mandate.orchestration.insert(WorkOrchestration::Graph);
-    let gid = f2.work.create_work(&user, OperationId::new(), spec, None).unwrap().work_id;
+    let gid = create_work(&f2.work, &user, OperationId::new(), spec, None).unwrap().work_id;
     let input = reserve(&f2, gid);
     let gstart = claim(&f2, &ToolRegistry::new(), input.clone(), vec![]);
     let _gctx = deliver(&f2, &gstart).await;
@@ -483,7 +483,7 @@ async fn child_lease_creation_replay_and_graph_plan_revision() {
     u3.features = crate::features::standard_snapshot();
     let mut s3 = f3.spec(&u3, CompletionPolicy::HumanReview);
     s3.mandate.orchestration.insert(WorkOrchestration::Graph);
-    let r_id = f3.work.create_work(&u3, OperationId::new(), s3, None).unwrap().work_id;
+    let r_id = create_work(&f3.work, &u3, OperationId::new(), s3, None).unwrap().work_id;
     let r_input = reserve(&f3, r_id);
     let r_start = claim(&f3, &ToolRegistry::new(), r_input.clone(), vec![]);
     let r_ctx = deliver(&f3, &r_start).await;

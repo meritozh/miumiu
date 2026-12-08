@@ -1,4 +1,4 @@
-use super::{contracts::*, model::*, WorkRuntime};
+use super::{model::*, WorkRuntime};
 use crate::runtime::store::RuntimeStore;
 use miumiu_core::{FeatureSnapshot, WorkBinding, WorkId};
 use mmdb::context::{ContextAccess, HistoryInput, HistoryKind, RecordPin};
@@ -21,13 +21,56 @@ struct Round {
     inputs: Vec<u64>,
 }
 
+pub(super) fn open_runtime(
+    dir: &std::path::Path,
+    runtime: Arc<RuntimeStore>,
+    db: Arc<MemoryDatabase>,
+    owner: &str,
+) -> WorkResult<Arc<WorkRuntime>> {
+    let sandbox = crate::tools::sandbox::Sandbox::new(dir.to_owned(), Default::default()).unwrap();
+    WorkRuntime::with_options(
+        runtime,
+        db,
+        owner,
+        WorkBudget::default(),
+        sandbox.clone(),
+        sandbox.root().join(".test-work-environments"),
+        None,
+    )
+}
+pub(super) fn create_work(
+    work: &WorkRuntime,
+    user: &UserAuthority,
+    op: OperationId,
+    spec: SpecDraft,
+    related: Option<WorkId>,
+) -> WorkResult<WorkReceipt> {
+    let d = super::runtime::digest(&("create", &user.source, related, &spec))?;
+    work.create_work_with_digest(user, op, spec, related, &d)
+}
+pub(super) fn command_work(
+    work: &WorkRuntime,
+    user: &UserAuthority,
+    id: WorkId,
+    expected_revision: u64,
+    op: OperationId,
+    action: &WorkUserAction,
+    spec: Option<&SpecDraft>,
+) -> WorkResult<WorkReceipt> {
+    let d = super::runtime::digest(&("user_command", &user.source, id, expected_revision, action, spec))?;
+    let gate = work.gate(id);
+    let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let res = work.command_work_locked(user, id, expected_revision, op, action, spec, &d);
+    work.refresh_control(&mut control, op, &res);
+    res
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(RuntimeStore::open(dir.path().join("state")).unwrap());
         let db = Arc::new(MemoryDatabase::create_context(dir.path().join("context")).unwrap());
-        let sandbox = crate::tools::sandbox::Sandbox::new(dir.path().to_owned(), Default::default()).unwrap();
-        let work = WorkRuntime::new(runtime.clone(), db.clone(), "local-user", sandbox).unwrap();
+        let work = open_runtime(dir.path(), runtime.clone(), db.clone(), "local-user").unwrap();
         Self { dir, work, runtime, db }
     }
     fn work_runtime(&self) -> Arc<WorkRuntime> {
@@ -39,8 +82,7 @@ impl Fixture {
         drop((work, runtime, db));
         let runtime = Arc::new(RuntimeStore::open(dir.path().join("state")).unwrap());
         let db = Arc::new(MemoryDatabase::open_context(dir.path().join("context")).unwrap());
-        let sandbox = crate::tools::sandbox::Sandbox::new(dir.path().to_owned(), Default::default()).unwrap();
-        let work = WorkRuntime::new(runtime.clone(), db.clone(), "local-user", sandbox).unwrap();
+        let work = open_runtime(dir.path(), runtime.clone(), db.clone(), "local-user").unwrap();
         Self { dir, work, runtime, db }
     }
     fn history(&self, kind: HistoryKind, round: Option<&Round>, sources: Vec<RecordPin>, text: &str) -> RecordPin {
@@ -79,7 +121,7 @@ impl Fixture {
     }
     fn create(&self, policy: CompletionPolicy) -> WorkId {
         let user = self.user("research this topic");
-        self.work.create_work(&user, OperationId::new(), self.spec(&user, policy), None).unwrap().work_id
+        create_work(&self.work, &user, OperationId::new(), self.spec(&user, policy), None).unwrap().work_id
     }
     fn view(&self, id: WorkId) -> WorkView {
         match self.work.query(WorkQuery::Get(id)).unwrap() {
@@ -105,10 +147,10 @@ impl Fixture {
         self.command_as(id, &user, action)
     }
     fn command_as(&self, id: WorkId, user: &UserAuthority, action: WorkUserAction) -> WorkResult<WorkReceipt> {
-        self.work.command_work(user, id, self.view(id).revision, OperationId::new(), &action, None)
+        command_work(&self.work, user, id, self.view(id).revision, OperationId::new(), &action, None)
     }
     fn command_with_spec(&self, id: WorkId, user: &UserAuthority, action: WorkUserAction, spec: SpecDraft) -> WorkResult<WorkReceipt> {
-        self.work.command_work(user, id, self.view(id).revision, OperationId::new(), &action, Some(&spec))
+        command_work(&self.work, user, id, self.view(id).revision, OperationId::new(), &action, Some(&spec))
     }
     fn internal(&self, id: WorkId, action: InternalAction) -> WorkResult<WorkReceipt> {
         self.work.internal(id, self.view(id).revision, OperationId::new(), action)
@@ -178,19 +220,19 @@ fn create_idempotency_concurrency_ack_recovery_and_change_cursor() {
     let op = OperationId::new();
     let spec = f.spec(&user, CompletionPolicy::HumanReview);
     f.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
-    assert!(matches!(f.work.create_work(&user, op, spec.clone(), None), Err(WorkError::CommitUnknown { operation }) if operation == op));
-    let created = f.work.create_work(&user, op, spec.clone(), None).unwrap();
+    assert!(matches!(create_work(&f.work, &user, op, spec.clone(), None), Err(WorkError::CommitUnknown { operation }) if operation == op));
+    let created = create_work(&f.work, &user, op, spec.clone(), None).unwrap();
     f.command(created.work_id, WorkUserAction::Pause).unwrap();
-    assert_eq!(f.work.create_work(&user, op, spec.clone(), None).unwrap(), created);
+    assert_eq!(create_work(&f.work, &user, op, spec.clone(), None).unwrap(), created);
     let mut different = spec.clone();
     different.completion = CompletionPolicy::OnDelivery;
-    assert!(matches!(f.work.create_work(&user, op, different, None), Err(WorkError::IdempotencyConflict)));
+    assert!(matches!(create_work(&f.work, &user, op, different, None), Err(WorkError::IdempotencyConflict)));
     assert_eq!(f.inputs(created.work_id).len(), 1);
     let before = f.view(created.work_id);
     assert_eq!(before.phase, WorkPhase::Paused);
     f.retract(user.source.clone());
     let f = f.reopen();
-    assert_eq!(f.work.create_work(&user, op, spec, None).unwrap(), created);
+    assert_eq!(create_work(&f.work, &user, op, spec, None).unwrap(), created);
     assert_eq!((f.view(created.work_id).phase, f.view(created.work_id).revision), (before.phase, before.revision));
 
     let f2 = Fixture::new();
@@ -198,8 +240,8 @@ fn create_idempotency_concurrency_ack_recovery_and_change_cursor() {
     let op = OperationId::new();
     let spec = f2.spec(&user, CompletionPolicy::HumanReview);
     let (r0, r1) = race2(
-        { let (w, u, s) = (f2.work.clone(), user.clone(), spec.clone()); move || w.create_work(&u, op, s, None).unwrap() },
-        { let w = f2.work.clone(); move || w.create_work(&user, op, spec, None).unwrap() },
+        { let (w, u, s) = (f2.work.clone(), user.clone(), spec.clone()); move || create_work(&w, &u, op, s, None).unwrap() },
+        { let w = f2.work.clone(); move || create_work(&w, &user, op, spec, None).unwrap() },
     );
     assert_eq!((r0.clone(), f2.inputs(r0.work_id).len()), (r1, 1));
     let second = f2.create(CompletionPolicy::HumanReview);
@@ -216,8 +258,8 @@ fn concurrent_commands_and_acceptance_races_have_one_winner() {
     let id = f.create(CompletionPolicy::HumanReview);
     let expected = f.view(id).revision;
     let (rp, ra) = race2(
-        { let (w, u) = (f.work.clone(), f.user("p")); move || w.command_work(&u, id, expected, OperationId::new(), &WorkUserAction::Pause, None) },
-        { let (w, u) = (f.work.clone(), f.user("a")); move || w.command_work(&u, id, expected, OperationId::new(), &WorkUserAction::Append { purpose: InputPurpose::Instruction }, None) },
+        { let (w, u) = (f.work.clone(), f.user("p")); move || command_work(&w, &u, id, expected, OperationId::new(), &WorkUserAction::Pause, None) },
+        { let (w, u) = (f.work.clone(), f.user("a")); move || command_work(&w, &u, id, expected, OperationId::new(), &WorkUserAction::Append { purpose: InputPurpose::Instruction }, None) },
     );
     assert_ne!(rp.is_ok(), ra.is_ok());
     assert!(matches!(rp, Err(WorkError::RevisionConflict { .. })) || matches!(ra, Err(WorkError::RevisionConflict { .. })));
@@ -230,8 +272,8 @@ fn concurrent_commands_and_acceptance_races_have_one_winner() {
     let (acc_a, acc_b) = (f.accept_action(&view), WorkUserAction::Append { purpose: InputPurpose::Instruction });
     let rev = view.revision;
     let (ra, r_app) = race2(
-        { let (w, u) = (f.work.clone(), f.user("acc")); move || w.command_work(&u, id, rev, OperationId::new(), &acc_a, None) },
-        { let (w, u) = (f.work.clone(), f.user("app")); move || w.command_work(&u, id, rev, OperationId::new(), &acc_b, None) },
+        { let (w, u) = (f.work.clone(), f.user("acc")); move || command_work(&w, &u, id, rev, OperationId::new(), &acc_a, None) },
+        { let (w, u) = (f.work.clone(), f.user("app")); move || command_work(&w, &u, id, rev, OperationId::new(), &acc_b, None) },
     );
     assert_ne!(ra.is_ok(), r_app.is_ok());
     assert!(matches!(ra, Err(WorkError::RevisionConflict { .. })) || matches!(r_app, Err(WorkError::RevisionConflict { .. })));
@@ -240,7 +282,7 @@ fn concurrent_commands_and_acceptance_races_have_one_winner() {
     let race_id = f.create(CompletionPolicy::HumanReview);
     let rv = f.reviewable(race_id);
     let (accept_res, _) = race2(
-        { let (w, u, act, rev) = (f.work.clone(), f.user("accept"), f.accept_action(&rv), rv.revision); move || w.command_work(&u, race_id, rev, OperationId::new(), &act, None) },
+        { let (w, u, act, rev) = (f.work.clone(), f.user("accept"), f.accept_action(&rv), rv.revision); move || command_work(&w, &u, race_id, rev, OperationId::new(), &act, None) },
         { let (db, src) = (f.db.clone(), rv.spec.authorization_source.clone()); move || db.context(ContextAccess::new("local-user", Actor::User)).unwrap().retract(OperationId::new(), src).unwrap() },
     );
     let after = f.view(race_id);
@@ -292,8 +334,8 @@ fn lifecycle_pause_cancel_delivery_reopen_and_follow_up_amendments() {
     let accept_user = f.user("accept this result");
     let op = OperationId::new();
     let action = f.accept_action(&review);
-    let receipt = f.work.command_work(&accept_user, rev_id, review.revision, op, &action, None).unwrap();
-    assert_eq!(f.work.command_work(&accept_user, rev_id, review.revision, op, &action, None).unwrap(), receipt);
+    let receipt = command_work(&f.work, &accept_user, rev_id, review.revision, op, &action, None).unwrap();
+    assert_eq!(command_work(&f.work, &accept_user, rev_id, review.revision, op, &action, None).unwrap(), receipt);
     assert_eq!(f.view(rev_id).phase, WorkPhase::Completed);
     let WorkQueryResult::Cycles(cycles) = f.work.query(WorkQuery::Cycles { work_id: rev_id, after: 0, limit: 50 }).unwrap() else { panic!() };
     assert_eq!(cycles.items[0].acceptance.as_ref().unwrap().source, accept_user.source);
@@ -385,7 +427,7 @@ fn stale_and_untrusted_inputs_cannot_complete_or_authorize_work() {
 
     let forged_pin = f.history(HistoryKind::AssistantMessage, None, vec![], "forged");
     let forged = UserAuthority::from_local_input(forged_pin, FeatureSnapshot::default());
-    assert!(matches!(f.work.create_work(&forged, OperationId::new(), f.spec(&forged, CompletionPolicy::OnDelivery), None), Err(WorkError::Unauthorized)));
+    assert!(matches!(create_work(&f.work, &forged, OperationId::new(), f.spec(&forged, CompletionPolicy::OnDelivery), None), Err(WorkError::Unauthorized)));
     assert!(matches!(f.command_as(id3, &forged, WorkUserAction::Append { purpose: InputPurpose::Instruction }), Err(WorkError::Unauthorized)));
     let u = f.user("reference");
     assert!(matches!(f.command_as(id3, &u, WorkUserAction::Append { purpose: InputPurpose::Answer }), Err(WorkError::Unauthorized)));
@@ -512,10 +554,9 @@ fn storage_preflight_pagination_and_live_list_filtering() {
     state.state().apply(super::store::NAMESPACE, vec![mmdb::StateMutation::Delete { key: b"work/orphan/current".to_vec(), expected_revision: Some(1) }]).unwrap();
     assert!(matches!(super::validate_existing_storage(state.state()), Err(WorkError::Corrupt(_))));
 
-    let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
-    assert!(matches!(WorkRuntime::new(f.runtime.clone(), f.db.clone(), "someone-else", sandbox.clone()), Err(WorkError::Unauthorized)));
+    assert!(matches!(open_runtime(f.dir.path(), f.runtime.clone(), f.db.clone(), "someone-else"), Err(WorkError::Unauthorized)));
     f.runtime.shared_state().put(super::store::NAMESPACE, "meta/schema", json!({"version": u32::MAX, "owner": "local-user"})).unwrap();
-    assert!(matches!(WorkRuntime::new(f.runtime.clone(), f.db.clone(), "local-user", sandbox), Err(WorkError::UnsupportedSchema(4_294_967_295))));
+    assert!(matches!(open_runtime(f.dir.path(), f.runtime.clone(), f.db.clone(), "local-user"), Err(WorkError::UnsupportedSchema(4_294_967_295))));
 }
 
 #[path = "execution_tests.rs"]

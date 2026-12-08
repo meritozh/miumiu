@@ -311,8 +311,6 @@ impl WorkRuntime {
             .work
             .ok_or_else(|| anyhow::anyhow!("missing work binding"))?;
         let operation_id = operation(&format!("harness/{attempt}/submit"));
-        // The same report may be replayed after it was accepted. An existing
-        // receipt is exact even if later user commands changed Work revision.
         let state = self.store.work(binding.work_id)?;
         if let Some(row) =
             self.store
@@ -322,7 +320,7 @@ impl WorkRuntime {
                 ))?
         {
             anyhow::ensure!(
-                row.value.binding == binding && row.value.draft == proposal,
+                row.binding == binding && row.draft == proposal,
                 "Work already holds a different report"
             );
             return Ok(());

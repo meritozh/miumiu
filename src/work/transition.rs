@@ -1,5 +1,5 @@
 //! Domain decisions only. I/O and locking belong to the engine/store.
-use super::{contracts::*, model::*};
+use super::model::*;
 use miumiu_core::{AssignmentId, WorkId};
 use mmdb::context::RecordPin;
 use std::collections::BTreeSet;
@@ -59,15 +59,12 @@ pub(crate) fn create(
     let mut change = Change::new(state, WorkEventKind::Created, Some(user.source.clone()));
     change.required_sources.extend(spec.sources());
     change.records.push(RecordChange::Spec(spec));
-    change.records.push(RecordChange::Cycle(Stored {
-        revision: 0,
-        value: WorkCycle {
-            number: 1,
-            initial_spec_revision: 1,
-            started_at_ms: now,
-            outcome: None,
-            acceptance: None,
-        },
+    change.records.push(RecordChange::Cycle(WorkCycle {
+        number: 1,
+        initial_spec_revision: 1,
+        started_at_ms: now,
+        outcome: None,
+        acceptance: None,
     }));
     append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
     Ok(change)
@@ -105,34 +102,25 @@ pub(crate) fn user(
             ));
         }
         let mut change = if amendment.is_some() {
-            let revised = spec.ok_or(WorkError::Invalid("missing revised specification"))?;
             let mut change = start(
                 snapshot,
                 WorkEventKind::SpecRevised,
                 Some(user.source.clone()),
                 now,
             )?;
-            validate_spec(revised, user)?;
-            replace_spec(&mut change, revised, &snapshot.spec, user)?;
-            supersede_attention(snapshot, &mut change)?;
-            append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
-            request_stop(&mut change)?;
+            apply_spec_revision(snapshot, &mut change, spec, user)?;
             change
-        } else if let Some(answer) = answer {
-            self::user(
-                snapshot,
-                &WorkUserAction::Answer {
-                    attention: answer.attention,
-                    expected_attention_revision: answer.revision,
-                },
-                None,
-                user,
-                now,
-            )?
         } else {
             self::user(
                 snapshot,
-                &WorkUserAction::Append { purpose: *purpose },
+                &if let Some(answer) = answer {
+                    WorkUserAction::Answer {
+                        attention: answer.attention,
+                        expected_attention_revision: answer.revision,
+                    }
+                } else {
+                    WorkUserAction::Append { purpose: *purpose }
+                },
                 None,
                 user,
                 now,
@@ -197,13 +185,7 @@ pub(crate) fn user(
             append_input(&mut change, user.source.clone(), *purpose)?;
         }
         WorkUserAction::Revise { .. } => {
-            let revised = spec.ok_or(WorkError::Invalid("missing revised specification"))?;
-            validate_spec(revised, user)?;
-            change.event = WorkEventKind::SpecRevised;
-            replace_spec(&mut change, revised, &snapshot.spec, user)?;
-            supersede_attention(snapshot, &mut change)?;
-            append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
-            request_stop(&mut change)?;
+            apply_spec_revision(snapshot, &mut change, spec, user)?;
         }
         WorkUserAction::Pause => {
             change.event = WorkEventKind::Paused;
@@ -230,7 +212,7 @@ pub(crate) fn user(
             change.state.current_delivery = None;
             supersede_attention(snapshot, &mut change)?;
             let mut cycle = snapshot.cycle.clone();
-            cycle.value.outcome = Some(outcome);
+            cycle.outcome = Some(outcome);
             change.records.push(RecordChange::Cycle(cycle));
             request_stop(&mut change)?;
         }
@@ -239,24 +221,22 @@ pub(crate) fn user(
             expected_attention_revision,
         } => {
             let mut pending = snapshot.attention.clone().ok_or(WorkError::NotFound)?;
-            if pending.value.id != *attention
-                || pending.value.revision != *expected_attention_revision
-            {
+            if pending.id != *attention || pending.revision != *expected_attention_revision {
                 return Err(WorkError::Invalid(
                     "answer does not name the current question version",
                 ));
             }
-            if pending.value.cycle_no != change.state.cycle_no
-                || pending.value.spec_revision != change.state.spec_revision
-                || pending.value.status != AttentionStatus::Pending
+            if pending.cycle_no != change.state.cycle_no
+                || pending.spec_revision != change.state.spec_revision
+                || pending.status != AttentionStatus::Pending
             {
                 return Err(WorkError::Invalid("question is no longer pending"));
             }
             change.event = WorkEventKind::AnswerReceived;
             change.state.answer_priority = true;
             append_input(&mut change, user.source.clone(), InputPurpose::Answer)?;
-            pending.value.revision = next(pending.value.revision)?;
-            pending.value.status = AttentionStatus::Answered {
+            pending.revision = next(pending.revision)?;
+            pending.status = AttentionStatus::Answered {
                 source: user.source.clone(),
                 input_sequence: change.state.input_sequence,
             };
@@ -355,15 +335,12 @@ fn reopen_work(
             .map_err(|_| WorkError::Unauthorized)?;
         change.required_sources.extend(snapshot.spec.sources());
     }
-    change.records.push(RecordChange::Cycle(Stored {
-        revision: 0,
-        value: WorkCycle {
-            number: change.state.cycle_no,
-            initial_spec_revision: change.state.spec_revision,
-            started_at_ms: now,
-            outcome: None,
-            acceptance: None,
-        },
+    change.records.push(RecordChange::Cycle(WorkCycle {
+        number: change.state.cycle_no,
+        initial_spec_revision: change.state.spec_revision,
+        started_at_ms: now,
+        outcome: None,
+        acceptance: None,
     }));
     append_input(&mut change, user.source.clone(), InputPurpose::Instruction)?;
     Ok(change)
@@ -533,14 +510,14 @@ pub(crate) fn internal(
                 return Err(WorkError::NotFound);
             }
             for input in &snapshot.inputs {
-                if input.value.status != InputStatus::Pending
-                    || input.value.cycle_no != change.state.cycle_no
+                if input.status != InputStatus::Pending
+                    || input.cycle_no != change.state.cycle_no
                 {
                     return Err(WorkError::Invalid(
                         "round input is not pending in this cycle",
                     ));
                 }
-                change.required_sources.insert(input.value.source.clone());
+                change.required_sources.insert(input.source.clone());
             }
             if change.state.pending_inputs > 0 && inputs.is_empty() {
                 return Err(WorkError::Invalid(
@@ -555,18 +532,15 @@ pub(crate) fn internal(
             change.state.stop_requested = false;
             change.state.ready = false;
             change.required_sources.extend(snapshot.spec.sources());
-            change.records.push(RecordChange::Round(Stored {
-                revision: 0,
-                value: ExecutionRound {
-                    run_id: run_id.clone(),
-                    binding: *binding,
-                    spec_revision: change.state.spec_revision,
-                    control_revision: change.state.control_revision,
-                    inputs: inputs.clone(),
-                    history: None,
-                    report_submitted: false,
-                    status: RoundStatus::Reserved,
-                },
+            change.records.push(RecordChange::Round(ExecutionRound {
+                run_id: run_id.clone(),
+                binding: *binding,
+                spec_revision: change.state.spec_revision,
+                control_revision: change.state.control_revision,
+                inputs: inputs.clone(),
+                history: None,
+                report_submitted: false,
+                status: RoundStatus::Reserved,
             }));
         }
         InternalAction::DeliverInputs {
@@ -576,21 +550,21 @@ pub(crate) fn internal(
         } => {
             let mut round = checked_round(snapshot, binding, run_id)?;
             if snapshot.state.binding().as_ref() != Some(binding)
-                || round.value.status != RoundStatus::Reserved
+                || round.status != RoundStatus::Reserved
                 || snapshot.state.active_run.as_deref() != Some(run_id)
             {
                 return Err(WorkError::StaleExecution);
             }
             // This is a receipt for history already written, so a concurrent
             // pause does not erase it. It grants no permission to dispatch.
-            round.value.history = Some(history.clone());
-            round.value.status = RoundStatus::Delivered;
+            round.history = Some(history.clone());
+            round.status = RoundStatus::Delivered;
             change.event = WorkEventKind::InputsDelivered;
             change.run_id = Some(run_id.clone());
             change.source = Some(history.clone());
             change.required_sources.insert(history.clone());
             for mut input in snapshot.inputs.clone() {
-                input.value.last_delivered_run = Some(run_id.clone());
+                input.last_delivered_run = Some(run_id.clone());
                 change.records.push(RecordChange::Input(input));
             }
             change.records.push(RecordChange::Round(round));
@@ -601,19 +575,19 @@ pub(crate) fn internal(
             proposal,
         } => {
             let mut round = checked_round(snapshot, binding, run_id)?;
-            if round.value.history.is_none() {
+            if round.history.is_none() {
                 return Err(WorkError::Invalid(
                     "report preceded persistent input delivery",
                 ));
             }
-            if round.value.report_submitted {
+            if round.report_submitted {
                 return Err(WorkError::Invalid("round already has a report"));
             }
-            validate_report(snapshot, &round.value, proposal)?;
+            validate_report(snapshot, &round, proposal)?;
             change.event = WorkEventKind::ReportProposed;
             change.run_id = Some(run_id.clone());
             change.source = Some(proposal.report.clone());
-            round.value.report_submitted = true;
+            round.report_submitted = true;
             if change.state.active_run.as_deref() == Some(run_id) {
                 change.state.execution_sealed = true;
             }
@@ -621,7 +595,7 @@ pub(crate) fn internal(
             change.records.push(RecordChange::Report(ReportProposal {
                 run_id: run_id.clone(),
                 binding: *binding,
-                spec_revision: round.value.spec_revision,
+                spec_revision: round.spec_revision,
                 draft: proposal.clone(),
             }));
             change.records.push(RecordChange::Round(round));
@@ -669,20 +643,32 @@ fn append_input(change: &mut Change, source: RecordPin, purpose: InputPurpose) -
     change.state.current_delivery = None;
     change.state.ready = true;
     change.required_sources.insert(source.clone());
-    change.records.push(RecordChange::Input(Stored {
-        revision: 0,
-        value: WorkInput {
-            sequence: change.state.input_sequence,
-            cycle_no: change.state.cycle_no,
-            source,
-            purpose,
-            status: InputStatus::Pending,
-            last_delivered_run: None,
-            received_at_ms: change.state.updated_at_ms,
-        },
+    change.records.push(RecordChange::Input(WorkInput {
+        sequence: change.state.input_sequence,
+        cycle_no: change.state.cycle_no,
+        source,
+        purpose,
+        status: InputStatus::Pending,
+        last_delivered_run: None,
+        received_at_ms: change.state.updated_at_ms,
     }));
     change.input_sequence = Some(change.state.input_sequence);
     Ok(())
+}
+
+fn apply_spec_revision(
+    snapshot: &Snapshot,
+    change: &mut Change,
+    spec: Option<&SpecDraft>,
+    user: &UserAuthority,
+) -> WorkResult<()> {
+    let revised = spec.ok_or(WorkError::Invalid("missing revised specification"))?;
+    validate_spec(revised, user)?;
+    change.event = WorkEventKind::SpecRevised;
+    replace_spec(change, revised, &snapshot.spec, user)?;
+    supersede_attention(snapshot, change)?;
+    append_input(change, user.source.clone(), InputPurpose::Instruction)?;
+    request_stop(change)
 }
 
 fn replace_spec(
@@ -719,8 +705,8 @@ fn request_stop(change: &mut Change) -> WorkResult<()> {
 
 fn supersede_attention(snapshot: &Snapshot, change: &mut Change) -> WorkResult<()> {
     if let Some(mut attention) = snapshot.attention.clone() {
-        attention.value.status = AttentionStatus::Superseded;
-        attention.value.revision = next(attention.value.revision)?;
+        attention.status = AttentionStatus::Superseded;
+        attention.revision = next(attention.revision)?;
         change.records.push(RecordChange::Attention(attention));
         change.state.attention = None;
     }
@@ -729,7 +715,7 @@ fn supersede_attention(snapshot: &Snapshot, change: &mut Change) -> WorkResult<(
 
 pub(crate) fn complete(
     change: &mut Change,
-    mut cycle: Stored<WorkCycle>,
+    mut cycle: WorkCycle,
     version: u64,
     method: CompletionPolicy,
     user: Option<RecordPin>,
@@ -741,8 +727,8 @@ pub(crate) fn complete(
         at_ms: change.state.updated_at_ms,
     };
     let outcome = CycleOutcome::Completed { completion };
-    cycle.value.outcome = Some(outcome.clone());
-    cycle.value.acceptance = user.map(|source| Acceptance {
+    cycle.outcome = Some(outcome.clone());
+    cycle.acceptance = user.map(|source| Acceptance {
         delivery_version: version,
         spec_revision: change.state.spec_revision,
         source,
@@ -757,9 +743,9 @@ pub(crate) fn checked_round(
     snapshot: &Snapshot,
     binding: &miumiu_core::WorkBinding,
     run_id: &str,
-) -> WorkResult<Stored<ExecutionRound>> {
+) -> WorkResult<ExecutionRound> {
     let round = snapshot.round.clone().ok_or(WorkError::NotFound)?;
-    if round.value.binding != *binding || round.value.run_id != run_id {
+    if round.binding != *binding || round.run_id != run_id {
         return Err(WorkError::StaleExecution);
     }
     Ok(round)
@@ -879,10 +865,12 @@ fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
             ));
         }
     }
-    if !spec.mandate.orchestration.iter().all(|way| {
-        crate::work::contracts::orchestration_compiled(*way)
-            && spec.mandate.features.contains_feature_id(way.feature())
-    }) {
+    if !spec
+        .mandate
+        .orchestration
+        .iter()
+        .all(|way| orchestration_compiled(*way) && spec.mandate.features.contains_feature_id(way.feature()))
+    {
         return Err(WorkError::Unauthorized);
     }
     if spec.mandate.features.profile_revision == 0 || spec.mandate.features.digest.len() != 64 {
@@ -982,7 +970,7 @@ fn finish_round(
     sources_current: bool,
 ) -> WorkResult<Change> {
     let mut round = checked_round(snapshot, binding, run_id)?;
-    if matches!(round.value.status, RoundStatus::Settled { .. }) {
+    if matches!(round.status, RoundStatus::Settled { .. }) {
         return Err(WorkError::Invalid("round is already settled"));
     }
     let mut change = start(snapshot, WorkEventKind::RoundFinished, None, now)?;
@@ -1017,10 +1005,10 @@ fn finish_round(
                     change.state.recovery.insert(RecoveryReason::Interrupted);
                 }
                 change.state.ready = true;
-            } else if round.value.spec_revision != change.state.spec_revision
+            } else if round.spec_revision != change.state.spec_revision
                 || change.state.pause.is_some()
                 || !change.state.recovery.is_empty()
-                || round.value.control_revision != change.state.control_revision
+                || round.control_revision != change.state.control_revision
             {
                 change.state.ready = true;
             } else if let Some(report) = &snapshot.report {
@@ -1040,7 +1028,7 @@ fn finish_round(
             }
         }
     }
-    round.value.status = RoundStatus::Settled {
+    round.status = RoundStatus::Settled {
         outcome,
         report_applied: applied,
     };
@@ -1058,16 +1046,16 @@ fn apply_report(
     change.required_sources.extend(report_sources(proposal));
     let mut processed = Vec::new();
     for mut input in snapshot.inputs.clone() {
-        if proposal.processed_inputs.contains(&input.value.sequence) {
-            if input.value.status != InputStatus::Pending
-                || input.value.last_delivered_run.as_deref() != Some(&report.run_id)
+        if proposal.processed_inputs.contains(&input.sequence) {
+            if input.status != InputStatus::Pending
+                || input.last_delivered_run.as_deref() != Some(&report.run_id)
             {
                 return Err(WorkError::Corrupt(
                     "reported input lacks a current delivery receipt".into(),
                 ));
             }
-            change.required_sources.insert(input.value.source.clone());
-            input.value.status = InputStatus::Processed {
+            change.required_sources.insert(input.source.clone());
+            input.status = InputStatus::Processed {
                 run_id: report.run_id.clone(),
             };
             change.state.pending_inputs = change
@@ -1075,7 +1063,7 @@ fn apply_report(
                 .pending_inputs
                 .checked_sub(1)
                 .ok_or_else(|| WorkError::Corrupt("negative pending input count".into()))?;
-            processed.push(input.value.sequence);
+            processed.push(input.sequence);
             change.records.push(RecordChange::Input(input));
         }
     }
@@ -1149,19 +1137,16 @@ fn apply_report(
                 change.state.attention = Some(id);
                 change.state.ready = false;
                 change.attention = Some(id);
-                change.records.push(RecordChange::Attention(Stored {
-                    revision: 0,
-                    value: Attention {
-                        child: child.clone(),
-                        child_answer: None,
-                        id,
-                        revision: 1,
-                        cycle_no: change.state.cycle_no,
-                        spec_revision: change.state.spec_revision,
-                        question: question.clone(),
-                        choices: choices.clone(),
-                        status: AttentionStatus::Pending,
-                    },
+                change.records.push(RecordChange::Attention(Attention {
+                    child: child.clone(),
+                    child_answer: None,
+                    id,
+                    revision: 1,
+                    cycle_no: change.state.cycle_no,
+                    spec_revision: change.state.spec_revision,
+                    question: question.clone(),
+                    choices: choices.clone(),
+                    status: AttentionStatus::Pending,
                 }));
             }
         }

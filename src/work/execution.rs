@@ -1,10 +1,8 @@
 //! The owning execution boundary: work commands and actual dispatch admission
 //! take the same short control lock. No lock is held while awaiting effects.
 use super::{
-    contracts::*,
-    engine::{digest, now_ms},
     model::*,
-    runtime::WorkRuntime,
+    runtime::{digest, now_ms, WorkRuntime},
     store::round_key,
     transition,
 };
@@ -112,8 +110,7 @@ impl WorkRuntime {
         self.verify_execution_sources(&snapshot, &action)?;
         let assignment: Assignment = self
             .store
-            .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?
-            .value;
+            .require(&format!("work/{id}/assignment/{}", binding.assignment_id))?;
         if runs
             .work_session_owner(&assignment.session_id)
             .map_err(|e| WorkError::Corrupt(e.to_string()))?
@@ -142,8 +139,7 @@ impl WorkRuntime {
             Some(cp) => {
                 let report: ReportProposal = self
                     .store
-                    .require::<ReportProposal>(&super::store::report_key(id, &cp.run_id))?
-                    .value;
+                    .require(&super::store::report_key(id, &cp.run_id))?;
                 super::transition::report_sources(&report.draft)
                     .into_iter()
                     .collect()
@@ -186,9 +182,9 @@ impl WorkRuntime {
                 .inputs
                 .iter()
                 .map(|i| ExecutionSource {
-                    input_id: i.value.sequence,
-                    source: i.value.source.clone(),
-                    purpose: i.value.purpose,
+                    input_id: i.sequence,
+                    source: i.source.clone(),
+                    purpose: i.purpose,
                 })
                 .collect(),
         };
@@ -328,7 +324,7 @@ fn validate_tool_grant(
                 WorkOrchestration::Delegate
             };
             anyhow::ensure!(
-                crate::work::contracts::orchestration_compiled(mode)
+                crate::work::model::orchestration_compiled(mode)
                     && mandate.orchestration.contains(&mode)
                     && feat == mode.feature(),
                 "child execution outside work mandate"
@@ -343,8 +339,7 @@ fn validate_tool_grant(
             let project = super::CodingProject::from_resources(&mandate.resources)
                 .ok_or_else(|| anyhow::anyhow!("coding project required"))?;
             let work_id = input.run.work.expect("work binding").work_id;
-            let env: Stored<super::EnvironmentRecord> =
-                store.require(&format!("environment/{work_id}"))?;
+            let env: super::EnvironmentRecord = store.require(&format!("environment/{work_id}"))?;
             let (action, req_feat) = match op {
                 ExecutionOperation::ProjectWrite => {
                     (WorkAction::ModifyFiles, crate::features::WORKSPACE_WRITE)
@@ -361,10 +356,10 @@ fn validate_tool_grant(
                 _ => anyhow::bail!("invalid coding grant"),
             };
             anyhow::ensure!(
-                env.value.work == work_id
-                    && env.value.repository == project.repository
-                    && env.value.base == project.base
-                    && input.environment_id.as_deref() == Some(&env.value.id)
+                env.work == work_id
+                    && env.repository == project.repository
+                    && env.base == project.base
+                    && input.environment_id.as_deref() == Some(&env.id)
                     && mandate.actions.contains(&action)
                     && feat == req_feat
                     && mandate.features.contains_feature_id(req_feat),
@@ -422,15 +417,15 @@ fn validate_tool_grant(
 }
 
 fn validate(state: &WorkState, input: &ExecutionInput) -> WorkResult<()> {
-    if state.binding() != input.run.work
-        || state.active_run.as_deref() != Some(&input.run.run_id)
-        || state.spec_revision != input.spec_revision
-        || state.control_revision != input.control_revision
-        || state.pause.is_some()
-        || state.outcome.is_some()
-        || !state.recovery.is_empty()
-        || state.execution_sealed
-        || state.stop_requested
+    let Some(binding) = input.run.work else {
+        return Err(WorkError::StaleExecution);
+    };
+    if !state.is_round_current(
+        binding,
+        &input.run.run_id,
+        input.spec_revision,
+        input.control_revision,
+    ) || state.execution_sealed
     {
         return Err(WorkError::StaleExecution);
     }
@@ -485,12 +480,12 @@ impl WorkAuthority {
         }
         let state = self.engine.store.work(self.id())?;
         validate(&state, &self.input).map_err(|_| ExecutionStop::Revoked)?;
-        let round: Stored<ExecutionRound> = self
+        let round: ExecutionRound = self
             .engine
             .store
             .require(&round_key(self.id(), &self.input.run.run_id))?;
         anyhow::ensure!(
-            round.value.status == RoundStatus::Delivered && round.value.history.is_some(),
+            round.status == RoundStatus::Delivered && round.history.is_some(),
             "work input has not been durably delivered"
         );
         let spec = self.engine.store.spec(self.id(), state.spec_revision)?;
@@ -633,11 +628,11 @@ impl ExecutionAuthority for WorkAuthority {
     async fn inputs_delivered(&self, history: RecordPin) -> anyhow::Result<()> {
         self.with_gate(move |owner, mut control| {
             let id = owner.id();
-            let round: Stored<ExecutionRound> = owner
+            let round: ExecutionRound = owner
                 .engine
                 .store
                 .require(&round_key(id, &owner.input.run.run_id))?;
-            if round.value.history.as_ref() == Some(&history) {
+            if round.history.as_ref() == Some(&history) {
                 owner.engine.store.state.confirm_durable()?;
                 if control.uncertain == Some(owner.delivered_operation()) {
                     control.uncertain = None;

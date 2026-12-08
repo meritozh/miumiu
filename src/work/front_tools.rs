@@ -201,12 +201,11 @@ impl ToolHandler for Query {
                 );
                 let (mut question, mut attention_version) = (None, None);
                 if let Some(id) = view.attention {
-                    if let Some(row) = runtime.store.get::<Attention>(&super::store::numbered(
+                    if let Some(attention) = runtime.store.get::<Attention>(&super::store::numbered(
                         work_id,
                         "attention",
                         id,
                     ))? {
-                        let attention = row.value;
                         text.push_str(&format!(
                             "\n待回答：{}\n{}\nattention={} revision={}",
                             attention.question,
@@ -224,12 +223,11 @@ impl ToolHandler for Query {
                     }
                 }
                 let delivery = if let Some(version) = view.current_delivery {
-                    if let Some(row) = runtime.store.get::<Delivery>(&super::store::numbered(
+                    if let Some(report) = runtime.store.get::<Delivery>(&super::store::numbered(
                         work_id,
                         "delivery",
                         version,
                     ))? {
-                        let report = row.value;
                         let body = self.intake.read_text(work_id, &report.report)?;
                         text.push_str(&format!("\n交付报告：\n{body}"));
                         Some(json!({"delivery":report,"text":body}))
