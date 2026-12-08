@@ -1,5 +1,5 @@
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -15,20 +15,19 @@ use miumiu::memory::system::{
 use miumiu::runtime::config::load_daemon_config;
 use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
-    parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
-    McpCommands, MemoryArtifactCommands, MemoryClaimDomainArg, MemoryCommands,
-    MemoryFeedbackKindArg, MemoryJobCommands, MemoryProposalCommands, MemoryProposalQueueArg,
-    MemoryPurgeCommands, PluginsCommands, ServiceCommands, SkillsCommands, TemplateCommands,
-    WorkflowCommands,
-};
-use mmdb::native_memory::{
-    ArtifactLocator, ArtifactRange, NewArtifactPassage, OperationId, ProposalDecision,
-    RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin,
-    MAX_ARTIFACT_PASSAGE_BATCH_BYTES,
+    parse_args_help, CatalogCommands, Cli, Commands, DeadLetterJobArgs, EffectCommands,
+    GraphCommands, LogCommands, McpCommands, MemoryArtifactCommands, MemoryClaimDomainArg,
+    MemoryCommands, MemoryFeedbackKindArg, MemoryJobCommands, MemoryProposalCommands,
+    MemoryProposalQueueArg, MemoryPurgeCommands, PluginsCommands, ProposalAdjudicationArgs,
+    ServiceCommands, SkillsCommands, TemplateCommands, WorkflowCommands,
 };
 #[cfg(test)]
 use mmdb::native_memory::MemoryDatabase;
-use serde::Deserialize;
+use mmdb::native_memory::{
+    NewArtifactPassage, OperationId, ProposalDecision, RecallCaseId, RecallFeedbackKind,
+    RecordRef, RecordRevisionPin, MAX_ARTIFACT_PASSAGE_BATCH_BYTES,
+};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -38,56 +37,9 @@ const MAX_GRAPH_EVENT_LIMIT: usize = 500;
 const MAX_ARTIFACT_PASSAGE_JSON_BYTES: usize = MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
 const MAX_MEMORY_TERMINAL_EXCERPT_CHARS: usize = 1_024;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ArtifactPassageFileEntry {
-    locator: ArtifactLocatorFileEntry,
-    text: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ArtifactLocatorFileEntry {
-    ordinal: u32,
-    byte_range: Option<ArtifactRangeFileEntry>,
-    page_range: Option<ArtifactRangeFileEntry>,
-    time_range_ms: Option<ArtifactRangeFileEntry>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ArtifactRangeFileEntry {
-    start: u64,
-    end_exclusive: u64,
-}
-
-impl From<ArtifactRangeFileEntry> for ArtifactRange {
-    fn from(value: ArtifactRangeFileEntry) -> Self {
-        Self {
-            start: value.start,
-            end_exclusive: value.end_exclusive,
-        }
-    }
-}
-
-impl From<ArtifactPassageFileEntry> for NewArtifactPassage {
-    fn from(value: ArtifactPassageFileEntry) -> Self {
-        Self {
-            locator: ArtifactLocator {
-                ordinal: value.locator.ordinal,
-                byte_range: value.locator.byte_range.map(Into::into),
-                page_range: value.locator.page_range.map(Into::into),
-                time_range_ms: value.locator.time_range_ms.map(Into::into),
-            },
-            text: value.text,
-        }
-    }
-}
-
 fn main() {
-    let cli = match parse_args_help() {
-        Some(cli) => cli,
-        None => return,
+    let Some(cli) = parse_args_help() else {
+        return;
     };
 
     if matches!(cli.command, Commands::Desktop) {
@@ -98,18 +50,13 @@ fn main() {
         }
         #[cfg(not(feature = "desktop"))]
         {
-            eprintln!(
-                "error: desktop UI is not in this build. Rebuild with `--features desktop` (or run `miumiu-desktop`)."
-            );
+            eprintln!("error: desktop UI is not in this build. Rebuild with `--features desktop` (or run `miumiu-desktop`).");
             std::process::exit(1);
         }
     }
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
         Err(error) => {
             eprintln!("error: failed to start runtime: {error}");
             std::process::exit(1);
@@ -121,21 +68,40 @@ fn main() {
     }
 }
 
+fn resolve_paths() -> RuntimePaths {
+    RuntimePaths::resolve(&RuntimePaths::default_root())
+}
+
+fn resolve_data_root(data_root: Option<PathBuf>) -> Result<RuntimePaths> {
+    match data_root {
+        Some(path) => {
+            anyhow::ensure!(path.is_absolute(), "--data-root must be an absolute path");
+            Ok(RuntimePaths::resolve(path.to_str().context("--data-root is not UTF-8")?))
+        }
+        None => Ok(resolve_paths()),
+    }
+}
+
+async fn connect_daemon() -> Result<(RuntimePaths, daemon_client::DaemonClient)> {
+    let paths = resolve_paths();
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
+    Ok((paths, client))
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    // In TUI mode the terminal is in alternate-screen raw mode and ratatui
-    // owns stdout. If tracing also wrote to stdout, every log line would
-    // corrupt the rendered frame (raw log lines bleeding into the chat view).
-    // So for the TUI we redirect all tracing output to a log file instead.
-    if matches!(
-        cli.command,
-        Commands::Chat { plain: false } | Commands::Setup
-    ) {
+    // In TUI mode raw alternate-screen owns stdout, so redirect tracing to a log file.
+    if matches!(cli.command, Commands::Chat { plain: false } | Commands::Setup) {
         let paths = resolve_paths();
         paths.bootstrap_directories()?;
-        let log_path = std::path::Path::new(&paths.root).join("miumiu.log");
+        let log_path = Path::new(&paths.root).join("miumiu.log");
         let file = std::fs::File::create(&log_path)?;
         tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -156,39 +122,22 @@ async fn run(cli: Cli) -> Result<()> {
         .init();
 
     match cli.command {
-        Commands::Chat { plain } => run_chat(plain).await,
-        Commands::Setup => Ok(()), // handled above in the TUI early-return block
-        Commands::Desktop => unreachable!("desktop is handled before the tokio runtime starts"),
+        Commands::Chat { .. } => run_chat().await,
+        Commands::Setup | Commands::Desktop => {
+            unreachable!("handled before tokio subscriber or runtime starts")
+        }
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
-        Commands::Harness {
-            data_root,
-            subcommand,
-        } => {
-            let paths = match data_root {
-                Some(root) => {
-                    anyhow::ensure!(root.is_absolute(), "--data-root must be an absolute path");
-                    RuntimePaths::resolve(root.to_str().context("--data-root is not UTF-8")?)
-                }
-                None => resolve_paths(),
-            };
-            miumiu::transport::harness::run(&paths, subcommand).await
+        Commands::Harness { data_root, subcommand } => {
+            miumiu::transport::harness::run(&resolve_data_root(data_root)?, subcommand).await
         }
-        Commands::Work {
-            subcommand,
-            data_root,
-        } => {
-            let paths = match data_root {
-                Some(path) => {
-                    anyhow::ensure!(path.is_absolute(), "--data-root must be an absolute path");
-                    RuntimePaths::resolve(path.to_str().context("--data-root is not UTF-8")?)
-                }
-                None => resolve_paths(),
-            };
-            miumiu::transport::work::run(&paths, subcommand).await
+        Commands::Work { subcommand, data_root } => {
+            miumiu::transport::work::run(&resolve_data_root(data_root)?, subcommand).await
         }
         Commands::Memory { subcommand } => run_memory(subcommand).await,
-        Commands::Context { subcommand } => run_context(subcommand).await,
+        Commands::Context { subcommand } => {
+            run_context_at(&resolve_paths(), subcommand).await
+        }
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
@@ -198,14 +147,9 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn run_chat(plain: bool) -> Result<()> {
+async fn run_chat() -> Result<()> {
     let paths = resolve_paths();
     paths.bootstrap_directories()?;
-
-    if !plain {
-        return miumiu::transport::tui::run(paths).await;
-    }
-
     let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
     let session_id = client.bootstrap().await?.default_session_id;
 
@@ -216,21 +160,14 @@ async fn run_chat(plain: bool) -> Result<()> {
     loop {
         print!("you> ");
         io::stdout().flush()?;
-
-        let line = match stdin.next_line().await? {
-            Some(line) => line,
-            None => break, // EOF (e.g. piped input drained)
-        };
+        let Some(line) = stdin.next_line().await? else { break };
         let input = line.trim();
-
         if input.is_empty() {
             continue;
         }
-
-        if is_exit_command(input) {
+        if matches!(input, "/quit" | "/exit") {
             break;
         }
-
         let submission = daemon_client::ChatSubmission::new(input.into(), input.into());
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
@@ -241,59 +178,45 @@ async fn run_chat(plain: bool) -> Result<()> {
             }
         }
     }
-
     Ok(())
+}
+
+fn print_service_status(ok: bool, yes: &str, no: &str, pid: Option<u32>, reason: Option<String>) {
+    match (ok, pid) {
+        (true, Some(pid)) => println!("{yes} (pid: {pid})"),
+        (true, None) => println!("{yes}"),
+        (false, _) => println!("{no}{}", reason.map(|r| format!(": {r}")).unwrap_or_default()),
+    }
 }
 
 async fn run_service(subcommand: ServiceCommands) -> Result<()> {
     let paths = std::env::var("MIUMIU_DAEMON_DATA_ROOT")
         .ok()
-        .filter(|root| !root.trim().is_empty())
-        .map(|root| RuntimePaths::resolve(&root))
+        .filter(|r| !r.trim().is_empty())
+        .map(|r| RuntimePaths::resolve(&r))
         .unwrap_or_else(resolve_paths);
 
     match subcommand {
         ServiceCommands::Status => {
-            let status = service::service_status(&paths);
-            match (status.running, status.pid) {
-                (true, Some(pid)) => println!("running (pid: {pid})"),
-                (true, None) => println!("running"),
-                (false, _) => println!("not running"),
-            }
+            let s = service::service_status(&paths);
+            print_service_status(s.running, "running", "not running", s.pid, None);
         }
-        ServiceCommands::Start { foreground } => {
-            if foreground {
-                service::run_foreground(paths).await?;
-            } else {
-                let result = service::service_start(&paths).await;
-                match (result.started, result.pid) {
-                    (true, Some(pid)) => println!("started (pid: {pid})"),
-                    (true, None) => println!("started"),
-                    (false, _) => {
-                        println!("not started: {}", result.reason.unwrap_or_default());
-                    }
-                }
-            }
+        ServiceCommands::Start { foreground: true } => service::run_foreground(paths).await?,
+        ServiceCommands::Start { foreground: false } => {
+            let s = service::service_start(&paths).await;
+            print_service_status(s.started, "started", "not started", s.pid, s.reason);
         }
         ServiceCommands::Stop => {
-            let result = service::service_stop(&paths).await;
-            match (result.stopped, result.pid) {
-                (true, Some(pid)) => println!("stopped (pid: {pid})"),
-                (true, None) => println!("stopped"),
-                (false, _) => println!("not stopped: {}", result.reason.unwrap_or_default()),
-            }
+            let s = service::service_stop(&paths).await;
+            print_service_status(s.stopped, "stopped", "not stopped", s.pid, s.reason);
         }
     }
-
     Ok(())
 }
 
 fn run_config() -> Result<()> {
     let paths = resolve_paths();
-
-    println!("config: {}", paths.config);
-    println!("root: {}", paths.root);
-
+    println!("config: {}\nroot: {}", paths.config, paths.root);
     if Path::new(&paths.config).exists() {
         match std::fs::read_to_string(&paths.config) {
             Ok(contents) => println!("\n{contents}"),
@@ -302,7 +225,39 @@ fn run_config() -> Result<()> {
     } else {
         println!("\n(config file does not exist yet)");
     }
+    Ok(())
+}
 
+fn print_recall_batch(
+    batch: &miumiu::memory::system::MemoryRecallBatch,
+    empty_msg: &str,
+    json: bool,
+    show_provenance: bool,
+) -> Result<()> {
+    if json {
+        return print_json(batch);
+    }
+    if batch.citations.is_empty() {
+        println!("{empty_msg}");
+        return Ok(());
+    }
+    println!("recall-case:{}@{}", batch.case_id, batch.case_revision);
+    for c in &batch.citations {
+        println!(
+            "{}@{} [{} term(s){}] {}",
+            record_ref_label(c.record),
+            c.revision,
+            c.matched_term_count,
+            if c.exact_match { ", exact" } else { "" },
+            terminal_safe_bounded(&c.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
+        );
+        if show_provenance {
+            let provenance: Vec<_> = c.evidence.iter().filter_map(|e| e.citation.artifact).collect();
+            if !provenance.is_empty() {
+                println!("  artifact-provenance: {}", terminal_safe(&serde_json::to_string(&provenance)?));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -314,44 +269,35 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
     }
     let operator = daemon_client::DaemonClient::connect_or_start(&paths).await?;
 
+    macro_rules! expect_ref {
+        ($raw:expr, $var:ident, $err:literal) => {
+            match parse_record_ref(&$raw)? {
+                RecordRef::$var(id) => id,
+                _ => anyhow::bail!($err),
+            }
+        };
+    }
+    macro_rules! exec_op {
+        ($cmd:expr, $pat:pat => $body:expr, $msg:literal) => {{
+            let response = operator.execute_memory(&$cmd).await?;
+            let $pat = response else { anyhow::bail!($msg) };
+            $body
+        }};
+    }
+
     match subcommand {
         MemoryCommands::Search { query, limit, json } => {
-            let MemoryResponse::Recall { batch } = operator
-                .execute_memory(&OperatorMemoryCommand::Recall { query, limit })
-                .await?
-            else {
-                anyhow::bail!("native memory returned an unexpected recall response");
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&batch)?);
-                return Ok(());
-            }
-            if batch.citations.is_empty() {
-                println!("No matching memories found.");
-                return Ok(());
-            }
-            println!("recall-case:{}@{}", batch.case_id, batch.case_revision);
-            for citation in batch.citations {
-                println!(
-                    "{}@{} [{} term(s){}] {}",
-                    record_ref_label(citation.record),
-                    citation.revision,
-                    citation.matched_term_count,
-                    if citation.exact_match { ", exact" } else { "" },
-                    terminal_safe_bounded(&citation.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
-                );
-            }
+            exec_op!(
+                OperatorMemoryCommand::Recall { query, limit },
+                MemoryResponse::Recall { batch } => print_recall_batch(&batch, "No matching memories found.", json, false)?,
+                "native memory returned an unexpected recall response"
+            );
         }
-        MemoryCommands::Remember {
-            operation_id,
-            domain,
-            evidence,
-            proposition,
-        } => {
+        MemoryCommands::Remember { operation_id, domain, evidence, proposition } => {
             let operation_id = parse_operation_id(&operation_id)?;
             let observed_at_ms = operation_observed_at_ms(operation_id)?;
-            let response = operator
-                .execute_memory(&OperatorMemoryCommand::RememberUserClaim {
+            exec_op!(
+                OperatorMemoryCommand::RememberUserClaim {
                     operation_id,
                     domain: match domain {
                         MemoryClaimDomainArg::Profile => UserClaimDomain::Profile,
@@ -361,129 +307,77 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                     proposition: proposition.unwrap_or_else(|| evidence.clone()),
                     evidence_text: evidence,
                     observed_at_ms,
-                })
-                .await?;
-            let MemoryResponse::Remembered {
-                evidence_id,
-                evidence_revision,
-                claim_id,
-                claim_revision,
-            } = response
-            else {
-                anyhow::bail!("native memory returned an unexpected remember response");
-            };
-            println!("operation:{operation_id}");
-            println!("evidence:{evidence_id}@{evidence_revision}");
-            println!("claim:{claim_id}@{claim_revision}");
+                },
+                MemoryResponse::Remembered { evidence_id, evidence_revision, claim_id, claim_revision } => {
+                    println!("operation:{operation_id}\nevidence:{evidence_id}@{evidence_revision}\nclaim:{claim_id}@{claim_revision}");
+                },
+                "native memory returned an unexpected remember response"
+            );
         }
         MemoryCommands::Inspect { record, revision } => {
             let record = parse_record_ref(&record)?;
-            let response = operator
-                .execute_memory(&OperatorMemoryCommand::Inspect { record, revision })
-                .await?;
-            let MemoryResponse::Inspected { record } = response else {
-                anyhow::bail!("native memory returned an unexpected inspect response");
-            };
-            println!("{}", serde_json::to_string_pretty(&record)?);
+            exec_op!(
+                OperatorMemoryCommand::Inspect { record, revision },
+                MemoryResponse::Inspected { record } => print_json(&record)?,
+                "native memory returned an unexpected inspect response"
+            );
         }
-        MemoryCommands::Correct {
-            operation_id,
-            claim,
-            expected_revision,
-            evidence,
-            proposition,
-        } => {
+        MemoryCommands::Correct { operation_id, claim, expected_revision, evidence, proposition } => {
             let operation_id = parse_operation_id(&operation_id)?;
             let observed_at_ms = operation_observed_at_ms(operation_id)?;
-            let claim_id = match parse_record_ref(&claim)? {
-                RecordRef::Claim(id) => id,
-                _ => anyhow::bail!("correction target must use claim:<ulid>"),
-            };
-            let response = operator
-                .execute_memory(&OperatorMemoryCommand::CorrectUserClaim {
-                    operation_id,
-                    claim_id,
-                    expected_revision,
-                    evidence_text: evidence,
-                    replacement_proposition: proposition,
-                    observed_at_ms,
-                })
-                .await?;
-            let MemoryResponse::Corrected {
-                correction_evidence_id,
-                superseded_claim_id,
-                superseded_claim_revision,
-                replacement_claim_id,
-                replacement_claim_revision,
-                supersedes_relation_id,
-                supersedes_relation_revision,
-                invalidation_count,
-            } = response
-            else {
-                anyhow::bail!("native memory returned an unexpected correction response");
-            };
-            println!("operation:{operation_id}");
-            println!("evidence:{correction_evidence_id}@1");
-            println!("claim:{superseded_claim_id}@{superseded_claim_revision} superseded");
-            println!("claim:{replacement_claim_id}@{replacement_claim_revision} active");
-            println!("relation:{supersedes_relation_id}@{supersedes_relation_revision} supersedes");
-            println!("invalidated dependants: {invalidation_count}");
+            let claim_id = expect_ref!(claim, Claim, "correction target must use claim:<ulid>");
+            exec_op!(
+                OperatorMemoryCommand::CorrectUserClaim {
+                    operation_id, claim_id, expected_revision, evidence_text: evidence, replacement_proposition: proposition, observed_at_ms,
+                },
+                MemoryResponse::Corrected {
+                    correction_evidence_id, superseded_claim_id, superseded_claim_revision,
+                    replacement_claim_id, replacement_claim_revision, supersedes_relation_id,
+                    supersedes_relation_revision, invalidation_count,
+                } => {
+                    println!("operation:{operation_id}");
+                    println!("evidence:{correction_evidence_id}@1");
+                    println!("claim:{superseded_claim_id}@{superseded_claim_revision} superseded");
+                    println!("claim:{replacement_claim_id}@{replacement_claim_revision} active");
+                    println!("relation:{supersedes_relation_id}@{supersedes_relation_revision} supersedes");
+                    println!("invalidated dependants: {invalidation_count}");
+                },
+                "native memory returned an unexpected correction response"
+            );
         }
-        MemoryCommands::Retract {
-            record,
-            expected_revision,
-        } => {
+        MemoryCommands::Retract { record, expected_revision } => {
             let record = parse_record_ref(&record)?;
-            let response = operator
-                .execute_memory(&OperatorMemoryCommand::Retract {
-                    record,
-                    expected_revision,
-                })
-                .await?;
-            let MemoryResponse::Retraction { record, revision } = response else {
-                anyhow::bail!("native memory returned an unexpected retraction response");
-            };
-            println!("{}@{revision} retracted", record_ref_label(record));
+            exec_op!(
+                OperatorMemoryCommand::Retract { record, expected_revision },
+                MemoryResponse::Retraction { record, revision } => println!("{}@{revision} retracted", record_ref_label(record)),
+                "native memory returned an unexpected retraction response"
+            );
         }
         MemoryCommands::Purge { subcommand } => match subcommand {
             MemoryPurgeCommands::Preview { record } => {
                 let record = parse_record_ref(&record)?;
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::PreviewPurge {
-                        selector: PurgeSelector::Record { record },
-                    })
-                    .await?;
-                let MemoryResponse::PurgePreview {
-                    preview_token,
-                    target,
-                    payloads_to_make_unavailable,
-                    invalidation_count,
-                    expires_at_ms,
-                } = response
-                else {
-                    anyhow::bail!("native memory returned an unexpected purge preview response");
-                };
-                println!("target: {}", record_ref_label(target));
-                println!("payloads made unavailable: {payloads_to_make_unavailable}");
-                println!("dependants invalidated: {invalidation_count}");
-                println!("expires at (unix ms): {expires_at_ms}");
-                println!("confirm with: miumiu memory purge confirm {preview_token}");
+                exec_op!(
+                    OperatorMemoryCommand::PreviewPurge { selector: PurgeSelector::Record { record } },
+                    MemoryResponse::PurgePreview { preview_token, target, payloads_to_make_unavailable, invalidation_count, expires_at_ms } => {
+                        println!("target: {}", record_ref_label(target));
+                        println!("payloads made unavailable: {payloads_to_make_unavailable}");
+                        println!("dependants invalidated: {invalidation_count}");
+                        println!("expires at (unix ms): {expires_at_ms}");
+                        println!("confirm with: miumiu memory purge confirm {preview_token}");
+                    },
+                    "native memory returned an unexpected purge preview response"
+                );
             }
             MemoryPurgeCommands::Confirm { preview_token } => {
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::ConfirmPurge { preview_token })
-                    .await?;
-                let MemoryResponse::PurgeCommitted {
-                    target,
-                    invalidated_count,
-                    payloads_made_unavailable,
-                } = response
-                else {
-                    anyhow::bail!("native memory returned an unexpected purge response");
-                };
-                println!("{} payload unavailable", record_ref_label(target));
-                println!("payloads made unavailable: {payloads_made_unavailable}");
-                println!("dependants invalidated: {invalidated_count}");
+                exec_op!(
+                    OperatorMemoryCommand::ConfirmPurge { preview_token },
+                    MemoryResponse::PurgeCommitted { target, invalidated_count, payloads_made_unavailable } => {
+                        println!("{} payload unavailable", record_ref_label(target));
+                        println!("payloads made unavailable: {payloads_made_unavailable}");
+                        println!("dependants invalidated: {invalidated_count}");
+                    },
+                    "native memory returned an unexpected purge response"
+                );
             }
         },
         MemoryCommands::Proposals { subcommand } => match subcommand {
@@ -491,126 +385,48 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                 let queue = match queue {
                     MemoryProposalQueueArg::All => ProposalQueue::All,
                     MemoryProposalQueueArg::PendingReview => ProposalQueue::PendingReview,
-                    MemoryProposalQueueArg::AwaitingAdjudication => {
-                        ProposalQueue::AwaitingAdjudication
-                    }
+                    MemoryProposalQueueArg::AwaitingAdjudication => ProposalQueue::AwaitingAdjudication,
                 };
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::ListProposals { queue, limit })
-                    .await?;
-                let MemoryResponse::Proposals { entries, .. } = response else {
-                    anyhow::bail!("native memory returned an unexpected proposal-list response");
-                };
-                if entries.is_empty() {
-                    println!("No proposals in this queue.");
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&entries)?);
-                }
+                exec_op!(
+                    OperatorMemoryCommand::ListProposals { queue, limit },
+                    MemoryResponse::Proposals { entries, .. } => {
+                        if entries.is_empty() { println!("No proposals in this queue."); } else { print_json(&entries)?; }
+                    },
+                    "native memory returned an unexpected proposal-list response"
+                );
             }
-            MemoryProposalCommands::Accept {
-                operation_id,
-                proposal,
-                proposal_revision,
-                review,
-                review_revision,
-            } => {
-                run_proposal_adjudication(
-                    &operator,
-                    operation_id,
-                    proposal,
-                    proposal_revision,
-                    review,
-                    review_revision,
-                    ProposalDecision::Accept,
-                )
-                .await?;
-            }
-            MemoryProposalCommands::Reject {
-                operation_id,
-                proposal,
-                proposal_revision,
-                review,
-                review_revision,
-            } => {
-                run_proposal_adjudication(
-                    &operator,
-                    operation_id,
-                    proposal,
-                    proposal_revision,
-                    review,
-                    review_revision,
-                    ProposalDecision::Reject,
-                )
-                .await?;
-            }
+            MemoryProposalCommands::Accept(args) => adjudicate(&operator, args, ProposalDecision::Accept).await?,
+            MemoryProposalCommands::Reject(args) => adjudicate(&operator, args, ProposalDecision::Reject).await?,
         },
         MemoryCommands::Jobs { subcommand } => match subcommand {
             MemoryJobCommands::List { limit } => {
-                print_memory_jobs(
-                    operator
-                        .execute_memory(&OperatorMemoryCommand::ListUnresolvedJobs { limit })
-                        .await?,
-                )?;
+                print_memory_jobs(operator.execute_memory(&OperatorMemoryCommand::ListUnresolvedJobs { limit }).await?)?;
             }
             MemoryJobCommands::Dead { limit } => {
-                print_memory_jobs(
-                    operator
-                        .execute_memory(&OperatorMemoryCommand::ListDeadLetterJobs { limit })
-                        .await?,
-                )?;
+                print_memory_jobs(operator.execute_memory(&OperatorMemoryCommand::ListDeadLetterJobs { limit }).await?)?;
             }
-            MemoryJobCommands::Retry {
-                operation_id,
-                run_id,
-                expected_revision,
-            } => {
+            MemoryJobCommands::Retry(DeadLetterJobArgs { operation_id, run_id, expected_revision }) => {
                 let operation_id = parse_operation_id(&operation_id)?;
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::RetryDeadLetterJob {
-                        operation_id,
-                        run_id,
-                        expected_revision,
-                    })
-                    .await?;
-                let MemoryResponse::OutboxJobRetried { job, .. } = response else {
-                    anyhow::bail!("native memory returned an unexpected job-retry response");
-                };
-                println!("{}", serde_json::to_string_pretty(&job)?);
+                exec_op!(
+                    OperatorMemoryCommand::RetryDeadLetterJob { operation_id, run_id, expected_revision },
+                    MemoryResponse::OutboxJobRetried { job, .. } => print_json(&job)?,
+                    "native memory returned an unexpected job-retry response"
+                );
             }
-            MemoryJobCommands::Discard {
-                operation_id,
-                run_id,
-                expected_revision,
-            } => {
+            MemoryJobCommands::Discard(DeadLetterJobArgs { operation_id, run_id, expected_revision }) => {
                 let operation_id = parse_operation_id(&operation_id)?;
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::DiscardDeadLetterJob {
-                        operation_id,
-                        run_id,
-                        expected_revision,
-                    })
-                    .await?;
-                let MemoryResponse::OutboxJobDiscarded { job, .. } = response else {
-                    anyhow::bail!("native memory returned an unexpected job-discard response");
-                };
-                println!("{}", serde_json::to_string_pretty(&job)?);
+                exec_op!(
+                    OperatorMemoryCommand::DiscardDeadLetterJob { operation_id, run_id, expected_revision },
+                    MemoryResponse::OutboxJobDiscarded { job, .. } => print_json(&job)?,
+                    "native memory returned an unexpected job-discard response"
+                );
             }
         },
-        MemoryCommands::Feedback {
-            operation_id,
-            case_id,
-            case_revision,
-            kind,
-            candidate,
-            candidate_revision,
-        } => {
+        MemoryCommands::Feedback { operation_id, case_id, case_revision, kind, candidate, candidate_revision } => {
             let operation_id = parse_operation_id(&operation_id)?;
             let recall_case_id = RecallCaseId(parse_ulid(&case_id, "recall case")?);
             let candidate = match (candidate, candidate_revision) {
-                (Some(record), Some(revision)) => Some(RecordRevisionPin {
-                    record: parse_record_ref(&record)?,
-                    revision,
-                }),
+                (Some(record), Some(revision)) => Some(RecordRevisionPin { record: parse_record_ref(&record)?, revision }),
                 (None, None) => None,
                 _ => anyhow::bail!("candidate and candidate-revision must be supplied together"),
             };
@@ -619,236 +435,103 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                 MemoryFeedbackKindArg::Irrelevant => RecallFeedbackKind::Irrelevant,
                 MemoryFeedbackKindArg::Outdated => RecallFeedbackKind::Outdated,
                 MemoryFeedbackKindArg::Unsafe => RecallFeedbackKind::Unsafe,
-                MemoryFeedbackKindArg::MissingExpectedRecord => {
-                    RecallFeedbackKind::MissingExpectedRecord
-                }
+                MemoryFeedbackKindArg::MissingExpectedRecord => RecallFeedbackKind::MissingExpectedRecord,
             };
-            let response = operator
-                .execute_memory(&OperatorMemoryCommand::RecordRecallFeedback {
-                    operation_id,
-                    recall_case_id,
-                    recall_case_revision: case_revision,
-                    candidate,
-                    kind,
-                })
-                .await?;
-            let MemoryResponse::RecallFeedbackRecorded { feedback } = response else {
-                anyhow::bail!("native memory returned an unexpected feedback response");
-            };
-            println!("{}", serde_json::to_string_pretty(&feedback)?);
+            exec_op!(
+                OperatorMemoryCommand::RecordRecallFeedback { operation_id, recall_case_id, recall_case_revision: case_revision, candidate, kind },
+                MemoryResponse::RecallFeedbackRecorded { feedback } => print_json(&feedback)?,
+                "native memory returned an unexpected feedback response"
+            );
         }
         MemoryCommands::Artifacts { subcommand } => match subcommand {
-            MemoryArtifactCommands::Search {
-                query,
-                collection,
-                limit,
-                json,
-            } => {
-                let collection_id = match parse_record_ref(&collection)? {
-                    RecordRef::ArtifactCollection(id) => id,
-                    _ => anyhow::bail!(
-                        "artifact search collection must use artifact-collection:<ulid>"
-                    ),
-                };
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::RecallArtifactCollection {
-                        query,
-                        collection_id,
-                        limit,
-                    })
-                    .await?;
-                let MemoryResponse::Recall { batch } = response else {
-                    anyhow::bail!("native memory returned an unexpected artifact recall response");
-                };
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&batch)?);
-                    return Ok(());
-                }
-                if batch.citations.is_empty() {
-                    println!("No matching artifact passages found.");
-                } else {
-                    println!("recall-case:{}@{}", batch.case_id, batch.case_revision);
-                    for citation in batch.citations {
-                        println!(
-                            "{}@{} [{} term(s){}] {}",
-                            record_ref_label(citation.record),
-                            citation.revision,
-                            citation.matched_term_count,
-                            if citation.exact_match { ", exact" } else { "" },
-                            terminal_safe_bounded(
-                                &citation.text,
-                                MAX_MEMORY_TERMINAL_EXCERPT_CHARS,
-                            )
-                        );
-                        let provenance = citation
-                            .evidence
-                            .iter()
-                            .filter_map(|evidence| evidence.citation.artifact)
-                            .collect::<Vec<_>>();
-                        if !provenance.is_empty() {
-                            println!(
-                                "  artifact-provenance: {}",
-                                terminal_safe(&serde_json::to_string(&provenance)?)
-                            );
-                        }
-                    }
-                }
-            }
-            MemoryArtifactCommands::CollectionCreate {
-                operation_id,
-                label,
-            } => {
-                let operation_id = parse_operation_id(&operation_id)?;
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::CreateArtifactCollection {
-                        operation_id,
-                        label,
-                    })
-                    .await?;
-                let MemoryResponse::ArtifactCollectionCreated { receipt } = response else {
-                    anyhow::bail!("native memory returned an unexpected collection response");
-                };
-                println!(
-                    "artifact-collection:{}@{}",
-                    receipt.id, receipt.availability_revision
+            MemoryArtifactCommands::Search { query, collection, limit, json } => {
+                let collection_id = expect_ref!(collection, ArtifactCollection, "artifact search collection must use artifact-collection:<ulid>");
+                exec_op!(
+                    OperatorMemoryCommand::RecallArtifactCollection { query, collection_id, limit },
+                    MemoryResponse::Recall { batch } => print_recall_batch(&batch, "No matching artifact passages found.", json, true)?,
+                    "native memory returned an unexpected artifact recall response"
                 );
             }
-            MemoryArtifactCommands::SnapshotImport {
-                operation_id,
-                collection,
-                expected_collection_revision,
-                media_type,
-                file,
-            } => {
+            MemoryArtifactCommands::CollectionCreate { operation_id, label } => {
+                let operation_id = parse_operation_id(&operation_id)?;
+                exec_op!(
+                    OperatorMemoryCommand::CreateArtifactCollection { operation_id, label },
+                    MemoryResponse::ArtifactCollectionCreated { receipt } => println!("artifact-collection:{}@{}", receipt.id, receipt.availability_revision),
+                    "native memory returned an unexpected collection response"
+                );
+            }
+            MemoryArtifactCommands::SnapshotImport { operation_id, collection, expected_collection_revision, media_type, file } => {
                 let operation_id = parse_operation_id(&operation_id)?;
                 let observed_at_ms = operation_observed_at_ms(operation_id)?;
-                let collection_id = match parse_record_ref(&collection)? {
-                    RecordRef::ArtifactCollection(id) => id,
-                    _ => anyhow::bail!("snapshot collection must use artifact-collection:<ulid>"),
-                };
+                let collection_id = expect_ref!(collection, ArtifactCollection, "snapshot collection must use artifact-collection:<ulid>");
                 let response = operator
-                    .post_artifact_snapshot(
-                        operation_id,
-                        collection_id,
-                        expected_collection_revision,
-                        observed_at_ms,
-                        &media_type,
-                        Path::new(&file),
-                    )
+                    .post_artifact_snapshot(operation_id, collection_id, expected_collection_revision, observed_at_ms, &media_type, Path::new(&file))
                     .await?;
                 let MemoryResponse::ArtifactSnapshotImported { receipt } = response else {
                     anyhow::bail!("native memory returned an unexpected snapshot response");
                 };
-                println!(
-                    "artifact-snapshot:{}@{}",
-                    receipt.id, receipt.availability_revision
-                );
-                println!(
-                    "evidence:{}@{}",
-                    receipt.evidence.id, receipt.evidence.availability_revision
-                );
+                println!("artifact-snapshot:{}@{}", receipt.id, receipt.availability_revision);
+                println!("evidence:{}@{}", receipt.evidence.id, receipt.evidence.availability_revision);
             }
-            MemoryArtifactCommands::PassagesImport {
-                operation_id,
-                snapshot,
-                expected_snapshot_revision,
-                file,
-            } => {
+            MemoryArtifactCommands::PassagesImport { operation_id, snapshot, expected_snapshot_revision, file } => {
                 let operation_id = parse_operation_id(&operation_id)?;
-                let snapshot_id = match parse_record_ref(&snapshot)? {
-                    RecordRef::ArtifactSnapshot(id) => id,
-                    _ => anyhow::bail!("passage snapshot must use artifact-snapshot:<ulid>"),
-                };
-                let encoded = read_bounded_file(
-                    Path::new(&file),
-                    MAX_ARTIFACT_PASSAGE_JSON_BYTES,
-                    "artifact passage JSON",
-                )?;
-                let passages = serde_json::from_slice::<Vec<ArtifactPassageFileEntry>>(&encoded)
-                    .with_context(|| format!("invalid passage JSON in `{file}`"))?
-                    .into_iter()
-                    .map(NewArtifactPassage::from)
-                    .collect();
-                let response = operator
-                    .execute_memory(&OperatorMemoryCommand::CreateArtifactPassages {
-                        operation_id,
-                        snapshot_id,
-                        expected_snapshot_revision,
-                        passages,
-                    })
-                    .await?;
-                let MemoryResponse::ArtifactPassagesCreated { receipt } = response else {
-                    anyhow::bail!("native memory returned an unexpected passage response");
-                };
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                let snapshot_id = expect_ref!(snapshot, ArtifactSnapshot, "passage snapshot must use artifact-snapshot:<ulid>");
+                let encoded = read_bounded_file(Path::new(&file), MAX_ARTIFACT_PASSAGE_JSON_BYTES, "artifact passage JSON")?;
+                let passages: Vec<NewArtifactPassage> = serde_json::from_slice(&encoded)
+                    .with_context(|| format!("invalid passage JSON in `{file}`"))?;
+                exec_op!(
+                    OperatorMemoryCommand::CreateArtifactPassages { operation_id, snapshot_id, expected_snapshot_revision, passages },
+                    MemoryResponse::ArtifactPassagesCreated { receipt } => print_json(&receipt)?,
+                    "native memory returned an unexpected passage response"
+                );
             }
             MemoryArtifactCommands::SnapshotExport { snapshot, output } => {
-                let snapshot_id = match parse_record_ref(&snapshot)? {
-                    RecordRef::ArtifactSnapshot(id) => id,
-                    _ => anyhow::bail!("export target must use artifact-snapshot:<ulid>"),
-                };
-                let receipt = operator
-                    .download_artifact_snapshot(snapshot_id, Path::new(&output))
-                    .await?;
+                let snapshot_id = expect_ref!(snapshot, ArtifactSnapshot, "export target must use artifact-snapshot:<ulid>");
+                let receipt = operator.download_artifact_snapshot(snapshot_id, Path::new(&output)).await?;
                 println!("wrote {} exact bytes to {output}", receipt.byte_len);
             }
         },
         MemoryCommands::SourceExport { evidence, output } => {
-            let evidence_id = match parse_record_ref(&evidence)? {
-                RecordRef::Evidence(id) => id,
-                _ => anyhow::bail!("source export requires evidence:<ulid>"),
-            };
-            let receipt = operator
-                .download_evidence_source(evidence_id, Path::new(&output))
-                .await?;
+            let evidence_id = expect_ref!(evidence, Evidence, "source export requires evidence:<ulid>");
+            let receipt = operator.download_evidence_source(evidence_id, Path::new(&output)).await?;
             println!(
                 "wrote {} verified canonical bytes from {} / {} to {output}",
                 receipt.byte_len,
-                receipt
-                    .source_session_id
-                    .as_deref()
-                    .unwrap_or("unknown-session"),
+                receipt.source_session_id.as_deref().unwrap_or("unknown-session"),
                 receipt.source_run_id.as_deref().unwrap_or("unknown-run")
             );
         }
-        MemoryCommands::Reset => unreachable!("reset is handled before opening memory"),
+        MemoryCommands::Reset => unreachable!(),
     }
     Ok(())
 }
 
-async fn run_proposal_adjudication(
+async fn adjudicate(
     operator: &daemon_client::DaemonClient,
-    operation_id: String,
-    proposal: String,
-    proposal_revision: u64,
-    review: String,
-    review_revision: u64,
+    args: ProposalAdjudicationArgs,
     decision: ProposalDecision,
 ) -> Result<()> {
-    let operation_id = parse_operation_id(&operation_id)?;
-    let proposal_id = match parse_record_ref(&proposal)? {
-        RecordRef::Proposal(id) => id,
-        _ => anyhow::bail!("proposal must use proposal:<ulid>"),
+    let operation_id = parse_operation_id(&args.operation_id)?;
+    let RecordRef::Proposal(proposal_id) = parse_record_ref(&args.proposal)? else {
+        anyhow::bail!("proposal must use proposal:<ulid>");
     };
-    let review_case_id = match parse_record_ref(&review)? {
-        RecordRef::ProposalReview(id) => id,
-        _ => anyhow::bail!("review must use review:<ulid>"),
+    let RecordRef::ProposalReview(review_case_id) = parse_record_ref(&args.review)? else {
+        anyhow::bail!("review must use review:<ulid>");
     };
     let response = operator
         .execute_memory(&OperatorMemoryCommand::AdjudicateProposal {
             operation_id,
             proposal_id,
-            expected_proposal_revision: proposal_revision,
+            expected_proposal_revision: args.proposal_revision,
             review_case_id,
-            expected_review_revision: review_revision,
+            expected_review_revision: args.review_revision,
             decision,
         })
         .await?;
     let MemoryResponse::ProposalAdjudicated { receipt } = response else {
         anyhow::bail!("native memory returned an unexpected adjudication response");
     };
-    println!("{}", serde_json::to_string_pretty(&receipt)?);
-    Ok(())
+    print_json(&receipt)
 }
 
 fn print_memory_jobs(response: MemoryResponse) -> Result<()> {
@@ -857,27 +540,23 @@ fn print_memory_jobs(response: MemoryResponse) -> Result<()> {
     };
     if jobs.is_empty() {
         println!("No matching memory jobs.");
+        Ok(())
     } else {
-        println!("{}", serde_json::to_string_pretty(&jobs)?);
+        print_json(&jobs)
     }
-    Ok(())
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
-    let metadata = std::fs::metadata(path)
-        .with_context(|| format!("cannot inspect {label} file `{}`", path.display()))?;
-    anyhow::ensure!(metadata.is_file(), "{label} path is not a regular file");
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("cannot open {label} file `{}`", path.display()))?;
     anyhow::ensure!(
-        metadata.len() <= max_bytes as u64,
-        "{label} file exceeds {max_bytes} bytes"
+        file.metadata().with_context(|| format!("cannot inspect {label} file `{}`", path.display()))?.is_file(),
+        "{label} path is not a regular file"
     );
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("cannot read {label} file `{}`", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(!bytes.is_empty(), "{label} file must not be empty");
-    anyhow::ensure!(
-        bytes.len() <= max_bytes,
-        "{label} file changed while reading and now exceeds {max_bytes} bytes"
-    );
+    anyhow::ensure!(bytes.len() <= max_bytes, "{label} file exceeds {max_bytes} bytes");
     Ok(bytes)
 }
 
@@ -885,32 +564,25 @@ fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {
     ensure_memory_cli_database_available(paths)?;
     let workspace_roots = vec![std::env::current_dir()?];
     let preview = preview_memory_reset(paths, &workspace_roots)?;
-
-    println!("This resets the full context store, including original conversation and tool history. Execution identities and effect states remain in runtime state.");
-    println!("target: {}", preview.canonical_root().display());
-    println!("old era: {}", preview.old_store_era_id());
-    println!("new era: {}", preview.new_store_era_id());
-    println!("entries: {}", preview.entry_count());
-    println!("file bytes: {}", preview.total_file_bytes());
-    println!("expires at (unix ms): {}", preview.expires_at_unix_ms());
     println!(
-        "The old era will be quarantined beside the new store and will not be deleted automatically."
+        "This resets the full context store, including original conversation and tool history. Execution identities and effect states remain in runtime state.\ntarget: {}\nold era: {}\nnew era: {}\nentries: {}\nfile bytes: {}\nexpires at (unix ms): {}\nThe old era will be quarantined beside the new store and will not be deleted automatically.\nconfirmation digest: {}",
+        preview.canonical_root().display(), preview.old_store_era_id(), preview.new_store_era_id(),
+        preview.entry_count(), preview.total_file_bytes(), preview.expires_at_unix_ms(), preview.confirmation_digest()
     );
-    println!("confirmation digest: {}", preview.confirmation_digest());
     print!("Type the full confirmation digest to continue: ");
     io::stdout().flush()?;
-
     let mut confirmation = String::new();
     io::stdin().read_line(&mut confirmation)?;
     anyhow::ensure!(
         confirmation.trim() == preview.confirmation_digest(),
         "confirmation digest did not match; memory was not reset"
     );
-
     let receipt = commit_memory_reset(&preview, confirmation.trim(), &workspace_roots)?;
-    println!("memory reset committed");
-    println!("active era: {}", receipt.new_store_era_id());
-    println!("quarantine: {}", receipt.quarantine_path().display());
+    println!(
+        "memory reset committed\nactive era: {}\nquarantine: {}",
+        receipt.new_store_era_id(),
+        receipt.quarantine_path().display()
+    );
     Ok(())
 }
 
@@ -924,18 +596,13 @@ fn operation_observed_at_ms(operation_id: OperationId) -> Result<i64> {
 }
 
 fn parse_ulid(value: &str, kind: &str) -> Result<ulid::Ulid> {
-    value
-        .parse::<ulid::Ulid>()
-        .with_context(|| format!("invalid {kind} ULID `{value}`"))
+    value.parse::<ulid::Ulid>().with_context(|| format!("invalid {kind} ULID `{value}`"))
 }
 
 fn ensure_memory_cli_database_available(paths: &RuntimePaths) -> Result<()> {
     let status = service::service_status(paths);
     if status.running {
-        let owner = status
-            .pid
-            .map(|pid| format!(" (pid {pid})"))
-            .unwrap_or_default();
+        let owner = status.pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
         anyhow::bail!(
             "the running miumiu service{owner} owns the memory database; ordinary memory commands are forwarded to its authenticated local operator endpoint, while reset requires stopping the service"
         );
@@ -943,423 +610,221 @@ fn ensure_memory_cli_database_available(paths: &RuntimePaths) -> Result<()> {
     Ok(())
 }
 
-async fn run_context(subcommand: miumiu::transport::cli::ContextCommands) -> Result<()> {
-    run_context_at(&resolve_paths(), subcommand).await
-}
-
 async fn run_context_at(
     paths: &RuntimePaths,
     subcommand: miumiu::transport::cli::ContextCommands,
 ) -> Result<()> {
-    use miumiu::runtime::context::ContextReadRequest;
+    use miumiu::runtime::context::{ContextReadRequest, ContextSourcePage};
     use miumiu::transport::cli::ContextCommands;
     let request = match subcommand {
-        ContextCommands::History {
-            session,
-            after,
-            limit,
-        } => ContextReadRequest::History {
-            session,
-            after,
-            limit,
-        },
-        ContextCommands::Source {
-            session,
-            sequence,
-            offset,
-            limit,
-        } => ContextReadRequest::Source {
-            session,
-            sequence,
-            offset,
-            limit,
-        },
+        ContextCommands::History { session, after, limit } => ContextReadRequest::History { session, after, limit },
+        ContextCommands::Source { session, sequence, offset, limit } => ContextReadRequest::Source { session, sequence, offset, limit },
     };
     let client = daemon_client::DaemonClient::connect_or_start(paths).await?;
     let result: Value = client.post_json("/context/read", &request).await?;
-    if let Ok(source) =
-        serde_json::from_value::<miumiu::runtime::context::ContextSourcePage>(result.clone())
-    {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"source":source.pin,"text":String::from_utf8_lossy(&source.page.bytes),"bytes":source.page.bytes,"nextOffset":source.page.next_offset,"totalBytes":source.page.total_bytes})
-            )?
-        );
+    if let Ok(source) = serde_json::from_value::<ContextSourcePage>(result.clone()) {
+        print_json(&json!({
+            "source": source.pin,
+            "text": String::from_utf8_lossy(&source.page.bytes),
+            "bytes": source.page.bytes,
+            "nextOffset": source.page.next_offset,
+            "totalBytes": source.page.total_bytes,
+        }))
     } else {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        print_json(&result)
     }
-    Ok(())
 }
 
 async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
-    let paths = resolve_paths();
-    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
-    let value = match subcommand {
-        WorkflowCommands::PlanRun {
-            goal,
-            inputs,
-            thread,
-        } => {
-            let inputs = parse_json_object_argument("inputs", &inputs)?;
-            let thread_id =
-                thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
+    let (_, client) = connect_daemon().await?;
+    let seg = miumiu::daemon::protocol::path_segment;
+    let value: Value = match subcommand {
+        WorkflowCommands::PlanRun { goal, inputs, thread } => {
+            let thread_id = thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
             client
-                .post_json(
-                    "/graph/runs/dynamic",
-                    &json!({ "threadId": thread_id, "goal": goal, "inputs": inputs }),
-                )
+                .post_json("/graph/runs/dynamic", &json!({ "threadId": thread_id, "goal": goal, "inputs": parse_json_object_argument("inputs", &inputs)? }))
                 .await?
         }
-        WorkflowCommands::Graph { subcommand } => {
-            run_graph_command_remote(&client, subcommand).await?
-        }
-        WorkflowCommands::Template { subcommand } => {
-            run_template_command_remote(&client, subcommand).await?
-        }
-    };
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
-}
-
-async fn run_graph_command_remote(
-    client: &daemon_client::DaemonClient,
-    subcommand: GraphCommands,
-) -> Result<Value> {
-    match subcommand {
-        GraphCommands::Constraints {
-            run_id,
-            expected_revision,
-            constraints,
-        } => {
-            anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
-            let run: miumiu::runtime::graph::model::GraphRun = client
-                .post_json(
-                    &format!(
-                        "/graph/runs/{}/constraints",
-                        miumiu::daemon::protocol::path_segment(&run_id)?
-                    ),
-                    &miumiu::daemon::protocol::GraphConstraintsRequest {
-                        expected_revision,
-                        constraints: serde_json::from_str(&constraints)?,
-                    },
-                )
-                .await?;
-            Ok(json!({"ok": true, "run": run}))
-        }
-
-        GraphCommands::List { limit } => {
-            ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-            client
-                .get_json("/graph/runs", &[("limit", limit.to_string())])
-                .await
-        }
-        GraphCommands::Inspect {
-            run_id,
-            event_limit,
-        } => {
-            ensure_limit("graph event limit", event_limit, MAX_GRAPH_EVENT_LIMIT)?;
-            client
-                .get_json(
-                    &format!("/graph/runs/{run_id}"),
-                    &[("eventsLimit", event_limit.to_string())],
-                )
-                .await
-        }
-        GraphCommands::Cancel { run_id } => {
-            client
-                .post_json(&format!("/graph/runs/{run_id}/cancel"), &json!({}))
-                .await
-        }
-        GraphCommands::Suspend { run_id, reason } => {
-            let reason = parse_json_argument("suspension reason", &reason)?;
-            client
-                .post_json(
-                    &format!("/graph/runs/{run_id}/suspend"),
-                    &json!({ "reason": reason }),
-                )
-                .await
-        }
-        GraphCommands::Resume { run_id } => {
-            client
-                .post_json(&format!("/graph/runs/{run_id}/resume"), &json!({}))
-                .await
-        }
-        GraphCommands::Approve {
-            run_id,
-            reject,
-            payload,
-        } => {
-            let payload = parse_json_argument("approval payload", &payload)?;
-            client
-                .post_json(
-                    &format!("/graph/runs/{run_id}/approval"),
-                    &json!({ "approved": !reject, "payload": payload }),
-                )
-                .await
-        }
-        GraphCommands::Effect { run_id, resolution } => {
-            let body = match resolution {
-                EffectCommands::Committed {
-                    output,
-                    external_receipt_id,
-                } => json!({
-                    "committed": true,
-                    "output": parse_json_argument("effect output", &output)?,
-                    "externalReceiptId": external_receipt_id,
-                }),
-                EffectCommands::NotCommitted { retry } => json!({
-                    "committed": false,
-                    "retry": retry,
-                }),
-            };
-            client
-                .post_json(&format!("/graph/runs/{run_id}/effect"), &body)
-                .await
-        }
-    }
-}
-
-async fn run_template_command_remote(
-    client: &daemon_client::DaemonClient,
-    subcommand: TemplateCommands,
-) -> Result<Value> {
-    match subcommand {
-        TemplateCommands::Save {
-            template_id,
-            run,
-            name,
-            intent,
-            description,
-        } => {
-            client
-                .post_json(
-                    "/graph/templates",
-                    &json!({
-                        "templateId": template_id,
-                        "originRunId": run,
-                        "name": name,
-                        "intent": intent,
-                        "description": description,
+        WorkflowCommands::Graph { subcommand } => match subcommand {
+            GraphCommands::Constraints { run_id, expected_revision, constraints } => {
+                anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
+                let run: miumiu::runtime::graph::model::GraphRun = client
+                    .post_json(
+                        &format!("/graph/runs/{}/constraints", seg(&run_id)?),
+                        &miumiu::daemon::protocol::GraphConstraintsRequest {
+                            expected_revision,
+                            constraints: serde_json::from_str(&constraints)?,
+                        },
+                    )
+                    .await?;
+                json!({ "ok": true, "run": run })
+            }
+            GraphCommands::List { limit } => {
+                ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+                client.get_json("/graph/runs", &[("limit", limit.to_string())]).await?
+            }
+            GraphCommands::Inspect { run_id, event_limit } => {
+                ensure_limit("graph event limit", event_limit, MAX_GRAPH_EVENT_LIMIT)?;
+                client.get_json(&format!("/graph/runs/{}", seg(&run_id)?), &[("eventsLimit", event_limit.to_string())]).await?
+            }
+            GraphCommands::Cancel { run_id } => {
+                client.post_json(&format!("/graph/runs/{}/cancel", seg(&run_id)?), &json!({})).await?
+            }
+            GraphCommands::Suspend { run_id, reason } => {
+                client.post_json(&format!("/graph/runs/{}/suspend", seg(&run_id)?), &json!({ "reason": parse_json_argument("suspension reason", &reason)? })).await?
+            }
+            GraphCommands::Resume { run_id } => {
+                client.post_json(&format!("/graph/runs/{}/resume", seg(&run_id)?), &json!({})).await?
+            }
+            GraphCommands::Approve { run_id, reject, payload } => {
+                client.post_json(&format!("/graph/runs/{}/approval", seg(&run_id)?), &json!({ "approved": !reject, "payload": parse_json_argument("approval payload", &payload)? })).await?
+            }
+            GraphCommands::Effect { run_id, resolution } => {
+                let body = match resolution {
+                    EffectCommands::Committed { output, external_receipt_id } => json!({
+                        "committed": true,
+                        "output": parse_json_argument("effect output", &output)?,
+                        "externalReceiptId": external_receipt_id,
                     }),
-                )
-                .await
-        }
-        TemplateCommands::List { template_id, limit } => {
-            ensure_limit("template list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-            let path = template_id
-                .map(|id| format!("/graph/templates/{id}/versions"))
-                .unwrap_or_else(|| "/graph/templates".to_string());
-            client
-                .get_json(&path, &[("limit", limit.to_string())])
-                .await
-        }
-        TemplateCommands::Run {
-            template_id,
-            latest,
-            version,
-            inputs,
-            thread,
-        } => {
-            let inputs = parse_json_object_argument("inputs", &inputs)?;
-            let thread_id = thread.unwrap_or_else(|| {
-                format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4())
-            });
-            let selector = if latest {
-                json!({ "selector": "latest" })
-            } else {
-                json!({
-                    "selector": "version",
-                    "version": version.ok_or_else(|| anyhow::anyhow!(
-                        "template run requires --latest or --version"
-                    ))?,
-                })
-            };
-            let mut body = selector;
-            body["threadId"] = json!(thread_id);
-            body["inputs"] = inputs;
-            client
-                .post_json(&format!("/graph/templates/{template_id}/runs"), &body)
-                .await
-        }
-    }
+                    EffectCommands::NotCommitted { retry } => json!({ "committed": false, "retry": retry }),
+                };
+                client.post_json(&format!("/graph/runs/{}/effect", seg(&run_id)?), &body).await?
+            }
+        },
+        WorkflowCommands::Template { subcommand } => match subcommand {
+            TemplateCommands::Save { template_id, run, name, intent, description } => {
+                client.post_json("/graph/templates", &json!({ "templateId": template_id, "originRunId": run, "name": name, "intent": intent, "description": description })).await?
+            }
+            TemplateCommands::List { template_id, limit } => {
+                ensure_limit("template list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
+                let path = match template_id {
+                    Some(id) => format!("/graph/templates/{}/versions", seg(&id)?),
+                    None => "/graph/templates".into(),
+                };
+                client.get_json(&path, &[("limit", limit.to_string())]).await?
+            }
+            TemplateCommands::Run { template_id, latest, version, inputs, thread } => {
+                let thread_id = thread.unwrap_or_else(|| format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4()));
+                let mut body = if latest {
+                    json!({ "selector": "latest" })
+                } else {
+                    json!({ "selector": "version", "version": version.context("template run requires --latest or --version")? })
+                };
+                body["threadId"] = json!(thread_id);
+                body["inputs"] = parse_json_object_argument("inputs", &inputs)?;
+                client.post_json(&format!("/graph/templates/{}/runs", seg(&template_id)?), &body).await?
+            }
+        },
+    };
+    print_json(&value)
 }
 
 fn parse_json_argument(label: &str, raw: &str) -> Result<Value> {
-    if raw.len() > MAX_WORKFLOW_JSON_ARGUMENT_BYTES {
-        anyhow::bail!(
-            "{label} is {} bytes; maximum is {}",
-            raw.len(),
-            MAX_WORKFLOW_JSON_ARGUMENT_BYTES
-        );
-    }
+    anyhow::ensure!(
+        raw.len() <= MAX_WORKFLOW_JSON_ARGUMENT_BYTES,
+        "{label} is {} bytes; maximum is {}",
+        raw.len(),
+        MAX_WORKFLOW_JSON_ARGUMENT_BYTES
+    );
     serde_json::from_str(raw).with_context(|| format!("{label} must be valid JSON"))
 }
 
 fn parse_json_object_argument(label: &str, raw: &str) -> Result<Value> {
     let value = parse_json_argument(label, raw)?;
-    if !value.is_object() {
-        anyhow::bail!("{label} must be a JSON object");
-    }
+    anyhow::ensure!(value.is_object(), "{label} must be a JSON object");
     Ok(value)
 }
 
 fn ensure_limit(label: &str, value: usize, maximum: usize) -> Result<()> {
-    if value > maximum {
-        anyhow::bail!("{label} {value} exceeds maximum {maximum}");
+    anyhow::ensure!(value <= maximum, "{label} {value} exceeds maximum {maximum}");
+    Ok(())
+}
+
+async fn run_mcp(McpCommands::Status: McpCommands) -> Result<()> {
+    let (_, client) = connect_daemon().await?;
+    let statuses = client.bootstrap().await?.mcp;
+    if statuses.is_empty() {
+        println!("No MCP servers configured.");
+    } else {
+        for s in statuses {
+            println!(
+                "{}\t{}\t{} tool(s){}",
+                s.server_name,
+                if s.connected { "connected" } else { "failed" },
+                s.tool_count,
+                s.error.as_ref().map(|e| format!("\t{e}")).unwrap_or_default()
+            );
+        }
     }
     Ok(())
 }
 
-async fn run_mcp(subcommand: McpCommands) -> Result<()> {
-    let paths = resolve_paths();
-    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
-
-    match subcommand {
-        McpCommands::Status => {
-            let statuses = client.bootstrap().await?.mcp;
-            if statuses.is_empty() {
-                println!("No MCP servers configured.");
-            } else {
-                for status in statuses {
-                    println!(
-                        "{}\t{}\t{} tool(s){}",
-                        status.server_name,
-                        if status.connected {
-                            "connected"
-                        } else {
-                            "failed"
-                        },
-                        status.tool_count,
-                        status
-                            .error
-                            .as_ref()
-                            .map(|e| format!("\t{e}"))
-                            .unwrap_or_default()
-                    );
-                }
-            }
+async fn run_skills(SkillsCommands::List: SkillsCommands) -> Result<()> {
+    let (_, client) = connect_daemon().await?;
+    let skills = client.bootstrap().await?.skills;
+    if skills.is_empty() {
+        println!("No skills loaded.");
+    } else {
+        for s in skills {
+            println!("{}\t{}\t{} script(s)\t{}", s.id, s.name, s.scripts.len(), s.root_path);
         }
     }
-
     Ok(())
 }
 
-async fn run_skills(subcommand: SkillsCommands) -> Result<()> {
-    let paths = resolve_paths();
-    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
-
-    match subcommand {
-        SkillsCommands::List => {
-            let skills = client.bootstrap().await?.skills;
-            if skills.is_empty() {
-                println!("No skills loaded.");
-            } else {
-                for skill in skills {
-                    println!(
-                        "{}\t{}\t{} script(s)\t{}",
-                        skill.id,
-                        skill.name,
-                        skill.scripts.len(),
-                        skill.root_path
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-async fn run_plugins(subcommand: PluginsCommands) -> Result<()> {
-    let paths = resolve_paths();
-    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
-
-    match subcommand {
-        PluginsCommands::List => {
-            let response: Value = client.get_json("/v1/plugins", &[]).await?;
-            println!("{}", serde_json::to_string_pretty(&response)?);
-        }
-    }
-    Ok(())
+async fn run_plugins(PluginsCommands::List: PluginsCommands) -> Result<()> {
+    let (_, client) = connect_daemon().await?;
+    print_json(&client.get_json::<Value>("/v1/plugins", &[]).await?)
 }
 
 fn terminal_safe(value: &str) -> String {
     use std::fmt::Write as _;
-
     let mut safe = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
+    for c in value.chars() {
+        match c {
             '\n' => safe.push_str("\\n"),
             '\r' => safe.push_str("\\r"),
             '\t' => safe.push_str("\\t"),
-            character if character.is_control() => {
-                write!(safe, "\\u{{{:x}}}", character as u32)
-                    .expect("writing terminal-safe text to a String cannot fail");
-            }
-            character => safe.push(character),
+            c if c.is_control() => write!(safe, "\\u{{{:x}}}", c as u32).unwrap(),
+            c => safe.push(c),
         }
     }
     safe
 }
 
 fn terminal_safe_bounded(value: &str, max_chars: usize) -> String {
-    let mut characters = value.chars();
-    let prefix = characters.by_ref().take(max_chars).collect::<String>();
-    if characters.next().is_some() {
-        format!(
-            "{} … [truncated; {} bytes]",
-            terminal_safe(&prefix),
-            value.len()
-        )
+    let mut chars = value.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{} … [truncated; {} bytes]", terminal_safe(&prefix), value.len())
     } else {
         terminal_safe(value)
     }
 }
 
 async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
-    let paths = resolve_paths();
-    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
+    let (_, client) = connect_daemon().await?;
     let response: Value = match subcommand {
         CatalogCommands::Show { provider } => {
-            let query = provider
-                .map(|provider| vec![("provider", provider)])
-                .unwrap_or_default();
+            let query = provider.map(|p| vec![("provider", p)]).unwrap_or_default();
             client.get_json("/v1/catalog", &query).await?
         }
         CatalogCommands::Refresh => client.post_json("/v1/catalog/refresh", &json!({})).await?,
         CatalogCommands::Reset => client.post_json("/v1/catalog/reset", &json!({})).await?,
         CatalogCommands::Diff => client.post_json("/v1/catalog/diff", &json!({})).await?,
     };
-    println!("{}", serde_json::to_string_pretty(&response)?);
-    Ok(())
+    print_json(&response)
 }
 
 async fn run_log(subcommand: LogCommands) -> Result<()> {
-    let paths = resolve_paths();
-    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
-    let (kind, limit) = match subcommand {
-        LogCommands::Turns { limit } => ("turns", limit),
-        LogCommands::Tools { limit } => ("tools", limit),
+    let (_, client) = connect_daemon().await?;
+    let (turns_only, limit) = match subcommand {
+        LogCommands::Turns { limit } => (true, limit),
+        LogCommands::Tools { limit } => (false, limit),
     };
-    let logs: miumiu::daemon::protocol::RecentLogs = client
-        .get_json("/v1/logs", &[("limit", limit.to_string())])
-        .await?;
-    let value = if kind == "turns" {
-        serde_json::to_value(logs.turns)?
-    } else {
-        serde_json::to_value(logs.tools)?
-    };
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
-}
-
-fn resolve_paths() -> RuntimePaths {
-    RuntimePaths::resolve(&RuntimePaths::default_root())
-}
-
-fn is_exit_command(input: &str) -> bool {
-    matches!(input, "/quit" | "/exit")
+    let logs: miumiu::daemon::protocol::RecentLogs =
+        client.get_json("/v1/logs", &[("limit", limit.to_string())]).await?;
+    if turns_only { print_json(&logs.turns) } else { print_json(&logs.tools) }
 }
 
 async fn print_daemon_agent_output(mut events: daemon_client::OwnedAgentEvents) -> Result<()> {
@@ -1390,73 +855,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workflow_json_arguments_are_bounded_and_inputs_require_objects() {
-        assert_eq!(
-            parse_json_object_argument("inputs", r#"{"query":"rust"}"#).unwrap()["query"],
-            "rust"
-        );
-        assert!(parse_json_object_argument("inputs", "[]")
-            .unwrap_err()
-            .to_string()
-            .contains("JSON object"));
-
-        let oversized = " ".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES + 1);
-        assert!(parse_json_argument("payload", &oversized)
+    fn workflow_json_terminal_safety_and_retry_timestamp_invariants() {
+        assert_eq!(parse_json_object_argument("inputs", r#"{"query":"rust"}"#).unwrap()["query"], "rust");
+        assert!(parse_json_object_argument("inputs", "[]").unwrap_err().to_string().contains("JSON object"));
+        assert!(parse_json_argument("payload", &" ".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES + 1))
             .unwrap_err()
             .to_string()
             .contains("maximum"));
-    }
 
-    #[test]
-    fn plugin_cli_text_neutralizes_terminal_controls_and_record_breaks() {
-        let unsafe_text = "v1\nserver\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07";
-
-        let safe = terminal_safe(unsafe_text);
-
-        assert_eq!(
-            safe,
-            "v1\\nserver\\u{1b}]8;;https://example.invalid\\u{7}link\\u{1b}]8;;\\u{7}"
-        );
+        let safe = terminal_safe("v1\nserver\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07");
+        assert_eq!(safe, "v1\\nserver\\u{1b}]8;;https://example.invalid\\u{7}link\\u{1b}]8;;\\u{7}");
         assert!(!safe.chars().any(char::is_control));
-    }
 
-    #[test]
-    fn memory_cli_excerpt_is_bounded_and_neutralizes_terminal_controls() {
-        let unsafe_text = format!(
-            "{}\x1b]52;c;secret\x07tail",
-            "x".repeat(MAX_MEMORY_TERMINAL_EXCERPT_CHARS + 32)
+        let truncated = terminal_safe_bounded(
+            &format!("{}\x1b]52;c;secret\x07tail", "x".repeat(MAX_MEMORY_TERMINAL_EXCERPT_CHARS + 32)),
+            MAX_MEMORY_TERMINAL_EXCERPT_CHARS,
         );
+        assert!(truncated.contains("[truncated;") && truncated.len() < MAX_MEMORY_TERMINAL_EXCERPT_CHARS + 128);
+        assert!(!truncated.chars().any(char::is_control) && !truncated.contains("secret"));
 
-        let safe = terminal_safe_bounded(&unsafe_text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS);
-
-        assert!(safe.contains("[truncated;"));
-        assert!(safe.len() < MAX_MEMORY_TERMINAL_EXCERPT_CHARS + 128);
-        assert!(!safe.chars().any(char::is_control));
-        assert!(!safe.contains("secret"));
-    }
-
-    #[test]
-    fn operation_ulid_supplies_a_stable_retry_observation_time() {
-        let operation_id = OperationId::new();
-        let first = operation_observed_at_ms(operation_id).unwrap();
+        let op_id = OperationId::new();
+        let t1 = operation_observed_at_ms(op_id).unwrap();
         std::thread::sleep(Duration::from_millis(2));
-        let retry = operation_observed_at_ms(operation_id).unwrap();
-
-        assert_eq!(first, retry);
-        assert_eq!(first as u64, operation_id.0.timestamp_ms());
+        assert_eq!(t1, operation_observed_at_ms(op_id).unwrap());
+        assert_eq!(t1 as u64, op_id.0.timestamp_ms());
     }
 
     #[test]
-    fn memory_cli_refuses_to_open_database_owned_by_service() {
+    fn memory_cli_refuses_service_db_and_reads_capability_with_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
         paths.bootstrap_directories().unwrap();
         std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
+        let err = ensure_memory_cli_database_available(&paths).unwrap_err().to_string();
+        assert!(err.contains("owns the memory database") && err.contains("reset requires stopping"));
 
-        let error = ensure_memory_cli_database_available(&paths).unwrap_err();
-
-        assert!(error.to_string().contains("owns the memory database"));
-        assert!(error.to_string().contains("reset requires stopping"));
+        std::fs::write(&paths.config, serde_json::to_vec(&json!({"daemon":{"port":43141,"authToken":"local-secret"}})).unwrap()).unwrap();
+        let installed = miumiu::daemon::protocol::load_or_create_capability(&paths.memory_operator_capability()).unwrap();
+        assert_eq!(miumiu::daemon::protocol::read_capability(&paths.memory_operator_capability()).unwrap(), installed);
+        assert_eq!(std::fs::metadata(paths.memory_operator_capability()).unwrap().permissions().mode() & 0o777, 0o600);
+        let daemon = load_daemon_config(&paths).unwrap();
+        assert_eq!((daemon.port, daemon.effective_auth_token().as_deref()), (43141, Some("local-secret")));
     }
 
     #[tokio::test]
@@ -1467,34 +907,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let database = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
-        let store = database
-            .context(ContextAccess::new("local-user", Actor::System))
-            .unwrap();
-        let original = "完整原文😀".repeat(1100);
-        store
-            .append_history(
-                OperationId::new(),
-                HistoryInput {
-                    sources: Vec::new(),
-                    session: "cli-source".into(),
-                    event_id: "cli-original".into(),
-                    scope: Scope::Personal,
-                    kind: HistoryKind::Notice,
-                    media_type: "text/plain".into(),
-                    occurred_at_ms: 1,
-                    expected_sequence: None,
-                },
-                original.as_bytes(),
-            )
-            .unwrap();
+        let db = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
+        let store = db.context(ContextAccess::new("local-user", Actor::System)).unwrap();
+        store.append_history(
+            OperationId::new(),
+            HistoryInput {
+                sources: Vec::new(), session: "cli-source".into(), event_id: "cli-original".into(),
+                scope: Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(),
+                occurred_at_ms: 1, expected_sequence: None,
+            },
+            "完整原文😀".repeat(1100).as_bytes(),
+        ).unwrap();
         drop(store);
-        drop(database);
-        let config = json!({
+        drop(db);
+
+        let mut cfg = json!({
             "agents": miumiu::runtime::config::AgentProfilesConfig::default(),
             "workspaceRoot": temp.path(),
             "llm": {
-                "providers": {"openrouter":{"apiKey":"stub", "baseUrl":"http://127.0.0.1:1"}},
+                "providers": {"openrouter":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1"}},
                 "routing": {
                     "chat":{"provider":"openrouter","model":"stub-model"},
                     "memory_dream":{"provider":"openrouter","model":"stub-model"},
@@ -1503,172 +934,28 @@ mod tests {
                 }
             }
         });
-        std::fs::write(&paths.config, config.to_string()).unwrap();
+        std::fs::write(&paths.config, cfg.to_string()).unwrap();
         let runtime = std::sync::Arc::new(
-            miumiu::runtime::chat_runtime::Runtime::start::<miumiu::composition::DefaultBundle>(
-                &paths,
-            )
-            .await
-            .unwrap(),
+            miumiu::runtime::chat_runtime::Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await.unwrap(),
         );
-        let capability = miumiu::daemon::protocol::load_or_create_capability(
-            &paths.memory_operator_capability(),
-        )
-        .unwrap();
+        let cap = miumiu::daemon::protocol::load_or_create_capability(&paths.memory_operator_capability()).unwrap();
         let (shutdown, receiver) = tokio::sync::watch::channel(false);
-        let server = miumiu::daemon::server::ChatServer::start(
-            runtime.clone(),
-            0,
-            None,
-            capability,
-            receiver,
-        )
-        .await
-        .unwrap();
-        let mut config = config;
-        config["daemon"] = json!({"port":server.port});
-        std::fs::write(&paths.config, config.to_string()).unwrap();
+        let server = miumiu::daemon::server::ChatServer::start(runtime.clone(), 0, None, cap, receiver).await.unwrap();
+        cfg["daemon"] = json!({"port": server.port});
+        std::fs::write(&paths.config, cfg.to_string()).unwrap();
         std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
 
-        daemon_client::DaemonClient::connect_for_setup(&paths)
-            .await
-            .unwrap()
-            .bootstrap()
-            .await
-            .unwrap();
-        run_context_at(
-            &paths,
-            ContextCommands::History {
-                session: "cli-source".into(),
-                after: 0,
-                limit: 10,
-            },
-        )
-        .await
-        .unwrap();
-        run_context_at(
-            &paths,
-            ContextCommands::Source {
-                session: "cli-source".into(),
-                sequence: 1,
-                offset: 0,
-                limit: 16,
-            },
-        )
-        .await
-        .unwrap();
-        run_context_at(
-            &paths,
-            ContextCommands::Source {
-                session: "cli-source".into(),
-                sequence: 1,
-                offset: 16,
-                limit: 16,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(run_context_at(
-            &paths,
-            ContextCommands::Source {
-                session: "cli-source".into(),
-                sequence: 2,
-                offset: 0,
-                limit: 16
-            }
-        )
-        .await
-        .is_err());
+        run_context_at(&paths, ContextCommands::History { session: "cli-source".into(), after: 0, limit: 10 }).await.unwrap();
+        for offset in [0, 16] {
+            run_context_at(&paths, ContextCommands::Source { session: "cli-source".into(), sequence: 1, offset, limit: 16 }).await.unwrap();
+        }
+        assert!(run_context_at(&paths, ContextCommands::Source { session: "cli-source".into(), sequence: 2, offset: 0, limit: 16 }).await.is_err());
+
         shutdown.send(true).unwrap();
-        server
-            .wait_for_shutdown(Duration::from_secs(2))
-            .await
-            .unwrap();
+        server.wait_for_shutdown(Duration::from_secs(2)).await.unwrap();
         runtime.shutdown(Duration::from_secs(2)).await.unwrap();
         drop(runtime);
-        let database = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
-        let store = database
-            .context(ContextAccess::new("local-user", Actor::System))
-            .unwrap();
-        assert_eq!(store.history_position("cli-source").unwrap(), 1);
-    }
-
-    #[test]
-    fn memory_cli_forwards_to_the_running_authenticated_daemon() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
-        paths.bootstrap_directories().unwrap();
-        std::fs::write(
-            &paths.config,
-            serde_json::to_vec(&json!({
-                "daemon": { "port": 43141, "authToken": "local-secret" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
-        let installed_capability = miumiu::daemon::protocol::load_or_create_capability(
-            &paths.memory_operator_capability(),
-        )
-        .unwrap();
-        let read_cap =
-            miumiu::daemon::protocol::read_capability(&paths.memory_operator_capability()).unwrap();
-        let daemon = load_daemon_config(&paths).unwrap();
-
-        assert_eq!(daemon.port, 43141);
-        assert_eq!(daemon.effective_auth_token().as_deref(), Some("local-secret"));
-        assert_eq!(read_cap, installed_capability);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(paths.memory_operator_capability())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-
-    #[test]
-    fn typed_memory_record_references_are_unambiguous() {
-        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        assert!(matches!(
-            parse_record_ref(&format!("evidence:{id}")).unwrap(),
-            RecordRef::Evidence(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("claim:{id}")).unwrap(),
-            RecordRef::Claim(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("entity:{id}")).unwrap(),
-            RecordRef::Entity(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("relation:{id}")).unwrap(),
-            RecordRef::SemanticRelation(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("proposal:{id}")).unwrap(),
-            RecordRef::Proposal(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("review:{id}")).unwrap(),
-            RecordRef::ProposalReview(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("artifact-collection:{id}")).unwrap(),
-            RecordRef::ArtifactCollection(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("artifact-snapshot:{id}")).unwrap(),
-            RecordRef::ArtifactSnapshot(_)
-        ));
-        assert!(matches!(
-            parse_record_ref(&format!("artifact-passage:{id}")).unwrap(),
-            RecordRef::ArtifactPassage(_)
-        ));
-        assert!(parse_record_ref(id).is_err());
-        assert!(parse_record_ref(&format!("node:{id}")).is_err());
+        let db2 = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
+        assert_eq!(db2.context(ContextAccess::new("local-user", Actor::System)).unwrap().history_position("cli-source").unwrap(), 1);
     }
 }

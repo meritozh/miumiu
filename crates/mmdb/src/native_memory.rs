@@ -421,12 +421,14 @@ pub struct ArtifactSnapshotReceipt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactRange {
     pub start: u64,
     pub end_exclusive: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactLocator {
     pub ordinal: u32,
     pub byte_range: Option<ArtifactRange>,
@@ -435,6 +437,7 @@ pub struct ArtifactLocator {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewArtifactPassage {
     pub locator: ArtifactLocator,
     pub text: String,

@@ -10,7 +10,6 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
 use ratatui::Terminal;
 
 use super::state::{SkillEntry, TuiTerminal};
@@ -33,12 +32,15 @@ pub(crate) fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn rect_contains(rect: Rect, position: (u16, u16)) -> bool {
-    let (x, y) = position;
-    x >= rect.x
-        && x < rect.x.saturating_add(rect.width)
-        && y >= rect.y
-        && y < rect.y.saturating_add(rect.height)
+pub(crate) fn char_byte_index(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+pub(crate) fn neutralize_markdown_fence(text: &str) -> String {
+    text.replace("```", "`\\`\\`")
 }
 
 pub(crate) fn truncate(text: &str, width: usize) -> String {
@@ -54,60 +56,6 @@ pub(crate) fn truncate(text: &str, width: usize) -> String {
 /// Terminal-cell width used by wrapping, truncation, and cursor placement.
 pub(crate) fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
-}
-
-/// Word-aware text wrapping: break at spaces when possible so words aren't
-/// split mid-character. Falls back to hard-breaking only when a single word
-/// is wider than `max_width`. Returns one string per visual line.
-pub(crate) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 {
-        return text.split('\n').map(|s| s.to_string()).collect();
-    }
-
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        if paragraph.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-
-        let mut current = String::new();
-        let mut current_width = 0;
-
-        for word in paragraph.split(' ') {
-            let word_width = display_width(word);
-            if word_width > max_width {
-                if !current.is_empty() {
-                    lines.push(std::mem::take(&mut current));
-                    current_width = 0;
-                }
-                for character in word.chars() {
-                    let character_width = display_width(&character.to_string());
-                    if current_width > 0 && current_width + character_width > max_width {
-                        lines.push(std::mem::take(&mut current));
-                        current_width = 0;
-                    }
-                    current.push(character);
-                    current_width += character_width;
-                }
-            } else if current_width == 0 {
-                current.push_str(word);
-                current_width = word_width;
-            } else if current_width + 1 + word_width <= max_width {
-                current.push(' ');
-                current.push_str(word);
-                current_width += 1 + word_width;
-            } else {
-                lines.push(std::mem::take(&mut current));
-                current.push_str(word);
-                current_width = word_width;
-            }
-        }
-
-        lines.push(current);
-    }
-
-    lines
 }
 
 pub(crate) fn trim_vec<T>(items: &mut Vec<T>, max_len: usize) {
@@ -205,73 +153,37 @@ pub(crate) fn extract_agent_mention(input: &str, agents: &[String]) -> (Option<S
 }
 
 #[cfg(test)]
+pub(crate) fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+    buf.content.iter().map(|cell| cell.symbol()).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn lines_text(lines: Vec<ratatui::text::Line<'_>>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|l| l.spans.into_iter().map(|s| s.content.into_owned()).collect())
+        .collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn extract_agent_mention_splits_routed_input() {
-        let agents = vec!["main".to_string(), "planner".to_string()];
-        let (agent, content) = extract_agent_mention("@planner summarize this thread", &agents);
-        assert_eq!(agent.as_deref(), Some("planner"));
-        assert_eq!(content, "summarize this thread");
-    }
-
-    #[test]
-    fn extract_agent_mention_keeps_regular_input() {
-        let agents = vec!["main".to_string()];
-        let (agent, content) = extract_agent_mention("hello world", &agents);
-        assert!(agent.is_none());
-        assert_eq!(content, "hello world");
-    }
-
-    #[test]
-    fn extract_agent_mention_keeps_file_reference_input() {
-        let agents = vec!["main".to_string()];
-        let (agent, content) = extract_agent_mention("@Cargo.toml explain this", &agents);
-        assert!(agent.is_none());
-        assert_eq!(content, "@Cargo.toml explain this");
-    }
-
-    #[test]
-    fn truncate_appends_ellipsis_when_needed() {
+    fn extract_agent_mention_and_width_helpers() {
+        let agents = vec!["main".into(), "planner".into()];
+        assert_eq!(
+            extract_agent_mention("@planner summarize", &agents),
+            (Some("planner".into()), "summarize".into())
+        );
+        for regular in ["hello world", "@Cargo.toml explain this"] {
+            assert_eq!(extract_agent_mention(regular, &agents), (None, regular.into()));
+        }
         assert_eq!(truncate("abcdef", 3), "abc...");
         assert_eq!(truncate("abc", 3), "abc");
-    }
-
-    #[test]
-    fn display_width_counts_ascii_and_wide_chars() {
-        assert_eq!(display_width("hello"), 5);
-        assert_eq!(display_width("你好"), 4);
-        assert_eq!(display_width("hi你"), 4);
-        assert_eq!(display_width("─"), 1);
-        assert_eq!(display_width("e\u{301}"), 1);
-        assert_eq!(display_width(""), 0);
-    }
-
-    #[test]
-    fn wrap_text_breaks_at_word_boundaries() {
-        let lines = wrap_text("hello world foo", 8);
-        assert_eq!(lines, vec!["hello", "world", "foo"]);
-    }
-
-    #[test]
-    fn wrap_text_handles_long_words() {
-        let lines = wrap_text("supercalifragilistic", 5);
-        assert_eq!(lines, vec!["super", "calif", "ragil", "istic"]);
-    }
-
-    #[test]
-    fn wrap_text_preserves_empty_lines() {
-        let lines = wrap_text("a\n\nb", 10);
-        assert_eq!(lines, vec!["a", "", "b"]);
-    }
-
-    #[test]
-    fn wrap_text_counts_cjk_width() {
-        // Each CJK char counts as width 2, so "你好" = width 4 fits on one
-        // line, then "世界" wraps to the next.
-        let lines = wrap_text("你好 世界", 4);
-        assert_eq!(lines, vec!["你好", "世界"]);
+        for (s, w) in [("hello", 5), ("你好", 4), ("hi你", 4), ("─", 1), ("e\u{301}", 1), ("", 0)] {
+            assert_eq!(display_width(s), w);
+        }
     }
 
     #[test]

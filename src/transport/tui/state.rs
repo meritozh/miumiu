@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -13,10 +12,8 @@ use tokio::sync::mpsc;
 use super::slash::SlashRegistry;
 use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::daemon::client::DaemonClient;
-use crate::daemon::protocol::{ModelSummary, RhaiWorkflowSummary, SessionSnapshot};
-use crate::features::FeatureSnapshot;
-use crate::llm::registry::KeySource;
-use crate::llm::types::{ProviderId, RouteConfig};
+use crate::daemon::protocol::{ModelSummary, ProviderSummary, RhaiWorkflowSummary, SessionSnapshot};
+use crate::llm::types::RouteConfig;
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use miumiu_contracts::progress::{TaskEvent, TaskInfo};
 
@@ -29,9 +26,6 @@ pub(crate) const MAX_SUB_AGENTS_ENTRIES: usize = 32;
 pub(crate) const MAX_INPUT_HISTORY_ENTRIES: usize = 100;
 pub(crate) const MAX_COMPOSER_INPUT_ROWS: usize = 6;
 
-/// Maximum number of slash completion items shown in the popup at once.
-/// The popup is a virtual list: if there are more matches, the user can
-/// scroll through them with Up/Down (or the mouse wheel).
 pub(crate) const SLASH_MAX_VISIBLE: usize = 10;
 pub(crate) const FILE_MAX_VISIBLE: usize = 10;
 pub(crate) const SESSION_MAX_VISIBLE: usize = 6;
@@ -54,22 +48,78 @@ pub(crate) enum FocusPane {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ProviderSummary {
-    pub(crate) id: ProviderId,
-    pub(crate) key_source: KeySource,
-    pub(crate) enabled: bool,
-    pub(crate) model_count: usize,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct SessionPickerEntry {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) preview: String,
-    pub(crate) status: String,
     pub(crate) turn_count: usize,
     pub(crate) updated_at_ts: u64,
-    pub(crate) live: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PopupList<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) selected: usize,
+    pub(crate) scroll: usize,
+}
+
+impl<T> Default for PopupList<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+        }
+    }
+}
+
+impl<T> PopupList<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub(crate) fn set_items(&mut self, items: Vec<T>) {
+        self.items = items;
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        self.scroll = 0;
+    }
+
+    pub(crate) fn select_next(&mut self) {
+        if !self.items.is_empty() {
+            self.selected = (self.selected + 1) % self.items.len();
+        }
+    }
+
+    pub(crate) fn select_prev(&mut self) {
+        if !self.items.is_empty() {
+            self.selected = self.selected.checked_sub(1).unwrap_or(self.items.len() - 1);
+        }
+    }
+
+    pub(crate) fn clamp_scroll(&mut self, visible: usize) {
+        let total = self.items.len();
+        if total == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let visible = visible.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible {
+            self.scroll = self.selected - visible + 1;
+        }
+        self.scroll = self.scroll.min(total.saturating_sub(visible));
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -77,9 +127,7 @@ pub(crate) struct LayoutState {
     pub(crate) conversation: Rect,
     pub(crate) right_panel: Rect,
     pub(crate) input: Rect,
-    pub(crate) slash_popup: Rect,
-    pub(crate) session_popup: Rect,
-    pub(crate) detail_overlay: Rect,
+    pub(crate) active_popup: Rect,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +151,18 @@ pub(crate) struct DetailOverlay {
     pub(crate) max_scroll: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArmedConfirmation {
+    Clear,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingOp {
+    Turn(u64),
+    Daemon(u64),
+}
+
 pub(crate) enum AppEvent {
     Harness(String, crate::daemon::harness::SessionHarnessView),
     Conversation(ConversationEvent),
@@ -120,20 +180,17 @@ pub(crate) enum AppEvent {
     },
     TurnFinished {
         client_turn_id: u64,
-        result: Result<()>,
+        result: Result<(), String>,
     },
     Crossterm(crossterm::event::Event),
 }
 
 pub(crate) struct ChatTuiApp {
     pub(crate) daemon: Arc<DaemonClient>,
-    pub(crate) bundle_name: String,
     pub(crate) harness: crate::daemon::harness::SessionHarnessView,
     pub(crate) next_harness: crate::harness::HarnessSelection,
     pub(crate) inspected_attempt: Option<(crate::harness::ledger::AttemptKey, u64)>,
     pub(crate) retry_submission: Option<crate::daemon::client::ChatSubmission>,
-    pub(crate) feature_snapshot: FeatureSnapshot,
-    pub(crate) workspace_root: PathBuf,
     pub(crate) tools: Vec<crate::agent::types::AgentTool>,
     pub(crate) models: Vec<ModelSummary>,
     pub(crate) chat_route: Option<RouteConfig>,
@@ -146,39 +203,25 @@ pub(crate) struct ChatTuiApp {
     pub(crate) activity: Vec<String>,
     pub(crate) tasks: Vec<TaskInfo>,
     pub(crate) sub_agents: Vec<SubAgentInfo>,
-    /// Provider snapshot built from the registry at startup and refreshed by
-    /// `/reload` for the runtime settings that command supports.
     pub(crate) providers: Vec<ProviderSummary>,
     pub(crate) input: String,
     pub(crate) cursor: usize,
     pub(crate) input_history: Vec<String>,
     pub(crate) history_index: Option<usize>,
     pub(crate) history_draft: String,
-    /// First visible logical line in the conversation view. Clamped to
-    /// `[0, conversation_max_scroll]` during draw.
     pub(crate) conversation_scroll: usize,
-    /// Cached upper bound for `conversation_scroll`, computed each draw so the
-    /// scroll methods can clamp without re-measuring the transcript.
     pub(crate) conversation_max_scroll: usize,
     pub(crate) right_panel_scroll: usize,
-    /// When true, new assistant output auto-scrolls the conversation to the
-    /// bottom. Set to false when the user manually scrolls up; back to true
-    /// when they scroll to the bottom again.
     pub(crate) follow_latest: bool,
-    /// Whether the right-hand panel (sub-agents, tasks, providers, activity)
-    /// is expanded. Collapsed by default for a clean chat view.
     pub(crate) panel_visible: bool,
     pub(crate) focus: FocusPane,
-    /// The daemon-owned active session selected by this TUI client.
     pub(crate) active_session: String,
     pub(crate) session_conversations: HashMap<String, Vec<ConversationTurnRecord>>,
     pub(crate) known_sessions: Vec<String>,
     pub(crate) session_picker_open: bool,
     pub(crate) session_picker_query: String,
     pub(crate) session_picker_entries: Vec<SessionPickerEntry>,
-    pub(crate) session_picker_matches: Vec<SessionPickerEntry>,
-    pub(crate) session_picker_selected: usize,
-    pub(crate) session_picker_scroll: usize,
+    pub(crate) session_picker: PopupList<SessionPickerEntry>,
     pub(crate) redo_inputs: Vec<String>,
     pub(crate) active_skill: Option<String>,
     pub(crate) active_agent: Option<String>,
@@ -190,27 +233,124 @@ pub(crate) struct ChatTuiApp {
     pub(crate) conversation_hits: Vec<ConversationHit>,
     pub(crate) conversation_block_layouts: Vec<ConversationBlockLayout>,
     pub(crate) detail_overlay: Option<DetailOverlay>,
-    pub(crate) pending: bool,
-    pub(crate) next_client_turn_id: u64,
-    pub(crate) pending_turn_id: Option<u64>,
-    pub(crate) next_daemon_operation_id: u64,
-    pub(crate) pending_daemon_operation_id: Option<u64>,
-    pub(crate) clear_armed_until: Option<Instant>,
-    pub(crate) quit_armed_until: Option<Instant>,
+    pub(crate) pending_op: Option<PendingOp>,
+    pub(crate) next_op_id: u64,
+    pub(crate) armed: Option<(ArmedConfirmation, Instant)>,
     pub(crate) should_quit: bool,
     pub(crate) skills: Vec<SkillEntry>,
     pub(crate) agents: Vec<String>,
     pub(crate) slash_registry: SlashRegistry,
-    pub(crate) slash_matches: Vec<super::slash::SlashEntry>,
-    pub(crate) slash_selected: usize,
-    /// First visible item in the slash completion popup's scroll window.
-    /// The popup is a virtual list: only a window of up to
-    /// `SLASH_MAX_VISIBLE` items is rendered, and this offset tracks which
-    /// item the window starts at.
-    pub(crate) slash_scroll: usize,
-    pub(crate) file_candidates: Vec<String>,
-    pub(crate) file_candidates_loaded: bool,
-    pub(crate) file_matches: Vec<String>,
-    pub(crate) file_selected: usize,
-    pub(crate) file_scroll: usize,
+    pub(crate) slash_popup: PopupList<super::slash::SlashEntry>,
+    pub(crate) file_candidates: Option<Vec<String>>,
+    pub(crate) file_popup: PopupList<String>,
+}
+
+impl ChatTuiApp {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending_op.is_some()
+    }
+
+    pub(crate) fn next_op_id(&mut self) -> u64 {
+        self.next_op_id = self.next_op_id.wrapping_add(1);
+        self.next_op_id
+    }
+
+    pub(crate) fn armed_as(&self, kind: ArmedConfirmation, now: Instant) -> bool {
+        matches!(self.armed, Some((k, deadline)) if k == kind && deadline >= now)
+    }
+
+    pub(crate) fn next_confirmation_deadline(&self) -> Option<Instant> {
+        self.armed.map(|(_, deadline)| deadline)
+    }
+
+    pub(crate) fn expire_confirmations(&mut self, now: Instant) {
+        if self.armed.is_some_and(|(_, deadline)| deadline <= now) {
+            self.armed = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stub_app() -> ChatTuiApp {
+    use crate::daemon::protocol::DaemonBootstrap;
+    use crate::features::FeatureSnapshot;
+    use crate::llm::registry::{KeySource, ModelSource};
+    use crate::llm::types::{
+        Capabilities, Modalities, Modality, ModelInfo, ModelLimit, ProviderId,
+    };
+    use crate::memory::paths::RuntimePaths;
+    use crate::runtime::metrics::MetricsSnapshot;
+
+    let bootstrap = DaemonBootstrap {
+        api_version: 1,
+        process_id: 1,
+        bundle_name: "standard".to_string(),
+        compiled_features: Vec::new(),
+        data_root: ".".to_string(),
+        workspace_root: ".".to_string(),
+        default_session_id: "default".to_string(),
+        feature_snapshot: FeatureSnapshot::default(),
+        tools: Vec::new(),
+        projects: Vec::new(),
+        sessions: Vec::new(),
+        tasks: Vec::new(),
+        sub_agents: Vec::new(),
+        providers: vec![ProviderSummary {
+            id: ProviderId::OpenRouter,
+            key_source: KeySource::Config,
+            enabled: true,
+            authenticated: true,
+            model_count: 1,
+        }],
+        models: vec![ModelSummary {
+            info: ModelInfo {
+                id: "vendor/model".to_string(),
+                name: "Model".to_string(),
+                provider: ProviderId::OpenRouter,
+                family: None,
+                limit: ModelLimit {
+                    context: 4096,
+                    output: 512,
+                    input: None,
+                },
+                capabilities: Capabilities {
+                    tools: true,
+                    reasoning: true,
+                    attachment: false,
+                    modalities: Modalities {
+                        input: vec![Modality::Text],
+                        output: vec![Modality::Text],
+                    },
+                },
+                cost: None,
+            },
+            source: ModelSource::UserOverride,
+            selectable: true,
+        }],
+        chat_route: Some(RouteConfig {
+            provider: "openrouter".to_string(),
+            model: "vendor/model".to_string(),
+            fallback: None,
+            reasoning_effort: None,
+        }),
+        metrics: MetricsSnapshot {
+            uptime_secs: 0,
+            turns_processed: 0,
+            tool_calls: 0,
+            tool_errors: 0,
+            memory_writes: 0,
+            memory_reads: 0,
+            dream_cycles: 0,
+            tokens_used: 0,
+            active_turns: 0,
+        },
+        mcp: Vec::new(),
+        skills: Vec::new(),
+        rhai_workflows: Vec::new(),
+    };
+    ChatTuiApp::new(
+        Arc::new(DaemonClient::disconnected_for_test()),
+        bootstrap,
+        RuntimePaths::resolve("."),
+    )
 }

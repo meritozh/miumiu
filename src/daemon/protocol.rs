@@ -485,15 +485,6 @@ pub struct WorkspaceFiles {
     pub files: Vec<String>,
 }
 
-#[cfg(test)]
-pub(crate) async fn bootstrap_for_test(
-    runtime: &crate::runtime::chat_runtime::Runtime,
-) -> DaemonBootstrap {
-    crate::daemon::server::build_bootstrap(runtime)
-        .await
-        .expect("bootstrap for test")
-}
-
 /// Duplicate /chat responses identify the original Run and durable receipts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

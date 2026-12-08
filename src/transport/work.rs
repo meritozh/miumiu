@@ -114,6 +114,20 @@ pub struct PageArgs {
     pub limit: usize,
 }
 #[derive(Args)]
+pub struct CursorArgs {
+    #[arg(long)]
+    pub after: Option<String>,
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+}
+#[derive(Args)]
+pub struct SliceArgs {
+    #[arg(long, default_value_t = 0)]
+    pub offset: u64,
+    #[arg(long, default_value_t = 65536)]
+    pub limit: usize,
+}
+#[derive(Args)]
 pub struct ArtifactArgs {
     pub id: WorkId,
     pub artifact_id: String,
@@ -153,10 +167,8 @@ pub enum WorkCommands {
     List {
         #[arg(long)]
         phase: Option<String>,
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
+        #[command(flatten)]
+        cursor: CursorArgs,
     },
     Show {
         id: WorkId,
@@ -165,12 +177,7 @@ pub enum WorkCommands {
     },
     Events(PageArgs),
     Inputs(PageArgs),
-    Attention {
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-    },
+    Attention(CursorArgs),
     Decisions(PageArgs),
     Deliveries(PageArgs),
     Cycles(PageArgs),
@@ -218,18 +225,14 @@ pub enum WorkCommands {
     /// Discover saved artifact names, versions, exact pins and provenance.
     Artifacts {
         id: WorkId,
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
+        #[command(flatten)]
+        cursor: CursorArgs,
     },
     Artifact {
         #[command(flatten)]
         artifact: ArtifactArgs,
-        #[arg(long, default_value_t = 0)]
-        offset: u64,
-        #[arg(long, default_value_t = 65536)]
-        limit: usize,
+        #[command(flatten)]
+        slice: SliceArgs,
     },
     Export {
         #[command(flatten)]
@@ -243,10 +246,8 @@ pub enum WorkCommands {
         id: WorkId,
         #[arg(long)]
         pin_file: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        offset: u64,
-        #[arg(long, default_value_t = 65536)]
-        limit: usize,
+        #[command(flatten)]
+        slice: SliceArgs,
     },
 }
 
@@ -287,17 +288,20 @@ async fn mutate(
     };
     print(&client.work_command(args.id, &request).await?)
 }
+async fn get_print<T: serde::de::DeserializeOwned + Serialize>(
+    client: &DaemonClient,
+    path: &str,
+    query: &[(&str, String)],
+) -> anyhow::Result<()> {
+    print(&client.get_json::<T>(path, query).await?)
+}
 async fn page(client: &DaemonClient, args: PageArgs, resource: &str) -> anyhow::Result<()> {
-    let result: WorkQueryResult = client
-        .get_json(
-            &format!("/v1/work-items/{}/{resource}", args.id),
-            &[
-                ("after", args.after.to_string()),
-                ("limit", args.limit.to_string()),
-            ],
-        )
-        .await?;
-    print(&result)
+    get_print::<WorkQueryResult>(
+        client,
+        &format!("/v1/work-items/{}/{resource}", args.id),
+        &[("after", args.after.to_string()), ("limit", args.limit.to_string())],
+    )
+    .await
 }
 fn list_query(after: Option<String>, limit: usize, phase: Option<String>) -> Vec<(&'static str, String)> {
     let mut query = vec![("limit", limit.to_string())];
@@ -333,17 +337,12 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
             after,
             limit,
         } => {
-            print(
-                &client
-                    .get_json::<Page<SessionGoal>>(
-                        &format!(
-                            "/v1/sessions/{}/goals",
-                            crate::daemon::protocol::path_segment(&session)?
-                        ),
-                        &list_query(after, limit, None),
-                    )
-                    .await?,
+            get_print::<Page<SessionGoal>>(
+                &client,
+                &format!("/v1/sessions/{}/goals", crate::daemon::protocol::path_segment(&session)?),
+                &list_query(after, limit, None),
             )
+            .await
         }
         WorkCommands::ReviewPlan { request, decision } => {
             mutate(
@@ -355,23 +354,16 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
             )
             .await
         }
-        WorkCommands::List {
-            phase,
-            after,
-            limit,
-        } => {
-            print(
-                &client
-                    .get_json::<WorkQueryResult>("/v1/work-items", &list_query(after, limit, phase))
-                    .await?,
+        WorkCommands::List { phase, cursor } => {
+            get_print::<WorkQueryResult>(
+                &client,
+                "/v1/work-items",
+                &list_query(cursor.after, cursor.limit, phase),
             )
+            .await
         }
         WorkCommands::Show { id, follow } => {
-            print(
-                &client
-                    .get_json::<WorkQueryResult>(&format!("/v1/work-items/{id}"), &[])
-                    .await?,
-            )?;
+            get_print::<WorkQueryResult>(&client, &format!("/v1/work-items/{id}"), &[]).await?;
             if follow {
                 follow_work(&client, id).await?;
             }
@@ -382,12 +374,13 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
         WorkCommands::Decisions(args) => page(&client, args, "attention").await,
         WorkCommands::Deliveries(args) => page(&client, args, "deliveries").await,
         WorkCommands::Cycles(args) => page(&client, args, "cycles").await,
-        WorkCommands::Attention { after, limit } => {
-            print(
-                &client
-                    .get_json::<WorkQueryResult>("/v1/attention", &list_query(after, limit, None))
-                    .await?,
+        WorkCommands::Attention(cursor) => {
+            get_print::<WorkQueryResult>(
+                &client,
+                "/v1/attention",
+                &list_query(cursor.after, cursor.limit, None),
             )
+            .await
         }
         WorkCommands::Append { request, purpose } => {
             mutate(
@@ -456,32 +449,23 @@ pub async fn run(paths: &RuntimePaths, command: WorkCommands) -> anyhow::Result<
             )
             .await
         }
-        WorkCommands::Artifacts { id, after, limit } => {
-            print(
-                &client
-                    .get_json::<Page<ContentRecord>>(
-                        &format!("/v1/work-items/{id}/artifacts"),
-                        &list_query(after, limit, None),
-                    )
-                    .await?,
+        WorkCommands::Artifacts { id, cursor } => {
+            get_print::<Page<ContentRecord>>(
+                &client,
+                &format!("/v1/work-items/{id}/artifacts"),
+                &list_query(cursor.after, cursor.limit, None),
             )
+            .await
         }
-        WorkCommands::Artifact {
-            artifact,
-            offset,
-            limit,
-        } => print(&artifact_page(&client, &artifact, offset, limit).await?),
+        WorkCommands::Artifact { artifact, slice } => {
+            print(&artifact_page(&client, &artifact, slice.offset, slice.limit).await?)
+        }
         WorkCommands::Export { artifact, output } => export(&client, &artifact, &output).await,
-        WorkCommands::Read {
-            id,
-            pin_file,
-            offset,
-            limit,
-        } => {
+        WorkCommands::Read { id, pin_file, slice } => {
             let body = ContentRequest {
                 pin: bounded_json(&pin_file)?,
-                offset,
-                limit,
+                offset: slice.offset,
+                limit: slice.limit,
             };
             print(
                 &client

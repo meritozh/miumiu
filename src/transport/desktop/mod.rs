@@ -32,31 +32,19 @@ mod macos {
     }
 
     fn resolve_desktop_entry() -> anyhow::Result<PathBuf> {
-        if let Some(explicit) = std::env::var_os("MIUMIU_DESKTOP_ENTRY") {
-            let candidate = PathBuf::from(explicit);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-        let manifest_entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("desktop/App.tsx");
-        if manifest_entry.is_file() {
-            return Ok(manifest_entry);
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                let beside = exe_dir.join("desktop/App.tsx");
-                if beside.is_file() {
-                    return Ok(beside);
-                }
-                if let Some(contents) = exe_dir.parent() {
-                    let resources = contents.join("Resources/desktop/App.tsx");
-                    if resources.is_file() {
-                        return Ok(resources);
-                    }
-                }
-            }
-        }
-        anyhow::bail!("could not locate desktop/App.tsx")
+        let exe = std::env::current_exe().ok();
+        let exe_dir = exe.as_deref().and_then(Path::parent);
+        let candidates = [
+            std::env::var_os("MIUMIU_DESKTOP_ENTRY").map(PathBuf::from),
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("desktop/App.tsx")),
+            exe_dir.map(|d| d.join("desktop/App.tsx")),
+            exe_dir.and_then(Path::parent).map(|d| d.join("Resources/desktop/App.tsx")),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|p| p.is_file())
+            .ok_or_else(|| anyhow::anyhow!("could not locate desktop/App.tsx"))
     }
 
     fn init_logging(paths: &RuntimePaths) {
@@ -105,41 +93,20 @@ mod macos {
         Ok((bundle, bundled.asset_root))
     }
 
-    pub fn run() {
+    fn try_run() -> anyhow::Result<ExitCode> {
         let root = std::env::var("MIUMIU_DESKTOP_DATA_ROOT")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("MIUMIU_DAEMON_DATA_ROOT")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
+            .or_else(|| std::env::var("MIUMIU_DAEMON_DATA_ROOT").ok().filter(|v| !v.trim().is_empty()))
             .unwrap_or_else(RuntimePaths::default_root);
         let paths = RuntimePaths::resolve(&root);
-        if let Err(error) = paths.bootstrap_directories() {
-            eprintln!("error: failed to create runtime directories: {error}");
-            std::process::exit(1);
-        }
+        paths.bootstrap_directories()?;
         init_logging(&paths);
 
         let appearance = map_appearance(&crate::daemon::setup::read_configured_appearance(&paths));
-
-        let entry = match resolve_desktop_entry() {
-            Ok(path) => path,
-            Err(error) => {
-                eprintln!("error: {error}");
-                std::process::exit(1);
-            }
-        };
-
+        let entry = resolve_desktop_entry()?;
         let ui_sets = vec![nsh_base::registry(), miumiu_native::registry()];
-        let (bundle, asset_root) = match build_desktop_bundle(entry, &ui_sets) {
-            Ok(built) => built,
-            Err(error) => {
-                eprintln!("error: {error}");
-                std::process::exit(1);
-            }
-        };
+        let (bundle, asset_root) = build_desktop_bundle(entry, &ui_sets)?;
 
         set_ui_sets(ui_sets);
         let options = AppOptions {
@@ -153,9 +120,17 @@ mod macos {
             limits: Limits::standalone(),
             ..Default::default()
         };
-        let code = run_app(AppSource::Bundle(bundle), options);
-        if code != ExitCode::SUCCESS {
-            std::process::exit(1);
+        Ok(run_app(AppSource::Bundle(bundle), options))
+    }
+
+    pub fn run() {
+        match try_run() {
+            Ok(ExitCode::SUCCESS) => {}
+            Ok(_) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
         }
     }
 }

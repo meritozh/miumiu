@@ -14,45 +14,10 @@ pub(crate) fn load_config_value(paths: &RuntimePaths) -> serde_json::Value {
 }
 
 /// The stub config used when no config file exists yet. Mirrors
-/// `runtime::config::stub_config_json()` but as a raw `serde_json::Value`.
+/// `plugin_config::stub_config_json()`.
 pub(crate) fn stub_config_json() -> serde_json::Value {
-    serde_json::json!({
-        "agents": crate::runtime::config::AgentProfilesConfig::default(),
-        "llm": {
-            "providers": {
-                "openrouter": { "apiKey": "" }
-            },
-            "routing": {
-                "chat": {
-                    "provider": "openrouter",
-                    "model": "nvidia/nemotron-3-super-120b-a12b:free"
-                },
-                "memory_dream": {
-                    "provider": "openrouter",
-                    "model": "meta-llama/llama-3.1-8b-instruct:free"
-                },
-                "memory_lawyer": {
-                    "provider": "openrouter",
-                    "model": "meta-llama/llama-3.1-8b-instruct:free"
-                },
-                "general": {
-                    "provider": "openrouter",
-                    "model": "nvidia/nemotron-3-super-120b-a12b:free"
-                }
-            }
-        },
-        "mcp": { "servers": {} },
-        "skills": { "roots": [] },
-        "plugins": { "paths": [] },
-        "workflows": { "paths": [], "tickIntervalSecs": 60 },
-        "standingOrders": [],
-        "daemon": {
-            "port": 3141,
-            "maxSessions": 50,
-            "sessionIdleTimeoutSecs": 3600,
-            "sessionCleanupIntervalSecs": 300
-        }
-    })
+    use crate::composition::Bundle;
+    plugin_config::stub_config_json(&crate::composition::DefaultBundle::default_profile())
 }
 
 /// Returns true if the chat provider is not authenticated.

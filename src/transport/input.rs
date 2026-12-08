@@ -16,7 +16,7 @@ pub(crate) async fn build_file_reference_prefix(
     for path in references {
         let input = serde_json::json!({ "path": path });
         let operation_id = uuid::Uuid::new_v4().to_string();
-        match daemon
+        let result = daemon
             .post_json::<crate::daemon::protocol::ToolExecuteResponse, _>(
                 "/v1/tools/execute",
                 &crate::daemon::protocol::ToolExecuteRequest {
@@ -26,44 +26,30 @@ pub(crate) async fn build_file_reference_prefix(
                     input,
                 },
             )
-            .await
-        {
+            .await;
+        let (error_msg, op_id) = match result {
             Ok(response) if response.result.success => {
-                let result = response.result;
-                let content = result.output["content"].as_str().unwrap_or_default();
+                let content = response.result.output["content"].as_str().unwrap_or_default();
                 let (content, capped) = truncate_utf8_bytes(content, MAX_FILE_CONTEXT_BYTES);
-                let truncated = capped || result.output["truncated"].as_bool().unwrap_or(false);
-                let truncated_attr = if truncated {
-                    r#" truncated="true""#
-                } else {
-                    ""
-                };
+                let truncated = capped || response.result.output["truncated"].as_bool().unwrap_or(false);
+                let truncated_attr = if truncated { r#" truncated="true""# } else { "" };
                 blocks.push(format!(
-                    r#"<file path="{}"{truncated_attr}>
-{content}
-</file>"#,
+                    "<file path=\"{}\"{truncated_attr}>\n{content}\n</file>",
                     escape_xml_attr(&path),
                 ));
+                continue;
             }
-            Ok(response) => {
-                let error = response
-                    .result
-                    .error
-                    .unwrap_or_else(|| "read failed".to_string());
-                blocks.push(format!(
-                    r#"<file path="{}" error="{}" operation="{}" />"#,
-                    escape_xml_attr(&path),
-                    escape_xml_attr(&error),
-                    response.operation_id,
-                ));
-            }
-            Err(error) => blocks.push(format!(
-                r#"<file path="{}" error="{}" operation="{}" />"#,
-                escape_xml_attr(&path),
-                escape_xml_attr(&error.to_string()),
-                operation_id,
-            )),
-        }
+            Ok(response) => (
+                response.result.error.unwrap_or_else(|| "read failed".to_string()),
+                response.operation_id,
+            ),
+            Err(error) => (error.to_string(), operation_id),
+        };
+        blocks.push(format!(
+            r#"<file path="{}" error="{}" operation="{op_id}" />"#,
+            escape_xml_attr(&path),
+            escape_xml_attr(&error_msg),
+        ));
     }
 
     format!("Referenced files:\n{}", blocks.join("\n\n"))

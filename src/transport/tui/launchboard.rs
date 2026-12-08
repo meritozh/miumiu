@@ -1,41 +1,35 @@
-//! First-run setup wizard ("launchboard") that guides users through
-//! configuring their LLM provider, API key, model, and optionally computer use
-//! (cua-driver MCP). Runs before the normal chat UI on first run, or on demand
-//! via `miumiu setup`.
-//!
-//! This is a self-contained TUI mini-app: it does not depend on `Runtime`
-//! or the agent turn machinery. It updates configuration
-//! through the daemon and reads the model catalog.
+//! First-run setup wizard ("launchboard") for provider, API key, model, and
+//! optional computer-use MCP configuration. Runs before the normal chat UI on
+//! first run, or via `miumiu setup`.
 
-use std::io;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use ratatui::Terminal;
 
 use crate::daemon::setup::setup_providers;
 use crate::llm::catalog;
 use crate::llm::codex::{self, CodexStatus};
 use crate::llm::types::{ModelInfo, ProviderId};
 use crate::memory::paths::RuntimePaths;
+use crate::transport::setup::{
+    config_needs_setup, default_model_for, detect_cua_driver, load_config_value,
+};
 
-use super::support::{display_width, restore_terminal, setup_terminal, truncate, wrap_text};
+use super::state::TuiTerminal;
+use super::support::{char_byte_index, display_width, restore_terminal, setup_terminal, truncate};
 
-/// Outcome of the launchboard, returned to the caller in `tui.rs`.
+pub(crate) use crate::daemon::protocol::SetupRequest as SetupChoices;
+
 pub(crate) enum LaunchboardAction {
-    /// User finished (or skipped) the wizard — proceed to the chat UI.
     Continue,
-    /// User aborted — exit the process without starting chat.
     Quit,
 }
 
-/// The six wizard steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Welcome,
@@ -72,51 +66,130 @@ impl Step {
     }
 }
 
-/// The launchboard state machine. Holds all per-step input,
-/// and the detected cua-driver status.
+#[derive(Default)]
+struct TextField {
+    value: String,
+    cursor: usize,
+}
+
+impl TextField {
+    fn from_value(value: String) -> Self {
+        let cursor = value.chars().count();
+        Self { value, cursor }
+    }
+
+    fn set(&mut self, value: String) {
+        self.cursor = value.chars().count();
+        self.value = value;
+    }
+
+    fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+    }
+
+    fn insert_char(&mut self, c: char) {
+        let idx = char_byte_index(&self.value, self.cursor);
+        self.value.insert(idx, c);
+        self.cursor += 1;
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let mut idx = char_byte_index(&self.value, self.cursor);
+        for c in text.chars() {
+            self.value.insert(idx, c);
+            idx += c.len_utf8();
+            self.cursor += 1;
+        }
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let len = self.value.chars().count() as isize;
+        self.cursor = (self.cursor as isize + delta).clamp(0, len) as usize;
+    }
+
+    fn delete_at(&mut self, offset: isize) {
+        let len = self.value.chars().count() as isize;
+        let target = self.cursor as isize + offset;
+        if target < 0 || target >= len {
+            return;
+        }
+        let start = char_byte_index(&self.value, target as usize);
+        let end = char_byte_index(&self.value, (target + 1) as usize);
+        self.value.drain(start..end);
+        if offset < 0 {
+            self.cursor = target as usize;
+        }
+    }
+
+    fn handle_edit_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Left => self.move_cursor(-1),
+            KeyCode::Right => self.move_cursor(1),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.value.chars().count(),
+            KeyCode::Backspace => self.delete_at(-1),
+            KeyCode::Delete => self.delete_at(0),
+            KeyCode::Char(c) => self.insert_char(c),
+            _ => return false,
+        }
+        true
+    }
+
+    fn prefix_width(&self) -> u16 {
+        display_width(&self.value[..char_byte_index(&self.value, self.cursor)]) as u16
+    }
+}
+
 struct Launchboard {
     paths: RuntimePaths,
     config: serde_json::Value,
     step: Step,
-
-    // Step 2: Provider
     selected_provider: usize,
     credential_provider: ProviderId,
-    custom_base_url: String,
-    base_url_cursor: usize,
+    base_url: TextField,
     base_url_editing: bool,
-
-    // Step 3: API Key
-    api_key: String,
-    api_key_cursor: usize,
+    api_key: TextField,
     show_key: bool,
     codex_status: CodexStatus,
     codex_login_requested: bool,
     codex_login_error: Option<String>,
-
-    // Step 4: Model
     models: Vec<ModelInfo>,
     selected_model: usize,
-    custom_model_id: String,
-    model_cursor: usize,
+    model_id: TextField,
     model_editing: bool,
-
-    // Step 5: Computer use
-    cua_detected: bool,
     cua_path: Option<PathBuf>,
     add_cua_mcp: bool,
-
     should_quit: bool,
     finished: bool,
+}
+
+fn cfg_str(config: &serde_json::Value, pointer: &str) -> String {
+    config.pointer(pointer).and_then(|v| v.as_str()).unwrap_or_default().to_owned()
+}
+
+fn styled_line(text: impl Into<String>, fg: Color) -> Line<'static> {
+    Line::from(Span::styled(text.into(), Style::default().fg(fg)))
+}
+
+fn bold_line(text: impl Into<String>, fg: Color) -> Line<'static> {
+    Line::from(Span::styled(text.into(), Style::default().fg(fg).add_modifier(Modifier::BOLD)))
+}
+
+fn selectable_line(label: &str, selected: bool, width: usize) -> Line<'static> {
+    let marker = if selected { "●" } else { "○" };
+    let style = if selected {
+        Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    Line::from(Span::styled(truncate(&format!("  {marker} {label}"), width), style))
 }
 
 impl Launchboard {
     fn new(paths: RuntimePaths) -> Self {
         let config = load_config_value(&paths);
         let cua_path = detect_cua_driver();
-        let cua_detected = cua_path.is_some();
-
-        // Pre-select the provider currently in the chat route, if any.
         let chat_provider = config
             .pointer("/llm/routing/chat/provider")
             .and_then(|v| v.as_str())
@@ -125,81 +198,49 @@ impl Launchboard {
         let selected_provider = chat_provider
             .and_then(|p| setup_providers().iter().position(|&pp| pp == p))
             .unwrap_or(0);
-
-        // Pre-load the API key from the chat provider's config, if any.
-        let api_key = chat_provider
-            .and_then(|p| {
-                config
-                    .pointer(&format!("/llm/providers/{}/apiKey", p.as_route_name()))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
+        let provider_key = chat_provider.map(ProviderId::as_route_name);
+        let api_key_val = provider_key
+            .map(|k| cfg_str(&config, &format!("/llm/providers/{k}/apiKey")))
             .unwrap_or_default();
-
-        // Pre-load the custom base URL, if any.
-        let custom_base_url = chat_provider
-            .and_then(|p| {
-                config
-                    .pointer(&format!("/llm/providers/{}/baseUrl", p.as_route_name()))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
+        let base_url_val = provider_key
+            .map(|k| cfg_str(&config, &format!("/llm/providers/{k}/baseUrl")))
             .unwrap_or_default();
-        let base_url_cursor = custom_base_url.chars().count();
-
-        // Pre-load the chat model, if any.
         let chat_model = chat_provider
-            .and_then(|_| config.pointer("/llm/routing/chat/model"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .map(|_| cfg_str(&config, "/llm/routing/chat/model"))
             .unwrap_or_default();
-
-        // Check if cua-driver MCP is already configured.
-        let add_cua_mcp = config.pointer("/mcp/servers/cua-driver").is_some();
-        let codex_status = codex::status();
 
         Self {
+            add_cua_mcp: config.pointer("/mcp/servers/cua-driver").is_some(),
             paths,
             config,
             step: Step::Welcome,
             selected_provider,
             credential_provider: chat_provider.unwrap_or(setup_providers()[0]),
-            custom_base_url,
-            base_url_cursor,
+            base_url: TextField::from_value(base_url_val),
             base_url_editing: false,
-            api_key,
-            api_key_cursor: 0,
+            api_key: TextField { value: api_key_val, cursor: 0 },
             show_key: false,
-            codex_status,
+            codex_status: codex::status(),
             codex_login_requested: false,
             codex_login_error: None,
             models: Vec::new(),
             selected_model: 0,
-            custom_model_id: chat_model,
-            model_cursor: 0,
+            model_id: TextField { value: chat_model, cursor: 0 },
             model_editing: false,
-            cua_detected,
             cua_path,
-            add_cua_mcp,
             should_quit: false,
             finished: false,
         }
     }
 
-    /// The provider chosen in step 2 (or the first one if somehow out of range).
     fn chosen_provider(&self) -> ProviderId {
-        setup_providers()
-            .get(self.selected_provider)
-            .copied()
-            .unwrap_or_else(|| {
-                // The custom URL row keeps its OpenRouter transport when
-                // available, and can never select an uncompiled provider.
-                setup_providers()
-                    .iter()
-                    .copied()
-                    .find(|provider| *provider == ProviderId::OpenRouter)
-                    .unwrap_or(setup_providers()[0])
-            })
+        setup_providers().get(self.selected_provider).copied().unwrap_or_else(|| {
+            setup_providers()
+                .iter()
+                .copied()
+                .find(|&p| p == ProviderId::OpenRouter)
+                .unwrap_or(setup_providers()[0])
+        })
     }
 
     fn select_credentials(&mut self) {
@@ -208,63 +249,31 @@ impl Launchboard {
             return;
         }
         self.credential_provider = provider;
-        let entry = self
-            .config
-            .pointer(&format!("/llm/providers/{}", provider.as_route_name()));
-        let field = |name: &str| {
-            entry
-                .and_then(|v| v.get(name))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        self.api_key = field("apiKey");
-        self.api_key_cursor = self.api_key.chars().count();
-        self.custom_base_url = field("baseUrl");
-        self.base_url_cursor = self.custom_base_url.chars().count();
-        self.custom_model_id.clear();
-        self.model_cursor = 0;
+        let base = format!("/llm/providers/{}", provider.as_route_name());
+        self.api_key.set(cfg_str(&self.config, &format!("{base}/apiKey")));
+        self.base_url.set(cfg_str(&self.config, &format!("{base}/baseUrl")));
+        self.model_id.clear();
         self.show_key = false;
     }
 
-    /// Whether the "Custom base URL" pseudo-item is selected in the provider
-    /// list (the last slot, after all real providers).
     fn is_custom_base_url_selected(&self) -> bool {
         self.selected_provider >= setup_providers().len()
     }
 
-    /// Load the model catalog filtered by the chosen provider. Best-effort:
-    /// if the catalog fails to load, returns an empty list and the user can
-    /// still type a custom model ID.
     fn load_models(&mut self) {
-        match catalog::load_catalog(&self.paths) {
-            Ok(catalog) => {
-                let provider = self.chosen_provider();
-                let mut models: Vec<ModelInfo> = catalog
-                    .into_iter()
-                    .filter(|m| m.provider == provider)
-                    .collect();
-                models.sort_by(|a, b| a.name.cmp(&b.name));
-                self.models = models;
-            }
-            Err(_) => {
-                self.models = Vec::new();
-            }
-        }
-        // Pre-select the chat model if it matches a catalog entry.
-        let chat_model = self
-            .config
-            .pointer("/llm/routing/chat")
-            .filter(|route| {
-                route.get("provider").and_then(|provider| provider.as_str())
-                    == Some(self.chosen_provider().as_route_name())
+        let provider = self.chosen_provider();
+        self.models = catalog::load_catalog(&self.paths)
+            .map(|items| {
+                let mut m: Vec<_> = items.into_iter().filter(|m| m.provider == provider).collect();
+                m.sort_by(|a, b| a.name.cmp(&b.name));
+                m
             })
-            .and_then(|route| route.get("model"))
-            .and_then(|v| v.as_str());
+            .unwrap_or_default();
+        let chat_model = (cfg_str(&self.config, "/llm/routing/chat/provider") == provider.as_route_name())
+            .then(|| cfg_str(&self.config, "/llm/routing/chat/model"));
         self.selected_model = chat_model
             .and_then(|id| self.models.iter().position(|m| m.id == id))
             .unwrap_or(0);
-        // If no catalog match, default to "custom model ID" mode.
         if self.models.is_empty() {
             self.model_editing = true;
         }
@@ -277,7 +286,6 @@ impl Launchboard {
             let restore = restore_terminal(&mut terminal);
             result?;
             restore?;
-
             if !self.codex_login_requested || self.should_quit || self.finished {
                 break;
             }
@@ -294,23 +302,16 @@ impl Launchboard {
                 }
             }
         }
-        Ok(if self.finished {
-            LaunchboardAction::Continue
-        } else {
-            LaunchboardAction::Quit
-        })
+        Ok(if self.finished { LaunchboardAction::Continue } else { LaunchboardAction::Quit })
     }
 
     fn run_loop(&mut self, terminal: &mut TuiTerminal) -> Result<()> {
         terminal.draw(|frame| self.draw(frame))?;
         while !self.should_quit && !self.finished && !self.codex_login_requested {
             match crossterm::event::read() {
-                Ok(Event::Key(key)) => self.handle_key(key)?,
-                Ok(Event::Paste(text)) => self.handle_paste(text),
-                Ok(Event::Resize(_, _)) => {}
-                Ok(Event::Mouse(_)) => {}
-                Ok(_) => {}
-                Err(_) => {}
+                Ok(Event::Key(key)) => self.handle_key(key),
+                Ok(Event::Paste(text)) => self.handle_paste(&text),
+                _ => {}
             }
             if !self.should_quit && !self.finished && !self.codex_login_requested {
                 terminal.draw(|frame| self.draw(frame))?;
@@ -319,17 +320,13 @@ impl Launchboard {
         Ok(())
     }
 
-    // ── Key handling ───────────────────────────────────────────────────
-
-    fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
-            return Ok(());
+            return;
         }
-
-        // Global bindings.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
-            return Ok(());
+            return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && key.code == KeyCode::Char('r')
@@ -337,47 +334,69 @@ impl Launchboard {
             && !self.chosen_provider().uses_subscription()
         {
             self.show_key = !self.show_key;
-            return Ok(());
+            return;
         }
         if key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Tab {
             self.prev_step();
-            return Ok(());
+            return;
         }
         if key.code == KeyCode::Tab {
             self.next_step();
-            return Ok(());
+            return;
         }
-
         match self.step {
-            Step::Welcome => self.handle_welcome_key(key),
+            Step::Welcome => match key.code {
+                KeyCode::Enter => self.next_step(),
+                KeyCode::Esc => self.should_quit = true,
+                _ => {}
+            },
             Step::Provider => self.handle_provider_key(key),
-            Step::ApiKey => self.handle_apikey_key(key),
+            Step::ApiKey => {
+                if self.chosen_provider().uses_subscription() {
+                    match key.code {
+                        KeyCode::Enter if self.codex_status.chatgpt_logged_in => self.next_step(),
+                        KeyCode::Enter => self.codex_login_requested = true,
+                        KeyCode::Esc => self.next_step(),
+                        _ => {}
+                    }
+                } else if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                    self.next_step();
+                } else {
+                    self.api_key.handle_edit_key(key.code);
+                }
+            }
             Step::Model => self.handle_model_key(key),
-            Step::ComputerUse => self.handle_computer_key(key),
-            Step::Ready => self.handle_ready_key(key),
+            Step::ComputerUse => match key.code {
+                KeyCode::Up | KeyCode::Down => self.add_cua_mcp = !self.add_cua_mcp,
+                KeyCode::Enter => {
+                    if self.cua_path.is_some() {
+                        self.add_cua_mcp = true;
+                    }
+                    self.next_step();
+                }
+                KeyCode::Esc => self.next_step(),
+                _ => {}
+            },
+            Step::Ready => match key.code {
+                KeyCode::Enter => {
+                    if let Err(e) = persist_setup_choices(&self.paths, &self.setup_choices()) {
+                        eprintln!("warning: failed to write config: {e}");
+                    }
+                    self.finished = true;
+                }
+                KeyCode::Esc => self.finished = true,
+                _ => {}
+            },
         }
-        Ok(())
     }
 
-    fn handle_paste(&mut self, text: String) {
+    fn handle_paste(&mut self, text: &str) {
         match self.step {
             Step::ApiKey if !self.chosen_provider().uses_subscription() => {
-                insert_text(&mut self.api_key, &mut self.api_key_cursor, &text)
+                self.api_key.insert_text(text);
             }
-            Step::Provider if self.base_url_editing => {
-                insert_text(&mut self.custom_base_url, &mut self.base_url_cursor, &text)
-            }
-            Step::Model if self.model_editing => {
-                insert_text(&mut self.custom_model_id, &mut self.model_cursor, &text)
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_welcome_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Enter => self.next_step(),
-            KeyCode::Esc => self.should_quit = true,
+            Step::Provider if self.base_url_editing => self.base_url.insert_text(text),
+            Step::Model if self.model_editing => self.model_id.insert_text(text),
             _ => {}
         }
     }
@@ -385,49 +404,28 @@ impl Launchboard {
     fn handle_provider_key(&mut self, key: KeyEvent) {
         if self.base_url_editing {
             match key.code {
-                KeyCode::Esc => {
-                    self.base_url_editing = false;
-                }
+                KeyCode::Esc => self.base_url_editing = false,
                 KeyCode::Enter
                     if self.chosen_provider() == ProviderId::Custom
-                        && self.custom_base_url.trim().is_empty() => {}
+                        && self.base_url.value.trim().is_empty() => {}
                 KeyCode::Enter => {
-                    self.custom_base_url = self.custom_base_url.trim().to_owned();
-                    self.base_url_cursor = self.custom_base_url.chars().count();
+                    self.base_url.set(self.base_url.value.trim().to_owned());
                     self.base_url_editing = false;
                     self.next_step();
                 }
-                KeyCode::Left => move_cursor(&mut self.base_url_cursor, -1, &self.custom_base_url),
-                KeyCode::Right => move_cursor(&mut self.base_url_cursor, 1, &self.custom_base_url),
-                KeyCode::Home => self.base_url_cursor = 0,
-                KeyCode::End => self.base_url_cursor = self.custom_base_url.chars().count(),
-                KeyCode::Backspace => {
-                    delete_at(&mut self.custom_base_url, &mut self.base_url_cursor, -1)
+                code => {
+                    self.base_url.handle_edit_key(code);
                 }
-                KeyCode::Delete => {
-                    delete_at(&mut self.custom_base_url, &mut self.base_url_cursor, 0)
-                }
-                KeyCode::Char(c) => {
-                    insert_char(&mut self.custom_base_url, &mut self.base_url_cursor, c)
-                }
-                _ => {}
             }
             return;
         }
-
-        let total = setup_providers().len() + 1; // +1 for "Custom base URL"
+        let total = setup_providers().len() + 1;
         match key.code {
-            KeyCode::Up => {
-                self.selected_provider = self.selected_provider.saturating_sub(1);
-            }
-            KeyCode::Down => {
-                self.selected_provider = (self.selected_provider + 1).min(total - 1);
-            }
+            KeyCode::Up => self.selected_provider = self.selected_provider.saturating_sub(1),
+            KeyCode::Down => self.selected_provider = (self.selected_provider + 1).min(total - 1),
             KeyCode::Enter => {
                 self.select_credentials();
-                if self.is_custom_base_url_selected()
-                    || self.chosen_provider() == ProviderId::Custom
-                {
+                if self.is_custom_base_url_selected() || self.chosen_provider() == ProviderId::Custom {
                     self.base_url_editing = true;
                 } else {
                     self.next_step();
@@ -435,9 +433,7 @@ impl Launchboard {
             }
             KeyCode::Esc => {
                 self.select_credentials();
-                if self.chosen_provider() == ProviderId::Custom
-                    && self.custom_base_url.trim().is_empty()
-                {
+                if self.chosen_provider() == ProviderId::Custom && self.base_url.value.trim().is_empty() {
                     self.base_url_editing = true;
                 } else {
                     self.next_step();
@@ -447,57 +443,21 @@ impl Launchboard {
         }
     }
 
-    fn handle_apikey_key(&mut self, key: KeyEvent) {
-        if self.chosen_provider().uses_subscription() {
-            match key.code {
-                KeyCode::Enter if self.codex_status.chatgpt_logged_in => self.next_step(),
-                KeyCode::Enter => self.codex_login_requested = true,
-                KeyCode::Esc => self.next_step(),
-                _ => {}
-            }
-            return;
-        }
-        match key.code {
-            KeyCode::Esc => self.next_step(),
-            KeyCode::Enter => self.next_step(),
-            KeyCode::Left => move_cursor(&mut self.api_key_cursor, -1, &self.api_key),
-            KeyCode::Right => move_cursor(&mut self.api_key_cursor, 1, &self.api_key),
-            KeyCode::Home => self.api_key_cursor = 0,
-            KeyCode::End => self.api_key_cursor = self.api_key.chars().count(),
-            KeyCode::Backspace => delete_at(&mut self.api_key, &mut self.api_key_cursor, -1),
-            KeyCode::Delete => delete_at(&mut self.api_key, &mut self.api_key_cursor, 0),
-            KeyCode::Char(c) => insert_char(&mut self.api_key, &mut self.api_key_cursor, c),
-            _ => {}
-        }
-    }
-
     fn handle_model_key(&mut self, key: KeyEvent) {
         if self.model_editing {
             match key.code {
-                KeyCode::Esc => {
-                    self.model_editing = false;
-                }
+                KeyCode::Esc => self.model_editing = false,
                 KeyCode::Enter => {
                     self.model_editing = false;
                     self.next_step();
                 }
-                KeyCode::Left => move_cursor(&mut self.model_cursor, -1, &self.custom_model_id),
-                KeyCode::Right => move_cursor(&mut self.model_cursor, 1, &self.custom_model_id),
-                KeyCode::Home => self.model_cursor = 0,
-                KeyCode::End => self.model_cursor = self.custom_model_id.chars().count(),
-                KeyCode::Backspace => {
-                    delete_at(&mut self.custom_model_id, &mut self.model_cursor, -1)
+                code => {
+                    self.model_id.handle_edit_key(code);
                 }
-                KeyCode::Delete => delete_at(&mut self.custom_model_id, &mut self.model_cursor, 0),
-                KeyCode::Char(c) => {
-                    insert_char(&mut self.custom_model_id, &mut self.model_cursor, c)
-                }
-                _ => {}
             }
             return;
         }
-
-        let total = self.models.len() + 1; // +1 for "Custom model ID"
+        let total = self.models.len() + 1;
         match key.code {
             KeyCode::Up => self.selected_model = self.selected_model.saturating_sub(1),
             KeyCode::Down => {
@@ -507,45 +467,11 @@ impl Launchboard {
                 if self.selected_model >= self.models.len() {
                     self.model_editing = true;
                 } else {
-                    self.custom_model_id = self.models[self.selected_model].id.clone();
+                    self.model_id.value = self.models[self.selected_model].id.clone();
                     self.next_step();
                 }
             }
             KeyCode::Esc => self.next_step(),
-            _ => {}
-        }
-    }
-
-    fn handle_computer_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Up | KeyCode::Down => {
-                self.add_cua_mcp = !self.add_cua_mcp;
-            }
-            KeyCode::Enter => {
-                if self.cua_detected {
-                    self.add_cua_mcp = true;
-                }
-                self.next_step();
-            }
-            KeyCode::Esc => self.next_step(),
-            _ => {}
-        }
-    }
-
-    fn handle_ready_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Enter => {
-                if let Err(e) = self.write_config() {
-                    // Non-fatal: surface the error but let the user proceed to
-                    // chat anyway (they can fix the config manually).
-                    eprintln!("warning: failed to write config: {e}");
-                }
-                self.finished = true;
-            }
-            KeyCode::Esc => {
-                // Esc on the final screen = skip writing and proceed.
-                self.finished = true;
-            }
             _ => {}
         }
     }
@@ -573,693 +499,274 @@ impl Launchboard {
         }
     }
 
-    // ── Rendering ──────────────────────────────────────────────────────
-
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let area = frame.area();
-        // Blank the entire screen.
         frame.render_widget(Clear, area);
-
         let card = centered_card(area, 72, 24);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // progress
-                Constraint::Length(1), // title
-                Constraint::Length(1), // spacer
-                Constraint::Min(3),    // description
-                Constraint::Min(1),    // spacer
-                Constraint::Min(8),    // content
-                Constraint::Length(1), // spacer
-                Constraint::Length(1), // footer hints
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Min(1),
+                Constraint::Min(8),
+                Constraint::Length(1),
+                Constraint::Length(1),
             ])
-            .split(inner_rect(card, 2, 1));
+            .split(card.inner(Margin::new(2, 1)));
 
-        self.draw_progress(frame, chunks[0]);
-        self.draw_title(frame, chunks[1]);
+        let current = self.step.index();
+        let mut spans = Vec::new();
+        for i in 0..Step::ALL.len() {
+            let fg = if i <= current { Color::Cyan } else { Color::DarkGray };
+            if i > 0 {
+                spans.push(Span::styled("─", Style::default().fg(fg)));
+            }
+            spans.push(Span::styled(if i <= current { "●" } else { "○" }, Style::default().fg(fg)));
+        }
+        spans.push(Span::raw(format!("  Step {} of {}", current + 1, Step::ALL.len())));
+        frame.render_widget(Paragraph::new(Line::from(spans)), chunks[0]);
+        frame.render_widget(Paragraph::new(bold_line(self.step.title(), Color::Cyan)), chunks[1]);
         self.draw_description(frame, chunks[3]);
-        self.draw_content(frame, chunks[5]);
-        self.draw_footer(frame, chunks[7]);
-
-        // Card border (drawn last so it floats over the blanked area).
+        match self.step {
+            Step::Welcome => frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    bold_line("  Press Enter to begin →", Color::Cyan),
+                    Line::from(""),
+                    styled_line("  Esc to quit", Color::DarkGray),
+                ]),
+                chunks[5],
+            ),
+            Step::Provider => self.draw_provider_content(frame, chunks[5]),
+            Step::ApiKey => self.draw_apikey_content(frame, chunks[5]),
+            Step::Model => self.draw_model_content(frame, chunks[5]),
+            Step::ComputerUse => self.draw_computer_content(frame, chunks[5]),
+            Step::Ready => self.draw_ready_content(frame, chunks[5]),
+        }
+        frame.render_widget(Paragraph::new(styled_line(self.footer_hints(), Color::DarkGray)), chunks[7]);
         frame.render_widget(Block::default().borders(Borders::ALL), card);
     }
 
-    fn draw_progress(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let current = self.step.index();
-        let total = Step::ALL.len();
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for (i, _) in Step::ALL.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::styled(
-                    "─",
-                    Style::default().fg(if i <= current {
-                        Color::Cyan
-                    } else {
-                        Color::DarkGray
-                    }),
-                ));
-            }
-            spans.push(Span::styled(
-                if i <= current { "●" } else { "○" },
-                Style::default().fg(if i <= current {
-                    Color::Cyan
-                } else {
-                    Color::DarkGray
-                }),
-            ));
-        }
-        spans.push(Span::raw(format!("  Step {} of {}", current + 1, total)));
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    fn draw_title(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let line = Line::from(Span::styled(
-            self.step.title().to_string(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-        frame.render_widget(Paragraph::new(line), area);
-    }
-
-    fn draw_description(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let width = area.width.max(1) as usize;
-        let text = match self.step {
-            Step::Welcome => format!(
-                "Let's get miumiu set up. We'll configure your LLM provider, \
-                 authentication, and model. You can change any of these later with \
-                 `miumiu setup`.\n\nConfig file: {}",
-                self.paths.config
-            ),
-            Step::Provider => "Choose which LLM provider to use for chat. You can also enter a \
-                 custom base URL for self-hosted or proxy endpoints."
-                .to_string(),
-            Step::ApiKey => {
-                let provider = self.chosen_provider();
-                if provider.uses_subscription() {
-                    "MiuMiu reads your existing Codex ChatGPT session and sends \
-                     Responses requests directly. Credentials stay out of MiuMiu \
-                     config and storage. Press Enter to connect or continue when \
-                     already logged in."
-                        .to_string()
-                } else {
-                    format!(
-                        "Paste your API key for {}. You can also set the {} \
-                         environment variable instead of entering it here.",
-                        provider.as_route_name(),
-                        provider.api_key_env_var().unwrap_or("provider API key")
-                    )
-                }
-            }
-            Step::Model => "Choose a model for chat. The list is filtered by your chosen \
-                 provider. You can also enter a custom model ID (e.g. for \
-                 OpenRouter SKUs not in the catalog)."
-                .to_string(),
-            Step::ComputerUse => {
-                if self.cua_detected {
-                    "cua-driver was detected. Enable it to let miumiu control \
-                     native desktop apps in the background (without stealing \
-                     focus)."
-                        .to_string()
-                } else {
-                    "cua-driver was not found. Computer use lets miumiu control \
-                     native desktop apps. Install cua-driver to enable it, or \
-                     skip this step."
-                        .to_string()
-                }
-            }
-            Step::Ready => "Setup complete. Here's what was configured. Press Enter to \
-                 start chatting."
-                .to_string(),
-        };
-        let lines: Vec<Line> = wrap_text(&text, width)
-            .into_iter()
-            .map(|l| Line::from(Span::styled(l, Style::default().fg(Color::Gray))))
-            .collect();
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
-    }
-
-    fn draw_content(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn footer_hints(&self) -> &'static str {
         match self.step {
-            Step::Welcome => self.draw_welcome_content(frame, area),
-            Step::Provider => self.draw_provider_content(frame, area),
-            Step::ApiKey => self.draw_apikey_content(frame, area),
-            Step::Model => self.draw_model_content(frame, area),
-            Step::ComputerUse => self.draw_computer_content(frame, area),
-            Step::Ready => self.draw_ready_content(frame, area),
-        }
-    }
-
-    fn draw_welcome_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let lines = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Press Enter to begin →",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Esc to quit",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ];
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn draw_provider_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let width = area.width.max(1) as usize;
-        let mut lines: Vec<Line> = Vec::new();
-
-        // Real providers.
-        for (i, provider) in setup_providers().iter().enumerate() {
-            let selected = i == self.selected_provider;
-            let marker = if selected { "●" } else { "○" };
-            let auth = provider.api_key_env_var().unwrap_or("ChatGPT subscription");
-            let name = if *provider == ProviderId::Custom {
-                "Custom Responses API"
-            } else {
-                provider.as_route_name()
-            };
-            let label = format!("{} {}  ({})", marker, name, auth);
-            let style = if selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(
-                truncate(&format!("  {label}"), width),
-                style,
-            )));
-        }
-
-        // Custom base URL option.
-        let custom_idx = setup_providers().len();
-        let selected = self.selected_provider == custom_idx;
-        let marker = if selected { "●" } else { "○" };
-        let custom_label = if self.custom_base_url.is_empty() {
-            format!("{marker} Custom base URL…")
-        } else {
-            format!("{marker} Custom base URL: {}", self.custom_base_url)
-        };
-        let style = if selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(
-            truncate(&format!("  {custom_label}"), width),
-            style,
-        )));
-
-        // If editing the base URL, show the input field.
-        if self.base_url_editing {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  Base URL:",
-                Style::default().fg(Color::Gray),
-            )));
-            let input_line = format!("  {}", self.custom_base_url);
-            lines.push(Line::from(input_line));
-            // Position cursor.
-            let cursor_x = area.x
-                + 2
-                + display_width(
-                    &self.custom_base_url
-                        [..char_byte_index(&self.custom_base_url, self.base_url_cursor)],
-                ) as u16;
-            frame.set_cursor_position((cursor_x, area.y + lines.len() as u16 - 1));
-        }
-
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn draw_apikey_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        if self.chosen_provider().uses_subscription() {
-            self.draw_codex_auth_content(frame, area);
-            return;
-        }
-        let width = area.width.max(1) as usize;
-        let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(""));
-
-        // The input field.
-        let display = if self.show_key {
-            self.api_key.clone()
-        } else {
-            self.api_key.chars().map(|_| '•').collect()
-        };
-        let field = format!("  Key: {}", display);
-        lines.push(Line::from(Span::styled(
-            truncate(&field, width),
-            Style::default().fg(Color::White),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  {} (Ctrl+R to {})",
-                if self.show_key {
-                    "Showing key"
-                } else {
-                    "Key hidden"
-                },
-                if self.show_key { "hide" } else { "reveal" }
-            ),
-            Style::default().fg(Color::DarkGray),
-        )));
-
-        frame.render_widget(Paragraph::new(lines), area);
-
-        // Position cursor.
-        let cursor_x = area.x
-            + 7
-            + display_width(&self.api_key[..char_byte_index(&self.api_key, self.api_key_cursor)])
-                as u16;
-        frame.set_cursor_position((cursor_x, area.y + 2));
-    }
-
-    fn draw_codex_auth_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let mut lines = vec![Line::from("")];
-        let (status, color) = if self.codex_status.chatgpt_logged_in {
-            ("  Connected with ChatGPT".to_string(), Color::Green)
-        } else if self.codex_status.binary.is_none() {
-            ("  Codex CLI not found".to_string(), Color::Red)
-        } else {
-            ("  ChatGPT login required".to_string(), Color::Yellow)
-        };
-        lines.push(Line::from(Span::styled(
-            status,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(Span::styled(
-            format!("  {}", self.codex_status.detail),
-            Style::default().fg(Color::DarkGray),
-        )));
-        if let Some(error) = &self.codex_login_error {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                truncate(&format!("  Login failed: {error}"), area.width as usize),
-                Style::default().fg(Color::Red),
-            )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            if self.codex_status.chatgpt_logged_in {
-                "  Press Enter to continue"
-            } else {
-                "  Press Enter to run `codex login`"
-            },
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn draw_model_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let width = area.width.max(1) as usize;
-        let mut lines: Vec<Line> = Vec::new();
-
-        if self.models.is_empty() && !self.model_editing {
-            lines.push(Line::from(Span::styled(
-                "  No catalog models found for this provider.",
-                Style::default().fg(Color::Yellow),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  Enter a custom model ID below.",
-                Style::default().fg(Color::Gray),
-            )));
-            lines.push(Line::from(""));
-        }
-
-        // Visible models window.
-        let visible = (area.height as usize).clamp(1, 8);
-        let total = self.models.len() + 1; // +1 for custom
-        let start = if self.selected_model >= visible {
-            self.selected_model - visible + 1
-        } else {
-            0
-        };
-        let end = (start + visible).min(total);
-
-        for i in start..end {
-            if i < self.models.len() {
-                let m = &self.models[i];
-                let selected = i == self.selected_model;
-                let marker = if selected { "●" } else { "○" };
-                let ctx_k = m.limit.context / 1000;
-                let label = format!(
-                    "{} {}  {}  {}k ctx",
-                    marker,
-                    truncate(&m.name, 30),
-                    truncate(&m.id, 36),
-                    ctx_k
-                );
-                let style = if selected {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(
-                    truncate(&format!("  {label}"), width),
-                    style,
-                )));
-            } else {
-                // "Custom model ID" option.
-                let selected = i == self.selected_model;
-                let marker = if selected { "●" } else { "○" };
-                let label = if self.custom_model_id.is_empty() {
-                    format!("{marker} Custom model ID…")
-                } else {
-                    format!("{marker} Custom model ID: {}", self.custom_model_id)
-                };
-                let style = if selected {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(
-                    truncate(&format!("  {label}"), width),
-                    style,
-                )));
-            }
-        }
-
-        // If editing custom model ID, show input field.
-        if self.model_editing {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  Model ID:",
-                Style::default().fg(Color::Gray),
-            )));
-            let input_line = format!("  {}", self.custom_model_id);
-            lines.push(Line::from(input_line));
-            let cursor_x = area.x
-                + 2
-                + display_width(
-                    &self.custom_model_id
-                        [..char_byte_index(&self.custom_model_id, self.model_cursor)],
-                ) as u16;
-            frame.set_cursor_position((cursor_x, area.y + lines.len() as u16 - 1));
-        }
-
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn draw_computer_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let width = area.width.max(1) as usize;
-        let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(""));
-
-        if self.cua_detected {
-            lines.push(Line::from(Span::styled(
-                "  ✓ cua-driver detected",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            if let Some(path) = &self.cua_path {
-                lines.push(Line::from(Span::styled(
-                    format!("    {}", path.display()),
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
-            lines.push(Line::from(""));
-            let marker = if self.add_cua_mcp { "●" } else { "○" };
-            let label = format!("{marker} Add cua-driver to MCP config");
-            let style = if self.add_cua_mcp {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(
-                truncate(&format!("  {label}"), width),
-                style,
-            )));
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  After setup, grant Accessibility permissions in",
-                Style::default().fg(Color::Gray),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  System Settings → Privacy & Security → Accessibility.",
-                Style::default().fg(Color::Gray),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "  ✗ cua-driver not found",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            )));
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  To install, visit: https://github.com/trycua/cua",
-                Style::default().fg(Color::Gray),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  Then re-run `miumiu setup` to enable it.",
-                Style::default().fg(Color::Gray),
-            )));
-        }
-
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn draw_ready_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(""));
-
-        let provider = self.chosen_provider();
-        lines.push(Line::from(Span::styled(
-            format!("  Provider: {}", provider.as_route_name()),
-            Style::default().fg(Color::White),
-        )));
-
-        if !self.custom_base_url.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("  Base URL: {}", self.custom_base_url),
-                Style::default().fg(Color::White),
-            )));
-        }
-
-        if provider.uses_subscription() {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  ChatGPT subscription: {}",
-                    if self.codex_status.chatgpt_logged_in {
-                        "connected"
-                    } else {
-                        "not connected"
-                    }
-                ),
-                Style::default().fg(if self.codex_status.chatgpt_logged_in {
-                    Color::Green
-                } else {
-                    Color::Yellow
-                }),
-            )));
-        } else {
-            let key_status = if self.api_key.is_empty() {
-                "not set (use env var or `miumiu setup`)"
-            } else {
-                "set"
-            };
-            lines.push(Line::from(Span::styled(
-                format!("  API key: {key_status}"),
-                Style::default().fg(if self.api_key.is_empty() {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                }),
-            )));
-        }
-
-        let model_display = if self.custom_model_id.is_empty() {
-            "(not set)".to_string()
-        } else {
-            self.custom_model_id.clone()
-        };
-        lines.push(Line::from(Span::styled(
-            format!("  Model: {model_display}"),
-            Style::default().fg(Color::White),
-        )));
-
-        let cua_status = if self.add_cua_mcp {
-            "enabled"
-        } else {
-            "skipped"
-        };
-        lines.push(Line::from(Span::styled(
-            format!("  Computer use: {cua_status}"),
-            Style::default().fg(if self.add_cua_mcp {
-                Color::Green
-            } else {
-                Color::DarkGray
-            }),
-        )));
-
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  Press Enter to start chatting →",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
-
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn draw_footer(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let hints = match self.step {
             Step::Welcome => "Enter: begin  Esc: quit  Ctrl+C: quit",
             Step::Provider if self.base_url_editing => "Enter: save  Esc: cancel  Ctrl+C: quit",
             Step::Provider => "↑/↓: select  Enter: next  Esc: skip  Tab: next  Shift+Tab: back",
             Step::ApiKey if self.chosen_provider().uses_subscription() => {
                 "Enter: connect/continue  Esc: skip  Shift+Tab: back  Ctrl+C: quit"
             }
-            Step::ApiKey => {
-                "Type or paste key  Enter: next  Esc: skip  Ctrl+R: reveal  Ctrl+C: quit"
-            }
+            Step::ApiKey => "Type or paste key  Enter: next  Esc: skip  Ctrl+R: reveal  Ctrl+C: quit",
             Step::Model if self.model_editing => "Enter: save  Esc: cancel  Ctrl+C: quit",
             Step::Model => "↑/↓: select  Enter: next  Esc: skip  Tab: next  Shift+Tab: back",
             Step::ComputerUse => "↑/↓: toggle  Enter: next  Esc: skip  Tab: next  Shift+Tab: back",
             Step::Ready => "Enter: start chatting  Esc: skip save  Ctrl+C: quit",
-        };
-        let line = Line::from(Span::styled(
-            hints.to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
-        frame.render_widget(Paragraph::new(line), area);
+        }
     }
 
-    // ── Config read/write ──────────────────────────────────────────────
+    fn draw_description(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let p = self.chosen_provider();
+        let text = match self.step {
+            Step::Welcome => format!(
+                "Let's get miumiu set up. We'll configure your LLM provider, authentication, and model. You can change any of these later with `miumiu setup`.\n\nConfig file: {}",
+                self.paths.config
+            ),
+            Step::Provider => "Choose which LLM provider to use for chat. You can also enter a custom base URL for self-hosted or proxy endpoints.".into(),
+            Step::ApiKey if p.uses_subscription() => "MiuMiu reads your existing Codex ChatGPT session and sends Responses requests directly. Credentials stay out of MiuMiu config and storage. Press Enter to connect or continue when already logged in.".into(),
+            Step::ApiKey => format!(
+                "Paste your API key for {}. You can also set the {} environment variable instead of entering it here.",
+                p.as_route_name(),
+                p.api_key_env_var().unwrap_or("provider API key")
+            ),
+            Step::Model => "Choose a model for chat. The list is filtered by your chosen provider. You can also enter a custom model ID (e.g. for OpenRouter SKUs not in the catalog).".into(),
+            Step::ComputerUse if self.cua_path.is_some() => "cua-driver was detected. Enable it to let miumiu control native desktop apps in the background (without stealing focus).".into(),
+            Step::ComputerUse => "cua-driver was not found. Computer use lets miumiu control native desktop apps. Install cua-driver to enable it, or skip this step.".into(),
+            Step::Ready => "Setup complete. Here's what was configured. Press Enter to start chatting.".into(),
+        };
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(Color::Gray)).wrap(Wrap { trim: false }),
+            area,
+        );
+    }
 
-    /// Write the accumulated setup choices to `config.json`, preserving all
-    /// existing config keys that the wizard didn't touch.
+    fn draw_provider_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let width = area.width.max(1) as usize;
+        let mut lines: Vec<Line> = setup_providers()
+            .iter()
+            .enumerate()
+            .map(|(i, provider)| {
+                let auth = provider.api_key_env_var().unwrap_or("ChatGPT subscription");
+                let name = if *provider == ProviderId::Custom {
+                    "Custom Responses API"
+                } else {
+                    provider.as_route_name()
+                };
+                selectable_line(&format!("{name}  ({auth})"), i == self.selected_provider, width)
+            })
+            .collect();
+        let custom_label = if self.base_url.value.is_empty() {
+            "Custom base URL…".into()
+        } else {
+            format!("Custom base URL: {}", self.base_url.value)
+        };
+        lines.push(selectable_line(&custom_label, self.selected_provider == setup_providers().len(), width));
+
+        if self.base_url_editing {
+            lines.push(Line::from(""));
+            lines.push(styled_line("  Base URL:", Color::Gray));
+            lines.push(Line::from(format!("  {}", self.base_url.value)));
+            frame.set_cursor_position((area.x + 2 + self.base_url.prefix_width(), area.y + lines.len() as u16 - 1));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn draw_apikey_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        if self.chosen_provider().uses_subscription() {
+            let mut lines = vec![Line::from("")];
+            let (status, color) = if self.codex_status.chatgpt_logged_in {
+                ("  Connected with ChatGPT", Color::Green)
+            } else if self.codex_status.binary.is_none() {
+                ("  Codex CLI not found", Color::Red)
+            } else {
+                ("  ChatGPT login required", Color::Yellow)
+            };
+            lines.push(bold_line(status, color));
+            lines.push(styled_line(format!("  {}", self.codex_status.detail), Color::DarkGray));
+            if let Some(error) = &self.codex_login_error {
+                lines.push(Line::from(""));
+                lines.push(styled_line(truncate(&format!("  Login failed: {error}"), area.width as usize), Color::Red));
+            }
+            lines.push(Line::from(""));
+            lines.push(bold_line(
+                if self.codex_status.chatgpt_logged_in { "  Press Enter to continue" } else { "  Press Enter to run `codex login`" },
+                Color::Cyan,
+            ));
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+        let width = area.width.max(1) as usize;
+        let display: String = if self.show_key {
+            self.api_key.value.clone()
+        } else {
+            "•".repeat(self.api_key.value.chars().count())
+        };
+        let hint = if self.show_key { "Showing key (Ctrl+R to hide)" } else { "Key hidden (Ctrl+R to reveal)" };
+        let lines = vec![
+            Line::from(""),
+            styled_line(truncate(&format!("  Key: {display}"), width), Color::White),
+            Line::from(""),
+            styled_line(format!("  {hint}"), Color::DarkGray),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        frame.set_cursor_position((area.x + 7 + self.api_key.prefix_width(), area.y + 2));
+    }
+
+    fn draw_model_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let width = area.width.max(1) as usize;
+        let mut lines = Vec::new();
+        if self.models.is_empty() && !self.model_editing {
+            lines.push(styled_line("  No catalog models found for this provider.", Color::Yellow));
+            lines.push(styled_line("  Enter a custom model ID below.", Color::Gray));
+            lines.push(Line::from(""));
+        }
+        let visible = (area.height as usize).clamp(1, 8);
+        let total = self.models.len() + 1;
+        let start = self.selected_model.saturating_sub(visible - 1);
+        let end = (start + visible).min(total);
+        for i in start..end {
+            let label = if let Some(m) = self.models.get(i) {
+                format!("{}  {}  {}k ctx", truncate(&m.name, 30), truncate(&m.id, 36), m.limit.context / 1000)
+            } else if self.model_id.value.is_empty() {
+                "Custom model ID…".into()
+            } else {
+                format!("Custom model ID: {}", self.model_id.value)
+            };
+            lines.push(selectable_line(&label, i == self.selected_model, width));
+        }
+        if self.model_editing {
+            lines.push(Line::from(""));
+            lines.push(styled_line("  Model ID:", Color::Gray));
+            lines.push(Line::from(format!("  {}", self.model_id.value)));
+            frame.set_cursor_position((area.x + 2 + self.model_id.prefix_width(), area.y + lines.len() as u16 - 1));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn draw_computer_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let width = area.width.max(1) as usize;
+        let mut lines = vec![Line::from("")];
+        if let Some(path) = &self.cua_path {
+            lines.push(bold_line("  ✓ cua-driver detected", Color::Green));
+            lines.push(styled_line(format!("    {}", path.display()), Color::DarkGray));
+            lines.push(Line::from(""));
+            lines.push(selectable_line("Add cua-driver to MCP config", self.add_cua_mcp, width));
+            lines.push(Line::from(""));
+            lines.push(styled_line("  After setup, grant Accessibility permissions in", Color::Gray));
+            lines.push(styled_line("  System Settings → Privacy & Security → Accessibility.", Color::Gray));
+        } else {
+            lines.push(bold_line("  ✗ cua-driver not found", Color::Red));
+            lines.push(Line::from(""));
+            lines.push(styled_line("  To install, visit: https://github.com/trycua/cua", Color::Gray));
+            lines.push(styled_line("  Then re-run `miumiu setup` to enable it.", Color::Gray));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn draw_ready_content(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let provider = self.chosen_provider();
+        let mut lines = vec![Line::from(""), styled_line(format!("  Provider: {}", provider.as_route_name()), Color::White)];
+        if !self.base_url.value.is_empty() {
+            lines.push(styled_line(format!("  Base URL: {}", self.base_url.value), Color::White));
+        }
+        if provider.uses_subscription() {
+            let (s, c) = if self.codex_status.chatgpt_logged_in { ("connected", Color::Green) } else { ("not connected", Color::Yellow) };
+            lines.push(styled_line(format!("  ChatGPT subscription: {s}"), c));
+        } else {
+            let (s, c) = if self.api_key.value.is_empty() {
+                ("not set (use env var or `miumiu setup`)", Color::Yellow)
+            } else {
+                ("set", Color::Green)
+            };
+            lines.push(styled_line(format!("  API key: {s}"), c));
+        }
+        let model = if self.model_id.value.is_empty() { "(not set)" } else { &self.model_id.value };
+        lines.push(styled_line(format!("  Model: {model}"), Color::White));
+        let (cua_s, cua_c) = if self.add_cua_mcp { ("enabled", Color::Green) } else { ("skipped", Color::DarkGray) };
+        lines.push(styled_line(format!("  Computer use: {cua_s}"), cua_c));
+        lines.push(Line::from(""));
+        lines.push(bold_line("  Press Enter to start chatting →", Color::Cyan));
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
     fn setup_choices(&self) -> SetupChoices {
         SetupChoices {
             provider: self.chosen_provider(),
-            api_key: self.api_key.clone(),
-            base_url: self.custom_base_url.clone(),
-            model: if self.custom_model_id.is_empty() {
+            api_key: self.api_key.value.clone(),
+            base_url: self.base_url.value.clone(),
+            model: if self.model_id.value.is_empty() {
                 default_model_for(self.chosen_provider()).to_string()
             } else {
-                self.custom_model_id.clone()
+                self.model_id.value.clone()
             },
             add_cua_mcp: self.add_cua_mcp,
             cua_path: self.cua_path.clone(),
         }
     }
-
-    fn write_config(&self) -> Result<()> {
-        persist_setup_choices(&self.paths, &self.setup_choices())
-    }
 }
 
-// ── Free functions ─────────────────────────────────────────────────────
-
-use crate::transport::setup::{default_model_for, detect_cua_driver, load_config_value};
-#[cfg(test)]
-use crate::transport::setup::{needs_setup, needs_setup_with_codex_status, stub_config_json};
-
-// ── Layout helpers ─────────────────────────────────────────────────────
-
-/// Compute a centered card Rect within `area`, clamped to `area` bounds.
 fn centered_card(area: Rect, max_width: u16, max_height: u16) -> Rect {
     let width = area.width.min(max_width);
     let height = area.height.min(max_height);
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
     Rect {
-        x,
-        y,
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
     }
 }
 
-/// Shrink a Rect by `(margin_x, margin_y)` on each side.
-fn inner_rect(area: Rect, margin_x: u16, margin_y: u16) -> Rect {
-    let width = area.width.saturating_sub(margin_x * 2).max(1);
-    let height = area.height.saturating_sub(margin_y * 2).max(1);
-    Rect {
-        x: area.x + margin_x,
-        y: area.y + margin_y,
-        width,
-        height,
-    }
-}
-
-// ── Text editing helpers ──────────────────────────────────────────────
-
-fn char_byte_index(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(i, _)| i)
-        .unwrap_or(s.len())
-}
-
-fn insert_char(s: &mut String, cursor: &mut usize, c: char) {
-    let byte_idx = char_byte_index(s, *cursor);
-    s.insert(byte_idx, c);
-    *cursor += 1;
-}
-
-fn insert_text(s: &mut String, cursor: &mut usize, text: &str) {
-    let byte_idx = char_byte_index(s, *cursor);
-    let mut inserted = 0;
-    for c in text.chars() {
-        s.insert(byte_idx + inserted, c);
-        inserted += c.len_utf8();
-        *cursor += 1;
-    }
-}
-
-fn move_cursor(cursor: &mut usize, delta: i32, s: &str) {
-    let len = s.chars().count() as i32;
-    *cursor = ((*cursor as i32) + delta).clamp(0, len) as usize;
-}
-
-fn delete_at(s: &mut String, cursor: &mut usize, offset: i32) {
-    let len = s.chars().count() as i32;
-    let target = (*cursor as i32) + offset;
-    if target < 0 || target >= len {
-        return;
-    }
-    let byte_idx = char_byte_index(s, target as usize);
-    let next = char_byte_index(s, (target + 1) as usize);
-    s.drain(byte_idx..next);
-    if offset < 0 {
-        *cursor = (*cursor as i32 + offset).max(0) as usize;
-    }
-}
-
-// ── Public entry points ───────────────────────────────────────────────
-
-use crate::transport::setup::config_needs_setup;
-#[cfg(test)]
-use crate::transport::setup::default_model_for as default_model_for_provider;
-
-pub(crate) use crate::daemon::protocol::SetupRequest as SetupChoices;
-
-/// The daemon merges wizard choices against its current config. A dedicated
-/// thread permits both the terminal and desktop callers to use this sync boundary.
 pub(crate) fn persist_setup_choices(paths: &RuntimePaths, choices: &SetupChoices) -> Result<()> {
     let paths = paths.clone();
     let choices = choices.clone();
@@ -1271,8 +778,10 @@ pub(crate) fn persist_setup_choices(paths: &RuntimePaths, choices: &SetupChoices
                 let daemon = crate::daemon::client::DaemonClient::connect_for_setup(&paths).await?;
                 let result = daemon.apply_setup(&choices).await?;
                 anyhow::ensure!(result.saved, "daemon did not save setup choices");
-                anyhow::ensure!(!result.restart_required,
-                    "Configuration saved. Run `miumiu service stop` followed by `miumiu service start` to apply provider and model changes.");
+                anyhow::ensure!(
+                    !result.restart_required,
+                    "Configuration saved. Run `miumiu service stop` followed by `miumiu service start` to apply provider and model changes."
+                );
                 Ok(())
             })
     })
@@ -1280,33 +789,37 @@ pub(crate) fn persist_setup_choices(paths: &RuntimePaths, choices: &SetupChoices
     .map_err(|_| anyhow::anyhow!("setup connection thread failed"))?
 }
 
-/// Run the setup wizard if authentication or runtime configuration needs repair.
-/// Returns `Continue` if the chat should start, `Quit` if the user aborted.
 pub(crate) async fn run_if_needed(paths: &RuntimePaths) -> Result<LaunchboardAction> {
     if !config_needs_setup(paths) {
         return Ok(LaunchboardAction::Continue);
     }
-    let mut board = Launchboard::new(paths.clone());
-    board.run()
+    Launchboard::new(paths.clone()).run()
 }
 
-/// Run the setup wizard unconditionally (for the `miumiu setup` command).
 pub async fn run_setup(paths: &RuntimePaths) -> Result<()> {
-    let mut board = Launchboard::new(paths.clone());
-    board.run()?;
+    let _ = Launchboard::new(paths.clone()).run()?;
     Ok(())
 }
-
-type TuiTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::setup::{needs_setup, needs_setup_with_codex_status, stub_config_json};
+
+    fn write_stub_paths(cfg: &serde_json::Value) -> (tempfile::TempDir, RuntimePaths) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        std::fs::write(&paths.config, serde_json::to_string_pretty(cfg).unwrap()).unwrap();
+        (tmp, paths)
+    }
+
+    fn read_cfg(paths: &RuntimePaths) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap()
+    }
 
     #[test]
     fn provider_defaults_resolve_through_the_catalog_and_registry() {
         let mut models = catalog::parse_and_validate(catalog::BUNDLED_SEED).unwrap();
-        // Codex models are supplied by its local cache, not the bundled seed.
         models.extend(
             codex::parse_cached_models(
                 r#"{"models":[{"slug":"gpt-5.4","visibility":"list","context_window":128000}]}"#,
@@ -1314,7 +827,7 @@ mod tests {
             .unwrap(),
         );
         for provider in ProviderId::ALL {
-            let model = default_model_for_provider(provider);
+            let model = default_model_for(provider);
             let config: crate::llm::types::LlmConfig = serde_json::from_value(serde_json::json!({
                 "providers":{"custom":{"baseUrl":"http://127.0.0.1:1/v1"}},
                 "routing":{"chat":{"provider":provider.as_route_name(),"model":model}}
@@ -1323,17 +836,16 @@ mod tests {
             let registry = crate::llm::registry::Registry::build(models.clone(), &config).unwrap();
             let route = registry
                 .resolve_route(crate::llm::types::TaskType::Chat)
-                .unwrap_or_else(|error| panic!("default {provider}/{model} must resolve: {error}"));
-            assert_eq!(route.model.info.provider, provider);
-            assert_eq!(route.model.info.id, model);
+                .unwrap_or_else(|e| panic!("default {provider}/{model} must resolve: {e}"));
+            assert_eq!((route.model.info.provider, route.model.info.id.as_str()), (provider, model));
         }
     }
 
     #[cfg(feature = "bundle-standard")]
     #[test]
     fn authenticated_config_with_invalid_model_enters_repair_setup() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
         let mut choices = SetupChoices {
             provider: ProviderId::OpenAi,
             api_key: "isolated-test-key".into(),
@@ -1348,50 +860,59 @@ mod tests {
         assert!(config_needs_setup(&paths));
         assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
 
-        choices.model = default_model_for_provider(choices.provider).into();
+        choices.model = default_model_for(choices.provider).into();
         crate::daemon::setup::persist_valid_choices(&paths, &choices).unwrap();
         assert!(!config_needs_setup(&paths));
-        assert!(!std::path::Path::new(&paths.catalog_dir).exists());
-        assert!(!std::path::Path::new(&paths.state_dir).exists());
+        assert!(!std::path::Path::new(&paths.catalog_dir).exists() && !std::path::Path::new(&paths.state_dir).exists());
     }
 
     #[test]
-    fn provider_selection_uses_the_compiled_catalog_index() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+    fn provider_selection_and_navigation_use_compiled_choices() {
         let providers = setup_providers();
         let selected = providers.len() - 1;
         let provider = providers[selected];
-        let config = serde_json::json!({"llm": {
+        let (_tmp, paths) = write_stub_paths(&serde_json::json!({"llm": {
             "providers": {(provider.as_route_name()): {"apiKey":"selected-provider-key","baseUrl":"http://127.0.0.1:1"}},
             "routing":{"chat":{"provider":provider.as_route_name(),"model":"selected-model"}}
-        }});
-        std::fs::write(&paths.config, config.to_string()).unwrap();
+        }}));
         let board = Launchboard::new(paths);
-        assert_eq!(board.selected_provider, selected);
-        assert_eq!(board.chosen_provider(), provider);
-        assert_eq!(board.api_key, "selected-provider-key");
-        assert_eq!(board.custom_model_id, "selected-model");
+        assert_eq!((board.selected_provider, board.chosen_provider()), (selected, provider));
+        assert_eq!((board.api_key.value.as_str(), board.model_id.value.as_str()), ("selected-provider-key", "selected-model"));
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let mut nav = Launchboard::new(RuntimePaths::resolve(tmp2.path().to_str().unwrap()));
+        nav.selected_provider = 0;
+        for p in providers {
+            assert_eq!(nav.chosen_provider(), *p);
+            assert!(!nav.is_custom_base_url_selected());
+            nav.handle_provider_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(nav.is_custom_base_url_selected());
+        nav.handle_provider_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(nav.selected_provider, providers.len());
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| nav.draw_provider_content(f, f.area())).unwrap();
+        let rendered = crate::transport::tui::support::buffer_text(term.backend().buffer());
+        for p in ProviderId::ALL {
+            let label = if p == ProviderId::Custom { "Custom Responses API" } else { p.as_route_name() };
+            assert_eq!(rendered.contains(&format!(" {label}  (")), providers.contains(&p));
+        }
     }
 
     #[cfg(feature = "provider-custom")]
     #[test]
     fn custom_responses_collects_its_own_endpoint_and_credentials() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
-        let mut board = Launchboard::new(paths);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut board = Launchboard::new(RuntimePaths::resolve(tmp.path().to_str().unwrap()));
         board.step = Step::Provider;
         board.credential_provider = ProviderId::OpenRouter;
-        board.api_key = "prior-provider-key".into();
-        board.custom_base_url = "https://old.invalid/v1".into();
-        board.selected_provider = setup_providers()
-            .iter()
-            .position(|p| *p == ProviderId::Custom)
-            .unwrap();
+        board.api_key.set("prior-provider-key".into());
+        board.base_url.set("https://old.invalid/v1".into());
+        board.selected_provider = setup_providers().iter().position(|p| *p == ProviderId::Custom).unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         board.handle_provider_key(enter);
-        assert!(board.base_url_editing);
-        assert!(board.api_key.is_empty() && board.custom_base_url.is_empty());
+        assert!(board.base_url_editing && board.api_key.value.is_empty() && board.base_url.value.is_empty());
         board.handle_provider_key(enter);
         assert!(board.base_url_editing);
         for c in "http://127.0.0.1:4321/v1".chars() {
@@ -1400,440 +921,105 @@ mod tests {
         board.handle_provider_key(enter);
         assert_eq!(board.step, Step::ApiKey);
         assert_eq!(board.chosen_provider(), ProviderId::Custom);
-        assert_eq!(board.custom_base_url, "http://127.0.0.1:4321/v1");
+        assert_eq!(board.base_url.value, "http://127.0.0.1:4321/v1");
     }
 
-    #[test]
-    fn provider_navigation_and_rendering_offer_only_compiled_choices() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
-        let mut board = Launchboard::new(paths);
-        board.selected_provider = 0;
-        for provider in setup_providers() {
-            assert_eq!(board.chosen_provider(), *provider);
-            assert!(!board.is_custom_base_url_selected());
-            board.handle_provider_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        }
-        assert!(board.is_custom_base_url_selected());
-        assert!(setup_providers().contains(&board.chosen_provider()));
-        board.handle_provider_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(board.selected_provider, setup_providers().len());
-
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                board.draw_provider_content(frame, area);
-            })
-            .unwrap();
-        let rendered = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-        for provider in ProviderId::ALL {
-            let label = match provider {
-                ProviderId::Custom => "Custom Responses API",
-                other => other.as_route_name(),
-            };
-            assert_eq!(
-                rendered.contains(&format!(" {label}  (")),
-                setup_providers().contains(&provider)
-            );
-        }
-    }
-
-    #[cfg(all(
-        not(feature = "bundle-standard"),
-        any(feature = "bundle-minimal", feature = "bundle-research")
-    ))]
+    #[cfg(all(not(feature = "bundle-standard"), any(feature = "bundle-minimal", feature = "bundle-research")))]
     #[test]
     fn unsupported_config_does_not_prefill_another_providers_credentials() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
-        std::fs::write(&paths.config, serde_json::json!({"llm":{
+        let (_tmp, paths) = write_stub_paths(&serde_json::json!({"llm":{
             "providers":{"openai":{"apiKey":"other-provider-key","baseUrl":"http://127.0.0.1:1"}},
             "routing":{"chat":{"provider":"openai","model":"other-provider-model"}}
-        }}).to_string()).unwrap();
+        }}));
         let board = Launchboard::new(paths);
         assert_eq!(board.chosen_provider(), setup_providers()[0]);
-        assert!(!setup_providers().contains(&ProviderId::OpenAi));
-        assert!(board.api_key.is_empty());
-        assert!(board.custom_base_url.is_empty());
-        assert!(board.custom_model_id.is_empty());
-        assert_eq!(
-            board.setup_choices().model,
-            default_model_for(setup_providers()[0])
-        );
+        assert!(board.api_key.value.is_empty() && board.base_url.value.is_empty() && board.model_id.value.is_empty());
+        assert_eq!(board.setup_choices().model, default_model_for(setup_providers()[0]));
     }
 
     #[test]
-    fn needs_setup_detects_empty_api_key() {
-        let cfg = stub_config_json();
-        assert!(
-            needs_setup(&cfg),
-            "stub config with empty apiKey should need setup"
-        );
-    }
-
-    #[test]
-    fn needs_setup_false_with_api_key() {
+    fn setup_readiness_and_stub_config() {
         let mut cfg = stub_config_json();
-        *cfg.pointer_mut("/llm/providers/openrouter/apiKey").unwrap() =
-            serde_json::json!("sk-test123");
-        assert!(
-            !needs_setup(&cfg),
-            "config with apiKey should not need setup"
-        );
+        assert!(needs_setup(&cfg));
+        assert_eq!(cfg.pointer("/llm/routing/chat/provider").and_then(|v| v.as_str()), Some("openrouter"));
+        assert_eq!(cfg.pointer("/llm/providers/openrouter/apiKey").and_then(|v| v.as_str()), Some(""));
+        assert!(cfg.pointer("/mcp/servers").is_some() && cfg.pointer("/plugins/paths").is_some() && cfg.get("database").is_none());
+
+        *cfg.pointer_mut("/llm/providers/openrouter/apiKey").unwrap() = serde_json::json!("sk-test123");
+        assert!(!needs_setup(&cfg));
+        assert!(needs_setup(&serde_json::json!({"llm":{"providers":{},"routing":{"chat":{"provider":"openai","model":"gpt-4o"}}}})));
+
+        let codex_cfg = serde_json::json!({"llm":{"providers":{"codex":{}},"routing":{"chat":{"provider":"codex","model":"gpt-5.4"}}}});
+        assert!(needs_setup_with_codex_status(&codex_cfg, false));
+        assert!(!needs_setup_with_codex_status(&codex_cfg, true));
     }
 
     #[test]
-    fn needs_setup_true_when_provider_missing() {
-        let cfg = serde_json::json!({
-            "llm": {
-                "providers": {},
-                "routing": {
-                    "chat": { "provider": "openai", "model": "gpt-4o" }
-                }
-            }
-        });
-        assert!(
-            needs_setup(&cfg),
-            "missing provider config should need setup"
-        );
-    }
-
-    #[test]
-    fn codex_setup_uses_chatgpt_login_instead_of_api_key() {
-        let cfg = serde_json::json!({
-            "llm": {
-                "providers": {"codex": {}},
-                "routing": {
-                    "chat": {"provider": "codex", "model": "gpt-5.4"}
-                }
-            }
-        });
-        assert!(needs_setup_with_codex_status(&cfg, false));
-        assert!(!needs_setup_with_codex_status(&cfg, true));
-    }
-
-    #[test]
-    fn stub_config_has_expected_structure() {
-        let cfg = stub_config_json();
-        assert_eq!(
-            cfg.pointer("/llm/routing/chat/provider")
-                .and_then(|v| v.as_str()),
-            Some("openrouter")
-        );
-        assert_eq!(
-            cfg.pointer("/llm/providers/openrouter/apiKey")
-                .and_then(|v| v.as_str()),
-            Some("")
-        );
-        assert!(cfg.pointer("/mcp/servers").is_some());
-        assert!(cfg.pointer("/plugins/paths").is_some());
-        assert!(cfg.get("database").is_none());
-    }
-
-    #[test]
-    fn write_config_preserves_unrelated_keys() {
-        // Build a config with an extra provider and MCP server that the
-        // wizard should NOT touch.
+    fn write_config_preserves_unrelated_keys_and_uses_default_model() {
         let mut cfg = stub_config_json();
-        // Add a second provider.
-        cfg.pointer_mut("/llm/providers")
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert(
-                "anthropic".to_string(),
-                serde_json::json!({ "apiKey": "sk-ant-123" }),
-            );
-        // Add an unrelated MCP server.
-        cfg.pointer_mut("/mcp/servers")
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert(
-                "my-server".to_string(),
-                serde_json::json!({ "command": "my-cmd", "args": [], "env": {} }),
-            );
+        cfg["llm"]["providers"]["anthropic"] = serde_json::json!({ "apiKey": "sk-ant-123" });
+        cfg["mcp"]["servers"]["my-server"] = serde_json::json!({ "command": "my-cmd", "args": [], "env": {} });
         cfg["customExtensionConfig"] = serde_json::json!({ "preserve": true });
+        let (_tmp, paths) = write_stub_paths(&cfg);
 
-        // Simulate choosing a provider available in this bundle.
-        let tmp = tempfile::tempdir().unwrap();
-        let config_path = tmp.path().join("config.json");
-        std::fs::write(&config_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
-
-        let paths = RuntimePaths {
-            root: tmp.path().to_string_lossy().to_string(),
-            config: config_path.to_string_lossy().to_string(),
-            state_dir: tmp.path().join("state").to_string_lossy().to_string(),
-            runtime_store_dir: tmp
-                .path()
-                .join("state/runtime")
-                .to_string_lossy()
-                .to_string(),
-            memory_store_dir: tmp
-                .path()
-                .join("state/memory")
-                .to_string_lossy()
-                .to_string(),
-            data_dir: tmp.path().join("data").to_string_lossy().to_string(),
-            plugins_data_dir: tmp
-                .path()
-                .join("data/plugins")
-                .to_string_lossy()
-                .to_string(),
-            agents_dir: tmp.path().join("agents").to_string_lossy().to_string(),
-            run_dir: tmp.path().join("run").to_string_lossy().to_string(),
-            pid_file: tmp
-                .path()
-                .join("run/miumiu.pid")
-                .to_string_lossy()
-                .to_string(),
-            daemon_log: tmp
-                .path()
-                .join("run/daemon.log")
-                .to_string_lossy()
-                .to_string(),
-            skills_dir: tmp.path().join("skills").to_string_lossy().to_string(),
-            workflows_dir: tmp.path().join("workflows").to_string_lossy().to_string(),
-            hooks_dir: tmp.path().join("hooks").to_string_lossy().to_string(),
-            catalog_dir: tmp.path().join("catalog").to_string_lossy().to_string(),
-            catalog: tmp
-                .path()
-                .join("catalog/catalog.json")
-                .to_string_lossy()
-                .to_string(),
-        };
-
-        let mut board = Launchboard::new(paths);
-        let provider = if setup_providers().contains(&ProviderId::OpenAi) {
-            ProviderId::OpenAi
-        } else {
-            ProviderId::OpenRouter
-        };
-        board.selected_provider = setup_providers()
-            .iter()
-            .position(|&p| p == provider)
-            .unwrap();
-        board.api_key = "sk-openai-456".to_string();
-        board.custom_model_id = "openai/gpt-4o".to_string();
+        let mut board = Launchboard::new(paths.clone());
+        let p1 = if setup_providers().contains(&ProviderId::OpenAi) { ProviderId::OpenAi } else { ProviderId::OpenRouter };
+        board.selected_provider = setup_providers().iter().position(|&p| p == p1).unwrap();
+        board.api_key.set("sk-openai-456".into());
+        board.model_id.set("openai/gpt-4o".into());
         board.add_cua_mcp = false;
         crate::daemon::setup::persist_choices(&board.paths, &board.setup_choices()).unwrap();
-
-        // Read back and verify.
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-
-        // The chosen provider/key/model were written.
-        assert_eq!(
-            written
-                .pointer(&format!(
-                    "/llm/providers/{}/apiKey",
-                    provider.as_route_name()
-                ))
-                .and_then(|v| v.as_str()),
-            Some("sk-openai-456")
-        );
-        assert_eq!(
-            written
-                .pointer("/llm/routing/chat/provider")
-                .and_then(|v| v.as_str()),
-            Some(provider.as_route_name())
-        );
-        assert_eq!(
-            written
-                .pointer("/llm/routing/chat/model")
-                .and_then(|v| v.as_str()),
-            Some("openai/gpt-4o")
-        );
-        // All four task routes were updated.
+        let written = read_cfg(&paths);
+        assert_eq!(cfg_str(&written, &format!("/llm/providers/{}/apiKey", p1.as_route_name())), "sk-openai-456");
+        assert_eq!(cfg_str(&written, "/llm/routing/chat/model"), "openai/gpt-4o");
         for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
-            assert_eq!(
-                written
-                    .pointer(&format!("/llm/routing/{task}/provider"))
-                    .and_then(|v| v.as_str()),
-                Some(provider.as_route_name()),
-                "task route {task} should be updated"
-            );
+            assert_eq!(cfg_str(&written, &format!("/llm/routing/{task}/provider")), p1.as_route_name());
         }
-        // The unrelated anthropic provider survived.
-        assert_eq!(
-            written
-                .pointer("/llm/providers/anthropic/apiKey")
-                .and_then(|v| v.as_str()),
-            Some("sk-ant-123"),
-            "unrelated anthropic provider should be preserved"
-        );
-        // The unrelated MCP server survived.
-        assert_eq!(
-            written
-                .pointer("/mcp/servers/my-server/command")
-                .and_then(|v| v.as_str()),
-            Some("my-cmd"),
-            "unrelated MCP server should be preserved"
-        );
-        assert_eq!(
-            written.pointer("/customExtensionConfig/preserve"),
-            Some(&serde_json::Value::Bool(true))
-        );
-    }
+        assert_eq!(cfg_str(&written, "/llm/providers/anthropic/apiKey"), "sk-ant-123");
+        assert_eq!(cfg_str(&written, "/mcp/servers/my-server/command"), "my-cmd");
+        assert_eq!(written.pointer("/customExtensionConfig/preserve"), Some(&serde_json::Value::Bool(true)));
 
-    #[test]
-    fn write_config_uses_default_model_when_none_chosen() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config_path = tmp.path().join("config.json");
-        std::fs::write(
-            &config_path,
-            serde_json::to_string_pretty(&stub_config_json()).unwrap(),
-        )
-        .unwrap();
-
-        let paths = RuntimePaths {
-            root: tmp.path().to_string_lossy().to_string(),
-            config: config_path.to_string_lossy().to_string(),
-            state_dir: tmp.path().join("state").to_string_lossy().to_string(),
-            runtime_store_dir: tmp
-                .path()
-                .join("state/runtime")
-                .to_string_lossy()
-                .to_string(),
-            memory_store_dir: tmp
-                .path()
-                .join("state/memory")
-                .to_string_lossy()
-                .to_string(),
-            data_dir: tmp.path().join("data").to_string_lossy().to_string(),
-            plugins_data_dir: tmp
-                .path()
-                .join("data/plugins")
-                .to_string_lossy()
-                .to_string(),
-            agents_dir: tmp.path().join("agents").to_string_lossy().to_string(),
-            run_dir: tmp.path().join("run").to_string_lossy().to_string(),
-            pid_file: tmp
-                .path()
-                .join("run/miumiu.pid")
-                .to_string_lossy()
-                .to_string(),
-            daemon_log: tmp
-                .path()
-                .join("run/daemon.log")
-                .to_string_lossy()
-                .to_string(),
-            skills_dir: tmp.path().join("skills").to_string_lossy().to_string(),
-            workflows_dir: tmp.path().join("workflows").to_string_lossy().to_string(),
-            hooks_dir: tmp.path().join("hooks").to_string_lossy().to_string(),
-            catalog_dir: tmp.path().join("catalog").to_string_lossy().to_string(),
-            catalog: tmp
-                .path()
-                .join("catalog/catalog.json")
-                .to_string_lossy()
-                .to_string(),
-        };
-
-        let mut board = Launchboard::new(paths);
-        let provider = if setup_providers().contains(&ProviderId::Anthropic) {
-            ProviderId::Anthropic
-        } else {
-            ProviderId::OpenRouter
-        };
-        board.selected_provider = setup_providers()
-            .iter()
-            .position(|&p| p == provider)
-            .unwrap();
-        board.api_key = "sk-ant-999".to_string();
-        board.custom_model_id = String::new(); // no model chosen
-        crate::daemon::setup::persist_choices(&board.paths, &board.setup_choices()).unwrap();
-
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-
-        // Default model for the provider should be used.
-        assert_eq!(
-            written
-                .pointer("/llm/routing/chat/model")
-                .and_then(|v| v.as_str()),
-            Some(default_model_for(provider)),
-            "default model should be used when none chosen"
-        );
+        // Unselected model uses provider default.
+        let (_tmp2, paths2) = write_stub_paths(&stub_config_json());
+        let mut b2 = Launchboard::new(paths2.clone());
+        let p2 = if setup_providers().contains(&ProviderId::Anthropic) { ProviderId::Anthropic } else { ProviderId::OpenRouter };
+        b2.selected_provider = setup_providers().iter().position(|&p| p == p2).unwrap();
+        b2.api_key.set("sk-ant-999".into());
+        b2.model_id.clear();
+        crate::daemon::setup::persist_choices(&b2.paths, &b2.setup_choices()).unwrap();
+        assert_eq!(cfg_str(&read_cfg(&paths2), "/llm/routing/chat/model"), default_model_for(p2));
     }
 
     #[test]
     #[cfg(feature = "bundle-standard")]
     fn write_config_routes_codex_without_storing_credentials() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        let (_tmp, paths) = write_stub_paths(&stub_config_json());
         paths.bootstrap_directories().unwrap();
-        std::fs::write(
-            &paths.config,
-            serde_json::to_string_pretty(&stub_config_json()).unwrap(),
-        )
-        .unwrap();
-
         let mut board = Launchboard::new(paths.clone());
-        board.selected_provider = setup_providers()
-            .iter()
-            .position(|&p| p == ProviderId::Codex)
-            .unwrap();
-        board.api_key = "must-not-be-written".to_string();
-        board.custom_model_id = "gpt-5.4".to_string();
+        board.selected_provider = setup_providers().iter().position(|p| *p == ProviderId::Codex).unwrap();
+        board.api_key.set("must-not-be-written".into());
+        board.model_id.set("gpt-5.4".into());
         crate::daemon::setup::persist_choices(&board.paths, &board.setup_choices()).unwrap();
-
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
-        assert_eq!(
-            written
-                .pointer("/llm/routing/chat/provider")
-                .and_then(|v| v.as_str()),
-            Some("codex")
-        );
-        assert_eq!(
-            written
-                .pointer("/llm/routing/chat/model")
-                .and_then(|v| v.as_str()),
-            Some("gpt-5.4")
-        );
-        assert!(
-            written.pointer("/llm/providers/codex/apiKey").is_none(),
-            "Codex subscription credentials must remain owned by Codex"
-        );
+        let written = read_cfg(&paths);
+        assert_eq!((cfg_str(&written, "/llm/routing/chat/provider").as_str(), cfg_str(&written, "/llm/routing/chat/model").as_str()), ("codex", "gpt-5.4"));
+        assert!(written.pointer("/llm/providers/codex/apiKey").is_none());
     }
 
     #[test]
-    fn text_editing_helpers() {
-        let mut s = "hello".to_string();
-        let mut cursor = 5;
-        insert_char(&mut s, &mut cursor, '!');
-        assert_eq!(s, "hello!");
-        assert_eq!(cursor, 6);
+    fn text_field_and_card_helpers() {
+        let mut f = TextField::from_value("hello".into());
+        f.insert_char('!');
+        assert_eq!((f.value.as_str(), f.cursor), ("hello!", 6));
+        f.move_cursor(-2);
+        assert_eq!(f.cursor, 4);
+        f.delete_at(-1);
+        assert_eq!((f.value.as_str(), f.cursor), ("helo!", 3));
+        let mut f2 = TextField::default();
+        f2.insert_text("abc");
+        assert_eq!((f2.value.as_str(), f2.cursor), ("abc", 3));
 
-        move_cursor(&mut cursor, -2, &s);
-        assert_eq!(cursor, 4);
-        // Delete the char before the cursor (index 3, the second 'l').
-        delete_at(&mut s, &mut cursor, -1);
-        assert_eq!(s, "helo!");
-        assert_eq!(cursor, 3);
-
-        let mut s2 = String::new();
-        let mut cursor2 = 0;
-        insert_text(&mut s2, &mut cursor2, "abc");
-        assert_eq!(s2, "abc");
-        assert_eq!(cursor2, 3);
-    }
-
-    #[test]
-    fn centered_card_fits_in_small_terminal() {
         let area = Rect::new(0, 0, 40, 20);
         let card = centered_card(area, 72, 24);
-        assert!(card.width <= area.width);
-        assert!(card.height <= area.height);
-        assert!(card.x >= area.x);
-        assert!(card.y >= area.y);
+        assert!(card.width <= area.width && card.height <= area.height && card.x >= area.x && card.y >= area.y);
     }
 }
