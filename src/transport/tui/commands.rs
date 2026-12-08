@@ -72,6 +72,24 @@ struct FileReferenceQuery {
     end: usize,
 }
 
+async fn dispatch_session_command(
+    daemon: &crate::daemon::client::DaemonClient,
+    events_tx: &tokio::sync::mpsc::Sender<AppEvent>,
+    session_id: String,
+    command: SessionCommand,
+) -> Result<()> {
+    let turn: ConversationTurnRecord = daemon
+        .post_json(
+            &format!("/v1/sessions/{}/commands", path_segment(&session_id)?),
+            &SessionCommandRequest { operation_id: uuid::Uuid::new_v4().to_string(), command },
+        )
+        .await?;
+    let _ = events_tx
+        .send(AppEvent::Conversation(ConversationEvent::TurnStarted { session_id, run_id: turn.run_id.clone(), turn }))
+        .await;
+    Ok(())
+}
+
 impl ChatTuiApp {
     fn show_context_page(&mut self, text: &str) {
         self.push_system_message(text);
@@ -81,23 +99,12 @@ impl ChatTuiApp {
     }
 
     fn require_idle(&mut self, msg: &str) -> bool {
-        if self.is_pending() {
-            self.push_system_message(msg);
-            false
-        } else {
-            true
-        }
+        if self.is_pending() { self.push_system_message(msg); false } else { true }
     }
 
-    async fn post_session_json<R: DeserializeOwned, B: Serialize>(
-        &self,
-        suffix: &str,
-        body: &B,
-    ) -> Result<R> {
+    async fn post_session_json<R: DeserializeOwned, B: Serialize>(&self, suffix: &str, body: &B) -> Result<R> {
         let seg = path_segment(&self.active_session).unwrap_or_else(|_| self.active_session.clone());
-        self.daemon
-            .post_json(&format!("/v1/sessions/{seg}/{suffix}"), body)
-            .await
+        self.daemon.post_json(&format!("/v1/sessions/{seg}/{suffix}"), body).await
     }
 
     fn spawn_daemon_op<F>(&mut self, fut: F)
@@ -109,21 +116,14 @@ impl ChatTuiApp {
         let events_tx = self.events_tx.clone();
         tokio::spawn(async move {
             let result = fut.await.map_err(|e| e.to_string());
-            let _ = events_tx
-                .send(AppEvent::DaemonResult {
-                    operation_id,
-                    result,
-                })
-                .await;
+            let _ = events_tx.send(AppEvent::DaemonResult { operation_id, result }).await;
         });
     }
 
     async fn harness_command(&mut self, input: &str) -> Result<String> {
         use crate::daemon::client::ChatSubmission;
         use crate::daemon::harness::BoundCommand;
-        use crate::harness::{
-            inbox::InputKind, ledger::ControlReceipt, HarnessSelection, RoutingDecision,
-        };
+        use crate::harness::{inbox::InputKind, ledger::ControlReceipt, HarnessSelection, RoutingDecision};
 
         let (action, args) = split_command_head(input);
         let args = args.trim();
@@ -131,24 +131,12 @@ impl ChatTuiApp {
         let value = match action {
             "" | "show" => {
                 let view = self.daemon.session_harness(session).await?;
-                self.inspected_attempt = view
-                    .latest
-                    .as_ref()
-                    .and_then(|run| run.key.clone().map(|key| (key, run.control_revision)));
+                self.inspected_attempt = view.latest.as_ref().and_then(|r| r.key.clone().map(|k| (k, r.control_revision)));
                 serde_json::to_value(view)?
             }
             "control" => {
-                let (key, revision) = self
-                    .inspected_attempt
-                    .clone()
-                    .context("Inspect an attempt with /harness show before controlling it.")?;
-                let receipt: ControlReceipt = self
-                    .daemon
-                    .post_json(
-                        "/v1/harness/attempts/control",
-                        &BoundCommand::observed(key, revision, serde_json::from_str(args)?),
-                    )
-                    .await?;
+                let (key, revision) = self.inspected_attempt.clone().context("Inspect an attempt with /harness show before controlling it.")?;
+                let receipt: ControlReceipt = self.daemon.post_json("/v1/harness/attempts/control", &BoundCommand::observed(key, revision, serde_json::from_str(args)?)).await?;
                 serde_json::to_value(receipt)?
             }
             "prefer" => {
@@ -172,25 +160,12 @@ impl ChatTuiApp {
                 };
                 serde_json::to_value(&self.next_harness)?
             }
-            "candidates" => {
-                let decision: RoutingDecision = self
-                    .daemon
-                    .post_json("/v1/harness/candidates", &self.next_harness)
-                    .await?;
-                serde_json::to_value(decision)?
-            }
-            "goals" => {
-                let url = format!("/v1/sessions/{}/goals", path_segment(session)?);
-                self.daemon.get_json(&url, &[]).await?
-            }
+            "candidates" => serde_json::to_value(self.daemon.post_json::<RoutingDecision, _>("/v1/harness/candidates", &self.next_harness).await?)?,
+            "goals" => self.daemon.get_json(&format!("/v1/sessions/{}/goals", path_segment(session)?), &[]).await?,
             "followup" | "steer" | "inject" => {
                 anyhow::ensure!(!args.is_empty(), "Enter the text to deliver.");
                 let mut request = ChatSubmission::new(args.into(), args.into());
-                request.input_kind = match action {
-                    "steer" => InputKind::Steer,
-                    "inject" => InputKind::Inject,
-                    _ => InputKind::Followup,
-                };
+                request.input_kind = match action { "steer" => InputKind::Steer, "inject" => InputKind::Inject, _ => InputKind::Followup };
                 if request.input_kind == InputKind::Followup {
                     request.harness = std::mem::take(&mut self.next_harness);
                 }
@@ -198,20 +173,14 @@ impl ChatTuiApp {
                 self.daemon.admit_chat(session, &request).await?
             }
             "retry" => {
-                let request = self
-                    .retry_submission
-                    .as_ref()
-                    .context("No previous submission in this session.")?;
+                let request = self.retry_submission.as_ref().context("No previous submission in this session.")?;
                 self.daemon.admit_chat(session, request).await?
             }
-            _ => {
-                return Ok(concat!(
-                    "/harness show | prefer <profile|auto> | next <profile|auto> [checkout] | ",
-                    "next-json <selection> | candidates | goals | control <action JSON> | ",
-                    "followup <text> | steer <text> | inject <text> | retry"
-                )
-                .into())
-            }
+            _ => return Ok(concat!(
+                "/harness show | prefer <profile|auto> | next <profile|auto> [checkout] | ",
+                "next-json <selection> | candidates | goals | control <action JSON> | ",
+                "followup <text> | steer <text> | inject <text> | retry"
+            ).into()),
         };
         Ok(serde_json::to_string_pretty(&value)?)
     }
@@ -238,8 +207,7 @@ impl ChatTuiApp {
             SlashEntryKind::Command(SlashCommand::Abort) => self.handle_abort_command().await,
             SlashEntryKind::Command(SlashCommand::Panel) => {
                 self.toggle_panel();
-                let state = if self.panel_visible { "shown" } else { "hidden" };
-                self.push_system_message(&format!("Details panel {state}."));
+                self.push_system_message(&format!("Details panel {}.", if self.panel_visible { "shown" } else { "hidden" }));
             }
             SlashEntryKind::Command(SlashCommand::Status) => self.handle_status_command().await,
             SlashEntryKind::Command(SlashCommand::Memory) => self.handle_memory_command(trimmed).await,
@@ -253,8 +221,7 @@ impl ChatTuiApp {
             SlashEntryKind::Command(SlashCommand::Compact) => self.handle_compact_command().await,
             SlashEntryKind::Command(SlashCommand::Thinking) => {
                 self.thinking_visible = !self.thinking_visible;
-                let state = if self.thinking_visible { "shown" } else { "hidden" };
-                self.push_system_message(&format!("Reasoning blocks are now {state}."));
+                self.push_system_message(&format!("Reasoning blocks are now {}.", if self.thinking_visible { "shown" } else { "hidden" }));
             }
             SlashEntryKind::Command(SlashCommand::Providers) => self.handle_providers_command(),
             SlashEntryKind::Command(SlashCommand::Models) => self.handle_models_command(trimmed),
@@ -277,12 +244,7 @@ impl ChatTuiApp {
             }
             SlashEntryKind::Command(SlashCommand::Session) => self.handle_session_command(trimmed).await,
             SlashEntryKind::Command(SlashCommand::Tools) => {
-                let body = self
-                    .tools
-                    .iter()
-                    .map(|t| format!("- {}: {}", t.name, t.description))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let body = self.tools.iter().map(|t| format!("- {}: {}", t.name, t.description)).collect::<Vec<_>>().join("\n");
                 self.push_system_message(&body);
             }
             SlashEntryKind::Command(SlashCommand::Tool) => match self.tools.iter().find(|t| t.name == trimmed) {
@@ -302,17 +264,12 @@ impl ChatTuiApp {
                 name => self.apply_agent_target(Some(name.to_string())),
             },
             SlashEntryKind::Command(SlashCommand::Skills) => {
-                if self.skills.is_empty() {
-                    self.push_system_message("No skills found.");
+                let body = if self.skills.is_empty() {
+                    "No skills found.".into()
                 } else {
-                    let body = self
-                        .skills
-                        .iter()
-                        .map(|s| format!("- /{}: {}", s.name, s.preview))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.push_system_message(&body);
-                }
+                    self.skills.iter().map(|s| format!("- /{}: {}", s.name, s.preview)).collect::<Vec<_>>().join("\n")
+                };
+                self.push_system_message(&body);
             }
             SlashEntryKind::Command(SlashCommand::Skill) => match trimmed {
                 "" => self.push_system_message("Usage: /skill <name|off>"),
@@ -323,11 +280,7 @@ impl ChatTuiApp {
                 name => match self.skills.iter().find(|s| s.name == name) {
                     Some(skill) => {
                         self.active_skill = Some(skill.name.clone());
-                        self.push_system_message(&format!(
-                            "Activated skill '{}' from {}",
-                            skill.name,
-                            skill.path.display()
-                        ));
+                        self.push_system_message(&format!("Activated skill '{}' from {}", skill.name, skill.path.display()));
                     }
                     None => self.push_system_message(&format!("Unknown skill: {name}")),
                 },
@@ -340,19 +293,12 @@ impl ChatTuiApp {
                 prompt => self.start_slash_skill_turn(skill_name, prompt.to_string()).await,
             },
             SlashEntryKind::Command(SlashCommand::Workflows) => {
-                if self.rhai_workflows.is_empty() {
-                    self.push_system_message(
-                        "No Rhai workflow scripts found. Place .rhai files in your workflows directory.",
-                    );
+                let body = if self.rhai_workflows.is_empty() {
+                    "No Rhai workflow scripts found. Place .rhai files in your workflows directory.".into()
                 } else {
-                    let body = self
-                        .rhai_workflows
-                        .iter()
-                        .map(|s| format!("- {} ({})", s.name, s.path))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.push_system_message(&format!("Rhai workflows:\n{body}"));
-                }
+                    format!("Rhai workflows:\n{}", self.rhai_workflows.iter().map(|s| format!("- {} ({})", s.name, s.path)).collect::<Vec<_>>().join("\n"))
+                };
+                self.push_system_message(&body);
             }
             SlashEntryKind::Command(SlashCommand::Workflow) => {
                 if trimmed.is_empty() {
@@ -363,16 +309,8 @@ impl ChatTuiApp {
             }
             SlashEntryKind::Command(SlashCommand::History) => self.handle_history_command(trimmed).await,
             SlashEntryKind::Command(SlashCommand::Source) => self.handle_source_command(tail).await,
-            SlashEntryKind::Command(SlashCommand::Graph) => self.run_ui_command(
-                parse_graph_command(tail, &self.active_session),
-                GRAPH_COMMAND_HELP,
-                format!("/graph {tail}"),
-            ),
-            SlashEntryKind::Command(SlashCommand::Template) => self.run_ui_command(
-                parse_template_command(tail, &self.active_session),
-                TEMPLATE_COMMAND_HELP,
-                format!("/template {tail}"),
-            ),
+            SlashEntryKind::Command(SlashCommand::Graph) => self.run_ui_command(parse_graph_command(tail, &self.active_session), GRAPH_COMMAND_HELP, format!("/graph {tail}")),
+            SlashEntryKind::Command(SlashCommand::Template) => self.run_ui_command(parse_template_command(tail, &self.active_session), TEMPLATE_COMMAND_HELP, format!("/template {tail}")),
         }
     }
 
@@ -381,15 +319,11 @@ impl ChatTuiApp {
             .slash_registry
             .entries()
             .iter()
-            .filter_map(|entry| match entry.kind {
+            .filter_map(|e| match e.kind {
                 SlashEntryKind::Command(_) => Some(format!(
                     "/{:<12} {}",
-                    if entry.accepts_argument {
-                        format!("{} …", entry.name)
-                    } else {
-                        entry.name.clone()
-                    },
-                    entry.description
+                    if e.accepts_argument { format!("{} …", e.name) } else { e.name.clone() },
+                    e.description
                 )),
                 SlashEntryKind::Skill { .. } => None,
             })
@@ -411,30 +345,13 @@ impl ChatTuiApp {
             let after = if tail.is_empty() { 0 } else { tail.parse::<u64>()? };
             let page: mmdb::context::HistoryPage = serde_json::from_value(
                 self.daemon
-                    .post_json::<Value, _>(
-                        "/context/read",
-                        &crate::runtime::context::ContextReadRequest::History {
-                            session: self.active_session.clone(),
-                            after,
-                            limit: 20,
-                        },
-                    )
+                    .post_json::<Value, _>("/context/read", &crate::runtime::context::ContextReadRequest::History { session: self.active_session.clone(), after, limit: 20 })
                     .await?,
             )?;
-            let rows = page
-                .entries
-                .iter()
-                .filter_map(|header| {
-                    header.history.as_ref().map(|h| {
-                        format!("{}  {:?}  {} bytes", h.sequence, h.kind, header.payload.bytes)
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(format!(
-                "{}\nRead: /source <sequence> [offset]\nNext history position: {:?}",
-                rows.join("\n"),
-                page.next_sequence
-            ))
+            let rows = page.entries.iter().filter_map(|header| {
+                header.history.as_ref().map(|h| format!("{}  {:?}  {} bytes", h.sequence, h.kind, header.payload.bytes))
+            }).collect::<Vec<_>>();
+            Ok(format!("{}\nRead: /source <sequence> [offset]\nNext history position: {:?}", rows.join("\n"), page.next_sequence))
         }
         .await;
         self.show_context_page(&result.unwrap_or_else(|e| format!("History read failed: {e}")));
@@ -443,93 +360,40 @@ impl ChatTuiApp {
     async fn handle_source_command(&mut self, tail: &str) {
         let result: Result<String> = async {
             let mut args = tail.split_whitespace();
-            let sequence = args
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("Usage: /source <sequence> [offset]"))?
-                .parse::<u64>()?;
+            let sequence = args.next().ok_or_else(|| anyhow::anyhow!("Usage: /source <sequence> [offset]"))?.parse::<u64>()?;
             let offset = args.next().map(str::parse::<u64>).transpose()?.unwrap_or(0);
             anyhow::ensure!(args.next().is_none(), "Usage: /source <sequence> [offset]");
-            let source: crate::daemon::protocol::ContextTextResponse = self
-                .daemon
-                .post_json(
-                    "/context/source-text",
-                    &crate::daemon::protocol::ContextTextRequest {
-                        session: self.active_session.clone(),
-                        sequence,
-                        offset,
-                        limit: 8192,
-                    },
-                )
-                .await?;
-            Ok(format!(
-                "Source {sequence} at byte {offset}:\n{}\nNext offset: {:?}",
-                source.text, source.next_offset
-            ))
+            let source: crate::daemon::protocol::ContextTextResponse = self.daemon.post_json(
+                "/context/source-text",
+                &crate::daemon::protocol::ContextTextRequest { session: self.active_session.clone(), sequence, offset, limit: 8192 },
+            ).await?;
+            Ok(format!("Source {sequence} at byte {offset}:\n{}\nNext offset: {:?}", source.text, source.next_offset))
         }
         .await;
         self.show_context_page(&result.unwrap_or_else(|e| format!("Source read failed: {e}")));
     }
 
-    fn run_ui_command(
-        &mut self,
-        parsed: Result<Option<DaemonUiRequest>>,
-        help: &str,
-        input: String,
-    ) {
+    fn run_ui_command(&mut self, parsed: Result<Option<DaemonUiRequest>>, help: &str, input: String) {
         let request = match parsed {
             Ok(Some(req)) => req,
-            Ok(None) => {
-                self.push_system_message(help);
-                return;
-            }
-            Err(error) => {
-                self.push_system_message(&format!("{error}\n\n{help}"));
-                return;
-            }
+            Ok(None) => { self.push_system_message(help); return; }
+            Err(error) => { self.push_system_message(&format!("{error}\n\n{help}")); return; }
         };
         if !self.require_idle("A turn is already running. Wait for it to finish.") {
             return;
         }
-        let daemon = self.daemon.clone();
-        let session_id = self.active_session.clone();
-        let events_tx = self.events_tx.clone();
+        let (daemon, session_id, events_tx) = (self.daemon.clone(), self.active_session.clone(), self.events_tx.clone());
         self.spawn_daemon_op(async move {
             match request {
                 DaemonUiRequest::Get { path, query } => {
-                    let query = query
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.clone()))
-                        .collect::<Vec<_>>();
-                    let value: Value = daemon.get_json(&path, &query).await?;
-                    let text = serde_json::to_string_pretty(&value)?;
-                    Ok(if path.starts_with("/graph/runs/") {
-                        format!("Graph run snapshot\n{text}")
-                    } else {
-                        text
-                    })
+                    let query = query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect::<Vec<_>>();
+                    let text = serde_json::to_string_pretty(&daemon.get_json::<Value>(&path, &query).await?)?;
+                    Ok(if path.starts_with("/graph/runs/") { format!("Graph run snapshot\n{text}") } else { text })
                 }
                 DaemonUiRequest::Post { path, body } => {
                     let value: Value = daemon.post_json(&path, &body).await?;
                     if let Some(run_id) = value.pointer("/run/runId").and_then(Value::as_str) {
-                        let turn: ConversationTurnRecord = daemon
-                            .post_json(
-                                &format!("/v1/sessions/{}/commands", path_segment(&session_id)?),
-                                &SessionCommandRequest {
-                                    operation_id: uuid::Uuid::new_v4().to_string(),
-                                    command: SessionCommand::GraphSnapshot {
-                                        run_id: run_id.to_string(),
-                                        input,
-                                    },
-                                },
-                            )
-                            .await?;
-                        let _ = events_tx
-                            .send(AppEvent::Conversation(ConversationEvent::TurnStarted {
-                                session_id,
-                                run_id: turn.run_id.clone(),
-                                turn,
-                            }))
-                            .await;
+                        dispatch_session_command(&daemon, &events_tx, session_id, SessionCommand::GraphSnapshot { run_id: run_id.to_string(), input }).await?;
                         Ok(String::new())
                     } else {
                         Ok(serde_json::to_string_pretty(&value)?)
@@ -545,9 +409,7 @@ impl ChatTuiApp {
             return;
         }
         if !matches!(self.pending_op, Some(PendingOp::Turn(_))) {
-            self.push_system_message(
-                "The current daemon operation cannot be cancelled; waiting for its result.",
-            );
+            self.push_system_message("The current daemon operation cannot be cancelled; waiting for its result.");
             return;
         }
         match self.daemon.cancel_chat(&self.active_session).await {
@@ -562,64 +424,30 @@ impl ChatTuiApp {
     async fn handle_status_command(&mut self) {
         let bootstrap = match self.daemon.bootstrap().await {
             Ok(bootstrap) => bootstrap,
-            Err(error) => {
-                self.push_system_message(&format!("Could not read daemon status: {error}"));
-                return;
-            }
+            Err(error) => { self.push_system_message(&format!("Could not read daemon status: {error}")); return; }
         };
-        let model = self
-            .active_chat_model()
-            .unwrap_or_else(|| "not configured".to_string());
+        let model = self.active_chat_model().unwrap_or_else(|| "not configured".to_string());
         let enabled_providers = self.providers.iter().filter(|p| p.enabled).count();
         let connected_mcp = bootstrap.mcp.iter().filter(|s| s.connected).count();
         let mcp_tools: usize = bootstrap.mcp.iter().map(|s| s.tool_count).sum();
         let metrics = &bootstrap.metrics;
         let named_sessions = bootstrap.sessions.len();
-        let running_tasks = self
-            .tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Running)
-            .count();
-        let running_sub_agents = self
-            .sub_agents
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a.status,
-                    crate::agent::subagent::SubAgentStatus::Spawning
-                        | crate::agent::subagent::SubAgentStatus::Running
-                )
-            })
-            .count();
+        let running_tasks = self.tasks.iter().filter(|t| t.status == TaskStatus::Running).count();
+        let running_sub_agents = self.sub_agents.iter().filter(|a| matches!(
+            a.status,
+            crate::agent::subagent::SubAgentStatus::Spawning | crate::agent::subagent::SubAgentStatus::Running
+        )).count();
         let fp = &bootstrap.feature_snapshot;
-        let feature_ids = fp
-            .grants
-            .values()
-            .map(|g| g.feature.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let feature_ids = fp.grants.values().map(|g| g.feature.as_str()).collect::<Vec<_>>().join(", ");
 
         let body = format!(
             "Bundle: {}\nProfile: {} r{} ({})\nFeatures: {feature_ids}\nSession: {}\nModel: {model}\nAgent: {}\nSkill: {}\nProviders: {enabled_providers}/{} enabled\nMCP: {connected_mcp}/{} connected, {mcp_tools} tool(s)\nWorkflows: {} Rhai script(s)\nTasks: {running_tasks} running, {} visible\nSub-agents: {running_sub_agents} running, {} visible\nSessions: {} named, {} total\nMetrics: {} turn(s), {} active, {} tool call(s), {} memory write(s), {}s uptime",
-            bootstrap.bundle_name,
-            fp.profile_id,
-            fp.profile_revision,
-            fp.digest,
-            self.active_session,
+            bootstrap.bundle_name, fp.profile_id, fp.profile_revision, fp.digest, self.active_session,
             self.active_agent.as_deref().map_or_else(|| "@main".to_string(), |a| format!("@{a}")),
-            self.active_skill.as_deref().unwrap_or("none"),
-            self.providers.len(),
-            bootstrap.mcp.len(),
-            bootstrap.rhai_workflows.len(),
-            self.tasks.len(),
-            self.sub_agents.len(),
-            named_sessions,
-            named_sessions + 1,
-            metrics.turns_processed,
-            metrics.active_turns,
-            metrics.tool_calls,
-            metrics.memory_writes,
-            metrics.uptime_secs,
+            self.active_skill.as_deref().unwrap_or("none"), self.providers.len(), bootstrap.mcp.len(),
+            bootstrap.rhai_workflows.len(), self.tasks.len(), self.sub_agents.len(),
+            named_sessions, named_sessions + 1, metrics.turns_processed, metrics.active_turns,
+            metrics.tool_calls, metrics.memory_writes, metrics.uptime_secs,
         );
         self.push_system_message(&body);
     }
@@ -632,130 +460,56 @@ impl ChatTuiApp {
         if let Some(id) = query.strip_prefix("retract ").map(str::trim) {
             let record = match parse_record_ref(id) {
                 Ok(record) => record,
-                Err(error) => {
-                    self.push_system_message(&format!("Memory id is invalid: {error}"));
-                    return;
-                }
+                Err(error) => { self.push_system_message(&format!("Memory id is invalid: {error}")); return; }
             };
-            let inspected = match self
-                .daemon
-                .execute_memory(&OperatorMemoryCommand::Inspect {
-                    record,
-                    revision: None,
-                })
-                .await
-            {
+            let inspected = match self.daemon.execute_memory(&OperatorMemoryCommand::Inspect { record, revision: None }).await {
                 Ok(MemoryResponse::Inspected { record }) => record,
-                Ok(_) => {
-                    self.push_system_message("Memory inspect returned an unexpected response.");
-                    return;
-                }
-                Err(error) => {
-                    self.push_system_message(&format!("Memory inspect failed: {error}"));
-                    return;
-                }
+                Ok(_) => { self.push_system_message("Memory inspect returned an unexpected response."); return; }
+                Err(error) => { self.push_system_message(&format!("Memory inspect failed: {error}")); return; }
             };
-            match self
-                .daemon
-                .execute_memory(&OperatorMemoryCommand::Retract {
-                    record,
-                    expected_revision: inspected_record_revision(&inspected),
-                })
-                .await
-            {
-                Ok(MemoryResponse::Retraction { record, revision }) => {
-                    self.push_system_message(&format!(
-                        "Retracted {} at revision {revision}. This is not erasure: immutable evidence and audit history remain available; use purge preview/confirm for privacy removal.",
-                        record_ref_label(record)
-                    ));
-                }
-                Ok(_) => {
-                    self.push_system_message("Memory retract returned an unexpected response.")
-                }
-                Err(error) => self.push_system_message(&format!("Memory retract failed: {error}")),
-            }
+            let msg = match self.daemon.execute_memory(&OperatorMemoryCommand::Retract { record, expected_revision: inspected_record_revision(&inspected) }).await {
+                Ok(MemoryResponse::Retraction { record, revision }) => format!(
+                    "Retracted {} at revision {revision}. This is not erasure: immutable evidence and audit history remain available; use purge preview/confirm for privacy removal.",
+                    record_ref_label(record)
+                ),
+                Ok(_) => "Memory retract returned an unexpected response.".into(),
+                Err(error) => format!("Memory retract failed: {error}"),
+            };
+            self.push_system_message(&msg);
             return;
         }
-
-        match self
-            .daemon
-            .execute_memory(&OperatorMemoryCommand::Recall {
-                query: query.to_string(),
-                limit: 10,
-            })
-            .await
-        {
-            Ok(MemoryResponse::Recall { batch }) if batch.citations.is_empty() => {
-                self.push_system_message("No matching memories found.");
-            }
-            Ok(MemoryResponse::Recall { batch }) => {
-                let body = batch
-                    .citations
-                    .iter()
-                    .map(format_memory_search_result)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.push_system_message(&format!("Memory recall case {}:\n{body}", batch.case_id));
-            }
-            Ok(_) => self.push_system_message("Memory recall returned an unexpected response."),
-            Err(error) => self.push_system_message(&format!("Memory recall failed: {error}")),
-        }
+        let msg = match self.daemon.execute_memory(&OperatorMemoryCommand::Recall { query: query.to_string(), limit: 10 }).await {
+            Ok(MemoryResponse::Recall { batch }) if batch.citations.is_empty() => "No matching memories found.".into(),
+            Ok(MemoryResponse::Recall { batch }) => format!(
+                "Memory recall case {}:\n{}",
+                batch.case_id,
+                batch.citations.iter().map(format_memory_search_result).collect::<Vec<_>>().join("\n")
+            ),
+            Ok(_) => "Memory recall returned an unexpected response.".into(),
+            Err(error) => format!("Memory recall failed: {error}"),
+        };
+        self.push_system_message(&msg);
     }
 
     async fn handle_logs_command(&mut self, tail: &str) {
         let (kind, limit) = parse_log_args(tail);
-        let logs: crate::daemon::protocol::RecentLogs =
-            match self.daemon.get_json("/v1/logs", &[("limit", limit.to_string())]).await {
-                Ok(logs) => logs,
-                Err(error) => {
-                    self.push_system_message(&format!("Log query failed: {error}"));
-                    return;
-                }
-            };
-        let suffix_err = |status: &str, err: Option<&str>, width| match err {
-            Some(e) => format!("{status} ({})", truncate(e, width)),
-            None => status.to_string(),
+        let logs: crate::daemon::protocol::RecentLogs = match self.daemon.get_json("/v1/logs", &[("limit", limit.to_string())]).await {
+            Ok(logs) => logs,
+            Err(error) => { self.push_system_message(&format!("Log query failed: {error}")); return; }
         };
-        match kind {
-            "turns" if logs.turns.is_empty() => self.push_system_message("No chat turns recorded yet."),
-            "turns" => {
-                let body = logs
-                    .turns
-                    .iter()
-                    .map(|t| {
-                        format!(
-                            "- {}  {:<12}  session={}  {}",
-                            short_id(&t.turn_id),
-                            suffix_err(&t.status, t.error.as_deref(), 42),
-                            short_id(&t.session_id),
-                            format_ts(t.started_at_ts)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.push_system_message(&format!("Recent turns:\n{body}"));
-            }
-            "tools" if logs.tools.is_empty() => {
-                self.push_system_message("No tool calls recorded yet.");
-            }
-            "tools" => {
-                let body = logs
-                    .tools
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "- {:<28} {:<12} {}",
-                            truncate(&c.tool_name, 28),
-                            suffix_err(&c.status, c.error.as_deref(), 38),
-                            format_ts(c.started_at_ts)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.push_system_message(&format!("Recent tool calls:\n{body}"));
-            }
-            _ => self.push_system_message("Usage: /logs [turns|tools] [limit]"),
-        }
+        let suffix_err = |status: &str, err: Option<&str>, width| err.map_or_else(|| status.to_string(), |e| format!("{status} ({})", truncate(e, width)));
+        let msg = match kind {
+            "turns" if logs.turns.is_empty() => "No chat turns recorded yet.".into(),
+            "turns" => format!("Recent turns:\n{}", logs.turns.iter().map(|t| format!(
+                "- {}  {:<12}  session={}  {}", short_id(&t.turn_id), suffix_err(&t.status, t.error.as_deref(), 42), short_id(&t.session_id), format_ts(t.started_at_ts)
+            )).collect::<Vec<_>>().join("\n")),
+            "tools" if logs.tools.is_empty() => "No tool calls recorded yet.".into(),
+            "tools" => format!("Recent tool calls:\n{}", logs.tools.iter().map(|c| format!(
+                "- {:<28} {:<12} {}", truncate(&c.tool_name, 28), suffix_err(&c.status, c.error.as_deref(), 38), format_ts(c.started_at_ts)
+            )).collect::<Vec<_>>().join("\n")),
+            _ => "Usage: /logs [turns|tools] [limit]".into(),
+        };
+        self.push_system_message(&msg);
     }
 
     async fn handle_reload_command(&mut self) {
@@ -778,26 +532,12 @@ impl ChatTuiApp {
             self.push_system_message("No background tasks are visible.");
             return;
         }
-        let body = self
-            .tasks
-            .iter()
-            .map(|task| {
-                let mut line = format!(
-                    "- {} {:<12} {}",
-                    task_status_label(task.status),
-                    task_kind_label(&task.kind),
-                    truncate(&task.label, 56)
-                );
-                if let Some(progress) = &task.progress {
-                    line.push_str(&format!(" — {}", truncate(progress, 56)));
-                }
-                if let Some(error) = &task.error {
-                    line.push_str(&format!(" ({})", truncate(error, 48)));
-                }
-                line
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let body = self.tasks.iter().map(|task| {
+            let mut line = format!("- {} {:<12} {}", task_status_label(task.status), task_kind_label(&task.kind), truncate(&task.label, 56));
+            if let Some(progress) = &task.progress { line.push_str(&format!(" — {}", truncate(progress, 56))); }
+            if let Some(error) = &task.error { line.push_str(&format!(" ({})", truncate(error, 48))); }
+            line
+        }).collect::<Vec<_>>().join("\n");
         self.push_system_message(&format!("Background tasks:\n{body}"));
     }
 
@@ -809,65 +549,24 @@ impl ChatTuiApp {
         let current = self.active_session.clone();
         let persisted = match self.daemon.bootstrap().await {
             Ok(bootstrap) => bootstrap.sessions,
-            Err(error) => {
-                self.push_system_message(&format!("Could not load conversations: {error}"));
-                return;
-            }
+            Err(error) => { self.push_system_message(&format!("Could not load conversations: {error}")); return; }
         };
         let mut entries = Vec::with_capacity(persisted.len() + self.known_sessions.len());
         for s in persisted {
             entries.push(SessionPickerEntry {
-                id: s.session_id,
-                title: one_line(&s.title),
-                preview: one_line(&s.preview),
-                turn_count: s.turn_count,
-                updated_at_ts: s.updated_at_ts,
+                id: s.session_id, title: one_line(&s.title), preview: one_line(&s.preview),
+                turn_count: s.turn_count, updated_at_ts: s.updated_at_ts,
             });
         }
         for id in self.known_sessions.clone() {
-            if entries.iter().any(|entry| entry.id == id) {
-                continue;
-            }
-            let conversation = if id == current {
-                self.conversation.as_slice()
-            } else {
-                self.session_conversations
-                    .get(&id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-            };
-            let title = conversation
-                .iter()
-                .find_map(turn_user_text)
-                .map(one_line)
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| id.clone());
-            let preview = conversation
-                .iter()
-                .rev()
-                .find_map(turn_assistant_text)
-                .map(one_line)
-                .unwrap_or_default();
-            entries.push(SessionPickerEntry {
-                id,
-                title,
-                preview,
-                turn_count: conversation
-                    .iter()
-                    .filter(|t| {
-                        t.disposition == ConversationDisposition::Visible
-                            && turn_user_text(t).is_some()
-                    })
-                    .count(),
-                updated_at_ts: 0,
-            });
+            if entries.iter().any(|e| e.id == id) { continue; }
+            let conv = if id == current { self.conversation.as_slice() } else { self.session_conversations.get(&id).map(Vec::as_slice).unwrap_or(&[]) };
+            let title = conv.iter().find_map(turn_user_text).map(one_line).filter(|t| !t.is_empty()).unwrap_or_else(|| id.clone());
+            let preview = conv.iter().rev().find_map(turn_assistant_text).map(one_line).unwrap_or_default();
+            let turn_count = conv.iter().filter(|t| t.disposition == ConversationDisposition::Visible && turn_user_text(t).is_some()).count();
+            entries.push(SessionPickerEntry { id, title, preview, turn_count, updated_at_ts: 0 });
         }
-        entries.sort_by(|left, right| {
-            (right.id == current)
-                .cmp(&(left.id == current))
-                .then_with(|| right.updated_at_ts.cmp(&left.updated_at_ts))
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        entries.sort_by(|l, r| (r.id == current).cmp(&(l.id == current)).then_with(|| r.updated_at_ts.cmp(&l.updated_at_ts)).then_with(|| l.id.cmp(&r.id)));
         self.session_picker_entries = entries;
         self.session_picker_query.clear();
         self.session_picker_open = true;
@@ -877,10 +576,7 @@ impl ChatTuiApp {
 
     async fn handle_session_command(&mut self, tail: &str) {
         if tail.is_empty() {
-            self.push_system_message(&format!(
-                "Current session: {}\nUsage: /session <id> or /session list",
-                self.active_session
-            ));
+            self.push_system_message(&format!("Current session: {}\nUsage: /session <id> or /session list", self.active_session));
         } else if tail == "list" {
             self.handle_sessions_command().await;
         } else {
@@ -893,23 +589,16 @@ impl ChatTuiApp {
     }
 
     pub(crate) async fn switch_to_session(&mut self, id: &str, fresh: bool) {
-        if !self.require_idle("A turn is already running. Wait for the stream to finish.") {
-            return;
-        }
+        if !self.require_idle("A turn is already running. Wait for the stream to finish.") { return; }
         if !fresh && self.active_session == id {
             self.push_system_message(&format!("Already on session: {id}"));
             return;
         }
-
         self.save_current_session_conversation();
         let snapshot = match self.daemon.session(id).await {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.push_system_message(&format!("Could not open session {id}: {error}"));
-                return;
-            }
+            Err(error) => { self.push_system_message(&format!("Could not open session {id}: {error}")); return; }
         };
-
         self.active_session = id.to_string();
         self.harness = Default::default();
         self.next_harness = Default::default();
@@ -921,23 +610,12 @@ impl ChatTuiApp {
         self.redo_inputs.clear();
         self.activity.clear();
         self.session_conversations.remove(id);
-        self.conversation = if fresh {
-            Vec::new()
-        } else {
-            snapshot.conversations
-        };
-
-        let action = if fresh {
-            "Started a new session"
-        } else {
-            "Switched session"
-        };
-        self.push_system_message(&format!("{action}: {id}"));
+        self.conversation = if fresh { Vec::new() } else { snapshot.conversations };
+        self.push_system_message(&format!("{}: {id}", if fresh { "Started a new session" } else { "Switched session" }));
     }
 
     fn save_current_session_conversation(&mut self) {
-        self.session_conversations
-            .insert(self.active_session.clone(), self.conversation.clone());
+        self.session_conversations.insert(self.active_session.clone(), self.conversation.clone());
     }
 
     fn ensure_known_session(&mut self, id: &str) {
@@ -965,25 +643,15 @@ impl ChatTuiApp {
 
     pub(crate) fn refresh_session_picker_matches(&mut self) {
         let query = self.session_picker_query.trim().to_lowercase();
-        let matches = self
-            .session_picker_entries
-            .iter()
-            .filter(|entry| {
-                query.is_empty()
-                    || format!("{} {} {}", entry.id, entry.title, entry.preview)
-                        .to_lowercase()
-                        .contains(&query)
-            })
+        let matches = self.session_picker_entries.iter()
+            .filter(|e| query.is_empty() || format!("{} {} {}", e.id, e.title, e.preview).to_lowercase().contains(&query))
             .cloned()
             .collect();
         self.session_picker.set_items(matches);
     }
 
     pub(crate) async fn activate_selected_session(&mut self) {
-        let Some(entry) = self.session_picker.items.get(self.session_picker.selected).cloned()
-        else {
-            return;
-        };
+        let Some(entry) = self.session_picker.items.get(self.session_picker.selected).cloned() else { return; };
         self.close_session_picker();
         if entry.id != self.active_session {
             self.switch_to_session(&entry.id, false).await;
@@ -991,56 +659,26 @@ impl ChatTuiApp {
     }
 
     async fn handle_export_command(&mut self, path: &str) {
-        let path = if path.is_empty() {
-            default_export_path()
-        } else {
-            path.to_string()
-        };
+        let path = if path.is_empty() { default_export_path() } else { path.to_string() };
         let content = export_conversation_markdown(&self.active_session, &self.conversation);
         let operation_id = uuid::Uuid::new_v4().to_string();
-        match self
-            .daemon
-            .post_json::<crate::daemon::protocol::ToolExecuteResponse, _>(
-                "/v1/tools/execute",
-                &crate::daemon::protocol::ToolExecuteRequest {
-                    operation_id: operation_id.clone(),
-                    session_id: self.active_session.clone(),
-                    tool: "write".to_string(),
-                    input: json!({ "path": path, "content": content }),
-                },
-            )
-            .await
-        {
-            Ok(response) if response.result.success => {
-                self.push_system_message(&format!("Exported transcript to {path}"));
-            }
-            Ok(response) => {
-                let error = response
-                    .result
-                    .error
-                    .unwrap_or_else(|| "write failed".to_string());
-                self.push_system_message(&format!(
-                    "Export failed: {error} (operation: {})",
-                    response.operation_id
-                ));
-            }
-            Err(error) => self.push_system_message(&format!(
-                "Export failed: {error} (operation: {operation_id})"
-            )),
-        }
+        let msg = match self.daemon.post_json::<crate::daemon::protocol::ToolExecuteResponse, _>(
+            "/v1/tools/execute",
+            &crate::daemon::protocol::ToolExecuteRequest {
+                operation_id: operation_id.clone(), session_id: self.active_session.clone(),
+                tool: "write".to_string(), input: json!({ "path": path, "content": content }),
+            },
+        ).await {
+            Ok(r) if r.result.success => format!("Exported transcript to {path}"),
+            Ok(r) => format!("Export failed: {} (operation: {})", r.result.error.unwrap_or_else(|| "write failed".into()), r.operation_id),
+            Err(e) => format!("Export failed: {e} (operation: {operation_id})"),
+        };
+        self.push_system_message(&msg);
     }
 
     async fn handle_undo_command(&mut self) {
-        if !self.require_idle("A turn is already running. Wait for the stream to finish.") {
-            return;
-        }
-        match self
-            .post_session_json::<crate::daemon::protocol::SessionHistoryResponse, _>(
-                "history",
-                &crate::daemon::protocol::SessionHistoryRequest::Undo,
-            )
-            .await
-        {
+        if !self.require_idle("A turn is already running. Wait for the stream to finish.") { return; }
+        match self.post_session_json::<crate::daemon::protocol::SessionHistoryResponse, _>("history", &crate::daemon::protocol::SessionHistoryRequest::Undo).await {
             Ok(response) => match response.input {
                 Some(input) => {
                     let _ = self.remove_last_visible_user_turn();
@@ -1049,20 +687,13 @@ impl ChatTuiApp {
                 }
                 None => self.push_system_message("Nothing to undo."),
             },
-            Err(error) => {
-                self.push_system_message(&format!("Undo could not be persisted: {error}"))
-            }
+            Err(error) => self.push_system_message(&format!("Undo could not be persisted: {error}")),
         }
     }
 
     async fn handle_redo_command(&mut self) {
-        if !self.require_idle("A turn is already running. Wait for the stream to finish.") {
-            return;
-        }
-        let Some(input) = self.redo_inputs.pop() else {
-            self.push_system_message("Nothing to redo.");
-            return;
-        };
+        if !self.require_idle("A turn is already running. Wait for the stream to finish.") { return; }
+        let Some(input) = self.redo_inputs.pop() else { self.push_system_message("Nothing to redo."); return; };
         if input.trim_start().starts_with('!') {
             self.start_shell_command_inner(input, false);
         } else if let Some(name) = input.trim().strip_prefix("/workflow ") {
@@ -1073,52 +704,28 @@ impl ChatTuiApp {
     }
 
     async fn handle_compact_command(&mut self) {
-        if !self.require_idle("A turn is already running. Wait for the stream to finish.") {
-            return;
-        }
-        match self
-            .post_session_json::<crate::daemon::protocol::SessionHistoryResponse, _>(
-                "history",
-                &crate::daemon::protocol::SessionHistoryRequest::Compact { keep_recent: 6 },
-            )
-            .await
-        {
-            Ok(response) if response.compaction_requested => {
-                self.push_durable_notice(
-                    "A checkpoint will be saved before the next model call. The visible timeline is unchanged.",
-                    NoticeLevel::Info,
-                )
-                .await;
-            }
+        if !self.require_idle("A turn is already running. Wait for the stream to finish.") { return; }
+        match self.post_session_json::<crate::daemon::protocol::SessionHistoryResponse, _>(
+            "history", &crate::daemon::protocol::SessionHistoryRequest::Compact { keep_recent: 6 },
+        ).await {
+            Ok(r) if r.compaction_requested => self.push_durable_notice(
+                "A checkpoint will be saved before the next model call. The visible timeline is unchanged.",
+                NoticeLevel::Info,
+            ).await,
             Ok(_) => self.push_system_message("Nothing to compact yet."),
             Err(error) => self.push_system_message(&format!("Compaction failed: {error}")),
         }
     }
 
     async fn push_durable_notice(&mut self, text: &str, level: NoticeLevel) {
-        match self
-            .post_session_json::<ConversationTurnRecord, _>(
-                "notices",
-                &crate::daemon::protocol::SessionNoticeRequest {
-                    text: text.to_string(),
-                    level,
-                },
-            )
-            .await
-        {
-            Ok(turn) => self.handle_conversation_event(ConversationEvent::TurnStarted {
-                session_id: turn.session_id.clone(),
-                run_id: turn.run_id.clone(),
-                turn,
-            }),
+        match self.post_session_json::<ConversationTurnRecord, _>("notices", &crate::daemon::protocol::SessionNoticeRequest { text: text.to_string(), level }).await {
+            Ok(turn) => self.handle_conversation_event(ConversationEvent::TurnStarted { session_id: turn.session_id.clone(), run_id: turn.run_id.clone(), turn }),
             Err(error) => self.push_system_message(&format!("Could not persist notice: {error}")),
         }
     }
 
     fn remove_last_visible_user_turn(&mut self) -> Option<String> {
-        let turn = self.conversation.iter_mut().rev().find(|turn| {
-            turn.disposition == ConversationDisposition::Visible && turn_user_text(turn).is_some()
-        })?;
+        let turn = self.conversation.iter_mut().rev().find(|t| t.disposition == ConversationDisposition::Visible && turn_user_text(t).is_some())?;
         let input = turn_user_text(turn)?.to_string();
         turn.disposition = ConversationDisposition::Undone;
         Some(input)
@@ -1129,41 +736,17 @@ impl ChatTuiApp {
     }
 
     fn start_shell_command_inner(&mut self, original_input: String, clear_redo: bool) {
-        if !self.require_idle("A turn is already running. Wait for it to finish.") {
-            return;
-        }
-        if clear_redo {
-            self.redo_inputs.clear();
-        }
+        if !self.require_idle("A turn is already running. Wait for it to finish.") { return; }
+        if clear_redo { self.redo_inputs.clear(); }
         if !original_input.trim_start_matches('!').trim().is_empty() {
-            self.start_session_command(SessionCommand::Shell {
-                input: original_input,
-            });
+            self.start_session_command(SessionCommand::Shell { input: original_input });
         }
     }
 
     fn start_session_command(&mut self, command: SessionCommand) {
-        let daemon = self.daemon.clone();
-        let session_id = self.active_session.clone();
-        let events_tx = self.events_tx.clone();
+        let (daemon, session_id, events_tx) = (self.daemon.clone(), self.active_session.clone(), self.events_tx.clone());
         self.spawn_daemon_op(async move {
-            let path = format!("/v1/sessions/{}/commands", path_segment(&session_id)?);
-            let turn: ConversationTurnRecord = daemon
-                .post_json(
-                    &path,
-                    &SessionCommandRequest {
-                        operation_id: uuid::Uuid::new_v4().to_string(),
-                        command,
-                    },
-                )
-                .await?;
-            let _ = events_tx
-                .send(AppEvent::Conversation(ConversationEvent::TurnStarted {
-                    session_id,
-                    run_id: turn.run_id.clone(),
-                    turn,
-                }))
-                .await;
+            dispatch_session_command(&daemon, &events_tx, session_id, command).await?;
             Ok(String::new())
         });
     }
@@ -1181,9 +764,7 @@ impl ChatTuiApp {
     }
 
     fn start_workflow_run(&mut self, name: String) {
-        if !self.require_idle("A turn is already running. Wait for it to finish.") {
-            return;
-        }
+        if !self.require_idle("A turn is already running. Wait for it to finish.") { return; }
         self.redo_inputs.clear();
         self.start_session_command(SessionCommand::Workflow { name });
     }
@@ -1195,25 +776,15 @@ impl ChatTuiApp {
     }
 
     fn handle_providers_command(&mut self) {
-        let lines: Vec<String> = self
-            .providers
-            .iter()
-            .map(|p| {
-                let key = match &p.key_source {
-                    KeySource::None => "no key".to_string(),
-                    KeySource::Env(name) => format!("env {name}"),
-                    KeySource::Config => "config".to_string(),
-                    KeySource::Subscription => "ChatGPT subscription".to_string(),
-                };
-                let state = if p.enabled { "enabled" } else { "disabled" };
-                format!(
-                    "{:14}  {:7}  {:>3} models  {key}",
-                    p.id.as_route_name(),
-                    state,
-                    p.model_count,
-                )
-            })
-            .collect();
+        let lines = self.providers.iter().map(|p| {
+            let key = match &p.key_source {
+                KeySource::None => "no key".to_string(),
+                KeySource::Env(name) => format!("env {name}"),
+                KeySource::Config => "config".to_string(),
+                KeySource::Subscription => "ChatGPT subscription".to_string(),
+            };
+            format!("{:14}  {:7}  {:>3} models  {key}", p.id.as_route_name(), if p.enabled { "enabled" } else { "disabled" }, p.model_count)
+        }).collect::<Vec<_>>();
         self.push_system_message(&lines.join("\n"));
     }
 
@@ -1223,42 +794,23 @@ impl ChatTuiApp {
             self.push_system_message("No models for that provider.");
             return;
         }
-        let models = self
-            .models
-            .iter()
-            .filter(|m| filter_id.is_none_or(|p| m.info.provider == p))
-            .collect::<Vec<_>>();
+        let models = self.models.iter().filter(|m| filter_id.is_none_or(|p| m.info.provider == p)).collect::<Vec<_>>();
         if models.is_empty() {
-            self.push_system_message(if filter.is_empty() {
-                "No models in catalog."
-            } else {
-                "No models for that provider."
-            });
+            self.push_system_message(if filter.is_empty() { "No models in catalog." } else { "No models for that provider." });
             return;
         }
-        let lines: Vec<String> = models
-            .into_iter()
-            .map(|m| {
-                let modalities: String = m.info.capabilities.modalities.input.iter().map(|x| x.badge()).collect();
-                let cost = m
-                    .info
-                    .cost
-                    .as_ref()
-                    .map_or_else(|| "—".to_string(), |c| format!("${:.2}/${:.2}", c.input, c.output));
-                format!(
-                    "  {:14}/{:32}  ctx={:>7}  out={:>6}  [{}]  {}{}{}  {}",
-                    m.info.provider.as_route_name(),
-                    truncate(&m.info.id, 32),
-                    m.info.limit.context,
-                    m.info.limit.output,
-                    modalities,
-                    if m.info.capabilities.tools { "tool " } else { "" },
-                    if m.info.capabilities.reasoning { "R " } else { "" },
-                    if m.info.capabilities.attachment { "attach " } else { "" },
-                    cost,
-                )
-            })
-            .collect();
+        let lines = models.into_iter().map(|m| {
+            let modalities: String = m.info.capabilities.modalities.input.iter().map(|x| x.badge()).collect();
+            let cost = m.info.cost.as_ref().map_or_else(|| "—".to_string(), |c| format!("${:.2}/${:.2}", c.input, c.output));
+            format!(
+                "  {:14}/{:32}  ctx={:>7}  out={:>6}  [{}]  {}{}{}  {}",
+                m.info.provider.as_route_name(), truncate(&m.info.id, 32), m.info.limit.context, m.info.limit.output, modalities,
+                if m.info.capabilities.tools { "tool " } else { "" },
+                if m.info.capabilities.reasoning { "R " } else { "" },
+                if m.info.capabilities.attachment { "attach " } else { "" },
+                cost,
+            )
+        }).collect::<Vec<_>>();
         self.push_system_message(&lines.join("\n"));
     }
 
@@ -1271,49 +823,28 @@ impl ChatTuiApp {
             if self.slash_popup.is_empty() {
                 self.input.clear();
                 self.cursor = 0;
-                self.push_system_message(
-                    "No switchable configured models. Add models under llm.providers.<provider>.models.",
-                );
+                self.push_system_message("No switchable configured models. Add models under llm.providers.<provider>.models.");
             }
             return;
         }
         let Some((provider, model)) = tail.split_once('/') else {
-            self.push_system_message(
-                "Usage: /model <provider>/<model-id>  (e.g. anthropic/claude-sonnet-4-6)",
-            );
+            self.push_system_message("Usage: /model <provider>/<model-id>  (e.g. anthropic/claude-sonnet-4-6)");
             return;
         };
-        match self
-            .daemon
-            .post_json::<Value, _>(
-                "/v1/models/chat-route",
-                &crate::daemon::protocol::ModelRouteRequest {
-                    provider: provider.to_string(),
-                    model: model.to_string(),
-                    reasoning_effort: None,
-                },
-            )
-            .await
-        {
+        match self.daemon.post_json::<Value, _>(
+            "/v1/models/chat-route",
+            &crate::daemon::protocol::ModelRouteRequest { provider: provider.to_string(), model: model.to_string(), reasoning_effort: None },
+        ).await {
             Ok(_) => {
-                self.chat_route = Some(RouteConfig {
-                    provider: provider.to_string(),
-                    model: model.to_string(),
-                    fallback: None,
-                    reasoning_effort: None,
-                });
-                self.push_system_message(&format!(
-                    "Chat route switched to {provider}/{model}. Next turn uses it."
-                ));
+                self.chat_route = Some(RouteConfig { provider: provider.to_string(), model: model.to_string(), fallback: None, reasoning_effort: None });
+                self.push_system_message(&format!("Chat route switched to {provider}/{model}. Next turn uses it."));
             }
             Err(error) => self.push_system_message(&format!("Cannot switch model: {error}")),
         }
     }
 
     pub(crate) fn active_chat_model(&self) -> Option<String> {
-        self.chat_route
-            .as_ref()
-            .map(|route| format!("{}/{}", route.provider, route.model))
+        self.chat_route.as_ref().map(|route| format!("{}/{}", route.provider, route.model))
     }
 
     pub(crate) fn apply_agent_target(&mut self, target: Option<String>) {
@@ -1328,68 +859,39 @@ impl ChatTuiApp {
         if let Some(query) = self.current_model_query().map(str::to_string) {
             let matches = self.configured_model_matches(&query);
             self.slash_popup.set_items(matches);
-            return;
-        }
-        let Some(query) = self.current_slash_query() else {
+        } else if let Some(query) = self.current_slash_query() {
+            let matches = self.slash_registry.suggestions(query);
+            self.slash_popup.set_items(matches);
+        } else {
             self.slash_popup.clear();
-            return;
-        };
-        let matches = self.slash_registry.suggestions(query);
-        self.slash_popup.set_items(matches);
+        }
     }
 
     fn configured_model_matches(&self, query: &str) -> Vec<SlashEntry> {
         let current = self.active_chat_model();
         let normalized = query.trim().to_lowercase();
-        let mut models = self
-            .models
-            .iter()
+        let mut models = self.models.iter()
             .filter(|m| m.source != ModelSource::Catalog && m.selectable)
             .map(|m| (format!("{}/{}", m.info.provider.as_route_name(), m.info.id), m.info.name.clone()))
             .collect::<Vec<_>>();
 
-        if let Some(route) = current.as_ref() {
-            if !models.iter().any(|(candidate, _)| candidate == route) {
-                let Some((provider, model)) = route.split_once('/') else {
-                    return Vec::new();
-                };
-                let Some(provider_id) = ProviderId::from_route_name(provider) else {
-                    return Vec::new();
-                };
-                if let Some(info) = self
-                    .models
-                    .iter()
-                    .find(|info| info.info.provider == provider_id && info.info.id == model)
-                {
-                    models.push((route.clone(), info.info.name.clone()));
-                }
+        if let Some(route) = current.as_ref().filter(|r| !models.iter().any(|(c, _)| c == *r)) {
+            let Some((provider, model)) = route.split_once('/') else { return Vec::new(); };
+            let Some(provider_id) = ProviderId::from_route_name(provider) else { return Vec::new(); };
+            if let Some(info) = self.models.iter().find(|i| i.info.provider == provider_id && i.info.id == model) {
+                models.push((route.clone(), info.info.name.clone()));
             }
         }
 
-        models.sort_by(|left, right| {
-            let left_current = current.as_deref() == Some(left.0.as_str());
-            let right_current = current.as_deref() == Some(right.0.as_str());
-            right_current.cmp(&left_current).then(left.0.cmp(&right.0))
-        });
-        models.dedup_by(|left, right| left.0 == right.0);
+        models.sort_by(|l, r| (current.as_deref() == Some(r.0.as_str())).cmp(&(current.as_deref() == Some(l.0.as_str()))).then(l.0.cmp(&r.0)));
+        models.dedup_by(|l, r| l.0 == r.0);
 
-        models
-            .into_iter()
-            .filter(|(route, name)| {
-                normalized.is_empty()
-                    || route.to_lowercase().contains(&normalized)
-                    || name.to_lowercase().contains(&normalized)
-            })
+        models.into_iter()
+            .filter(|(route, name)| normalized.is_empty() || route.to_lowercase().contains(&normalized) || name.to_lowercase().contains(&normalized))
             .map(|(route, name)| SlashEntry {
-                name: format!("model {route}"),
-                description: name,
-                kind: SlashEntryKind::Command(SlashCommand::Model),
-                accepts_argument: false,
-                source: if current.as_deref() == Some(route.as_str()) {
-                    "Current"
-                } else {
-                    "Model"
-                },
+                name: format!("model {route}"), description: name,
+                kind: SlashEntryKind::Command(SlashCommand::Model), accepts_argument: false,
+                source: if current.as_deref() == Some(route.as_str()) { "Current" } else { "Model" },
             })
             .collect()
     }
@@ -1399,14 +901,11 @@ impl ChatTuiApp {
     }
 
     pub(crate) fn model_popup_visible(&self) -> bool {
-        self.focus == FocusPane::Input
-            && self.current_model_query().is_some()
-            && !self.slash_popup.is_empty()
+        self.focus == FocusPane::Input && self.current_model_query().is_some() && !self.slash_popup.is_empty()
     }
 
     pub(crate) fn current_slash_query(&self) -> Option<&str> {
-        let query = self.input.strip_prefix('/')?;
-        (!query.contains(char::is_whitespace)).then_some(query)
+        self.input.strip_prefix('/').filter(|q| !q.contains(char::is_whitespace))
     }
 
     pub(crate) fn slash_popup_visible(&self) -> bool {
@@ -1414,37 +913,23 @@ impl ChatTuiApp {
     }
 
     pub(crate) fn should_complete_slash_on_enter(&self) -> bool {
-        let Some(query) = self.current_slash_query() else {
+        let Some(query) = self.current_slash_query().filter(|q| self.slash_registry.find_exact(q).is_none()) else {
             return false;
         };
-        if self.slash_registry.find_exact(query).is_some() {
-            return false;
-        }
-        self.slash_popup
-            .items
-            .get(self.slash_popup.selected)
-            .is_some_and(|selected| selected.name != query || self.slash_popup.len() > 1)
+        self.slash_popup.items.get(self.slash_popup.selected).is_some_and(|s| s.name != query || self.slash_popup.len() > 1)
     }
 
     pub(crate) fn apply_selected_slash_completion(&mut self) -> bool {
-        let Some(selected) = self.slash_popup.items.get(self.slash_popup.selected).cloned() else {
-            return false;
-        };
+        let Some(selected) = self.slash_popup.items.get(self.slash_popup.selected).cloned() else { return false; };
         self.input = format!("/{}", selected.name);
-        if selected.accepts_argument {
-            self.input.push(' ');
-        }
+        if selected.accepts_argument { self.input.push(' '); }
         self.cursor = self.input.chars().count();
         self.refresh_slash_matches();
         true
     }
 
     pub(crate) fn complete_slash_at_index(&mut self, index: usize) -> bool {
-        if index >= self.slash_popup.len() {
-            return false;
-        }
-        self.slash_popup.selected = index;
-        self.apply_selected_slash_completion()
+        index < self.slash_popup.len() && { self.slash_popup.selected = index; self.apply_selected_slash_completion() }
     }
 
     pub(crate) async fn refresh_file_matches(&mut self) {
@@ -1453,45 +938,29 @@ impl ChatTuiApp {
             return;
         };
         if self.file_candidates.is_none() {
-            let files = self
-                .daemon
-                .get_json::<crate::daemon::protocol::WorkspaceFiles>("/v1/workspace/files", &[])
-                .await
-                .map(|w| w.files)
-                .unwrap_or_default();
-            self.file_candidates = Some(files);
+            self.file_candidates = Some(
+                self.daemon.get_json::<crate::daemon::protocol::WorkspaceFiles>("/v1/workspace/files", &[])
+                    .await.map(|w| w.files).unwrap_or_default(),
+            );
         }
-        let candidates = self.file_candidates.as_deref().unwrap_or(&[]);
-        let matches = fuzzy_file_matches(candidates, &query.query, MAX_FILE_COMPLETIONS);
+        let matches = fuzzy_file_matches(self.file_candidates.as_deref().unwrap_or(&[]), &query.query, MAX_FILE_COMPLETIONS);
         self.file_popup.set_items(matches);
     }
 
     pub(crate) fn file_popup_visible(&self) -> bool {
-        self.focus == FocusPane::Input
-            && self.slash_popup.is_empty()
-            && !self.file_popup.is_empty()
+        self.focus == FocusPane::Input && self.slash_popup.is_empty() && !self.file_popup.is_empty()
     }
 
     pub(crate) fn should_complete_file_on_enter(&self) -> bool {
-        let Some(query) = detect_file_reference_query(&self.input, self.cursor, &self.agents) else {
-            return false;
-        };
-        self.file_popup
-            .items
-            .get(self.file_popup.selected)
-            .is_some_and(|selected| selected != &query.query || self.file_popup.len() > 1)
+        let Some(query) = detect_file_reference_query(&self.input, self.cursor, &self.agents) else { return false; };
+        self.file_popup.items.get(self.file_popup.selected).is_some_and(|s| s != &query.query || self.file_popup.len() > 1)
     }
 
     pub(crate) fn apply_selected_file_completion(&mut self) -> bool {
-        let Some(selected) = self.file_popup.items.get(self.file_popup.selected).cloned() else {
-            return false;
-        };
-        let Some(query) = detect_file_reference_query(&self.input, self.cursor, &self.agents) else {
-            return false;
-        };
+        let Some(selected) = self.file_popup.items.get(self.file_popup.selected).cloned() else { return false; };
+        let Some(query) = detect_file_reference_query(&self.input, self.cursor, &self.agents) else { return false; };
         let replacement = format!("@{selected} ");
-        let start_byte = char_byte_index(&self.input, query.start);
-        let end_byte = char_byte_index(&self.input, query.end);
+        let (start_byte, end_byte) = (char_byte_index(&self.input, query.start), char_byte_index(&self.input, query.end));
         self.input.replace_range(start_byte..end_byte, &replacement);
         self.cursor = query.start + replacement.chars().count();
         self.refresh_slash_matches();
@@ -1500,90 +969,46 @@ impl ChatTuiApp {
     }
 
     pub(crate) fn complete_file_at_index(&mut self, index: usize) -> bool {
-        if index >= self.file_popup.len() {
-            return false;
-        }
-        self.file_popup.selected = index;
-        self.apply_selected_file_completion()
+        index < self.file_popup.len() && { self.file_popup.selected = index; self.apply_selected_file_completion() }
     }
 }
 
 fn format_memory_search_result(memory: &MemoryCitation) -> String {
     let text = memory.text.replace('\n', " ");
-    format!(
-        "- {} [r{} · {:?}] {}",
-        record_ref_label(memory.record),
-        memory.revision,
-        memory.scope,
-        truncate(&text, 150)
-    )
+    format!("- {} [r{} · {:?}] {}", record_ref_label(memory.record), memory.revision, memory.scope, truncate(&text, 150))
 }
 
-fn detect_file_reference_query(
-    input: &str,
-    cursor: usize,
-    agents: &[String],
-) -> Option<FileReferenceQuery> {
+fn detect_file_reference_query(input: &str, cursor: usize, agents: &[String]) -> Option<FileReferenceQuery> {
     let trimmed = input.trim_start();
-    if trimmed.starts_with('/') || trimmed.starts_with('!') {
-        return None;
-    }
+    if trimmed.starts_with('/') || trimmed.starts_with('!') { return None; }
     let chars: Vec<char> = input.chars().collect();
     let cursor = cursor.min(chars.len());
-    let token_start = chars[..cursor]
-        .iter()
-        .rposition(|c| c.is_whitespace())
-        .map_or(0, |index| index + 1);
-    if token_start >= cursor || chars.get(token_start) != Some(&'@') {
-        return None;
-    }
+    let token_start = chars[..cursor].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+    if token_start >= cursor || chars.get(token_start) != Some(&'@') { return None; }
     let query: String = chars[token_start + 1..cursor].iter().collect();
     let first_non_ws = chars.iter().position(|c| !c.is_whitespace()).unwrap_or(0);
-    if token_start == first_non_ws && agents.iter().any(|agent| agent == &query) {
-        return None;
-    }
-    Some(FileReferenceQuery {
-        query,
-        start: token_start,
-        end: cursor,
-    })
+    if token_start == first_non_ws && agents.iter().any(|a| a == &query) { return None; }
+    Some(FileReferenceQuery { query, start: token_start, end: cursor })
 }
 
 fn fuzzy_file_matches(candidates: &[String], query: &str, limit: usize) -> Vec<String> {
-    let mut scored = candidates
-        .iter()
-        .filter_map(|path| file_match_score(path, query).map(|score| (score, path)))
-        .collect::<Vec<_>>();
+    let mut scored = candidates.iter().filter_map(|p| file_match_score(p, query).map(|s| (s, p))).collect::<Vec<_>>();
     scored.sort_by(|(ls, lp), (rs, rp)| ls.cmp(rs).then(lp.len().cmp(&rp.len())).then(lp.cmp(rp)));
     scored.into_iter().take(limit).map(|(_, p)| p.clone()).collect()
 }
 
 fn file_match_score(path: &str, query: &str) -> Option<u8> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return Some(9);
-    }
+    if query.is_empty() { return Some(9); }
     let path_lower = path.to_lowercase();
-    let name_lower = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(path)
-        .to_lowercase();
-    if path_lower == query || name_lower == query {
-        Some(0)
-    } else if name_lower.starts_with(&query) {
-        Some(1)
-    } else if path_lower.starts_with(&query) {
-        Some(2)
-    } else if name_lower.contains(&query) {
-        Some(3)
-    } else if path_lower.contains(&query) {
-        Some(4)
-    } else if is_ordered_subsequence(&path_lower, &query) {
-        Some(5)
-    } else {
-        None
-    }
+    let name_lower = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_lowercase();
+    if path_lower == query || name_lower == query { Some(0) }
+    else if name_lower.starts_with(&query) { Some(1) }
+    else if path_lower.starts_with(&query) { Some(2) }
+    else if name_lower.contains(&query) { Some(3) }
+    else if path_lower.contains(&query) { Some(4) }
+    else if is_ordered_subsequence(&path_lower, &query) { Some(5) }
+    else { None }
 }
 
 fn is_ordered_subsequence(haystack: &str, needle: &str) -> bool {
@@ -1596,94 +1021,51 @@ fn parse_log_args(tail: &str) -> (&str, usize) {
     let first = parts.next().unwrap_or("turns");
     let (kind, raw_limit) = match first {
         "turns" | "tools" => (first, parts.next()),
-        maybe_limit if maybe_limit.parse::<usize>().is_ok() => ("turns", Some(maybe_limit)),
+        maybe if maybe.parse::<usize>().is_ok() => ("turns", Some(maybe)),
         other => (other, parts.next()),
     };
-    let limit = raw_limit
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(10)
-        .clamp(1, 50);
-    (kind, limit)
+    (kind, raw_limit.and_then(|v| v.parse::<usize>().ok()).unwrap_or(10).clamp(1, 50))
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+fn one_line(text: &str) -> String { text.split_whitespace().collect::<Vec<_>>().join(" ") }
 
 fn split_command_head(input: &str) -> (&str, &str) {
     let trimmed = input.trim();
-    match trimmed.find(char::is_whitespace) {
-        Some(i) => (&trimmed[..i], trimmed[i..].trim_start()),
-        None => (trimmed, ""),
-    }
+    match trimmed.find(char::is_whitespace) { Some(i) => (&trimmed[..i], trimmed[i..].trim_start()), None => (trimmed, "") }
 }
 
 fn take_word(input: &str) -> Option<(&str, &str)> {
     let trimmed = input.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(match trimmed.find(char::is_whitespace) {
+    (!trimmed.is_empty()).then(|| match trimmed.find(char::is_whitespace) {
         Some(i) => (&trimmed[..i], trimmed[i..].trim_start()),
         None => (trimmed, ""),
     })
 }
 
 fn parse_graph_command(input: &str, session_id: &str) -> Result<Option<DaemonUiRequest>> {
-    let Some((verb, rest)) = take_word(input) else {
-        return Ok(None);
-    };
+    let Some((verb, rest)) = take_word(input) else { return Ok(None); };
     let post = |path, body| Ok(Some(DaemonUiRequest::Post { path, body }));
     match verb {
-        "help" => {
-            require_no_trailing_arguments(rest)?;
-            Ok(None)
-        }
+        "help" => { require_no_trailing_arguments(rest)?; Ok(None) }
         "list" => {
-            let limit = parse_optional_limit(
-                rest,
-                DEFAULT_GRAPH_LIST_LIMIT,
-                MAX_GRAPH_LIST_LIMIT,
-                "graph run list limit",
-            )?;
-            Ok(Some(DaemonUiRequest::Get {
-                path: "/graph/runs".to_string(),
-                query: vec![("limit".to_string(), limit.to_string())],
-            }))
+            let limit = parse_optional_limit(rest, DEFAULT_GRAPH_LIST_LIMIT, MAX_GRAPH_LIST_LIMIT, "graph run list limit")?;
+            Ok(Some(DaemonUiRequest::Get { path: "/graph/runs".into(), query: vec![("limit".into(), limit.to_string())] }))
         }
         "inspect" => {
             let (run_id, rest) = required_word(rest, "run ID")?;
             validate_graph_identifier("run ID", run_id)?;
-            let event_limit = parse_optional_limit(
-                rest,
-                DEFAULT_GRAPH_EVENT_LIMIT,
-                MAX_GRAPH_EVENT_LIMIT,
-                "graph event limit",
-            )?;
-            Ok(Some(DaemonUiRequest::Get {
-                path: format!("/graph/runs/{run_id}"),
-                query: vec![("eventsLimit".to_string(), event_limit.to_string())],
-            }))
+            let event_limit = parse_optional_limit(rest, DEFAULT_GRAPH_EVENT_LIMIT, MAX_GRAPH_EVENT_LIMIT, "graph event limit")?;
+            Ok(Some(DaemonUiRequest::Get { path: format!("/graph/runs/{run_id}"), query: vec![("eventsLimit".into(), event_limit.to_string())] }))
         }
         "goal" => {
             let (goal, inputs) = parse_goal_and_inputs(rest)?;
-            post(
-                "/graph/runs/dynamic".to_string(),
-                json!({ "threadId": session_id, "goal": goal, "inputs": inputs }),
-            )
+            post("/graph/runs/dynamic".into(), json!({ "threadId": session_id, "goal": goal, "inputs": inputs }))
         }
-        "cancel" | "resume" => {
-            let run_id = parse_single_identifier(rest, "run ID")?;
-            post(format!("/graph/runs/{run_id}/{verb}"), json!({}))
-        }
+        "cancel" | "resume" => post(format!("/graph/runs/{}/{verb}", parse_single_identifier(rest, "run ID")?), json!({})),
         "suspend" => {
             let (run_id, reason) = required_word(rest, "run ID")?;
             validate_graph_identifier("run ID", run_id)?;
-            let reason = if reason.trim().is_empty() {
-                json!({})
-            } else {
-                parse_bounded_json("suspension reason", reason)?
-            };
+            let reason = if reason.trim().is_empty() { json!({}) } else { parse_bounded_json("suspension reason", reason)? };
             post(format!("/graph/runs/{run_id}/suspend"), json!({ "reason": reason }))
         }
         "approve" => {
@@ -1695,15 +1077,8 @@ fn parse_graph_command(input: &str, session_id: &str) -> Result<Option<DaemonUiR
                 Some(("reject", p)) => (false, p),
                 Some(_) => (true, rest),
             };
-            let payload = if raw_payload.trim().is_empty() {
-                json!({})
-            } else {
-                parse_bounded_json("approval payload", raw_payload)?
-            };
-            post(
-                format!("/graph/runs/{run_id}/approval"),
-                json!({ "approved": approved, "payload": payload }),
-            )
+            let payload = if raw_payload.trim().is_empty() { json!({}) } else { parse_bounded_json("approval payload", raw_payload)? };
+            post(format!("/graph/runs/{run_id}/approval"), json!({ "approved": approved, "payload": payload }))
         }
         "effect" => {
             let (run_id, rest) = required_word(rest, "run ID")?;
@@ -1724,25 +1099,17 @@ fn parse_graph_command(input: &str, session_id: &str) -> Result<Option<DaemonUiR
                             (rest, None)
                         }
                     };
-                    json!({
-                        "committed": true,
-                        "output": parse_bounded_json("effect output", raw_output)?,
-                        "externalReceiptId": receipt,
-                    })
+                    json!({ "committed": true, "output": parse_bounded_json("effect output", raw_output)?, "externalReceiptId": receipt })
                 }
                 "not-committed" => {
                     let retry = match rest.trim() {
                         "" | "fail" => false,
                         "retry" => true,
-                        other => anyhow::bail!(
-                            "unknown not-committed action '{other}'; expected retry or fail"
-                        ),
+                        other => anyhow::bail!("unknown not-committed action '{other}'; expected retry or fail"),
                     };
                     json!({ "committed": false, "retry": retry })
                 }
-                _ => anyhow::bail!(
-                    "effect resolution must be 'committed <output-json>' or 'not-committed [retry|fail]'"
-                ),
+                _ => anyhow::bail!("effect resolution must be 'committed <output-json>' or 'not-committed [retry|fail]'"),
             };
             post(format!("/graph/runs/{run_id}/effect"), body)
         }
@@ -1751,24 +1118,14 @@ fn parse_graph_command(input: &str, session_id: &str) -> Result<Option<DaemonUiR
 }
 
 fn parse_template_command(input: &str, session_id: &str) -> Result<Option<DaemonUiRequest>> {
-    let Some((verb, rest)) = take_word(input) else {
-        return Ok(None);
-    };
+    let Some((verb, rest)) = take_word(input) else { return Ok(None); };
     match verb {
-        "help" => {
-            require_no_trailing_arguments(rest)?;
-            Ok(None)
-        }
+        "help" => { require_no_trailing_arguments(rest)?; Ok(None) }
         "list" => {
-            let template_id = (!rest.trim().is_empty())
-                .then(|| parse_single_identifier(rest, "template ID"))
-                .transpose()?;
+            let template_id = (!rest.trim().is_empty()).then(|| parse_single_identifier(rest, "template ID")).transpose()?;
             Ok(Some(DaemonUiRequest::Get {
-                path: template_id.map_or_else(
-                    || "/graph/templates".to_string(),
-                    |id| format!("/graph/templates/{id}/versions"),
-                ),
-                query: vec![("limit".to_string(), "100".to_string())],
+                path: template_id.map_or_else(|| "/graph/templates".into(), |id| format!("/graph/templates/{id}/versions")),
+                query: vec![("limit".into(), "100".into())],
             }))
         }
         "run" => {
@@ -1779,23 +1136,14 @@ fn parse_template_command(input: &str, session_id: &str) -> Result<Option<Daemon
                 "latest" => (json!({ "selector": "latest" }), rest),
                 "version" => {
                     let (version, rest) = required_word(rest, "template version")?;
-                    (
-                        json!({ "selector": "version", "version": parse_template_version(version)? }),
-                        rest,
-                    )
+                    (json!({ "selector": "version", "version": parse_template_version(version)? }), rest)
                 }
-                compact if compact.starts_with('v') => (
-                    json!({ "selector": "version", "version": parse_template_version(&compact[1..])? }),
-                    rest,
-                ),
+                c if c.starts_with('v') => (json!({ "selector": "version", "version": parse_template_version(&c[1..])? }), rest),
                 _ => anyhow::bail!("template selector must be 'latest' or 'version <number>'"),
             };
             body["threadId"] = json!(session_id);
             body["inputs"] = parse_inputs_flag(rest)?;
-            Ok(Some(DaemonUiRequest::Post {
-                path: format!("/graph/templates/{template_id}/runs"),
-                body,
-            }))
+            Ok(Some(DaemonUiRequest::Post { path: format!("/graph/templates/{template_id}/runs"), body }))
         }
         _ => anyhow::bail!("Unknown /template operation '{verb}'."),
     }
@@ -1805,58 +1153,40 @@ fn parse_goal_and_inputs(input: &str) -> Result<(String, Value)> {
     let input = input.trim();
     anyhow::ensure!(!input.is_empty(), "graph goal must not be empty");
     let (goal, inputs) = match input.rsplit_once(" --inputs ") {
-        Some((goal, raw_inputs)) => {
+        Some((goal, raw)) => {
             let goal = goal.trim();
             anyhow::ensure!(!goal.is_empty(), "graph goal must not be empty");
-            (goal, parse_bounded_json_object("graph inputs", raw_inputs.trim())?)
+            (goal, parse_bounded_json_object("graph inputs", raw.trim())?)
         }
         None => {
             anyhow::ensure!(!input.ends_with(" --inputs"), "--inputs requires a JSON object");
             (input, json!({}))
         }
     };
-    anyhow::ensure!(
-        goal.len() <= MAX_GRAPH_GOAL_BYTES,
-        "graph goal is {} bytes; maximum is {}",
-        goal.len(),
-        MAX_GRAPH_GOAL_BYTES
-    );
+    anyhow::ensure!(goal.len() <= MAX_GRAPH_GOAL_BYTES, "graph goal is {} bytes; maximum is {}", goal.len(), MAX_GRAPH_GOAL_BYTES);
     Ok((goal.to_string(), inputs))
 }
 
 fn parse_inputs_flag(input: &str) -> Result<Value> {
     let input = input.trim();
-    if input.is_empty() {
-        return Ok(json!({}));
-    }
+    if input.is_empty() { return Ok(json!({})); }
     let (flag, raw) = required_word(input, "--inputs")?;
-    if flag != "--inputs" {
-        anyhow::bail!("unexpected template argument '{flag}'; expected --inputs <json-object>");
-    }
+    anyhow::ensure!(flag == "--inputs", "unexpected template argument '{flag}'; expected --inputs <json-object>");
     anyhow::ensure!(!raw.trim().is_empty(), "--inputs requires a JSON object");
     parse_bounded_json_object("template inputs", raw)
 }
 
 fn parse_optional_limit(input: &str, default: usize, maximum: usize, label: &str) -> Result<usize> {
-    if input.trim().is_empty() {
-        return Ok(default);
-    }
+    if input.trim().is_empty() { return Ok(default); }
     let (raw, trailing) = required_word(input, label)?;
     require_no_trailing_arguments(trailing)?;
-    let value = raw
-        .parse::<usize>()
-        .with_context(|| format!("{label} must be a positive integer"))?;
-    anyhow::ensure!(
-        (1..=maximum).contains(&value),
-        "{label} must be between 1 and {maximum}"
-    );
+    let value = raw.parse::<usize>().with_context(|| format!("{label} must be a positive integer"))?;
+    anyhow::ensure!((1..=maximum).contains(&value), "{label} must be between 1 and {maximum}");
     Ok(value)
 }
 
 fn parse_template_version(raw: &str) -> Result<u64> {
-    let version = raw
-        .parse::<u64>()
-        .context("template version must be a positive integer")?;
+    let version = raw.parse::<u64>().context("template version must be a positive integer")?;
     anyhow::ensure!(version > 0, "template version must be at least 1");
     Ok(version)
 }
@@ -1870,16 +1200,8 @@ fn parse_single_identifier(input: &str, label: &str) -> Result<String> {
 
 fn validate_graph_identifier(label: &str, value: &str) -> Result<()> {
     anyhow::ensure!(!value.is_empty(), "{label} must not be empty");
-    anyhow::ensure!(
-        value.len() <= MAX_GRAPH_IDENTIFIER_BYTES,
-        "{label} is {} bytes; maximum is {}",
-        value.len(),
-        MAX_GRAPH_IDENTIFIER_BYTES
-    );
-    anyhow::ensure!(
-        !value.chars().any(char::is_control),
-        "{label} must not contain control characters"
-    );
+    anyhow::ensure!(value.len() <= MAX_GRAPH_IDENTIFIER_BYTES, "{label} is {} bytes; maximum is {}", value.len(), MAX_GRAPH_IDENTIFIER_BYTES);
+    anyhow::ensure!(!value.chars().any(char::is_control), "{label} must not contain control characters");
     Ok(())
 }
 
@@ -1888,21 +1210,12 @@ fn required_word<'a>(input: &'a str, label: &str) -> Result<(&'a str, &'a str)> 
 }
 
 fn require_no_trailing_arguments(input: &str) -> Result<()> {
-    anyhow::ensure!(
-        input.trim().is_empty(),
-        "unexpected trailing arguments: {}",
-        input.trim()
-    );
+    anyhow::ensure!(input.trim().is_empty(), "unexpected trailing arguments: {}", input.trim());
     Ok(())
 }
 
 fn parse_bounded_json(label: &str, input: &str) -> Result<Value> {
-    anyhow::ensure!(
-        input.len() <= MAX_GRAPH_JSON_BYTES,
-        "{label} is {} bytes; maximum is {}",
-        input.len(),
-        MAX_GRAPH_JSON_BYTES
-    );
+    anyhow::ensure!(input.len() <= MAX_GRAPH_JSON_BYTES, "{label} is {} bytes; maximum is {}", input.len(), MAX_GRAPH_JSON_BYTES);
     serde_json::from_str(input).with_context(|| format!("{label} must be valid JSON"))
 }
 
@@ -1913,18 +1226,11 @@ fn parse_bounded_json_object(label: &str, input: &str) -> Result<Value> {
 }
 
 fn format_ts(ts: u64) -> String {
-    match chrono::DateTime::from_timestamp(ts as i64 / 1000, 0) {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-        None => format!("{ts}ms"),
-    }
+    chrono::DateTime::from_timestamp(ts as i64 / 1000, 0).map_or_else(|| format!("{ts}ms"), |dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 fn short_id(id: &str) -> String {
-    if id.len() <= 12 {
-        id.to_string()
-    } else {
-        format!("{}…", &id[..10])
-    }
+    if id.len() <= 12 { id.to_string() } else { format!("{}…", &id[..10]) }
 }
 
 fn task_kind_label(kind: &TaskKind) -> &str {
@@ -1947,46 +1253,25 @@ fn task_status_label(status: TaskStatus) -> &'static str {
 }
 
 fn default_export_path() -> String {
-    format!(
-        "miumiu-chat-{}.md",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-    )
+    format!("miumiu-chat-{}.md", chrono::Utc::now().format("%Y%m%d-%H%M%S"))
 }
 
-fn export_conversation_markdown(
-    session_id: &str,
-    conversation: &[ConversationTurnRecord],
-) -> String {
+fn export_conversation_markdown(session_id: &str, conversation: &[ConversationTurnRecord]) -> String {
     let mut out = format!("# miumiu chat export\n\nSession: `{session_id}`\n\n");
-    for turn in conversation
-        .iter()
-        .filter(|turn| turn.disposition == ConversationDisposition::Visible)
-    {
+    for turn in conversation.iter().filter(|t| t.disposition == ConversationDisposition::Visible) {
         for item in &turn.items {
             let (label, body) = match &item.content {
                 ConversationItemContent::UserMessage { text, .. } => ("User", text.clone()),
                 ConversationItemContent::AssistantMessage { text } => ("Assistant", text.clone()),
                 ConversationItemContent::Reasoning { text } => ("Reasoning", text.clone()),
-                ConversationItemContent::ToolCall { tool_name, summary, .. } => {
-                    (tool_name.as_str(), summary.clone())
-                }
-                ConversationItemContent::Command {
-                    command,
-                    output,
-                    exit_code,
-                } => (
+                ConversationItemContent::ToolCall { tool_name, summary, .. } => (tool_name.as_str(), summary.clone()),
+                ConversationItemContent::Command { command, output, exit_code } => (
                     "Command",
-                    format!(
-                        "`{command}`\n\nExit code: `{}`\n\n```text\n{output}\n```",
-                        exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string())
-                    ),
+                    format!("`{command}`\n\nExit code: `{}`\n\n```text\n{output}\n```", exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string())),
                 ),
                 ConversationItemContent::Workflow { name, output } => (
                     "Workflow",
-                    format!(
-                        "`{name}`\n\n```json\n{}\n```",
-                        serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string())
-                    ),
+                    format!("`{name}`\n\n```json\n{}\n```", serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string())),
                 ),
                 ConversationItemContent::Notice { text, .. } => ("Notice", text.clone()),
             };
@@ -1997,17 +1282,12 @@ fn export_conversation_markdown(
 }
 
 fn turn_user_text(turn: &ConversationTurnRecord) -> Option<&str> {
-    turn.items.iter().find_map(|item| match &item.content {
-        ConversationItemContent::UserMessage { text, .. } => Some(text.as_str()),
-        _ => None,
-    })
+    turn.items.iter().find_map(|item| match &item.content { ConversationItemContent::UserMessage { text, .. } => Some(text.as_str()), _ => None })
 }
 
 fn turn_assistant_text(turn: &ConversationTurnRecord) -> Option<&str> {
     turn.items.iter().rev().find_map(|item| match &item.content {
-        ConversationItemContent::AssistantMessage { text } if !text.trim().is_empty() => {
-            Some(text.as_str())
-        }
+        ConversationItemContent::AssistantMessage { text } if !text.trim().is_empty() => Some(text.as_str()),
         _ => None,
     })
 }
@@ -2022,10 +1302,7 @@ mod tests {
     use crate::runtime::chat_runtime::Runtime;
     use crate::runtime::conversation::{ConversationItemRecord, ConversationStatus};
     use crate::runtime::run::{RunContext, RunKind};
-    use crate::transport::input::{
-        build_file_reference_prefix, extract_file_references, truncate_utf8_bytes,
-        MAX_FILE_REFERENCES,
-    };
+    use crate::transport::input::{build_file_reference_prefix, extract_file_references, truncate_utf8_bytes, MAX_FILE_REFERENCES};
     use crate::transport::tui::support::buffer_text;
     use mmdb::native_memory::{ClaimId, EvidenceId, RecordRef, Scope, TemporalFacts};
 
@@ -2044,97 +1321,41 @@ mod tests {
             if let Some((name, src)) = rhai_script {
                 std::fs::write(Path::new(&paths.workflows_dir).join(name), src).unwrap();
             }
-            let models_json: serde_json::Map<String, Value> = models
-                .iter()
-                .map(|(id, name)| {
-                    (
-                        id.to_string(),
-                        json!({
-                            "name": name,
-                            "limit": { "context": 4096, "output": 512 },
-                            "capabilities": {
-                                "tools": true,
-                                "reasoning": true,
-                                "attachment": false,
-                                "modalities": { "input": ["text"], "output": ["text"] }
-                            }
-                        }),
-                    )
-                })
-                .collect();
+            let models_json: serde_json::Map<String, Value> = models.iter().map(|(id, name)| (
+                id.to_string(),
+                json!({
+                    "name": name, "limit": { "context": 4096, "output": 512 },
+                    "capabilities": { "tools": true, "reasoning": true, "attachment": false, "modalities": { "input": ["text"], "output": ["text"] } }
+                }),
+            )).collect();
             let default_model = models.first().map_or("stub-model", |(id, _)| *id);
             let mut provider = json!({ "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" });
-            if !models_json.is_empty() {
-                provider["models"] = Value::Object(models_json);
-            }
+            if !models_json.is_empty() { provider["models"] = Value::Object(models_json); }
             let route = json!({ "provider": "openrouter", "model": default_model });
             let cfg = json!({
                 "workspaceRoot": tmp.path().to_string_lossy(),
-                "llm": {
-                    "providers": { "openrouter": provider },
-                    "routing": {
-                        "chat": route,
-                        "memory_dream": route,
-                        "memory_lawyer": route,
-                        "general": route
-                    }
-                },
+                "llm": { "providers": { "openrouter": provider }, "routing": { "chat": &route, "memory_dream": &route, "memory_lawyer": &route, "general": &route } },
                 "agents": crate::runtime::config::AgentProfilesConfig::default()
             });
             std::fs::write(&paths.config, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
-            let runtime = Arc::new(
-                Runtime::start::<crate::composition::DefaultBundle>(&paths)
-                    .await
-                    .unwrap(),
-            );
+            let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
             let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
             let bootstrap = server.client.bootstrap().await.unwrap();
             let app = ChatTuiApp::new(server.client.clone(), bootstrap, paths);
-            Self {
-                tmp,
-                runtime,
-                app,
-                _server: server,
-            }
+            Self { tmp, runtime, app, _server: server }
         }
 
         async fn shutdown(self) {
-            self.runtime
-                .shutdown(std::time::Duration::from_secs(1))
-                .await
-                .unwrap();
+            self.runtime.shutdown(std::time::Duration::from_secs(1)).await.unwrap();
         }
     }
 
-    async fn seed_completed_turn(
-        runtime: &Runtime,
-        run: RunContext,
-        user_text: &str,
-        assistant_text: &str,
-    ) {
+    async fn seed_completed_turn(runtime: &Runtime, run: RunContext, user_text: &str, assistant_text: &str) {
         let record = ConversationTurnRecord::new("default", &run.run_id, RunKind::Chat, user_text);
-        let context = runtime
-            .context
-            .begin_turn(run, vec![ChatContentPart::text(user_text)], record, None)
-            .await
-            .unwrap();
-        context
-            .emit(crate::agent::types::AgentEvent::TextDelta {
-                delta: assistant_text.into(),
-            })
-            .await
-            .unwrap();
-        context
-            .finish_model(&rig_core::message::Message::assistant(assistant_text))
-            .await
-            .unwrap();
-        context
-            .emit(crate::agent::types::AgentEvent::Done {
-                stop_reason: crate::llm::types::StopReason::Stop,
-                usage: Default::default(),
-            })
-            .await
-            .unwrap();
+        let context = runtime.context.begin_turn(run, vec![ChatContentPart::text(user_text)], record, None).await.unwrap();
+        context.emit(crate::agent::types::AgentEvent::TextDelta { delta: assistant_text.into() }).await.unwrap();
+        context.finish_model(&rig_core::message::Message::assistant(assistant_text)).await.unwrap();
+        context.emit(crate::agent::types::AgentEvent::Done { stop_reason: crate::llm::types::StopReason::Stop, usage: Default::default() }).await.unwrap();
         let (record, _) = context.projected_turn().await;
         runtime.store.upsert_conversation_turn(&record).await.unwrap();
     }
@@ -2143,82 +1364,44 @@ mod tests {
     fn memory_search_result_displays_the_full_operator_id() {
         let claim_id = ClaimId::new();
         let memory = MemoryCitation {
-            record: RecordRef::Claim(claim_id),
-            revision: 2,
-            scope: Scope::Personal,
-            temporal: TemporalFacts::observed_at(1),
-            evidence_ids: vec![EvidenceId::new()],
-            evidence: Vec::new(),
-            text: "prefers oolong tea".to_string(),
-            exact_match: false,
-            matched_term_count: 2,
+            record: RecordRef::Claim(claim_id), revision: 2, scope: Scope::Personal,
+            temporal: TemporalFacts::observed_at(1), evidence_ids: vec![EvidenceId::new()], evidence: Vec::new(),
+            text: "prefers oolong tea".to_string(), exact_match: false, matched_term_count: 2,
         };
-        assert_eq!(
-            format_memory_search_result(&memory),
-            format!("- claim:{claim_id} [r2 · Personal] prefers oolong tea")
-        );
+        assert_eq!(format_memory_search_result(&memory), format!("- claim:{claim_id} [r2 · Personal] prefers oolong tea"));
     }
 
     #[test]
     fn graph_and_template_command_parsers() {
         let (_, tail) = split_command_head(r#"/graph goal compare  both --inputs {"query":"a  b"}"#);
-        assert_eq!(
-            parse_graph_command(tail, "s1").unwrap().unwrap(),
-            DaemonUiRequest::Post {
-                path: "/graph/runs/dynamic".into(),
-                body: json!({"threadId": "s1", "goal": "compare  both", "inputs": {"query": "a  b"}}),
-            }
-        );
-        assert_eq!(
-            parse_graph_command(r#"approve run-1 reject {"reason":"unsafe"}"#, "s1")
-                .unwrap()
-                .unwrap(),
-            DaemonUiRequest::Post {
-                path: "/graph/runs/run-1/approval".into(),
-                body: json!({"approved": false, "payload": {"reason": "unsafe"}}),
-            }
-        );
-        assert_eq!(
-            parse_graph_command(r#"effect run-1 committed {"id":7} --receipt external-42"#, "s1")
-                .unwrap()
-                .unwrap(),
-            DaemonUiRequest::Post {
-                path: "/graph/runs/run-1/effect".into(),
-                body: json!({"committed": true, "output": {"id": 7}, "externalReceiptId": "external-42"}),
-            }
-        );
-        assert_eq!(
-            parse_graph_command("effect run-1 not-committed retry", "s1").unwrap().unwrap(),
-            DaemonUiRequest::Post {
-                path: "/graph/runs/run-1/effect".into(),
-                body: json!({"committed": false, "retry": true}),
-            }
-        );
-        for bad in [
-            "list 51",
-            "inspect run-1 0",
-            "goal do it --inputs [1,2]",
-            "effect run-1 not-committed maybe",
-        ] {
+        assert_eq!(parse_graph_command(tail, "s1").unwrap().unwrap(), DaemonUiRequest::Post {
+            path: "/graph/runs/dynamic".into(),
+            body: json!({"threadId": "s1", "goal": "compare  both", "inputs": {"query": "a  b"}}),
+        });
+        assert_eq!(parse_graph_command(r#"approve run-1 reject {"reason":"unsafe"}"#, "s1").unwrap().unwrap(), DaemonUiRequest::Post {
+            path: "/graph/runs/run-1/approval".into(),
+            body: json!({"approved": false, "payload": {"reason": "unsafe"}}),
+        });
+        assert_eq!(parse_graph_command(r#"effect run-1 committed {"id":7} --receipt external-42"#, "s1").unwrap().unwrap(), DaemonUiRequest::Post {
+            path: "/graph/runs/run-1/effect".into(),
+            body: json!({"committed": true, "output": {"id": 7}, "externalReceiptId": "external-42"}),
+        });
+        assert_eq!(parse_graph_command("effect run-1 not-committed retry", "s1").unwrap().unwrap(), DaemonUiRequest::Post {
+            path: "/graph/runs/run-1/effect".into(),
+            body: json!({"committed": false, "retry": true}),
+        });
+        for bad in ["list 51", "inspect run-1 0", "goal do it --inputs [1,2]", "effect run-1 not-committed maybe"] {
             assert!(parse_graph_command(bad, "s1").is_err(), "{bad}");
         }
 
-        assert_eq!(
-            parse_template_command(r#"run report latest --inputs {"region":"cn"}"#, "s1")
-                .unwrap()
-                .unwrap(),
-            DaemonUiRequest::Post {
-                path: "/graph/templates/report/runs".into(),
-                body: json!({"selector": "latest", "threadId": "s1", "inputs": {"region": "cn"}}),
-            }
-        );
-        assert_eq!(
-            parse_template_command("run report version 3", "s1").unwrap().unwrap(),
-            DaemonUiRequest::Post {
-                path: "/graph/templates/report/runs".into(),
-                body: json!({"selector": "version", "version": 3, "threadId": "s1", "inputs": {}}),
-            }
-        );
+        assert_eq!(parse_template_command(r#"run report latest --inputs {"region":"cn"}"#, "s1").unwrap().unwrap(), DaemonUiRequest::Post {
+            path: "/graph/templates/report/runs".into(),
+            body: json!({"selector": "latest", "threadId": "s1", "inputs": {"region": "cn"}}),
+        });
+        assert_eq!(parse_template_command("run report version 3", "s1").unwrap().unwrap(), DaemonUiRequest::Post {
+            path: "/graph/templates/report/runs".into(),
+            body: json!({"selector": "version", "version": 3, "threadId": "s1", "inputs": {}}),
+        });
         for bad in ["run report", "run report draft", "run report version 0"] {
             assert!(parse_template_command(bad, "s1").is_err(), "{bad}");
         }
@@ -2226,10 +1409,7 @@ mod tests {
 
     #[test]
     fn file_references_markdown_export_and_fuzzy_matching() {
-        assert_eq!(
-            extract_file_references("explain @Cargo.toml, @src/main.rs:42 and @person plus @src/main.rs"),
-            vec!["Cargo.toml", "src/main.rs"]
-        );
+        assert_eq!(extract_file_references("explain @Cargo.toml, @src/main.rs:42 and @person plus @src/main.rs"), vec!["Cargo.toml", "src/main.rs"]);
         let many = (0..10).map(|i| format!("@src/{i}.rs")).collect::<Vec<_>>().join(" ");
         assert_eq!(extract_file_references(&many).len(), MAX_FILE_REFERENCES);
         assert_eq!(truncate_utf8_bytes("你好world", 5), ("你", true));
@@ -2237,16 +1417,8 @@ mod tests {
         let mut turn = ConversationTurnRecord::new("session-1", "run-1", RunKind::Chat, "hello");
         turn.status = ConversationStatus::Completed;
         turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "run-1:1".to_string(),
-            sequence: 1,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 1,
-            completed_at_ts: Some(1),
-            content: ConversationItemContent::AssistantMessage {
-                text: "hi back".to_string(),
-            },
+            source: None, item_id: "run-1:1".into(), sequence: 1, revision: 1, status: ConversationStatus::Completed,
+            started_at_ts: 1, completed_at_ts: Some(1), content: ConversationItemContent::AssistantMessage { text: "hi back".into() },
         });
         let markdown = export_conversation_markdown("session-1", &[turn]);
         for expected in ["Session: `session-1`", "## User", "hello", "## Assistant", "hi back"] {
@@ -2256,19 +1428,12 @@ mod tests {
         let input = "explain @src/mai now";
         let query = detect_file_reference_query(input, "explain @src/mai".chars().count(), &[]).unwrap();
         assert_eq!(query.query, "src/mai");
-        assert_eq!(
-            &input[char_byte_index(input, query.start)..char_byte_index(input, query.end)],
-            "@src/mai"
-        );
+        assert_eq!(&input[char_byte_index(input, query.start)..char_byte_index(input, query.end)], "@src/mai");
         let agents = vec!["main".to_string()];
         assert!(detect_file_reference_query("@main summarize", 5, &agents).is_none());
         assert!(detect_file_reference_query("read @main.rs", 13, &agents).is_some());
 
-        let candidates = vec![
-            "src/transport/tui/app.rs".to_string(),
-            "Cargo.toml".to_string(),
-            "src/main.rs".to_string(),
-        ];
+        let candidates = vec!["src/transport/tui/app.rs".into(), "Cargo.toml".into(), "src/main.rs".into()];
         assert_eq!(fuzzy_file_matches(&candidates, "cargo", 10)[0], "Cargo.toml");
         assert_eq!(fuzzy_file_matches(&candidates, "tuiapp", 10)[0], "src/transport/tui/app.rs");
     }
@@ -2281,179 +1446,95 @@ mod tests {
         std::fs::create_dir_all(h.tmp.path().join("target/debug")).unwrap();
         std::fs::write(h.tmp.path().join("target/debug/noise"), "compiled").unwrap();
 
-        let files = h
-            .app
-            .daemon
-            .get_json::<crate::daemon::protocol::WorkspaceFiles>("/v1/workspace/files", &[])
-            .await
-            .unwrap()
-            .files;
-        assert!(files.contains(&"Cargo.toml".to_string()));
-        assert!(!files.iter().any(|path| path.starts_with("target/")));
+        let files = h.app.daemon.get_json::<crate::daemon::protocol::WorkspaceFiles>("/v1/workspace/files", &[]).await.unwrap().files;
+        assert!(files.contains(&"Cargo.toml".to_string()) && !files.iter().any(|p| p.starts_with("target/")));
 
-        let prefix =
-            build_file_reference_prefix(&h._server.client, "default", "summarize @note.txt").await;
-        assert!(prefix.contains(r#"<file path="note.txt">"#));
-        assert!(prefix.contains("hello from file"));
+        let prefix = build_file_reference_prefix(&h._server.client, "default", "summarize @note.txt").await;
+        assert!(prefix.contains(r#"<file path="note.txt">"#) && prefix.contains("hello from file"));
         h.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn model_command_opens_picker_and_switches_configured_model() {
-        let mut h = TestHarness::start(
-            &[("vendor/model-one", "Model One"), ("vendor/model-two", "Model Two")],
-            None,
-        )
-        .await;
+        let mut h = TestHarness::start(&[("vendor/model-one", "Model One"), ("vendor/model-two", "Model Two")], None).await;
         h.app.handle_command("/model").await;
-        assert_eq!(h.app.input, "/model ");
-        assert!(h.app.model_popup_visible());
-        assert_eq!(h.app.slash_popup.len(), 2);
+        assert!(h.app.input == "/model " && h.app.model_popup_visible() && h.app.slash_popup.len() == 2);
         assert_eq!(h.app.slash_popup.items[0].source, "Current");
 
         h.app.input = "/model two".to_string();
         h.app.cursor = h.app.input.chars().count();
         h.app.refresh_slash_matches();
-        assert_eq!(h.app.slash_popup.len(), 1);
-        assert!(h.app.slash_popup.items[0].name.ends_with("vendor/model-two"));
+        assert!(h.app.slash_popup.len() == 1 && h.app.slash_popup.items[0].name.ends_with("vendor/model-two"));
 
         assert!(h.app.apply_selected_slash_completion());
         let selected = h.app.input.clone();
         assert_eq!(selected, "/model openrouter/vendor/model-two");
 
         h.app.handle_command(&selected).await;
-        assert_eq!(
-            h.app.active_chat_model().as_deref(),
-            Some("openrouter/vendor/model-two")
-        );
+        assert_eq!(h.app.active_chat_model().as_deref(), Some("openrouter/vendor/model-two"));
         h.shutdown().await;
     }
 
     #[cfg(all(feature = "feature-shell", feature = "feature-workflow"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_commands_are_durable_and_undo_redo_keeps_model_history() {
-        let mut h = TestHarness::start(
-            &[("vendor/model", "Model")],
-            Some(("typed.rhai", "#{ answer: 42 }")),
-        )
-        .await;
+        let mut h = TestHarness::start(&[("vendor/model", "Model")], Some(("typed.rhai", "#{ answer: 42 }"))).await;
         h.app.conversation.clear();
         let run = RunContext::chat("default", h.runtime.default_session().feature_snapshot());
         seed_completed_turn(&h.runtime, run, "model turn", "model answer").await;
         h.runtime.default_session().restore_messages().await.unwrap();
-        let model_history: Vec<(String, String)> = h
-            .runtime
-            .default_session()
-            .agent
-            .messages()
-            .await
-            .into_iter()
-            .map(|m| (m.role().to_string(), m.text_for_storage()))
-            .collect();
-        assert!(model_history.iter().any(|(_, t)| t == "model turn"));
-        assert!(model_history.iter().any(|(_, t)| t == "model answer"));
+        let model_history: Vec<_> = h.runtime.default_session().agent.messages().await.into_iter().map(|m| (m.role().to_string(), m.text_for_storage())).collect();
+        assert!(model_history.iter().any(|(_, t)| t == "model turn") && model_history.iter().any(|(_, t)| t == "model answer"));
 
         h.app.start_shell_command("!printf typed-shell".to_string());
         finish_pending_turn(&mut h.app).await;
-        assert!(h.app.conversation.iter().any(|turn| {
-            turn.items.iter().any(|item| {
-                matches!(
-                    &item.content,
-                    ConversationItemContent::Command { output, exit_code: Some(0), .. }
-                        if output.contains("typed-shell")
-                )
-            })
-        }));
+        assert!(h.app.conversation.iter().flat_map(|t| &t.items).any(|i| matches!(
+            &i.content, ConversationItemContent::Command { output, exit_code: Some(0), .. } if output.contains("typed-shell")
+        )));
 
         h.app.start_workflow_run("typed".to_string());
         finish_pending_turn(&mut h.app).await;
-        assert!(h.app.conversation.iter().any(|turn| {
-            turn.run_kind == RunKind::Workflow
-                && turn.items.iter().any(|item| {
-                    matches!(
-                        &item.content,
-                        ConversationItemContent::Workflow { name, output }
-                            if name == "typed" && output["answer"] == 42
-                    )
-                })
-        }));
+        assert!(h.app.conversation.iter().any(|t| t.run_kind == RunKind::Workflow && t.items.iter().any(|i| matches!(
+            &i.content, ConversationItemContent::Workflow { name, output } if name == "typed" && output["answer"] == 42
+        ))));
 
         h.app.start_shell_command("!false".to_string());
         finish_pending_turn(&mut h.app).await;
-        let failed_run_id = h
-            .app
-            .conversation
-            .iter()
-            .rev()
-            .find(|t| turn_user_text(t) == Some("!false"))
-            .map(|t| t.run_id.clone())
-            .unwrap();
-        assert_eq!(
-            h.app.conversation.iter().find(|t| t.run_id == failed_run_id).unwrap().status,
-            ConversationStatus::Failed
-        );
+        let failed_run_id = h.app.conversation.iter().rev().find(|t| turn_user_text(t) == Some("!false")).unwrap().run_id.clone();
+        assert_eq!(h.app.conversation.iter().find(|t| t.run_id == failed_run_id).unwrap().status, ConversationStatus::Failed);
 
         h.app.handle_undo_command().await;
-        let after_undo: Vec<(String, String)> = h
-            .runtime
-            .default_session()
-            .agent
-            .messages()
-            .await
-            .into_iter()
-            .map(|m| (m.role().to_string(), m.text_for_storage()))
-            .collect();
+        let after_undo: Vec<_> = h.runtime.default_session().agent.messages().await.into_iter().map(|m| (m.role().to_string(), m.text_for_storage())).collect();
         assert_eq!(after_undo, model_history);
-        assert_eq!(
-            h.runtime
-                .store
-                .get_conversation_turn("default", &failed_run_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .disposition,
-            ConversationDisposition::Undone
-        );
+        assert_eq!(h.runtime.store.get_conversation_turn("default", &failed_run_id).await.unwrap().unwrap().disposition, ConversationDisposition::Undone);
 
         h.app.handle_redo_command().await;
         finish_pending_turn(&mut h.app).await;
-        assert!(h.app.conversation.iter().any(|t| {
-            t.run_id != failed_run_id
-                && t.disposition == ConversationDisposition::Visible
-                && turn_user_text(t) == Some("!false")
-        }));
+        assert!(h.app.conversation.iter().any(|t| t.run_id != failed_run_id && t.disposition == ConversationDisposition::Visible && turn_user_text(t) == Some("!false")));
 
         h.app.handle_command("/clear").await;
         assert!(h.runtime.context.restore_window("default").await.unwrap().is_empty());
-        let restored = h.runtime.store.load_conversation_turns("default").await.unwrap();
-        assert!(restored.iter().all(|t| turn_user_text(t).is_none()));
+        assert!(h.runtime.store.load_conversation_turns("default").await.unwrap().iter().all(|t| turn_user_text(t).is_none()));
         h.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compact_queues_a_checkpoint_without_removing_original_history() {
         let mut h = TestHarness::start(&[("vendor/model", "Model")], None).await;
-        let run = RunContext::external(
-            "default",
-            "visible-run",
-            h.runtime.default_session().feature_snapshot(),
-        );
+        let run = RunContext::external("default", "visible-run", h.runtime.default_session().feature_snapshot());
         seed_completed_turn(&h.runtime, run, "keep me", "retained answer").await;
         h.app.conversation = h.runtime.store.load_conversation_turns("default").await.unwrap();
         let original = h.app.conversation[0].clone();
         let before = h.runtime.context.history("default", 0, 100).await.unwrap();
         h.app.handle_compact_command().await;
         assert_eq!(h.app.conversation[0], original);
-        assert!(h.app.conversation.iter().any(|turn| {
-            turn.items.iter().any(|item| {
-                matches!(&item.content, ConversationItemContent::Notice { text, .. } if text.contains("checkpoint will be saved"))
-            })
-        }));
+        assert!(h.app.conversation.iter().flat_map(|t| &t.items).any(|i| matches!(
+            &i.content, ConversationItemContent::Notice { text, .. } if text.contains("checkpoint will be saved")
+        )));
         let after = h.runtime.context.history("default", 0, 100).await.unwrap();
         assert_eq!(&after.entries[..before.entries.len()], before.entries);
         let loaded = h.runtime.store.load_conversation_turns("default").await.unwrap();
-        assert_eq!(loaded[0].run_id, "visible-run");
-        assert!(serde_json::to_string(&loaded).unwrap().contains("retained answer"));
+        assert!(loaded[0].run_id == "visible-run" && serde_json::to_string(&loaded).unwrap().contains("retained answer"));
         h.shutdown().await;
     }
 
@@ -2461,167 +1542,78 @@ mod tests {
     async fn original_history_commands_render_populated_pages_without_copying_history() {
         let mut h = TestHarness::start(&[("vendor/model", "Model")], None).await;
         let run = RunContext::chat("default", h.runtime.default_session().feature_snapshot());
-        let original = h
-            .runtime
-            .context
-            .append(
-                &run,
-                "tui-original".into(),
-                mmdb::context::HistoryKind::Notice,
-                json!({"a_text": "可展开的原文 Original source", "detail": "page two".repeat(1300)}),
-            )
-            .await
-            .unwrap();
+        let original = h.runtime.context.append(
+            &run, "tui-original".into(), mmdb::context::HistoryKind::Notice,
+            json!({"a_text": "可展开的原文 Original source", "detail": "page two".repeat(1300)}),
+        ).await.unwrap();
         let sequence = original.history_sequence.unwrap();
         let initial_count = h.runtime.context.history("default", 0, 100).await.unwrap().entries.len();
 
         h.app.handle_command("/history").await;
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         terminal.draw(|frame| h.app.draw(frame)).unwrap();
         let rendered = buffer_text(terminal.backend().buffer());
-        assert!(rendered.contains("Read: /source"), "{rendered}");
-        assert!(rendered.contains("Notice"));
+        assert!(rendered.contains("Read: /source") && rendered.contains("Notice"), "{rendered}");
 
         h.app.handle_command(&format!("/source {sequence}")).await;
         assert!(serde_json::to_string(&h.app.conversation).unwrap().contains("Original source"));
         h.app.handle_command(&format!("/source {sequence} 8192")).await;
         terminal.draw(|frame| h.app.draw(frame)).unwrap();
         let rendered = buffer_text(terminal.backend().buffer());
-        assert!(rendered.contains("page two"));
-        assert!(rendered.contains("Next offset"));
-        assert_eq!(
-            h.runtime.context.history("default", 0, 100).await.unwrap().entries.len(),
-            initial_count
-        );
+        assert!(rendered.contains("page two") && rendered.contains("Next offset"));
+        assert_eq!(h.runtime.context.history("default", 0, 100).await.unwrap().entries.len(), initial_count);
         h.shutdown().await;
     }
 
     #[cfg(feature = "feature-workflow")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn graph_inspect_and_resume_project_durable_state() {
-        use crate::runtime::graph::model::{
-            EffectClass, GraphDefinition, GraphLimits, GraphNode, NodeKind, Predicate, RetryPolicy,
-            ValueBinding, GRAPH_SCHEMA_VERSION,
-        };
+        use crate::runtime::graph::model::{EffectClass, GraphDefinition, GraphLimits, GraphNode, NodeKind, Predicate, RetryPolicy, ValueBinding, GRAPH_SCHEMA_VERSION};
         let test_graph = |graph_id: &str| GraphDefinition {
-            schema_version: GRAPH_SCHEMA_VERSION,
-            graph_id: graph_id.to_string(),
-            entry_node_id: "ready-node".to_string(),
-            terminal_node_ids: vec!["ready-node".to_string()],
+            schema_version: GRAPH_SCHEMA_VERSION, graph_id: graph_id.to_string(),
+            entry_node_id: "ready-node".into(), terminal_node_ids: vec!["ready-node".into()],
             nodes: vec![GraphNode {
-                node_id: "ready-node".to_string(),
-                kind: NodeKind::Guard {
-                    predicate: Predicate::Truthy {
-                        value: ValueBinding::Literal {
-                            value: Value::Bool(true),
-                        },
-                    },
-                },
-                effect_class: EffectClass::Pure,
-                input_bindings: Vec::new(),
-                output_pointer: None,
-                idempotency_key: None,
-                retry_policy: RetryPolicy::default(),
-                timeout_ms: None,
+                node_id: "ready-node".into(), kind: NodeKind::Guard { predicate: Predicate::Truthy { value: ValueBinding::Literal { value: Value::Bool(true) } } },
+                effect_class: EffectClass::Pure, input_bindings: Vec::new(), output_pointer: None, idempotency_key: None, retry_policy: RetryPolicy::default(), timeout_ms: None,
             }],
-            edges: Vec::new(),
-            limits: GraphLimits::default(),
+            edges: Vec::new(), limits: GraphLimits::default(),
         };
 
         let mut h = TestHarness::start(&[("vendor/model", "Model")], None).await;
         h.app.conversation.clear();
-        let run = h
-            .runtime
-            .graph_engine()
-            .unwrap()
-            .create_run(crate::runtime::graph::GraphRunRequest::new(
-                "tui-test",
-                test_graph("tui-inspect"),
-                json!({}),
-            ))
-            .await
-            .unwrap();
+        let engine = h.runtime.graph_engine().unwrap();
+        let run = engine.create_run(crate::runtime::graph::GraphRunRequest::new("tui-test", test_graph("tui-inspect"), json!({}))).await.unwrap();
         h.app.handle_command(&format!("/graph inspect {} 5", run.run_id)).await;
         finish_pending_turn(&mut h.app).await;
-        let notice = h
-            .app
-            .conversation
-            .iter()
-            .flat_map(|t| &t.items)
-            .find_map(|item| match &item.content {
-                ConversationItemContent::Notice { text, .. } if text.contains("Graph run snapshot") => {
-                    Some(text)
-                }
-                _ => None,
-            })
-            .expect("graph snapshot notice");
-        assert!(notice.contains(r#""status": "planned""#));
-        assert!(notice.contains(r#""activePlanRevision": 1"#));
-        assert!(notice.contains("ready-node"));
-        assert!(notice.contains("events"));
+        let notice = h.app.conversation.iter().flat_map(|t| &t.items).find_map(|i| match &i.content {
+            ConversationItemContent::Notice { text, .. } if text.contains("Graph run snapshot") => Some(text), _ => None,
+        }).expect("graph snapshot notice");
+        assert!(notice.contains(r#""status": "planned""#) && notice.contains(r#""activePlanRevision": 1"#) && notice.contains("ready-node") && notice.contains("events"));
 
-        let run2 = h
-            .runtime
-            .graph_engine()
-            .unwrap()
-            .create_run(crate::runtime::graph::GraphRunRequest::new(
-                "tui-test",
-                test_graph("tui-complete"),
-                json!({}),
-            ))
-            .await
-            .unwrap();
-        h.runtime
-            .run_graph_op(run2.run_id.clone(), |e, id| async move {
-                e.suspend(&id, json!({"reason": "test"})).await
-            })
-            .await
-            .unwrap();
+        let run2 = engine.create_run(crate::runtime::graph::GraphRunRequest::new("tui-test", test_graph("tui-complete"), json!({}))).await.unwrap();
+        h.runtime.run_graph_op(run2.run_id.clone(), |e, id| async move { e.suspend(&id, json!({"reason": "test"})).await }).await.unwrap();
         h.app.handle_command(&format!("/graph resume {}", run2.run_id)).await;
         assert!(h.app.is_pending());
         finish_pending_turn(&mut h.app).await;
         assert!(!h.app.is_pending());
-        let output = h
-            .app
-            .conversation
-            .iter()
-            .flat_map(|t| &t.items)
-            .find_map(|item| match &item.content {
-                ConversationItemContent::Workflow { name, output } if name == "Graph workflow" => {
-                    Some(output)
-                }
-                _ => None,
-            })
-            .expect("typed graph workflow output");
-        assert_eq!(output["run"]["value"]["status"], "completed");
-        assert_eq!(output["run"]["value"]["activePlanRevision"], 1);
-        assert_eq!(output["nodeExecutions"][0]["value"]["nodeId"], "ready-node");
-        assert_eq!(output["nodeExecutions"][0]["value"]["status"], "succeeded");
+        let output = h.app.conversation.iter().flat_map(|t| &t.items).find_map(|i| match &i.content {
+            ConversationItemContent::Workflow { name, output } if name == "Graph workflow" => Some(output), _ => None,
+        }).expect("typed graph workflow output");
+        assert!(output["run"]["value"]["status"] == "completed" && output["run"]["value"]["activePlanRevision"] == 1);
+        assert!(output["nodeExecutions"][0]["value"]["nodeId"] == "ready-node" && output["nodeExecutions"][0]["value"]["status"] == "succeeded");
         assert!(output["events"].as_array().is_some_and(|e| !e.is_empty()));
         let restored = h.runtime.store.load_conversation_turns("default").await.unwrap();
-        assert!(restored.iter().flat_map(|t| &t.items).any(|item| matches!(
-            &item.content,
-            ConversationItemContent::Workflow { name, .. } if name == "Graph workflow"
-        )));
+        assert!(restored.iter().flat_map(|t| &t.items).any(|i| matches!(&i.content, ConversationItemContent::Workflow { name, .. } if name == "Graph workflow")));
         h.shutdown().await;
     }
 
     #[cfg(feature = "feature-workflow")]
     async fn finish_pending_turn(app: &mut ChatTuiApp) {
         loop {
-            let event = tokio::time::timeout(std::time::Duration::from_secs(5), app.events_rx.recv())
-                .await
-                .expect("turn timed out")
-                .expect("event channel closed");
-            let finished = matches!(
-                &event,
-                AppEvent::TurnFinished { .. } | AppEvent::DaemonResult { .. }
-            );
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), app.events_rx.recv()).await.expect("turn timed out").expect("event channel closed");
+            let finished = matches!(&event, AppEvent::TurnFinished { .. } | AppEvent::DaemonResult { .. });
             app.handle_app_event(event).await;
-            if finished {
-                break;
-            }
+            if finished { break; }
         }
     }
 }

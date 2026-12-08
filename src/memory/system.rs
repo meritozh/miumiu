@@ -1647,10 +1647,7 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json;
 
-    use crate::memory::inference::{
-        DreamChange, DreamInput, DreamOutput, LawyerInput, LawyerOutput, LawyerVerdict,
-        MemoryInference,
-    };
+    use crate::memory::inference::{DreamChange, DreamInput, DreamOutput, LawyerInput, LawyerOutput, LawyerVerdict, MemoryInference};
     use crate::memory::sources::{evidence_source_pin, resolve_canonical_runtime_source};
     use crate::runtime::conversation::{ConversationItemContent, ConversationTurnRecord};
     use crate::runtime::run::RunKind;
@@ -1663,27 +1660,21 @@ mod tests {
         StateStore::open_path(path, 0, &crate::runtime::store::runtime_store_format()).unwrap()
     }
 
+    fn test_env() -> (tempfile::TempDir, Arc<MemoryDatabase>, Arc<RuntimeStore>, AssistantMemory) {
+        let temp = tempfile::tempdir().unwrap();
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
+        let system = AssistantMemory::new(memory.clone(), store.shared_state());
+        (temp, memory, store, system)
+    }
+
     async fn op(system: &AssistantMemory, command: OperatorMemoryCommand) -> MemoryResponse {
         system.execute_operator(command).await.unwrap()
     }
 
-    async fn enqueue_completed(
-        system: &AssistantMemory,
-        session: &str,
-        run_id: &str,
-        text: &str,
-        tools: Vec<String>,
-    ) -> EvidenceId {
+    async fn enqueue_completed(system: &AssistantMemory, session: &str, run_id: &str, text: &str, tools: Vec<String>) -> EvidenceId {
         system
-            .enqueue_turn_job(
-                session,
-                run_id,
-                text,
-                TerminalTurnOutcome::Completed {
-                    committed_assistant_message_id: None,
-                },
-                tools,
-            )
+            .enqueue_turn_job(session, run_id, text, TerminalTurnOutcome::Completed { committed_assistant_message_id: None }, tools)
             .await
             .unwrap()
     }
@@ -1709,28 +1700,17 @@ mod tests {
             dead_letter_reason,
             evidence_id: EvidenceId::new(),
             recall_case_id: RecallCaseId::new(),
-            terminal_outcome: TerminalTurnOutcome::Completed {
-                committed_assistant_message_id: None,
-            },
+            terminal_outcome: TerminalTurnOutcome::Completed { committed_assistant_message_id: None },
             tool_outcome_ids: Vec::new(),
-            pipeline: serde_json::to_value(DurablePipelineState::new(source_job_id_for_run(
-                run_id,
-            )))
-            .unwrap(),
+            pipeline: serde_json::to_value(DurablePipelineState::new(source_job_id_for_run(run_id))).unwrap(),
         };
-        state
-            .put(NS_OUTBOX, job_key(run_id), serde_json::to_value(job).unwrap())
-            .unwrap();
+        state.put(NS_OUTBOX, job_key(run_id), serde_json::to_value(job).unwrap()).unwrap();
     }
 
     #[async_trait]
     impl MemoryInference for ApprovingInference {
         async fn dream(&self, input: &DreamInput) -> anyhow::Result<DreamOutput> {
-            let source = input
-                .evidence
-                .iter()
-                .find(|item| item.class == EvidenceClass::UserAssertion)
-                .unwrap();
+            let source = input.evidence.iter().find(|item| item.class == EvidenceClass::UserAssertion).unwrap();
             Ok(DreamOutput {
                 changes: vec![DreamChange::CreateClaim {
                     draft: input.draft_tokens[0].clone(),
@@ -1740,12 +1720,8 @@ mod tests {
                 }],
             })
         }
-
         async fn lawyer(&self, _input: &LawyerInput) -> anyhow::Result<LawyerOutput> {
-            Ok(LawyerOutput {
-                verdict: LawyerVerdict::Approve,
-                findings: Vec::new(),
-            })
+            Ok(LawyerOutput { verdict: LawyerVerdict::Approve, findings: Vec::new() })
         }
     }
 
@@ -1754,7 +1730,6 @@ mod tests {
         async fn dream(&self, _input: &DreamInput) -> anyhow::Result<DreamOutput> {
             std::future::pending::<anyhow::Result<DreamOutput>>().await
         }
-
         async fn lawyer(&self, _input: &LawyerInput) -> anyhow::Result<LawyerOutput> {
             std::future::pending::<anyhow::Result<LawyerOutput>>().await
         }
@@ -1762,133 +1737,55 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_user_text_uses_a_nonfatal_marked_native_projection() {
-        let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
-        let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let system = AssistantMemory::new(memory.clone(), store.shared_state());
+        let (temp, memory, store, system) = test_env();
         let exact = format!("CANONICAL_SOURCE_SENTINEL {}", "大🫖".repeat(160_000));
         assert!(exact.len() > mmdb::native_memory::MAX_EVIDENCE_TEXT_BYTES);
-        store
-            .upsert_conversation_turn(&ConversationTurnRecord::new(
-                "session-1",
-                "oversized-user",
-                RunKind::Chat,
-                &exact,
-            ))
-            .await
-            .unwrap();
+        store.upsert_conversation_turn(&ConversationTurnRecord::new("session-1", "oversized-user", RunKind::Chat, &exact)).await.unwrap();
 
         let evidence_id = enqueue_completed(&system, "session-1", "oversized-user", &exact, Vec::new()).await;
-
-        let projected = memory
-            .inspect_evidence(evidence_id)
-            .unwrap()
-            .unwrap()
-            .text
-            .unwrap();
+        let projected = memory.inspect_evidence(evidence_id).unwrap().unwrap().text.unwrap();
         assert!(projected.len() <= mmdb::native_memory::MAX_EVIDENCE_TEXT_BYTES);
         assert!(projected.contains("truncated for native evidence"));
         assert!(projected.contains(&format!("original_bytes={}", exact.len())));
         assert!(projected.is_char_boundary(projected.len()));
 
-        let recalled = system
-            .recall_scopes("CANONICAL_SOURCE_SENTINEL".to_string(), vec![Scope::Personal], 5)
-            .unwrap();
-        let source = recalled
-            .citations
-            .iter()
-            .find(|citation| citation.evidence_ids.contains(&evidence_id))
-            .unwrap()
-            .evidence[0]
-            .canonical_source
-            .clone()
-            .expect("citation should retain a canonical runtime source pin");
-        assert_eq!(
-            resolve_canonical_runtime_source(store.state(), &source).unwrap(),
-            exact.as_bytes()
-        );
+        let recalled = system.recall_scopes("CANONICAL_SOURCE_SENTINEL".to_string(), vec![Scope::Personal], 5).unwrap();
+        let source = recalled.citations.iter().find(|c| c.evidence_ids.contains(&evidence_id)).unwrap().evidence[0]
+            .canonical_source.clone().expect("citation should retain a canonical runtime source pin");
+        assert_eq!(resolve_canonical_runtime_source(store.state(), &source).unwrap(), exact.as_bytes());
 
         drop(system);
         drop(store);
         let reopened_store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
-        assert_eq!(
-            resolve_canonical_runtime_source(reopened_store.state(), &source).unwrap(),
-            exact.as_bytes()
-        );
-        let mut tampered = reopened_store
-            .get_conversation_turn("session-1", "oversized-user")
-            .await
-            .unwrap()
-            .unwrap();
-        tampered.items[0].content = ConversationItemContent::UserMessage {
-            text: "tampered".to_string(),
-            attachments: Vec::new(),
-        };
-        reopened_store
-            .upsert_conversation_turn(&tampered)
-            .await
-            .unwrap();
+        assert_eq!(resolve_canonical_runtime_source(reopened_store.state(), &source).unwrap(), exact.as_bytes());
+        let mut tampered = reopened_store.get_conversation_turn("session-1", "oversized-user").await.unwrap().unwrap();
+        tampered.items[0].content = ConversationItemContent::UserMessage { text: "tampered".to_string(), attachments: Vec::new() };
+        reopened_store.upsert_conversation_turn(&tampered).await.unwrap();
         assert!(resolve_canonical_runtime_source(reopened_store.state(), &source).is_err());
     }
 
     #[tokio::test]
     async fn purging_evidence_revokes_exact_runtime_source_resolution_across_reopen() {
-        let temp = tempfile::tempdir().unwrap();
-        let memory_path = temp.path().join("memory");
-        let runtime_path = temp.path().join("runtime");
-        let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
-        let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
-        let system = AssistantMemory::new(memory.clone(), store.shared_state());
-        store
-            .upsert_conversation_turn(&ConversationTurnRecord::new(
-                "session-1",
-                "purge-source",
-                RunKind::Chat,
-                "canonical private source",
-            ))
-            .await
-            .unwrap();
-        let evidence_id = enqueue_completed(
-            &system,
-            "session-1",
-            "purge-source",
-            "canonical private source",
-            Vec::new(),
-        )
-        .await;
+        let (temp, memory, store, system) = test_env();
+        let (memory_path, runtime_path) = (temp.path().join("memory"), temp.path().join("runtime"));
+        store.upsert_conversation_turn(&ConversationTurnRecord::new("session-1", "purge-source", RunKind::Chat, "canonical private source")).await.unwrap();
+        let evidence_id = enqueue_completed(&system, "session-1", "purge-source", "canonical private source", Vec::new()).await;
         assert!(matches!(op(&system, OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await, MemoryResponse::EvidenceSourceResolved { .. }));
         let MemoryResponse::PurgePreview { preview_token, .. } = op(
             &system,
             OperatorMemoryCommand::PreviewPurge { selector: PurgeSelector::Record { record: RecordRef::Evidence(evidence_id) } },
         ).await else { panic!("unexpected purge preview response") };
-        drop(system);
-        drop(memory);
-        drop(store);
+        drop((system, memory, store));
 
         let memory = Arc::new(MemoryDatabase::open_context(&memory_path).unwrap());
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
         let reopened = AssistantMemory::new(memory.clone(), store.shared_state());
         op(&reopened, OperatorMemoryCommand::ConfirmPurge { preview_token }).await;
 
-        assert!(reopened
-            .execute_operator(OperatorMemoryCommand::ResolveEvidenceSource { evidence_id })
-            .await
-            .is_err());
+        assert!(reopened.execute_operator(OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
         assert!(evidence_source_pin(store.state(), evidence_id).unwrap().is_none());
-        assert!(store
-            .state()
-            .scan_prefix(
-                NS_EVIDENCE_SOURCES_BY_SESSION,
-                evidence_source_session_prefix("session-1"),
-                1,
-            )
-            .unwrap()
-            .is_empty());
-        assert!(store
-            .get_conversation_turn("session-1", "purge-source")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(store.state().scan_prefix(NS_EVIDENCE_SOURCES_BY_SESSION, evidence_source_session_prefix("session-1"), 1).unwrap().is_empty());
+        assert!(store.get_conversation_turn("session-1", "purge-source").await.unwrap().is_some());
         assert!(memory.inspect_evidence(evidence_id).unwrap().unwrap().text.is_none());
     }
 
@@ -1899,45 +1796,23 @@ mod tests {
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
         for index in 0..(MAX_DRAIN_BATCH + 5) {
-            insert_test_job(
-                &state,
-                &memory,
-                "session-1",
-                &format!("bounded-drain-{index:03}"),
-                MemoryOutboxJobState::PendingProcessing,
-                None,
-                None,
-            );
+            insert_test_job(&state, &memory, "session-1", &format!("bounded-drain-{index:03}"), MemoryOutboxJobState::PendingProcessing, None, None);
         }
         let system = Arc::new(AssistantMemory::new(memory, state));
 
         let report = system.drain(Duration::ZERO).await.unwrap();
         assert_eq!(report.accepted_jobs, MAX_DRAIN_BATCH);
-        assert!(report.pending_jobs > MAX_DRAIN_BATCH);
-        assert!(report.blocked && report.timed_out && !report.fully_drained);
+        assert!(report.pending_jobs > MAX_DRAIN_BATCH && report.blocked && report.timed_out && !report.fully_drained);
 
         let held_session = system.scoped_gates.lock_scope(session_gate_key("session-a")).await;
         let same_session = tokio::time::timeout(
             Duration::from_millis(20),
-            system.enqueue_turn_job(
-                "session-a",
-                "run-a",
-                "remember alpha",
-                TerminalTurnOutcome::Completed {
-                    committed_assistant_message_id: None,
-                },
-                Vec::new(),
-            ),
-        )
-        .await;
+            system.enqueue_turn_job("session-a", "run-a", "remember alpha", TerminalTurnOutcome::Completed { committed_assistant_message_id: None }, Vec::new()),
+        ).await;
         assert!(same_session.is_err());
-
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            enqueue_completed(&system, "session-b", "run-b", "remember beta", Vec::new()),
-        )
-        .await
-        .expect("an unrelated session must not wait for session-a");
+        tokio::time::timeout(Duration::from_secs(1), enqueue_completed(&system, "session-b", "run-b", "remember beta", Vec::new()))
+            .await
+            .expect("an unrelated session must not wait for session-a");
         drop(held_session);
     }
 
@@ -1946,32 +1821,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
-        state
-            .put(
-                NS_RUNTIME_ERA,
-                RUNTIME_ERA_KEY,
-                serde_json::to_value(RuntimeMemoryEra {
-                    schema_version: 1,
-                    memory_era_id: "old-memory-era".to_string(),
-                })
-                .unwrap(),
-            )
-            .unwrap();
+        state.put(NS_RUNTIME_ERA, RUNTIME_ERA_KEY, serde_json::to_value(RuntimeMemoryEra {
+            schema_version: 1, memory_era_id: "old-memory-era".to_string(),
+        }).unwrap()).unwrap();
         state.put(NS_OUTBOX, b"job/old-run", json!({"oldEra": true})).unwrap();
-        state
-            .put("runtime.workflow_runs", b"workflow-1", json!({"status": "completed"}))
-            .unwrap();
+        state.put("runtime.workflow_runs", b"workflow-1", json!({"status": "completed"})).unwrap();
 
-        let system = AssistantMemory::new(Arc::clone(&memory), Arc::clone(&state));
-        let report = system.drain(Duration::ZERO).await.unwrap();
-
+        let report = AssistantMemory::new(Arc::clone(&memory), Arc::clone(&state)).drain(Duration::ZERO).await.unwrap();
         assert!(report.fully_drained);
         assert!(state.get(NS_OUTBOX, b"job/old-run").unwrap().is_none());
         assert!(state.get("runtime.workflow_runs", b"workflow-1").unwrap().is_some());
-        let marker: RuntimeMemoryEra = serde_json::from_value(
-            state.get(NS_RUNTIME_ERA, RUNTIME_ERA_KEY).unwrap().unwrap().value,
-        )
-        .unwrap();
+        let marker: RuntimeMemoryEra = serde_json::from_value(state.get(NS_RUNTIME_ERA, RUNTIME_ERA_KEY).unwrap().unwrap().value).unwrap();
         assert_eq!(marker.memory_era_id, memory.era_id().to_string());
     }
 
@@ -1984,52 +1844,24 @@ mod tests {
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
 
         for index in 0..(MAX_DRAIN_BATCH * 3 + 1) {
-            insert_test_job(
-                &state,
-                &memory,
-                "a-session",
-                &format!("a-blocked-{index:03}"),
-                MemoryOutboxJobState::Retryable,
-                Some(i64::MAX),
-                None,
-            );
+            insert_test_job(&state, &memory, "a-session", &format!("a-blocked-{index:03}"), MemoryOutboxJobState::Retryable, Some(i64::MAX), None);
         }
         for index in 0..(MAX_DRAIN_BATCH + 5) {
-            insert_test_job(
-                &state,
-                &memory,
-                "b-session",
-                &format!("b-dead-letter-{index:03}"),
-                MemoryOutboxJobState::DeadLetter,
-                None,
-                Some(DeadLetterReason::PipelineAttemptsExhausted),
-            );
+            insert_test_job(&state, &memory, "b-session", &format!("b-dead-letter-{index:03}"), MemoryOutboxJobState::DeadLetter, None, Some(DeadLetterReason::PipelineAttemptsExhausted));
         }
 
-        let system = Arc::new(AssistantMemory::with_inference(
-            memory,
-            store,
-            Arc::new(ApprovingInference),
-        ));
+        let system = Arc::new(AssistantMemory::with_inference(memory, store, Arc::new(ApprovingInference)));
         let runnable_run = "z-runnable-after-blocked-head";
         enqueue_completed(&system, "z-session", runnable_run, "I prefer oolong tea", Vec::new()).await;
 
         let (wakeup_tx, wakeup_rx) = tokio::sync::mpsc::channel(1);
-        let worker = tokio::spawn(crate::runtime::chat_runtime::memory_worker_loop(
-            system, wakeup_rx,
-        ));
+        let worker = tokio::spawn(crate::runtime::chat_runtime::memory_worker_loop(system, wakeup_rx));
         wakeup_tx.try_send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (_, job) = get_job(&state, runnable_run).unwrap().unwrap();
-                if job.state == MemoryOutboxJobState::Completed {
-                    break;
-                }
+            while get_job(&state, runnable_run).unwrap().unwrap().1.state != MemoryOutboxJobState::Completed {
                 tokio::task::yield_now().await;
             }
-        })
-        .await
-        .expect("blocked head and dead letters must not starve runnable jobs");
+        }).await.expect("blocked head and dead letters must not starve runnable jobs");
         worker.abort();
         let _ = worker.await;
     }
@@ -2039,20 +1871,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let hanging = AssistantMemory::with_inference(
-            memory.clone(),
-            store.clone(),
-            Arc::new(HangingInference),
-        );
+        let hanging = AssistantMemory::with_inference(memory.clone(), store.clone(), Arc::new(HangingInference));
         let timeout_run = "permanently-hung-dream";
-        enqueue_completed(
-            &hanging,
-            "session-1",
-            timeout_run,
-            "remember a hanging inference turn",
-            Vec::new(),
-        )
-        .await;
+        enqueue_completed(&hanging, "session-1", timeout_run, "remember a hanging inference turn", Vec::new()).await;
 
         let mut last_report = None;
         for attempt in 0..MAX_PIPELINE_ATTEMPTS {
@@ -2067,232 +1888,91 @@ mod tests {
         let (_, job) = get_job(&store.shared_state(), timeout_run).unwrap().unwrap();
         assert_eq!(job.state, MemoryOutboxJobState::DeadLetter);
         assert_eq!(job.pipeline_attempts, MAX_PIPELINE_ATTEMPTS);
-        assert_eq!(
-            job.dead_letter_reason,
-            Some(DeadLetterReason::PipelineTimeoutsExhausted)
-        );
+        assert_eq!(job.dead_letter_reason, Some(DeadLetterReason::PipelineTimeoutsExhausted));
 
         let unknown_run = "unknown-pipeline-checkpoint";
-        let approving = AssistantMemory::with_inference(
-            memory,
-            store.clone(),
-            Arc::new(ApprovingInference),
-        );
+        let approving = AssistantMemory::with_inference(memory, store.clone(), Arc::new(ApprovingInference));
         enqueue_completed(&approving, "session-1", unknown_run, "remember unknown schema", Vec::new()).await;
         let (entry, _) = get_job(store.state(), unknown_run).unwrap().unwrap();
         let mut raw_job = entry.value;
         raw_job["pipeline"] = json!({"schemaVersion": 99, "payload": {}});
-        store
-            .state()
-            .apply(
-                NS_OUTBOX,
-                vec![StateMutation::Put {
-                    key: entry.key,
-                    value: raw_job,
-                    expected_revision: Some(entry.revision),
-                }],
-            )
-            .unwrap();
-        let report = approving.drain(Duration::from_secs(1)).await.unwrap();
-        assert_eq!(report.retired_jobs, 1);
+        store.state().apply(NS_OUTBOX, vec![StateMutation::Put { key: entry.key, value: raw_job, expected_revision: Some(entry.revision) }]).unwrap();
+        assert_eq!(approving.drain(Duration::from_secs(1)).await.unwrap().retired_jobs, 1);
         let (_, parked) = get_job(store.state(), unknown_run).unwrap().unwrap();
         assert_eq!(parked.state, MemoryOutboxJobState::DeadLetter);
-        assert_eq!(
-            parked.dead_letter_reason,
-            Some(DeadLetterReason::InvalidPipelineState)
-        );
+        assert_eq!(parked.dead_letter_reason, Some(DeadLetterReason::InvalidPipelineState));
     }
 
     #[tokio::test]
     async fn operator_retry_discard_and_clear_guard_preserve_cas_idempotency_and_sources() {
         let temp = tempfile::tempdir().unwrap();
-        let memory_path = temp.path().join("memory");
-        let runtime_path = temp.path().join("runtime");
-        let run_id = "operator-retry-dead-letter";
-        let retry_op = OperationId::new();
-        let discard_op = OperationId::new();
+        let (memory_path, runtime_path) = (temp.path().join("memory"), temp.path().join("runtime"));
+        let (run_id, retry_op, discard_op) = ("operator-retry-dead-letter", OperationId::new(), OperationId::new());
         let expected_revision;
         let expected_retried;
 
         {
             let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
             let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
-            let system = AssistantMemory::new(memory.clone(), store.shared_state());
-            store
-                .upsert_conversation_turn(&ConversationTurnRecord::new(
-                    "session-1",
-                    run_id,
-                    RunKind::Chat,
-                    "canonical discard source",
-                ))
-                .await
-                .unwrap();
-            store
-                .record_tool_call_start(
-                    "session-1",
-                    run_id,
-                    "tool-call-1",
-                    "calendar.create",
-                    &json!({"title": "Durable source"}),
-                    ToolEffectContract::idempotent_write(),
-                    crate::tools::types::MemoryExposureContract::none(),
-                    true,
-                )
-                .await
-                .unwrap();
-            store
-                .record_tool_call_end(
-                    "tool-call-1",
-                    r#"{"eventId":"event-1"}"#,
-                    ToolOutcome::Succeeded,
-                    None,
-                )
-                .await
-                .unwrap();
+            let system = Arc::new(AssistantMemory::new(memory.clone(), store.shared_state()));
+            store.upsert_conversation_turn(&ConversationTurnRecord::new("session-1", run_id, RunKind::Chat, "canonical discard source")).await.unwrap();
+            store.record_tool_call_start(
+                "session-1", run_id, "tool-call-1", "calendar.create", &json!({"title": "Durable source"}),
+                ToolEffectContract::idempotent_write(), crate::tools::types::MemoryExposureContract::none(), true,
+            ).await.unwrap();
+            store.record_tool_call_end("tool-call-1", r#"{"eventId":"event-1"}"#, ToolOutcome::Succeeded, None).await.unwrap();
 
-            let evidence_id = enqueue_completed(
-                &system,
-                "session-1",
-                run_id,
-                "canonical discard source",
-                vec!["tool-call-1".into()],
-            )
-            .await;
+            let evidence_id = enqueue_completed(&system, "session-1", run_id, "canonical discard source", vec!["tool-call-1".into()]).await;
             for _ in 0..MAX_PIPELINE_ATTEMPTS {
                 let (entry, job) = get_job(store.state(), run_id).unwrap().unwrap();
-                system
-                    .retry_processing_job(entry, job, DeadLetterReason::PipelineAttemptsExhausted)
-                    .unwrap();
+                system.retry_processing_job(entry, job, DeadLetterReason::PipelineAttemptsExhausted).unwrap();
             }
-            let (dead_entry, _) = get_job(store.state(), run_id).unwrap().unwrap();
-            expected_revision = dead_entry.revision;
+            expected_revision = get_job(store.state(), run_id).unwrap().unwrap().0.revision;
 
-            let MemoryResponse::OutboxJobs { jobs } = system
-                .execute_operator(OperatorMemoryCommand::ListDeadLetterJobs { limit: 8 })
-                .await
-                .unwrap()
-            else {
+            let MemoryResponse::OutboxJobs { jobs } = op(&system, OperatorMemoryCommand::ListDeadLetterJobs { limit: 8 }).await else {
                 panic!("expected dead-letter jobs")
             };
-            assert_eq!(jobs.len(), 1);
-            assert_eq!(
-                jobs[0].dead_letter_reason,
-                Some(DeadLetterReason::PipelineAttemptsExhausted)
-            );
+            assert!(jobs.len() == 1 && jobs[0].dead_letter_reason == Some(DeadLetterReason::PipelineAttemptsExhausted));
 
-            let MemoryResponse::OutboxJobRetried {
-                operation_id,
-                job: retried,
-            } = system
-                .execute_operator(OperatorMemoryCommand::RetryDeadLetterJob {
-                    operation_id: retry_op,
-                    run_id: run_id.into(),
-                    expected_revision,
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("expected retry response")
-            };
-            assert_eq!(operation_id, retry_op);
-            assert_eq!(retried.state, MemoryOutboxJobState::PendingProcessing);
-            assert_eq!(retried.outbox_revision, expected_revision + 1);
+            let MemoryResponse::OutboxJobRetried { operation_id, job: retried } = op(
+                &system, OperatorMemoryCommand::RetryDeadLetterJob { operation_id: retry_op, run_id: run_id.into(), expected_revision },
+            ).await else { panic!("expected retry response") };
+            assert!(operation_id == retry_op && retried.state == MemoryOutboxJobState::PendingProcessing && retried.outbox_revision == expected_revision + 1);
             expected_retried = retried;
 
-            let Err(stale) = system
-                .execute_operator(OperatorMemoryCommand::RetryDeadLetterJob {
-                    operation_id: OperationId::new(),
-                    run_id: run_id.into(),
-                    expected_revision,
-                })
-                .await
-            else {
-                panic!("stale retry unexpectedly succeeded");
-            };
+            let stale = system.execute_operator(OperatorMemoryCommand::RetryDeadLetterJob {
+                operation_id: OperationId::new(), run_id: run_id.into(), expected_revision,
+            }).await.err().unwrap();
             assert!(stale.to_string().contains("revision conflict"));
 
-            let system_arc = Arc::new(system);
-            let runtime_handle = system_arc.runtime_handle();
-            assert!(runtime_handle
-                .clear_chat_session_data(&store, "session-1")
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("pending memory job"));
+            let runtime_handle = system.runtime_handle();
+            assert!(runtime_handle.clear_chat_session_data(&store, "session-1").await.unwrap_err().to_string().contains("pending memory job"));
 
             let (entry, job) = get_job(store.state(), run_id).unwrap().unwrap();
-            system_arc
-                .dead_letter_job(entry, job, DeadLetterReason::InvalidPipelineState)
-                .unwrap();
-            let (dead_entry2, _) = get_job(store.state(), run_id).unwrap().unwrap();
-            let MemoryResponse::OutboxJobDiscarded { job: discarded, .. } = system_arc
-                .execute_operator(OperatorMemoryCommand::DiscardDeadLetterJob {
-                    operation_id: discard_op,
-                    run_id: run_id.into(),
-                    expected_revision: dead_entry2.revision,
-                })
-                .await
-                .unwrap()
-            else {
+            system.dead_letter_job(entry, job, DeadLetterReason::InvalidPipelineState).unwrap();
+            let dead_rev2 = get_job(store.state(), run_id).unwrap().unwrap().0.revision;
+            let discard_cmd = OperatorMemoryCommand::DiscardDeadLetterJob { operation_id: discard_op, run_id: run_id.into(), expected_revision: dead_rev2 };
+            let MemoryResponse::OutboxJobDiscarded { job: discarded, .. } = op(&system, discard_cmd.clone()).await else {
                 panic!("expected discard response")
             };
             assert_eq!(discarded.state, MemoryOutboxJobState::Discarded);
-            assert!(system_arc
-                .execute_operator(OperatorMemoryCommand::DiscardDeadLetterJob {
-                    operation_id: discard_op,
-                    run_id: run_id.into(),
-                    expected_revision: dead_entry2.revision,
-                })
-                .await
-                .is_ok());
+            let _ = op(&system, discard_cmd).await;
 
-            assert!(runtime_handle
-                .clear_chat_session_data(&store, "session-1")
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("retained memory evidence"));
-            let MemoryResponse::PurgePreview { preview_token, .. } = system_arc
-                .execute_operator(OperatorMemoryCommand::PreviewPurge {
-                    selector: PurgeSelector::Record {
-                        record: RecordRef::Evidence(evidence_id),
-                    },
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("expected purge preview")
-            };
-            system_arc
-                .execute_operator(OperatorMemoryCommand::ConfirmPurge { preview_token })
-                .await
-                .unwrap();
-            runtime_handle
-                .clear_chat_session_data(&store, "session-1")
-                .await
-                .unwrap();
+            assert!(runtime_handle.clear_chat_session_data(&store, "session-1").await.unwrap_err().to_string().contains("retained memory evidence"));
+            let MemoryResponse::PurgePreview { preview_token, .. } = op(
+                &system, OperatorMemoryCommand::PreviewPurge { selector: PurgeSelector::Record { record: RecordRef::Evidence(evidence_id) } },
+            ).await else { panic!("expected purge preview") };
+            op(&system, OperatorMemoryCommand::ConfirmPurge { preview_token }).await;
+            runtime_handle.clear_chat_session_data(&store, "session-1").await.unwrap();
             let (_, retained_job) = get_job(store.state(), run_id).unwrap().unwrap();
-            assert!(!serde_json::to_string(&retained_job)
-                .unwrap()
-                .contains("canonical discard source"));
-            let op_receipt = store.state().get(NS_OUTBOX, op_key(discard_op)).unwrap().unwrap();
-            assert!(!op_receipt.value.to_string().contains("canonical discard source"));
+            assert!(!serde_json::to_string(&retained_job).unwrap().contains("canonical discard source"));
+            assert!(!store.state().get(NS_OUTBOX, op_key(discard_op)).unwrap().unwrap().value.to_string().contains("canonical discard source"));
         }
 
-        let memory = Arc::new(MemoryDatabase::open_context(&memory_path).unwrap());
-        let state = Arc::new(open_test_state(&runtime_path));
-        let reopened = AssistantMemory::new(memory, state);
-        let MemoryResponse::OutboxJobRetried { job, .. } = reopened
-            .execute_operator(OperatorMemoryCommand::RetryDeadLetterJob {
-                operation_id: retry_op,
-                run_id: run_id.into(),
-                expected_revision,
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("expected idempotent reopened retry")
-        };
+        let reopened = AssistantMemory::new(Arc::new(MemoryDatabase::open_context(&memory_path).unwrap()), Arc::new(open_test_state(&runtime_path)));
+        let MemoryResponse::OutboxJobRetried { job, .. } = op(
+            &reopened, OperatorMemoryCommand::RetryDeadLetterJob { operation_id: retry_op, run_id: run_id.into(), expected_revision },
+        ).await else { panic!("expected idempotent reopened retry") };
         assert_eq!(job, expected_retried);
     }
 
@@ -2301,249 +1981,119 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let system = AssistantMemory::with_inference(
-            memory.clone(),
-            store.clone(),
-            Arc::new(ApprovingInference),
-        );
+        let system = AssistantMemory::with_inference(memory.clone(), store.clone(), Arc::new(ApprovingInference));
         let run_id = "run-durable-pipeline";
         enqueue_completed(&system, "session-1", run_id, "I prefer oolong tea", Vec::new()).await;
 
         let report = system.drain(Duration::from_secs(5)).await.unwrap();
-        assert_eq!(report.completed_jobs, 1);
-        assert!(report.fully_drained);
+        assert!(report.completed_jobs == 1 && report.fully_drained);
         let (_, job) = get_job(store.state(), run_id).unwrap().unwrap();
         assert_eq!(job.state, MemoryOutboxJobState::Completed);
-        let pipeline = DurablePipelineState::from_value(&job.pipeline).unwrap();
-        assert_eq!(pipeline.stage(), crate::memory::pipeline::PipelineStage::Reviewed);
-        let proposal = memory
-            .proposal_by_source_job(source_job_id_for_run(run_id))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            proposal.header.status,
-            mmdb::native_memory::ProposalStatus::ReviewedApprove
-        );
-        assert!(memory
-            .recall(RecallQuery {
-                text: "user prefers oolong tea".into(),
-                scopes: vec![Scope::Personal],
-                valid_at_ms: None,
-                limit: 25,
-            })
-            .unwrap()
-            .citations
-            .iter()
-            .all(|citation| !matches!(citation.record, RecordRef::Claim(_))));
+        assert_eq!(DurablePipelineState::from_value(&job.pipeline).unwrap().stage(), crate::memory::pipeline::PipelineStage::Reviewed);
+        assert_eq!(memory.proposal_by_source_job(source_job_id_for_run(run_id)).unwrap().unwrap().header.status, mmdb::native_memory::ProposalStatus::ReviewedApprove);
+        assert!(memory.recall(RecallQuery { text: "user prefers oolong tea".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 25 })
+            .unwrap().citations.iter().all(|c| !matches!(c.record, RecordRef::Claim(_))));
     }
 
     #[tokio::test]
     async fn operator_can_remember_inspect_correct_and_retry_retraction() {
-        let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
-        let system = AssistantMemory::new(
-            Arc::clone(&memory),
-            Arc::new(open_test_state(temp.path().join("runtime"))),
-        );
+        let (_temp, _memory, _store, system) = test_env();
+        let MemoryResponse::Remembered { evidence_id, claim_id, claim_revision, .. } = op(&system, OperatorMemoryCommand::RememberUserClaim {
+            operation_id: OperationId::new(), domain: UserClaimDomain::Preference,
+            evidence_text: "I prefer jasmine tea".into(), proposition: "The owner prefers jasmine tea".into(), observed_at_ms: 1_700_000_000_000,
+        }).await else { panic!("expected remembered response") };
 
-        let MemoryResponse::Remembered { evidence_id, claim_id, claim_revision, .. } = op(
-            &system,
-            OperatorMemoryCommand::RememberUserClaim {
-                operation_id: OperationId::new(),
-                domain: UserClaimDomain::Preference,
-                evidence_text: "I prefer jasmine tea".to_string(),
-                proposition: "The owner prefers jasmine tea".to_string(),
-                observed_at_ms: 1_700_000_000_000,
-            },
-        ).await else { panic!("expected remembered response") };
-
-        assert!(matches!(
-            op(&system, OperatorMemoryCommand::Inspect { record: RecordRef::Claim(claim_id), revision: None }).await,
-            MemoryResponse::Inspected { record } if matches!(*record, InspectedRecord::Claim(_))
-        ));
+        assert!(matches!(op(&system, OperatorMemoryCommand::Inspect { record: RecordRef::Claim(claim_id), revision: None }).await,
+            MemoryResponse::Inspected { record } if matches!(*record, InspectedRecord::Claim(_))));
 
         let MemoryResponse::Corrected { correction_evidence_id, replacement_claim_id, replacement_claim_revision, .. } = op(
-            &system,
-            OperatorMemoryCommand::CorrectUserClaim {
-                operation_id: OperationId::new(),
-                claim_id,
-                expected_revision: claim_revision,
-                evidence_text: "Correction: I prefer oolong tea".to_string(),
-                replacement_proposition: "The owner prefers oolong tea".to_string(),
-                observed_at_ms: 1_700_000_000_100,
+            &system, OperatorMemoryCommand::CorrectUserClaim {
+                operation_id: OperationId::new(), claim_id, expected_revision: claim_revision,
+                evidence_text: "Correction: I prefer oolong tea".into(), replacement_proposition: "The owner prefers oolong tea".into(), observed_at_ms: 1_700_000_000_100,
             },
         ).await else { panic!("expected corrected response") };
-        assert_ne!(correction_evidence_id, evidence_id);
-        assert_ne!(replacement_claim_id, claim_id);
+        assert!(correction_evidence_id != evidence_id && replacement_claim_id != claim_id);
 
-        let command = OperatorMemoryCommand::Retract {
-            record: RecordRef::Claim(replacement_claim_id),
-            expected_revision: replacement_claim_revision,
-        };
-        assert!(matches!(op(&system, command.clone()).await, MemoryResponse::Retraction { revision: 2, .. }));
-        assert!(matches!(op(&system, command).await, MemoryResponse::Retraction { revision: 2, .. }));
+        let cmd = OperatorMemoryCommand::Retract { record: RecordRef::Claim(replacement_claim_id), expected_revision: replacement_claim_revision };
+        assert!(matches!(op(&system, cmd.clone()).await, MemoryResponse::Retraction { revision: 2, .. }));
+        assert!(matches!(op(&system, cmd).await, MemoryResponse::Retraction { revision: 2, .. }));
     }
 
     #[tokio::test]
     async fn operator_adjudication_feedback_and_artifact_commands_use_native_authority() {
-        use mmdb::native_memory::{
-            EvidenceRevisionPin, NewProposalBundle, NewProposalReview, ProposalChange,
-            ProposalDraftId, ProposalReviewVerdict, ProposalSourceJobId,
-        };
-
-        let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
-        let evidence = memory
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(1_700_000_000_000),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "I prefer hand-picked oolong".to_string(),
-                },
-            )
-            .unwrap();
-        let recalled = memory
-            .recall(RecallQuery { text: "hand-picked oolong".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 5 })
-            .unwrap();
+        use mmdb::native_memory::{EvidenceRevisionPin, NewProposalBundle, NewProposalReview, ProposalChange, ProposalDraftId, ProposalReviewVerdict, ProposalSourceJobId};
+        let (_temp, memory, _store, system) = test_env();
+        let evidence = memory.capture_evidence(OperationContext::new(Actor::User), NewEvidence {
+            class: EvidenceClass::UserAssertion, scope: Scope::Personal, temporal: TemporalFacts::observed_at(1_700_000_000_000),
+            lifecycle: EvidenceLifecycle::Direct, text: "I prefer hand-picked oolong".into(),
+        }).unwrap();
+        let recalled = memory.recall(RecallQuery { text: "hand-picked oolong".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 5 }).unwrap();
         let recall_case = memory.inspect_recall_case(recalled.case_id).unwrap().unwrap();
-        let proposal = memory
-            .submit_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalBundle {
-                    source_job_id: ProposalSourceJobId::new(),
-                    scope: Scope::Personal,
-                    source_evidence: vec![EvidenceRevisionPin { id: evidence.id, revision: evidence.availability_revision }],
-                    changes: vec![ProposalChange::CreateClaim {
-                        draft_id: ProposalDraftId::new(),
-                        domain: ClaimDomain::UserPreference,
-                        temporal: TemporalFacts::observed_at(1_700_000_000_000),
-                        proposition: "The owner prefers hand-picked oolong".to_string(),
-                        evidence_ids: vec![evidence.id],
-                    }],
-                },
-            )
-            .unwrap();
-        let review = memory
-            .review_proposal(
-                OperationContext::new(Actor::Assistant),
-                NewProposalReview {
-                    proposal_id: proposal.id,
-                    proposal_revision: proposal.revision,
-                    recall_case_id: recall_case.id,
-                    recall_case_revision: recall_case.revision,
-                    verdict: ProposalReviewVerdict::Approve,
-                    findings: vec![],
-                },
-            )
-            .unwrap();
-        let system = AssistantMemory::new(Arc::clone(&memory), Arc::new(open_test_state(temp.path().join("runtime"))));
+        let proposal = memory.submit_proposal(OperationContext::new(Actor::Assistant), NewProposalBundle {
+            source_job_id: ProposalSourceJobId::new(), scope: Scope::Personal,
+            source_evidence: vec![EvidenceRevisionPin { id: evidence.id, revision: evidence.availability_revision }],
+            changes: vec![ProposalChange::CreateClaim {
+                draft_id: ProposalDraftId::new(), domain: ClaimDomain::UserPreference, temporal: TemporalFacts::observed_at(1_700_000_000_000),
+                proposition: "The owner prefers hand-picked oolong".into(), evidence_ids: vec![evidence.id],
+            }],
+        }).unwrap();
+        let review = memory.review_proposal(OperationContext::new(Actor::Assistant), NewProposalReview {
+            proposal_id: proposal.id, proposal_revision: proposal.revision, recall_case_id: recall_case.id, recall_case_revision: recall_case.revision,
+            verdict: ProposalReviewVerdict::Approve, findings: vec![],
+        }).unwrap();
 
-        assert!(matches!(
-            op(&system, OperatorMemoryCommand::ListProposals { queue: ProposalQueue::AwaitingAdjudication, limit: 10 }).await,
-            MemoryResponse::Proposals { entries, .. } if entries.len() == 1 && entries[0].latest_review.is_some()
-        ));
-        assert!(matches!(
-            op(&system, OperatorMemoryCommand::AdjudicateProposal {
-                operation_id: OperationId::new(),
-                proposal_id: proposal.id,
-                expected_proposal_revision: review.proposal.revision,
-                review_case_id: review.review_case_id,
-                expected_review_revision: review.review_revision,
-                decision: ProposalDecision::Accept,
-            }).await,
-            MemoryResponse::ProposalAdjudicated { receipt }
-                if receipt.proposal.status == mmdb::native_memory::ProposalStatus::Applied && receipt.draft_mappings.len() == 1
-        ));
+        assert!(matches!(op(&system, OperatorMemoryCommand::ListProposals { queue: ProposalQueue::AwaitingAdjudication, limit: 10 }).await,
+            MemoryResponse::Proposals { entries, .. } if entries.len() == 1 && entries[0].latest_review.is_some()));
+        assert!(matches!(op(&system, OperatorMemoryCommand::AdjudicateProposal {
+            operation_id: OperationId::new(), proposal_id: proposal.id, expected_proposal_revision: review.proposal.revision,
+            review_case_id: review.review_case_id, expected_review_revision: review.review_revision, decision: ProposalDecision::Accept,
+        }).await, MemoryResponse::ProposalAdjudicated { receipt } if receipt.proposal.status == mmdb::native_memory::ProposalStatus::Applied && receipt.draft_mappings.len() == 1));
 
         let candidate = recall_case.candidates.first().unwrap();
-        assert!(matches!(
-            op(&system, OperatorMemoryCommand::RecordRecallFeedback {
-                operation_id: OperationId::new(),
-                recall_case_id: recall_case.id,
-                recall_case_revision: recall_case.revision,
-                candidate: Some(RecordRevisionPin { record: candidate.record, revision: candidate.revision }),
-                kind: RecallFeedbackKind::Relevant,
-            }).await,
-            MemoryResponse::RecallFeedbackRecorded { feedback } if feedback.kind == RecallFeedbackKind::Relevant
-        ));
+        assert!(matches!(op(&system, OperatorMemoryCommand::RecordRecallFeedback {
+            operation_id: OperationId::new(), recall_case_id: recall_case.id, recall_case_revision: recall_case.revision,
+            candidate: Some(RecordRevisionPin { record: candidate.record, revision: candidate.revision }), kind: RecallFeedbackKind::Relevant,
+        }).await, MemoryResponse::RecallFeedbackRecorded { feedback } if feedback.kind == RecallFeedbackKind::Relevant));
 
         let MemoryResponse::ArtifactCollectionCreated { receipt: collection } = op(
-            &system,
-            OperatorMemoryCommand::CreateArtifactCollection { operation_id: OperationId::new(), label: "Tea handbook".to_string() },
+            &system, OperatorMemoryCommand::CreateArtifactCollection { operation_id: OperationId::new(), label: "Tea handbook".into() },
         ).await else { panic!("expected collection receipt") };
-        let MemoryResponse::ArtifactSnapshotImported { receipt: snapshot } = op(
-            &system,
-            OperatorMemoryCommand::ImportArtifactSnapshot {
-                operation_id: OperationId::new(),
-                collection_id: collection.id,
-                expected_collection_revision: collection.availability_revision,
-                observed_at_ms: 1_700_000_000_000,
-                media_type: "text/plain".to_string(),
-                bytes: b"oolong origin notes".to_vec(),
-            },
-        ).await else { panic!("expected snapshot receipt") };
-        assert!(matches!(
-            op(&system, OperatorMemoryCommand::CreateArtifactPassages {
-                operation_id: OperationId::new(),
-                snapshot_id: snapshot.id,
-                expected_snapshot_revision: snapshot.availability_revision,
-                passages: vec![NewArtifactPassage {
-                    locator: mmdb::native_memory::ArtifactLocator {
-                        ordinal: 0,
-                        byte_range: Some(mmdb::native_memory::ArtifactRange { start: 0, end_exclusive: 6 }),
-                        page_range: None,
-                        time_range_ms: None,
-                    },
-                    text: "oolong".to_string(),
-                }],
-            }).await,
-            MemoryResponse::ArtifactPassagesCreated { receipt } if receipt.passages.len() == 1
-        ));
-        assert!(matches!(
-            op(&system, OperatorMemoryCommand::MaterializeArtifactSnapshot { snapshot_id: snapshot.id }).await,
-            MemoryResponse::ArtifactSnapshotMaterialized { blob: Some(blob) } if blob.bytes == b"oolong origin notes"
-        ));
+        let MemoryResponse::ArtifactSnapshotImported { receipt: snapshot } = op(&system, OperatorMemoryCommand::ImportArtifactSnapshot {
+            operation_id: OperationId::new(), collection_id: collection.id, expected_collection_revision: collection.availability_revision,
+            observed_at_ms: 1_700_000_000_000, media_type: "text/plain".into(), bytes: b"oolong origin notes".to_vec(),
+        }).await else { panic!("expected snapshot receipt") };
+        assert!(matches!(op(&system, OperatorMemoryCommand::CreateArtifactPassages {
+            operation_id: OperationId::new(), snapshot_id: snapshot.id, expected_snapshot_revision: snapshot.availability_revision,
+            passages: vec![NewArtifactPassage {
+                locator: mmdb::native_memory::ArtifactLocator { ordinal: 0, byte_range: Some(mmdb::native_memory::ArtifactRange { start: 0, end_exclusive: 6 }), page_range: None, time_range_ms: None },
+                text: "oolong".into(),
+            }],
+        }).await, MemoryResponse::ArtifactPassagesCreated { receipt } if receipt.passages.len() == 1));
+        assert!(matches!(op(&system, OperatorMemoryCommand::MaterializeArtifactSnapshot { snapshot_id: snapshot.id }).await,
+            MemoryResponse::ArtifactSnapshotMaterialized { blob: Some(blob) } if blob.bytes == b"oolong origin notes"));
     }
 
     #[test]
     fn daemon_operator_wire_uses_base64_for_binary_payloads() {
         let command = OperatorMemoryCommand::ImportArtifactSnapshot {
-            operation_id: OperationId::new(),
-            collection_id: ArtifactCollectionId::new(),
-            expected_collection_revision: 1,
-            observed_at_ms: 1,
-            media_type: "application/octet-stream".to_string(),
-            bytes: vec![0, 1, 2, 255],
+            operation_id: OperationId::new(), collection_id: ArtifactCollectionId::new(), expected_collection_revision: 1,
+            observed_at_ms: 1, media_type: "application/octet-stream".into(), bytes: vec![0, 1, 2, 255],
         };
         let encoded = serde_json::to_value(&command).unwrap();
-        assert_eq!(encoded["command"], "import_artifact_snapshot");
-        assert!(encoded["bytes"].is_string());
-        assert!(matches!(
-            serde_json::from_value::<OperatorMemoryCommand>(encoded).unwrap(),
-            OperatorMemoryCommand::ImportArtifactSnapshot { bytes, .. } if bytes == vec![0, 1, 2, 255]
-        ));
+        assert!(encoded["command"] == "import_artifact_snapshot" && encoded["bytes"].is_string());
+        assert!(matches!(serde_json::from_value::<OperatorMemoryCommand>(encoded).unwrap(),
+            OperatorMemoryCommand::ImportArtifactSnapshot { bytes, .. } if bytes == vec![0, 1, 2, 255]));
 
         let response = MemoryResponse::EvidenceSourceResolved {
             pin: CanonicalRuntimeSourcePin {
-                session_id: "session-1".to_string(),
-                run_id: "run-1".to_string(),
-                observed_state_revision: 1,
-                source: CanonicalRuntimeSourceKind::ToolCall {
-                    tool_call_id: "tool-1".to_string(),
-                },
-                content_digest: [7; 32],
-                byte_len: 4,
+                session_id: "session-1".into(), run_id: "run-1".into(), observed_state_revision: 1,
+                source: CanonicalRuntimeSourceKind::ToolCall { tool_call_id: "tool-1".into() }, content_digest: [7; 32], byte_len: 4,
             },
             bytes: vec![0, 1, 2, 255],
         };
         let encoded = serde_json::to_value(&response).unwrap();
         assert!(encoded["bytes"].is_string());
-        assert!(matches!(
-            serde_json::from_value::<MemoryResponse>(encoded).unwrap(),
-            MemoryResponse::EvidenceSourceResolved { bytes, .. } if bytes == vec![0, 1, 2, 255]
-        ));
+        assert!(matches!(serde_json::from_value::<MemoryResponse>(encoded).unwrap(),
+            MemoryResponse::EvidenceSourceResolved { bytes, .. } if bytes == vec![0, 1, 2, 255]));
     }
 }
