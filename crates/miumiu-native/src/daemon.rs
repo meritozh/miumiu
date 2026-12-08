@@ -10,14 +10,13 @@ use miumiu_contracts::session::{
     extract_turn_artifacts, mime_type_for_path, ArtifactRef, AttachmentRef, ConversationTurnRecord,
 };
 pub use miumiu_contracts::daemon::{
-    SetupProviderOption, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
-    MEMORY_OPERATOR_CAPABILITY_HEADER,
+    path_segment, sse_fields, SetupProviderOption, SseDecoder, DAEMON_API_VERSION,
+    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
-const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_DATA_URL_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,7 +193,7 @@ impl DaemonHttpClient {
         session_id: &str,
         workspace_root: &str,
     ) -> anyhow::Result<Value> {
-        let encoded_id = encode_segment(session_id)?;
+        let encoded_id = path_segment(session_id)?;
         let path = format!("/v1/sessions/{encoded_id}");
         '_attempts: for _attempt in 0..3 {
             let mut merged_turns: Vec<ConversationTurnRecord> = Vec::new();
@@ -362,7 +361,7 @@ impl DaemonHttpClient {
                     .cloned()
             })
             .context("no active requestId to cancel")?;
-        let encoded = encode_segment(session_id)?;
+        let encoded = path_segment(session_id)?;
         let resp = self
             .authorize(
                 self.http
@@ -413,18 +412,6 @@ impl DaemonHttpClient {
         })
         .await;
     }
-}
-
-pub(crate) fn encode_segment(value: &str) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        !value.is_empty() && !matches!(value, "." | "..") && !value.chars().any(char::is_control),
-        "invalid path segment"
-    );
-    let mut url = reqwest::Url::parse("http://localhost/")?;
-    url.path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("invalid URL segments"))?
-        .push(value);
-    Ok(url.path().trim_start_matches('/').to_string())
 }
 
 pub(crate) fn attachments_from_paths(paths: Vec<PathBuf>) -> Vec<AttachmentRef> {
@@ -534,56 +521,4 @@ where
             }
         }
     }
-}
-
-#[derive(Default)]
-struct SseDecoder {
-    buffer: Vec<u8>,
-}
-
-impl SseDecoder {
-    fn push(&mut self, byte: u8) -> anyhow::Result<Option<String>> {
-        anyhow::ensure!(
-            self.buffer.len() < MAX_SSE_BUFFER_BYTES,
-            "daemon SSE frame exceeded buffer limit"
-        );
-        self.buffer.push(byte);
-        let delimiter = if self.buffer.ends_with(b"\r\n\r\n") {
-            4
-        } else if self.buffer.ends_with(b"\n\n") {
-            2
-        } else {
-            return Ok(None);
-        };
-        let frame = std::str::from_utf8(&self.buffer[..self.buffer.len() - delimiter])?
-            .replace("\r\n", "\n");
-        self.buffer.clear();
-        Ok(Some(frame))
-    }
-}
-
-fn sse_fields(frame: &str) -> (&str, Option<String>) {
-    let mut event_type = "";
-    let mut data: Option<String> = None;
-    for line in frame.split('\n') {
-        if let Some(value) = line.strip_prefix("event:") {
-            event_type = value.trim();
-        } else if let Some(value) = line
-            .strip_prefix("data:")
-            .or_else(|| (line == "data").then_some(""))
-        {
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match &mut data {
-                Some(existing) => {
-                    existing.push('\n');
-                    existing.push_str(value);
-                }
-                None => data = Some(value.to_owned()),
-            }
-        }
-    }
-    if data.is_none() && matches!(event_type, "text_delta" | "reasoning") {
-        data = Some(String::new());
-    }
-    (event_type, data)
 }

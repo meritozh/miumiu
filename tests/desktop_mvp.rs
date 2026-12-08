@@ -32,58 +32,49 @@ const TINY_PNG: &[u8] = &[
     0x42, 0x60, 0x82,
 ];
 
+trait HeadlessExt {
+    fn wait_press(&mut self, target: &str);
+    fn wait_type(&mut self, target: &str, text: &str);
+}
+impl HeadlessExt for Headless {
+    fn wait_press(&mut self, target: &str) {
+        self.wait_for(target).unwrap();
+        self.press(target).unwrap();
+    }
+    fn wait_type(&mut self, target: &str, text: &str) {
+        self.wait_for(target).unwrap();
+        self.type_text(target, text).unwrap();
+    }
+}
+
 fn model_json(id: &str, provider: &str, name: &str, reasoning: bool, selectable: bool) -> Value {
     json!({
         "info": {
-            "id": id,
-            "provider": provider,
-            "name": name,
-            "limit": { "context": 128000, "output": 16384 },
-            "capabilities": {
-                "tools": true,
-                "reasoning": reasoning,
-                "attachment": true,
-                "modalities": { "input": ["text", "image"], "output": ["text"] }
-            }
+            "id": id, "provider": provider, "name": name, "limit": { "context": 128000, "output": 16384 },
+            "capabilities": { "tools": true, "reasoning": reasoning, "attachment": true, "modalities": { "input": ["text", "image"], "output": ["text"] } }
         },
-        "source": "catalog",
-        "selectable": selectable,
+        "source": "catalog", "selectable": selectable,
     })
 }
 
-fn provider_json(
-    id: &str,
-    label: &str,
-    default_url: &str,
-    default_model: &str,
-    mask_suffix: &str,
-    unconfigured: bool,
-) -> Value {
+fn provider_json(id: &str, label: &str, url: &str, model: &str, suffix: &str, unconfigured: bool) -> Value {
     json!({
-        "id": id,
-        "label": label,
-        "usesSubscription": false,
-        "defaultBaseUrl": default_url,
-        "defaultModel": default_model,
-        "baseUrl": if unconfigured { Value::Null } else { json!(default_url) },
-        "hasApiKey": !unconfigured,
-        "apiKeyMasked": if unconfigured { Value::Null } else { json!(format!("sk-****{mask_suffix}")) },
-        "enabled": true,
-        "authenticated": !unconfigured,
-        "keySource": if unconfigured { "None" } else { "Config" },
+        "id": id, "label": label, "usesSubscription": false, "defaultBaseUrl": url, "defaultModel": model,
+        "baseUrl": if unconfigured { Value::Null } else { json!(url) }, "hasApiKey": !unconfigured,
+        "apiKeyMasked": if unconfigured { Value::Null } else { json!(format!("sk-****{suffix}")) },
+        "enabled": true, "authenticated": !unconfigured, "keySource": if unconfigured { "None" } else { "Config" },
+    })
+}
+
+fn session_json(id: &str, title: &str, preview: &str, ts: u64, turn_count: usize, project_id: Value) -> Value {
+    json!({
+        "session_id": id, "title": title, "preview": preview, "source": "chat", "status": "idle",
+        "turn_count": turn_count, "created_at_ts": ts, "updated_at_ts": ts, "project_id": project_id,
     })
 }
 
 fn turn_item(run_id: &str, suffix: &str, seq: u64, start: u64, end: u64, content: Value) -> Value {
-    json!({
-        "itemId": format!("{run_id}-{suffix}"),
-        "sequence": seq,
-        "revision": 1,
-        "status": "completed",
-        "startedAtTs": start,
-        "completedAtTs": end,
-        "content": content,
-    })
+    json!({ "itemId": format!("{run_id}-{suffix}"), "sequence": seq, "revision": 1, "status": "completed", "startedAtTs": start, "completedAtTs": end, "content": content })
 }
 
 struct MockDaemonState {
@@ -107,39 +98,17 @@ struct MockDaemonState {
 }
 
 impl MockDaemonState {
-    fn new_with_mode(
-        workspace_root: String,
-        data_root: String,
-        needs_setup: bool,
-        unconfigured: bool,
-    ) -> Self {
+    fn new_with_mode(workspace_root: String, data_root: String, needs_setup: bool, unconfigured: bool) -> Self {
         Self {
             needs_setup,
             appearance: "system".into(),
             workspace_root,
             data_root,
             projects: vec![],
-            sessions: vec![json!({
-                "session_id": "sess-default",
-                "title": "Welcome chat",
-                "preview": "",
-                "source": "chat",
-                "status": "idle",
-                "turn_count": 0,
-                "created_at_ts": 1000,
-                "updated_at_ts": 1000,
-                "project_id": null,
-            })],
+            sessions: vec![session_json("sess-default", "Welcome chat", "", 1000, 0, Value::Null)],
             turns_by_session: HashMap::from([("sess-default".into(), vec![])]),
-            chat_route: if unconfigured {
-                Value::Null
-            } else {
-                json!({ "provider": "moonshot", "model": "kimi-k3", "reasoningEffort": "high" })
-            },
-            models: vec![
-                model_json("kimi-k3", "moonshot", "Kimi K3", true, !unconfigured),
-                model_json("gpt-4o-mini", "openai", "GPT-4o mini", false, !unconfigured),
-            ],
+            chat_route: if unconfigured { Value::Null } else { json!({ "provider": "moonshot", "model": "kimi-k3", "reasoningEffort": "high" }) },
+            models: vec![model_json("kimi-k3", "moonshot", "Kimi K3", true, !unconfigured), model_json("gpt-4o-mini", "openai", "GPT-4o mini", false, !unconfigured)],
             providers_settings: vec![
                 provider_json("moonshot", "Moonshot", "https://api.moonshot.cn/v1", "kimi-k3", "k3", unconfigured),
                 provider_json("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", "oai", unconfigured),
@@ -155,42 +124,20 @@ impl MockDaemonState {
     }
 
     fn settings_snapshot(&self) -> Value {
-        json!({
-            "appearance": self.appearance,
-            "workspaceRoot": self.workspace_root,
-            "chatRoute": self.chat_route,
-            "providers": self.providers_settings,
-            "dataRoot": self.data_root,
-        })
+        json!({ "appearance": self.appearance, "workspaceRoot": self.workspace_root, "chatRoute": self.chat_route, "providers": self.providers_settings, "dataRoot": self.data_root })
     }
 }
 
 async fn bootstrap_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Json<Value> {
     let s = state.lock().unwrap();
-    let providers: Vec<Value> = s
-        .providers_settings
-        .iter()
-        .map(|p| {
-            let pid = p["id"].as_str().unwrap_or("");
-            let model_count = s.models.iter().filter(|m| m["info"]["provider"] == pid).count();
-            json!({
-                "id": pid,
-                "keySource": p["keySource"],
-                "enabled": p["enabled"],
-                "authenticated": p["authenticated"],
-                "modelCount": model_count,
-            })
-        })
-        .collect();
+    let providers: Vec<Value> = s.providers_settings.iter().map(|p| {
+        let pid = p["id"].as_str().unwrap_or("");
+        let model_count = s.models.iter().filter(|m| m["info"]["provider"] == pid).count();
+        json!({ "id": pid, "keySource": p["keySource"], "enabled": p["enabled"], "authenticated": p["authenticated"], "modelCount": model_count })
+    }).collect();
     Json(json!({
-        "dataRoot": s.data_root,
-        "workspaceRoot": s.workspace_root,
-        "defaultSessionId": "sess-default",
-        "projects": s.projects,
-        "sessions": s.sessions,
-        "providers": providers,
-        "models": s.models,
-        "chatRoute": s.chat_route,
+        "dataRoot": s.data_root, "workspaceRoot": s.workspace_root, "defaultSessionId": "sess-default",
+        "projects": s.projects, "sessions": s.sessions, "providers": providers, "models": s.models, "chatRoute": s.chat_route,
     }))
 }
 
@@ -198,10 +145,7 @@ async fn get_settings_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) 
     Json(state.lock().unwrap().settings_snapshot())
 }
 
-async fn update_settings_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    Json(req): Json<Value>,
-) -> Json<Value> {
+async fn update_settings_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.settings_updates.push(req.clone());
     if let Some(app) = req.get("appearance").and_then(Value::as_str) {
@@ -224,9 +168,7 @@ async fn update_settings_handler(
                 }
             }
             for model in &mut s.models {
-                if model["info"]["provider"] == pid.as_str() {
-                    model["selectable"] = json!(true);
-                }
+                if model["info"]["provider"] == pid.as_str() { model["selectable"] = json!(true); }
             }
         }
     }
@@ -243,68 +185,46 @@ async fn update_settings_handler(
 async fn verify_daemon_headers(req: Request, next: Next) -> Result<Response, StatusCode> {
     let cap = req.headers().get(MEMORY_OPERATOR_CAPABILITY_HEADER).and_then(|v| v.to_str().ok());
     let ver = req.headers().get(DAEMON_API_VERSION_HEADER).and_then(|v| v.to_str().ok());
-    if cap != Some("test-cap") || ver != Some("2") {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    if cap != Some("test-cap") || ver != Some("2") { return Err(StatusCode::UNAUTHORIZED); }
     Ok(next.run(req).await)
 }
 
-async fn create_project_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    Json(req): Json<Value>,
-) -> Response {
+async fn create_project_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Response {
     let mut s = state.lock().unwrap();
     s.project_seq += 1;
     let ts = 2000 + s.project_seq;
     let proj = json!({
-        "id": format!("proj-{}", s.project_seq),
-        "name": req.get("name").and_then(Value::as_str).unwrap_or("Untitled"),
+        "id": format!("proj-{}", s.project_seq), "name": req.get("name").and_then(Value::as_str).unwrap_or("Untitled"),
         "workspaceRoot": req.get("workspaceRoot").cloned().unwrap_or(Value::Null),
-        "instructions": req.get("instructions").cloned().unwrap_or(Value::Null),
-        "createdAtTs": ts,
-        "updatedAtTs": ts,
+        "instructions": req.get("instructions").cloned().unwrap_or(Value::Null), "createdAtTs": ts, "updatedAtTs": ts,
     });
     s.projects.push(proj.clone());
     (StatusCode::CREATED, Json(proj)).into_response()
 }
 
-async fn chat_new_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    Json(req): Json<Value>,
-) -> Json<Value> {
+async fn chat_new_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.session_seq += 1;
     let id = format!("sess-{}", s.session_seq);
-    let ts = 3000 + s.session_seq;
-    let summary = json!({
-        "session_id": id,
-        "title": req.get("title").and_then(Value::as_str).unwrap_or("New Chat"),
-        "preview": "",
-        "source": "chat",
-        "status": "idle",
-        "turn_count": 0,
-        "created_at_ts": ts,
-        "updated_at_ts": ts,
-        "project_id": req.get("projectId").cloned().unwrap_or(Value::Null),
-    });
+    let summary = session_json(
+        &id,
+        req.get("title").and_then(Value::as_str).unwrap_or("New Chat"),
+        "",
+        3000 + s.session_seq,
+        0,
+        req.get("projectId").cloned().unwrap_or(Value::Null),
+    );
     s.sessions.push(summary.clone());
     s.turns_by_session.insert(id.clone(), vec![]);
     Json(json!({ "ok": true, "sessionId": id, "session": summary }))
 }
 
-async fn load_session_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    AxumPath(session_id): AxumPath<String>,
-) -> Json<Value> {
+async fn load_session_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>) -> Json<Value> {
     let turns = state.lock().unwrap().turns_by_session.get(&session_id).cloned().unwrap_or_default();
     Json(json!({ "sessionId": session_id, "conversations": turns }))
 }
 
-async fn session_history_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    AxumPath(session_id): AxumPath<String>,
-    Json(req): Json<Value>,
-) -> Json<Value> {
+async fn session_history_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     let mut removed = 0;
     if req.get("operation").and_then(Value::as_str) == Some("truncate_from") {
@@ -320,80 +240,43 @@ async fn session_history_handler(
     Json(json!({ "removedMessages": removed }))
 }
 
-async fn fork_session_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    AxumPath(session_id): AxumPath<String>,
-    Json(req): Json<Value>,
-) -> Response {
+async fn fork_session_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>, Json(req): Json<Value>) -> Response {
     let mut s = state.lock().unwrap();
     s.session_seq += 1;
     let up_to = req.get("upToRunId").and_then(Value::as_str).map(str::to_string);
     s.fork_calls.push((session_id.clone(), up_to.clone()));
     let new_id = format!("sess-fork-{}", s.session_seq);
     let mut cloned_turns = s.turns_by_session.get(&session_id).cloned().unwrap_or_default();
-    if let Some(target) = up_to {
-        if let Some(pos) = cloned_turns.iter().position(|t| t["runId"] == target) {
-            cloned_turns.truncate(pos + 1);
-        }
+    if let Some(pos) = up_to.and_then(|target| cloned_turns.iter().position(|t| t["runId"] == target)) {
+        cloned_turns.truncate(pos + 1);
     }
-    for turn in &mut cloned_turns {
-        turn["sessionId"] = Value::String(new_id.clone());
-    }
-    let parent_proj = s
-        .sessions
-        .iter()
-        .find(|x| x["session_id"] == session_id)
-        .and_then(|x| x.get("project_id").cloned())
-        .unwrap_or(Value::Null);
-    let ts = 4000 + s.session_seq;
-    let summary = json!({
-        "session_id": new_id,
-        "title": "Forked Paris trip",
-        "preview": "Forked turn",
-        "source": "chat",
-        "status": "idle",
-        "turn_count": cloned_turns.len(),
-        "created_at_ts": ts,
-        "updated_at_ts": ts,
-        "project_id": parent_proj,
-    });
+    for turn in &mut cloned_turns { turn["sessionId"] = Value::String(new_id.clone()); }
+    let parent_proj = s.sessions.iter().find(|x| x["session_id"] == session_id).and_then(|x| x.get("project_id").cloned()).unwrap_or(Value::Null);
+    let summary = session_json(&new_id, "Forked Paris trip", "Forked turn", 4000 + s.session_seq, cloned_turns.len(), parent_proj);
     s.turns_by_session.insert(new_id, cloned_turns);
     s.sessions.push(summary.clone());
     (StatusCode::CREATED, Json(summary)).into_response()
 }
 
-async fn set_chat_route_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    Json(req): Json<Value>,
-) -> Json<Value> {
+async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.route_updates.push(req.clone());
     let mut route = json!({ "provider": req["provider"], "model": req["model"] });
-    if let Some(effort) = req.get("reasoningEffort").filter(|v| !v.is_null()) {
-        route["reasoningEffort"] = effort.clone();
-    }
+    if let Some(effort) = req.get("reasoningEffort").filter(|v| !v.is_null()) { route["reasoningEffort"] = effort.clone(); }
     s.chat_route = route.clone();
     Json(json!({ "ok": true, "route": route }))
 }
 
 async fn workspace_files_handler(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
     let q = query.get("query").map(|v| v.to_lowercase()).unwrap_or_default();
-    let mut files: Vec<&str> = vec!["A week in Paris.pdf", "paris_map.png", "notes.md"];
-    if !q.is_empty() {
-        files.retain(|f| f.to_lowercase().contains(&q));
-    }
+    let mut files = vec!["A week in Paris.pdf", "paris_map.png", "notes.md"];
+    if !q.is_empty() { files.retain(|f| f.to_lowercase().contains(&q)); }
     Json(json!({ "files": files }))
 }
 
-async fn chat_handler(
-    State(state): State<Arc<Mutex<MockDaemonState>>>,
-    Json(req): Json<Value>,
-) -> Response {
+async fn chat_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Response {
     let session_id = req["sessionId"].as_str().unwrap_or("sess-default").to_string();
-    assert!(
-        req.get("text").is_none(),
-        "POST /chat payload must translate text to message without keeping text: {req}"
-    );
+    assert!(req.get("text").is_none(), "POST /chat payload must translate text to message without keeping text: {req}");
     let prompt = req["message"].as_str().unwrap_or("").to_string();
     assert!(!prompt.is_empty(), "POST /chat missing message text: {req}");
     let attachments = req.get("attachments").cloned().unwrap_or_else(|| json!([]));
@@ -406,46 +289,20 @@ async fn chat_handler(
         let outside = ws.parent().unwrap().join("outside");
         let reply = format!(
             "Response for \"{prompt}\": Open `{}` and inspect `{}` (ignore ![secret]({}) and [secret]({})).",
-            ws.join("A week in Paris.pdf").display(),
-            ws.join("paris_map.png").display(),
-            outside.join("secret_leak.png").display(),
-            outside.join("secret_note.txt").display(),
+            ws.join("A week in Paris.pdf").display(), ws.join("paris_map.png").display(),
+            outside.join("secret_leak.png").display(), outside.join("secret_note.txt").display(),
         );
         let turn = json!({
-            "schemaVersion": 1,
-            "sessionId": session_id,
-            "runId": run_id,
-            "runKind": "chat",
-            "status": "completed",
-            "disposition": "visible",
-            "startedAtTs": 1000,
-            "completedAtTs": 10000,
-            "elapsedMs": 9000,
-            "error": null,
+            "schemaVersion": 1, "sessionId": session_id, "runId": run_id, "runKind": "chat",
+            "status": "completed", "disposition": "visible", "startedAtTs": 1000, "completedAtTs": 10000, "elapsedMs": 9000, "error": null,
             "items": [
-                turn_item(&run_id, "user", 1, 1000, 1000, json!({
-                    "type": "user_message",
-                    "text": prompt,
-                    "attachments": attachments,
-                })),
-                turn_item(&run_id, "reason", 2, 1000, 4000, json!({
-                    "type": "reasoning",
-                    "text": "Planned landmarks, cafes, and Seine stroll.",
-                })),
-                turn_item(&run_id, "tool", 3, 4000, 8000, json!({
-                    "type": "tool_call",
-                    "tool_call_id": format!("{run_id}-tc1"),
-                    "tool_name": "export_itinerary",
-                    "category": "change",
-                    "summary": "Generated PDF itinerary and illustrated map",
-                })),
-                turn_item(&run_id, "assistant", 4, 8000, 10000, json!({
-                    "type": "assistant_message",
-                    "text": reply,
-                })),
+                turn_item(&run_id, "user", 1, 1000, 1000, json!({ "type": "user_message", "text": prompt, "attachments": attachments })),
+                turn_item(&run_id, "reason", 2, 1000, 4000, json!({ "type": "reasoning", "text": "Planned landmarks, cafes, and Seine stroll." })),
+                turn_item(&run_id, "tool", 3, 4000, 8000, json!({ "type": "tool_call", "tool_call_id": format!("{run_id}-tc1"), "tool_name": "export_itinerary", "category": "change", "summary": "Generated PDF itinerary and illustrated map" })),
+                turn_item(&run_id, "assistant", 4, 8000, 10000, json!({ "type": "assistant_message", "text": reply })),
             ]
         });
-        s.turns_by_session.entry(session_id.clone()).or_default().push(turn);
+        s.turns_by_session.entry(session_id).or_default().push(turn);
         (run_id, reply)
     };
 
@@ -456,10 +313,7 @@ async fn chat_handler(
         Ok(Event::default().event("done").data("[DONE]")),
     ];
     let mut resp = Sse::new(stream::iter(events)).keep_alive(KeepAlive::default()).into_response();
-    resp.headers_mut().insert(
-        "x-miumiu-request-id",
-        axum::http::HeaderValue::from_str(&format!("req-{run_id}")).unwrap(),
-    );
+    resp.headers_mut().insert("x-miumiu-request-id", axum::http::HeaderValue::from_str(&format!("req-{run_id}")).unwrap());
     resp
 }
 
@@ -467,78 +321,46 @@ async fn events_handler() -> Sse<impl futures::Stream<Item = Result<Event, std::
     Sse::new(stream::pending()).keep_alive(KeepAlive::default())
 }
 
-struct TestHost {
-    conn: DaemonConnection,
-    state: Arc<Mutex<MockDaemonState>>,
-}
-
+struct TestHost { conn: DaemonConnection, state: Arc<Mutex<MockDaemonState>> }
 impl DaemonHost for TestHost {
     fn launch_state(&self) -> anyhow::Result<LaunchState> {
         let s = self.state.lock().unwrap();
         Ok(LaunchState {
-            needs_setup: s.needs_setup,
-            appearance: s.appearance.clone(),
-            data_root: self.conn.data_root.clone(),
+            needs_setup: s.needs_setup, appearance: s.appearance.clone(), data_root: self.conn.data_root.clone(),
             setup_providers: vec![SetupProviderOption {
-                id: "openai".into(),
-                label: "OpenAI".into(),
-                uses_subscription: false,
-                default_base_url: "https://api.openai.com/v1".into(),
-                default_model: "gpt-4o".into(),
+                id: "openai".into(), label: "OpenAI".into(), uses_subscription: false,
+                default_base_url: "https://api.openai.com/v1".into(), default_model: "gpt-4o".into(),
             }],
         })
     }
-
-    fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> {
-        Ok(self.conn.clone())
-    }
-
-    fn submit_setup(&self, _payload: Value) -> anyhow::Result<Value> {
-        self.state.lock().unwrap().needs_setup = false;
-        Ok(json!({ "saved": true, "restartRequired": false }))
-    }
-
-    fn skip_setup(&self) -> anyhow::Result<Value> {
-        self.state.lock().unwrap().needs_setup = false;
-        Ok(json!({ "saved": true, "restartRequired": false }))
-    }
+    fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> { Ok(self.conn.clone()) }
+    fn submit_setup(&self, _: Value) -> anyhow::Result<Value> { self.state.lock().unwrap().needs_setup = false; Ok(json!({ "saved": true, "restartRequired": false })) }
+    fn skip_setup(&self) -> anyhow::Result<Value> { self.state.lock().unwrap().needs_setup = false; Ok(json!({ "saved": true, "restartRequired": false })) }
 }
 
-struct TestHarness {
-    _temp: TempDir,
-    _rt: tokio::runtime::Runtime,
-    state: Arc<Mutex<MockDaemonState>>,
-    app: Headless,
-}
+struct TestHarness { _temp: TempDir, _rt: tokio::runtime::Runtime, state: Arc<Mutex<MockDaemonState>>, app: Headless }
 
 fn compiled_desktop_bundle() -> &'static Bundle {
     static BUNDLE: OnceLock<Bundle> = OnceLock::new();
     BUNDLE.get_or_init(|| {
         let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/App.tsx");
-        let ui_sets = vec![nsh_base::registry(), miumiu_native::registry()];
-        nsh_testing::compile_tsx(&entry, &ui_sets).expect("compile desktop/App.tsx bundle")
+        nsh_testing::compile_tsx(&entry, &[nsh_base::registry(), miumiu_native::registry()]).expect("compile desktop/App.tsx bundle")
     })
 }
 
 fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
     let temp = tempfile::tempdir().expect("tempdir");
-    let ws = temp.path().join("workspace");
-    let outside = temp.path().join("outside");
+    let (ws, outside) = (temp.path().join("workspace"), temp.path().join("outside"));
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(ws.join("A week in Paris.pdf"), b"%PDF-1.4\n").unwrap();
-    std::fs::write(ws.join("paris_map.png"), TINY_PNG).unwrap();
-    std::fs::write(ws.join("notes.md"), "# Paris notes\n").unwrap();
-    std::fs::write(outside.join("secret_leak.png"), TINY_PNG).unwrap();
-    std::fs::write(outside.join("secret_note.txt"), b"top secret\n").unwrap();
+    for (p, data) in [
+        (ws.join("A week in Paris.pdf"), b"%PDF-1.4\n".as_slice()), (ws.join("paris_map.png"), TINY_PNG),
+        (ws.join("notes.md"), b"# Paris notes\n".as_slice()), (outside.join("secret_leak.png"), TINY_PNG), (outside.join("secret_note.txt"), b"top secret\n".as_slice()),
+    ] { std::fs::write(p, data).unwrap(); }
 
     let state = Arc::new(Mutex::new(MockDaemonState::new_with_mode(
-        ws.to_string_lossy().into_owned(),
-        temp.path().to_string_lossy().into_owned(),
-        needs_setup,
-        unconfigured,
+        ws.to_string_lossy().into_owned(), temp.path().to_string_lossy().into_owned(), needs_setup, unconfigured,
     )));
-
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let router = Router::new()
         .route("/v1/bootstrap", get(bootstrap_handler))
@@ -561,13 +383,7 @@ fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         addr
     });
-
-    let conn = DaemonConnection {
-        base_url: format!("http://{addr}"),
-        auth_token: None,
-        memory_operator_capability: "test-cap".into(),
-        data_root: temp.path().to_string_lossy().into_owned(),
-    };
+    let conn = DaemonConnection { base_url: format!("http://{addr}"), auth_token: None, memory_operator_capability: "test-cap".into(), data_root: temp.path().to_string_lossy().into_owned() };
     miumiu_native::install_host(Arc::new(TestHost { conn, state: state.clone() }));
 
     let mut env = Environment::default();
@@ -578,13 +394,10 @@ fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
     env.title_bar = Edges { top: Points(44.0), right: Points(0.0), bottom: Points(0.0), left: Points(78.0) };
 
     let config = EngineConfig {
-        viewport: size(Points(1280.0), Points(800.0)),
-        environment: env,
-        ui_sets: vec![nsh_base::registry(), miumiu_native::registry()],
-        ..EngineConfig::new(compiled_desktop_bundle().clone())
+        viewport: size(Points(1280.0), Points(800.0)), environment: env,
+        ui_sets: vec![nsh_base::registry(), miumiu_native::registry()], ..EngineConfig::new(compiled_desktop_bundle().clone())
     };
-    let app = Headless::start(config).expect("start headless NSH engine");
-    TestHarness { _temp: temp, _rt: rt, state, app }
+    TestHarness { _temp: temp, _rt: rt, state, app: Headless::start(config).expect("start headless NSH engine") }
 }
 
 #[test]
@@ -592,24 +405,19 @@ fn onboarding_projects_models_inspector_and_theme_work() {
     let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = spawn_test_app_with(true, false);
 
-    // 1. Onboarding setup enters main workspace.
     h.app.wait_for("Welcome to MiuMiu").unwrap();
     h.app.type_text("id:onboarding-apikey-input", "sk-test-123").unwrap();
     h.app.press("id:onboarding-submit-btn").unwrap();
     h.app.wait_for("New Project").unwrap();
-    assert!(h.app.screen().shows("Welcome chat"));
-    assert!(!h.state.lock().unwrap().needs_setup);
+    assert!(h.app.screen().shows("Welcome chat") && !h.state.lock().unwrap().needs_setup);
 
-    // 2. Ensure no voice/microphone controls appear anywhere on screen.
     for text in h.app.screen().texts() {
         let lower = text.to_lowercase();
         assert!(!lower.contains("dictate") && !lower.contains("microphone"), "unexpected voice UI text: {text}");
     }
 
-    // 3. Create "Paris trip" project, start a chat inside it, and check bottom-right caption.
     h.app.press("id:new-project-btn").unwrap();
-    h.app.wait_for("id:project-name-input").unwrap();
-    h.app.type_text("id:project-name-input", "Paris trip").unwrap();
+    h.app.wait_type("id:project-name-input", "Paris trip");
     h.app.press("id:project-save-btn").unwrap();
     h.app.wait_for("Paris trip").unwrap();
 
@@ -618,14 +426,11 @@ fn onboarding_projects_models_inspector_and_theme_work() {
     h.app.wait_for("id:active-project-caption").unwrap();
     assert!(h.app.screen().matches("id:active-project-caption").unwrap());
 
-    // 4. Reasoning effort & model switching.
     h.app.wait_for("Kimi K3").unwrap();
     h.app.wait_for("High").unwrap();
     h.app.press("id:model-picker-btn").unwrap();
-    h.app.wait_for("id:effort-max").unwrap();
-    h.app.press("id:effort-max").unwrap();
+    h.app.wait_press("id:effort-max");
     h.app.wait_for("Max").unwrap();
-
     h.app.press("id:model-option-gpt-4o-mini").unwrap();
     h.app.wait_for("GPT-4o mini").unwrap();
     h.app.wait_for_gone("id:composer-effort-label", Duration::from_secs(3)).unwrap();
@@ -634,7 +439,6 @@ fn onboarding_projects_models_inspector_and_theme_work() {
     assert!(updates.iter().any(|u| u["provider"] == "moonshot" && u["model"] == "kimi-k3" && u["reasoningEffort"] == "max"));
     assert!(updates.iter().any(|u| u["provider"] == "openai" && u["model"] == "gpt-4o-mini" && u.get("reasoningEffort").is_none()));
 
-    // 5. Inspector drawer collapsed by default, filters workspace files, and toggles closed.
     assert!(!h.app.screen().matches("id:inspector-drawer").unwrap());
     h.app.press("id:inspector-toggle-btn").unwrap();
     h.app.wait_for("id:inspector-drawer").unwrap();
@@ -642,24 +446,17 @@ fn onboarding_projects_models_inspector_and_theme_work() {
     h.app.type_text("id:inspector-file-search", "pdf").unwrap();
     h.app.wait_for_gone("notes.md", Duration::from_secs(3)).unwrap();
     assert!(h.app.screen().shows("A week in Paris.pdf"));
-
     h.app.press("id:inspector-toggle-btn").unwrap();
     h.app.wait_for_gone("id:inspector-drawer", Duration::from_secs(3)).unwrap();
 
-    // 6. Dual theme persistence across Light -> Dark -> System.
     h.app.press("id:settings-btn").unwrap();
-    h.app.wait_for("id:appearance-light").unwrap();
-    h.app.press("id:appearance-light").unwrap();
+    h.app.wait_press("id:appearance-light");
     h.app.press("id:appearance-dark").unwrap();
     h.app.press("id:appearance-system").unwrap();
-    h.app
-        .wait_until("appearance settings persisted", Duration::from_secs(3), |_| {
-            let updates = &h.state.lock().unwrap().settings_updates;
-            updates.iter().any(|u| u["appearance"] == "light")
-                && updates.iter().any(|u| u["appearance"] == "dark")
-                && updates.iter().any(|u| u["appearance"] == "system")
-        })
-        .unwrap();
+    h.app.wait_until("appearance settings persisted", Duration::from_secs(3), |_| {
+        let updates = &h.state.lock().unwrap().settings_updates;
+        updates.iter().any(|u| u["appearance"] == "light") && updates.iter().any(|u| u["appearance"] == "dark") && updates.iter().any(|u| u["appearance"] == "system")
+    }).unwrap();
 }
 
 #[test]
@@ -667,33 +464,22 @@ fn chat_streaming_worked_toggle_artifacts_copy_edit_and_fork() {
     let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = spawn_test_app_with(false, false);
 
-    h.app.wait_for("id:composer-input").unwrap();
-    h.app.type_text("id:composer-input", "Turn my saved places into a relaxed Paris trip").unwrap();
+    h.app.wait_type("id:composer-input", "Turn my saved places into a relaxed Paris trip");
     h.app.press("id:send-btn").unwrap();
-
     h.app.wait_for("Worked for 9s").unwrap();
     h.app.wait_for("A week in Paris.pdf").unwrap();
     h.app.wait_for("id:artifact-image-run-1-0").unwrap();
-    assert!(!h.app.screen().matches("id:artifact-image-run-1-1").unwrap());
-    assert!(!h.app.screen().matches("id:artifact-file-run-1-1").unwrap());
-    assert!(!h.app.screen().shows("secret_leak.png"));
-    assert!(!h.app.screen().shows("secret_note.txt"));
+    assert!(!h.app.screen().matches("id:artifact-image-run-1-1").unwrap() && !h.app.screen().matches("id:artifact-file-run-1-1").unwrap());
+    assert!(!h.app.screen().shows("secret_leak.png") && !h.app.screen().shows("secret_note.txt"));
 
     h.app.press("id:worked-toggle-run-1").unwrap();
     h.app.wait_for("Planned landmarks, cafes, and Seine stroll.").unwrap();
     assert!(h.app.screen().shows("export_itinerary"));
 
     h.app.press("id:artifact-file-run-1-0").unwrap();
-    h.app
-        .wait_until("file open request recorded", Duration::from_secs(3), |s| !s.file_requests().is_empty())
-        .unwrap();
-
+    h.app.wait_until("file open request recorded", Duration::from_secs(3), |s| !s.file_requests().is_empty()).unwrap();
     h.app.press("id:copy-assistant-run-1").unwrap();
-    h.app
-        .wait_until("clipboard populated", Duration::from_secs(3), |s| {
-            s.clipboard().is_some_and(|c| c.contains("Response for \"Turn my saved places"))
-        })
-        .unwrap();
+    h.app.wait_until("clipboard populated", Duration::from_secs(3), |s| s.clipboard().is_some_and(|c| c.contains("Response for \"Turn my saved places"))).unwrap();
 
     h.app.press("id:edit-turn-run-1").unwrap();
     h.app.wait_for("id:edit-turn-input").unwrap();
@@ -717,12 +503,10 @@ fn onboarding_skip_enters_workspace_and_configures_provider_in_settings() {
     h.app.press("id:onboarding-skip-btn").unwrap();
     h.app.wait_for("id:open-settings-cta").unwrap();
     assert!(!h.state.lock().unwrap().needs_setup);
-    assert!(h.app.screen().shows("Configure model"));
-    assert!(h.app.screen().shows("Open Settings"));
+    assert!(h.app.screen().shows("Configure model") && h.app.screen().shows("Open Settings"));
 
     h.app.press("id:open-settings-cta").unwrap();
-    h.app.wait_for("id:provider-key-openai").unwrap();
-    h.app.type_text("id:provider-key-openai", "sk-later-1234").unwrap();
+    h.app.wait_type("id:provider-key-openai", "sk-later-1234");
     h.app.press("id:save-settings-btn").unwrap();
     h.app.wait_for("Settings saved.").unwrap();
 

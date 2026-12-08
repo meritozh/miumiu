@@ -369,17 +369,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn read_http_request(socket: &mut tokio::net::TcpStream) -> CapturedRequest {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
         let header_end = loop {
             let n = socket.read(&mut tmp).await.unwrap();
             if n == 0 {
-                return CapturedRequest {
-                    method: String::new(),
-                    path: String::new(),
-                    head: String::new(),
-                    body: String::new(),
-                };
+                return CapturedRequest { method: String::new(), path: String::new(), head: String::new(), body: String::new() };
             }
             buf.extend_from_slice(&tmp[..n]);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -389,18 +383,11 @@ pub(crate) mod tests {
         let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
         let content_len = head
             .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))
             .unwrap_or(0);
         while buf.len() < header_end + content_len {
             let n = socket.read(&mut tmp).await.unwrap();
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             buf.extend_from_slice(&tmp[..n]);
         }
         let mut parts = head.lines().next().unwrap_or("").split_whitespace();
@@ -414,10 +401,7 @@ pub(crate) mod tests {
 
     pub(crate) fn json_http_response(body: &Value, extra_headers: &str) -> String {
         let text = body.to_string();
-        format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\n\r\n{text}",
-            text.len()
-        )
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\n\r\n{text}", text.len())
     }
 
     pub(crate) fn setup_host_paths(prefix: &str) -> (PathBuf, plugin_config::RuntimePaths, String) {
@@ -437,6 +421,16 @@ pub(crate) mod tests {
         (dir, paths, cap)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn spawn_sleep_child(pid_file: Option<&str>) -> std::process::Child {
+        use std::process::{Command, Stdio};
+        let child = Command::new("/bin/sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        if let Some(pf) = pid_file {
+            std::fs::write(pf, format!("{}\n", child.id())).unwrap();
+        }
+        child
+    }
+
     struct MockHost {
         conn: DaemonConnection,
         needs_setup: AtomicBool,
@@ -449,25 +443,14 @@ pub(crate) mod tests {
                 appearance: "system".into(),
                 data_root: self.conn.data_root.clone(),
                 setup_providers: vec![SetupProviderOption {
-                    id: "openai".into(),
-                    label: "OpenAI".into(),
-                    uses_subscription: false,
-                    default_base_url: "https://api.openai.com/v1".into(),
-                    default_model: "gpt-4o".into(),
+                    id: "openai".into(), label: "OpenAI".into(), uses_subscription: false,
+                    default_base_url: "https://api.openai.com/v1".into(), default_model: "gpt-4o".into(),
                 }],
             })
         }
-        fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> {
-            Ok(self.conn.clone())
-        }
-        fn submit_setup(&self, _payload: Value) -> anyhow::Result<Value> {
-            self.needs_setup.store(false, Ordering::SeqCst);
-            Ok(json!({ "saved": true, "restartRequired": false }))
-        }
-        fn skip_setup(&self) -> anyhow::Result<Value> {
-            self.needs_setup.store(false, Ordering::SeqCst);
-            Ok(json!({ "saved": true, "restartRequired": false }))
-        }
+        fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> { Ok(self.conn.clone()) }
+        fn submit_setup(&self, _: Value) -> anyhow::Result<Value> { self.needs_setup.store(false, Ordering::SeqCst); Ok(json!({ "saved": true, "restartRequired": false })) }
+        fn skip_setup(&self) -> anyhow::Result<Value> { self.needs_setup.store(false, Ordering::SeqCst); Ok(json!({ "saved": true, "restartRequired": false })) }
     }
 
     #[test]
@@ -479,10 +462,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let (img, pdf, outside_img, outside_svg) = (
-            dir.join("map.png"),
-            dir.join("A week in Paris.pdf"),
-            outside.join("secret.png"),
-            outside.join("secret.svg"),
+            dir.join("map.png"), dir.join("A week in Paris.pdf"), outside.join("secret.png"), outside.join("secret.svg"),
         );
         std::fs::write(&img, [0x89, b'P', b'N', b'G']).unwrap();
         std::fs::write(&pdf, b"%PDF-1.4").unwrap();
@@ -495,54 +475,34 @@ pub(crate) mod tests {
         assert_eq!((refs.len(), refs[0].is_image, refs[0].mime_type.as_deref()), (2, true, Some("image/png")));
         assert_eq!((refs[1].is_image, refs[1].mime_type.as_deref()), (false, Some("application/pdf")));
 
-        let ws_str = dir.to_str().unwrap();
-        assert!(read_image_data_url(img.to_str().unwrap(), ws_str).unwrap().unwrap().starts_with("data:image/png;base64,"));
+        let ws = dir.to_str().unwrap();
+        assert!(read_image_data_url(img.to_str().unwrap(), ws).unwrap().unwrap().starts_with("data:image/png;base64,"));
         for bad in [&pdf, &outside_img, &outside_svg] {
-            assert_eq!(read_image_data_url(bad.to_str().unwrap(), ws_str).unwrap(), None);
+            assert_eq!(read_image_data_url(bad.to_str().unwrap(), ws).unwrap(), None);
         }
         #[cfg(unix)]
         {
-            assert_eq!(read_image_data_url(dir.join("escape.png").to_str().unwrap(), ws_str).unwrap(), None);
-            assert!(resolve_confined_open_path("escape.png", ws_str).is_err());
+            assert_eq!(read_image_data_url(dir.join("escape.png").to_str().unwrap(), ws).unwrap(), None);
+            assert!(resolve_confined_open_path("escape.png", ws).is_err());
         }
-        assert!(resolve_confined_open_path(img.to_str().unwrap(), ws_str).is_ok());
-        assert!(resolve_confined_open_path(outside_img.to_str().unwrap(), ws_str).is_err());
+        assert!(resolve_confined_open_path(img.to_str().unwrap(), ws).is_ok());
+        assert!(resolve_confined_open_path(outside_img.to_str().unwrap(), ws).is_err());
 
-        for bad_method in ["PUT", "HEAD", "get"] {
-            assert!(parse_http_method(bad_method).is_err());
-        }
-        for ok_method in ["GET", "POST", "PATCH", "DELETE"] {
-            assert!(parse_http_method(ok_method).is_ok());
-        }
-        for bad_path in [
-            "v1/projects",
-            "//evil.example/x",
-            "/v1/../secret",
-            "/v1/%2e%2e/secret",
-            "/v1/./secret",
-            "http://127.0.0.1/x",
-            "/v1/x y",
-            "/v1/x\\y",
-            "/v1/x#frag",
-        ] {
-            assert!(validate_daemon_path(bad_path).is_err(), "{bad_path} should fail");
+        for m in ["PUT", "HEAD", "get"] { assert!(parse_http_method(m).is_err()); }
+        for m in ["GET", "POST", "PATCH", "DELETE"] { assert!(parse_http_method(m).is_ok()); }
+        for bad in ["v1/projects", "//evil.example/x", "/v1/../secret", "/v1/%2e%2e/secret", "/v1/./secret", "http://127.0.0.1/x", "/v1/x y", "/v1/x\\y", "/v1/x#frag"] {
+            assert!(validate_daemon_path(bad).is_err(), "{bad} should fail");
         }
         assert!(validate_daemon_path("/v1/projects?q=1").is_ok());
 
         let host = Arc::new(MockHost {
-            conn: DaemonConnection {
-                base_url: "http://127.0.0.1:1".into(),
-                auth_token: None,
-                memory_operator_capability: "cap-test".into(),
-                data_root: dir.to_string_lossy().into_owned(),
-            },
+            conn: DaemonConnection { base_url: "http://127.0.0.1:1".into(), auth_token: None, memory_operator_capability: "cap-test".into(), data_root: dir.to_string_lossy().into_owned() },
             needs_setup: AtomicBool::new(true),
         });
         install_host(host.clone());
         assert!(host.launch_state().unwrap().needs_setup);
         assert_eq!(host.submit_setup(json!({})).unwrap()["saved"], true);
         assert!(!host.launch_state().unwrap().needs_setup);
-
         reset_host();
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -559,93 +519,52 @@ pub(crate) mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
-            let (mut seen_truncate, mut seen_cancel, mut seen_headers_ok) = (false, false, true);
-            let mut seen_chat_payloads: Vec<Value> = Vec::new();
+            let (mut seen_truncate, mut seen_cancel, mut seen_headers_ok, mut payloads) = (false, false, true, Vec::<Value>::new());
             for _ in 0..6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await;
-                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER) != Some("cap")
-                    || req.header(daemon::DAEMON_API_VERSION_HEADER) != Some("2")
-                {
+                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER) != Some("cap") || req.header(daemon::DAEMON_API_VERSION_HEADER) != Some("2") {
                     seen_headers_ok = false;
                 }
-                let response = if req.method == "GET" && req.path.starts_with("/v1/sessions/s1") {
-                    json_http_response(
-                        &json!({
-                            "sessionId": "s1",
-                            "tools": [],
-                            "conversations": [{
-                                "schemaVersion": 1, "sessionId": "s1", "runId": "r1",
-                                "runKind": "chat", "status": "completed", "disposition": "visible",
-                                "startedAtTs": 1000, "completedAtTs": 10000, "elapsedMs": 9000, "error": null,
-                                "items": [
-                                    { "itemId": "r1:0", "sequence": 0, "revision": 1, "status": "completed", "startedAtTs": 1000, "completedAtTs": 1000, "content": { "type": "user_message", "text": "Plan Paris" } },
-                                    { "itemId": "r1:1", "sequence": 1, "revision": 1, "status": "completed", "startedAtTs": 1000, "completedAtTs": 10000, "content": { "type": "assistant_message", "text": "Open [A week in Paris.pdf](A%20week%20in%20Paris.pdf) now." } }
-                                ]
-                            }]
-                        }),
-                        "",
-                    )
-                } else if req.method == "GET" && req.path == "/v1/projects" {
-                    json_http_response(&json!({ "projects": [{ "id": "p1", "name": "Paris" }] }), "")
-                } else if req.method == "POST" && req.path == "/v1/sessions/s1/history" {
-                    seen_truncate = req.body.contains("truncate_from") && req.body.contains("r1");
-                    json_http_response(&json!({ "input": "Plan Paris", "removedMessages": 1 }), "")
-                } else if req.method == "POST" && req.path == "/chat" {
-                    seen_chat_payloads.push(serde_json::from_str(&req.body).unwrap());
-                    let sse = "event: reasoning\ndata: Thinking...\n\nevent: text_delta\ndata: Updated reply\n\nevent: done\ndata: stop\n\n";
-                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nx-miumiu-request-id: req-xyz\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}", sse.len())
-                } else if req.method == "POST" && req.path == "/chat/s1/cancel" {
-                    seen_cancel = true;
-                    json_http_response(&json!({ "ok": true }), "")
-                } else {
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+                let resp = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", p) if p.starts_with("/v1/sessions/s1") => json_http_response(&json!({
+                        "sessionId": "s1", "tools": [],
+                        "conversations": [{ "schemaVersion": 1, "sessionId": "s1", "runId": "r1", "runKind": "chat", "status": "completed", "disposition": "visible", "startedAtTs": 1000, "completedAtTs": 10000, "elapsedMs": 9000, "error": null,
+                            "items": [
+                                { "itemId": "r1:0", "sequence": 0, "revision": 1, "status": "completed", "startedAtTs": 1000, "completedAtTs": 1000, "content": { "type": "user_message", "text": "Plan Paris" } },
+                                { "itemId": "r1:1", "sequence": 1, "revision": 1, "status": "completed", "startedAtTs": 1000, "completedAtTs": 10000, "content": { "type": "assistant_message", "text": "Open [A week in Paris.pdf](A%20week%20in%20Paris.pdf) now." } }
+                            ] }]
+                    }), ""),
+                    ("GET", "/v1/projects") => json_http_response(&json!({ "projects": [{ "id": "p1", "name": "Paris" }] }), ""),
+                    ("POST", "/v1/sessions/s1/history") => { seen_truncate = req.body.contains("truncate_from") && req.body.contains("r1"); json_http_response(&json!({ "input": "Plan Paris", "removedMessages": 1 }), "") }
+                    ("POST", "/chat") => {
+                        payloads.push(serde_json::from_str(&req.body).unwrap());
+                        let sse = "event: reasoning\ndata: Thinking...\n\nevent: text_delta\ndata: Updated reply\n\nevent: done\ndata: stop\n\n";
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nx-miumiu-request-id: req-xyz\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}", sse.len())
+                    }
+                    ("POST", "/chat/s1/cancel") => { seen_cancel = true; json_http_response(&json!({ "ok": true }), "") }
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string(),
                 };
-                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(resp.as_bytes()).await.unwrap();
             }
-            (seen_truncate, seen_cancel, seen_chat_payloads, seen_headers_ok)
+            (seen_truncate, seen_cancel, payloads, seen_headers_ok)
         });
 
         let client = DaemonHttpClient::new(DaemonConnection {
-            base_url: format!("http://{addr}"),
-            auth_token: Some("tok".into()),
-            memory_operator_capability: "cap".into(),
-            data_root: ws.clone(),
+            base_url: format!("http://{addr}"), auth_token: Some("tok".into()), memory_operator_capability: "cap".into(), data_root: ws.clone(),
         });
-
         let session = client.load_session("s1", &ws).await.unwrap();
-        assert_eq!(session["turns"][0]["artifacts"][0]["name"], "A week in Paris.pdf");
-        assert_eq!(session["turns"][0]["elapsedMs"], 9000);
+        assert_eq!((session["turns"][0]["artifacts"][0]["name"].as_str(), session["turns"][0]["elapsedMs"].as_u64()), (Some("A week in Paris.pdf"), Some(9000)));
         assert_eq!(client.get_json("/v1/projects").await.unwrap()["projects"][0]["id"], "p1");
 
         let (tx_send, _rx_send) = mpsc::unbounded_channel();
-        client
-            .stream_chat(
-                "s1",
-                json!({
-                    "text": "Attach this",
-                    "attachments": [{ "path": pdf.to_string_lossy(), "name": "A week in Paris.pdf", "mimeType": "application/pdf", "sizeBytes": 8, "isImage": false }]
-                }),
-                tx_send,
-            )
-            .await
-            .unwrap();
+        client.stream_chat("s1", json!({ "text": "Attach this", "attachments": [{ "path": pdf.to_string_lossy(), "name": "A week in Paris.pdf", "mimeType": "application/pdf", "sizeBytes": 8, "isImage": false }] }), tx_send).await.unwrap();
+        client.request_json(reqwest::Method::POST, "/v1/sessions/s1/history", Some(&json!({ "operation": "truncate_from", "runId": "r1" }))).await.unwrap();
 
-        client
-            .request_json(
-                reqwest::Method::POST,
-                "/v1/sessions/s1/history",
-                Some(&json!({ "operation": "truncate_from", "runId": "r1" })),
-            )
-            .await
-            .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let res = client.stream_chat("s1", json!({ "text": "Edited Paris" }), tx).await.unwrap();
         assert_eq!(res["requestId"], "req-xyz");
-        let mut types = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            types.push(serde_json::from_str::<Value>(&ev).unwrap()["type"].as_str().unwrap().to_string());
-        }
+        let types: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).map(|ev| serde_json::from_str::<Value>(&ev).unwrap()["type"].as_str().unwrap().to_string()).collect();
         assert_eq!(types, vec!["request_started", "reasoning", "text_delta", "done"]);
         client.cancel_turn("s1", Some("req-xyz")).await.unwrap();
 
@@ -653,124 +572,91 @@ pub(crate) mod tests {
         assert!(seen_truncate && seen_cancel && seen_headers_ok && payloads.len() == 2);
         for (idx, expected) in ["Attach this", "Edited Paris"].iter().enumerate() {
             assert!(payloads[idx].get("text").is_none());
-            assert_eq!(payloads[idx]["message"], *expected);
-            assert_eq!(payloads[idx]["canonicalMessage"], *expected);
-            assert_eq!(payloads[idx]["modelMessage"], *expected);
+            assert_eq!((&payloads[idx]["message"], &payloads[idx]["canonicalMessage"], &payloads[idx]["modelMessage"]), (&json!(expected), &json!(expected), &json!(expected)));
         }
         assert_eq!(payloads[0]["attachments"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    struct MockSetupServerHandle {
-        port: u16,
-        seen_setup_req: Arc<Mutex<Option<Value>>>,
-        shutdown_tx: tokio::sync::oneshot::Sender<()>,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> MockSetupServerHandle {
+    fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> (u16, Arc<Mutex<Option<Value>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (expected_root, cap_owned) = (paths.root.clone(), cap.to_string());
-        let configured = Arc::new(AtomicBool::new(false));
-        let configured_srv = configured.clone();
-        let seen_setup_req = Arc::new(Mutex::new(None::<Value>));
-        let seen_srv = seen_setup_req.clone();
+        let (configured, seen_setup_req) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None::<Value>)));
+        let (configured_srv, seen_srv) = (configured.clone(), seen_setup_req.clone());
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let task = tokio_rt().spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            addr_tx.send(listener.local_addr().unwrap().port()).unwrap();
             loop {
-                let mut socket = tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    acc = listener.accept() => acc.unwrap().0,
-                };
+                let mut socket = tokio::select! { _ = &mut shutdown_rx => break, acc = listener.accept() => acc.unwrap().0 };
                 let req = read_http_request(&mut socket).await;
-                let response = if req.method == "GET" && req.path == "/health" {
-                    let st = if configured_srv.load(Ordering::SeqCst) { "ok" } else { "setup" };
-                    let proof_hdr = req
-                        .header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER)
-                        .map(|nonce| {
-                            let proof = miumiu_contracts::daemon::daemon_identity_proof(
-                                &cap_owned,
-                                daemon::DAEMON_API_VERSION,
-                                &expected_root,
-                                nonce,
-                            );
+                let response = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/health") => {
+                        let st = if configured_srv.load(Ordering::SeqCst) { "ok" } else { "setup" };
+                        let proof_hdr = req.header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER).map(|nonce| {
+                            let proof = miumiu_contracts::daemon::daemon_identity_proof(&cap_owned, daemon::DAEMON_API_VERSION, &expected_root, nonce);
                             format!("{}: {proof}\r\n", miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
-                        })
-                        .unwrap_or_default();
-                    json_http_response(&json!({ "status": st }), &proof_hdr)
-                } else if req.method == "GET" && req.path == "/v1/setup/status" {
-                    assert_eq!(req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER), Some(cap_owned.as_str()));
-                    assert_eq!(req.header(daemon::DAEMON_API_VERSION_HEADER), Some("2"));
-                    json_http_response(
-                        &json!({
-                            "apiVersion": 2, "dataRoot": expected_root,
-                            "needsSetup": !configured_srv.load(Ordering::SeqCst),
-                            "appearance": "dark",
+                        }).unwrap_or_default();
+                        json_http_response(&json!({ "status": st }), &proof_hdr)
+                    }
+                    ("GET", "/v1/setup/status") => {
+                        assert_eq!((req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER), req.header(daemon::DAEMON_API_VERSION_HEADER)), (Some(cap_owned.as_str()), Some("2")));
+                        json_http_response(&json!({
+                            "apiVersion": 2, "dataRoot": expected_root, "needsSetup": !configured_srv.load(Ordering::SeqCst), "appearance": "dark",
                             "setupProviders": [{ "id": "openai", "label": "OpenAI", "usesSubscription": false, "defaultBaseUrl": "https://api.openai.com/v1", "defaultModel": "gpt-4o" }]
-                        }),
-                        "",
-                    )
-                } else if req.method == "POST" && matches!(req.path.as_str(), "/v1/setup" | "/v1/setup/skip") {
-                    *seen_srv.lock().unwrap() = Some(serde_json::from_str(&req.body).unwrap());
-                    configured_srv.store(true, Ordering::SeqCst);
-                    json_http_response(&json!({ "saved": true, "restartRequired": false }), "")
-                } else if req.method == "GET" && req.path == "/v1/bootstrap" {
-                    json_http_response(&json!({ "apiVersion": 2, "dataRoot": expected_root }), "")
-                } else {
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+                        }), "")
+                    }
+                    ("POST", "/v1/setup" | "/v1/setup/skip") => {
+                        *seen_srv.lock().unwrap() = Some(serde_json::from_str(&req.body).unwrap());
+                        configured_srv.store(true, Ordering::SeqCst);
+                        json_http_response(&json!({ "saved": true, "restartRequired": false }), "")
+                    }
+                    ("GET", "/v1/bootstrap") => json_http_response(&json!({ "apiVersion": 2, "dataRoot": expected_root }), ""),
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string(),
                 };
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        MockSetupServerHandle { port: addr_rx.recv().unwrap().port(), seen_setup_req, shutdown_tx, task }
+        (addr_rx.recv().unwrap(), seen_setup_req, shutdown_tx, task)
     }
 
     #[test]
     fn local_daemon_host_setup_and_skip_work_with_spawn_blocking() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (dir1, paths1, cap1) = setup_host_paths("miumiu-native-local-host");
-        let server1 = start_mock_setup_server(&paths1, &cap1);
-        std::fs::write(&paths1.config, json!({ "daemon": { "port": server1.port } }).to_string()).unwrap();
+        let (port1, seen1, tx1, task1) = start_mock_setup_server(&paths1, &cap1);
+        std::fs::write(&paths1.config, json!({ "daemon": { "port": port1 } }).to_string()).unwrap();
 
         install_host(Arc::new(LocalDaemonHost::with_paths(paths1)));
-        let setup_res = tokio_rt().block_on(async {
-            tokio_rt()
-                .spawn(async move {
-                    let st = tokio::task::spawn_blocking(|| current_host().launch_state()).await.unwrap()?;
-                    assert!(st.needs_setup && st.appearance == "dark" && st.setup_providers[0].id == "openai");
-                    let resp = tokio::task::spawn_blocking(|| {
-                        current_host().submit_setup(json!({ "provider": "openai", "apiKey": "sk-local-test", "baseUrl": "", "model": "" }))
-                    }).await.unwrap()?;
-                    assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
-                    reset_cached_client();
-                    let _client = ensure_client_async().await?;
-                    anyhow::Ok(())
-                })
-                .await
-                .unwrap()
-        });
+        let setup_res = tokio_rt().block_on(tokio_rt().spawn(async move {
+            let st = tokio::task::spawn_blocking(|| current_host().launch_state()).await.unwrap()?;
+            assert!(st.needs_setup && st.appearance == "dark" && st.setup_providers[0].id == "openai");
+            let resp = tokio::task::spawn_blocking(|| current_host().submit_setup(json!({ "provider": "openai", "apiKey": "sk-local-test", "baseUrl": "", "model": "" }))).await.unwrap()?;
+            assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
+            reset_cached_client();
+            let _client = ensure_client_async().await?;
+            anyhow::Ok(())
+        })).unwrap();
         reset_host();
         setup_res.unwrap();
-        let seen = server1.seen_setup_req.lock().unwrap().clone().unwrap();
+        let seen = seen1.lock().unwrap().clone().unwrap();
         assert_eq!((seen["provider"].as_str(), seen["apiKey"].as_str(), seen["model"].as_str(), seen["addCuaMcp"].as_bool()), (Some("openai"), Some("sk-local-test"), Some("gpt-4o"), Some(false)));
         assert!(seen.get("cuaPath").is_some());
-        let _ = server1.shutdown_tx.send(());
-        tokio_rt().block_on(server1.task).unwrap();
+        let _ = tx1.send(());
+        tokio_rt().block_on(task1).unwrap();
         let _ = std::fs::remove_dir_all(&dir1);
 
         let (dir2, paths2, cap2) = setup_host_paths("miumiu-native-local-skip");
-        let server2 = start_mock_setup_server(&paths2, &cap2);
-        std::fs::write(&paths2.config, json!({ "daemon": { "port": server2.port } }).to_string()).unwrap();
+        let (port2, seen2, tx2, task2) = start_mock_setup_server(&paths2, &cap2);
+        std::fs::write(&paths2.config, json!({ "daemon": { "port": port2 } }).to_string()).unwrap();
         let host2 = LocalDaemonHost::with_paths(paths2);
         assert!(host2.launch_state().unwrap().needs_setup);
         assert_eq!(host2.skip_setup().unwrap(), json!({ "saved": true, "restartRequired": false }));
-        assert_eq!(server2.seen_setup_req.lock().unwrap().clone(), Some(json!({})));
+        assert_eq!(seen2.lock().unwrap().clone(), Some(json!({})));
         assert_eq!(host2.ensure_daemon().unwrap().memory_operator_capability, cap2);
-        let _ = server2.shutdown_tx.send(());
-        tokio_rt().block_on(server2.task).unwrap();
+        let _ = tx2.send(());
+        tokio_rt().block_on(task2).unwrap();
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
@@ -782,24 +668,18 @@ pub(crate) mod tests {
         let (leaked_srv, saw_srv) = (leaked.clone(), saw_health.clone());
         let h1 = tokio_rt().spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            addr_tx.send(listener.local_addr().unwrap().port()).unwrap();
             for _ in 0..2 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await;
-                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_some()
-                    || req.header("authorization").is_some()
-                    || req.path.starts_with("/v1/setup")
-                {
+                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_some() || req.header("authorization").is_some() || req.path.starts_with("/v1/setup") {
                     leaked_srv.store(true, Ordering::SeqCst);
                 }
-                if req.method == "GET" && req.path == "/health" {
-                    saw_srv.fetch_add(1, Ordering::SeqCst);
-                }
+                if req.method == "GET" && req.path == "/health" { saw_srv.fetch_add(1, Ordering::SeqCst); }
                 socket.write_all(json_http_response(&json!({ "status": "setup" }), "").as_bytes()).await.unwrap();
             }
         });
-        let port1 = addr_rx.recv().unwrap().port();
-        std::fs::write(&paths1.config, json!({ "daemon": { "port": port1, "authToken": "bearer-secret-token" } }).to_string()).unwrap();
+        std::fs::write(&paths1.config, json!({ "daemon": { "port": addr_rx.recv().unwrap(), "authToken": "bearer-secret-token" } }).to_string()).unwrap();
         let host1 = LocalDaemonHost::with_paths(paths1);
         assert!(host1.launch_state().unwrap_err().to_string().contains("identity proof"));
         assert!(host1.submit_setup(json!({ "provider": "openai", "apiKey": "sk-must-not-leak", "model": "gpt-4o" })).unwrap_err().to_string().contains("identity proof"));
@@ -813,19 +693,11 @@ pub(crate) mod tests {
         let sink_hit_srv = sink_hit.clone();
         let (sink_tx, mut sink_rx) = tokio::sync::oneshot::channel::<()>();
         let h2 = tokio_rt().spawn(async move {
-            let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let redirect = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (sink, redirect) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), TcpListener::bind("127.0.0.1:0").await.unwrap());
             let (rp, sp) = (redirect.local_addr().unwrap().port(), sink.local_addr().unwrap().port());
-            ports_tx.send((rp, sp)).unwrap();
+            ports_tx.send(rp).unwrap();
             let sink_task = tokio::spawn(async move {
-                tokio::select! {
-                    _ = &mut sink_rx => {}
-                    acc = sink.accept() => {
-                        let (mut s, _) = acc.unwrap();
-                        let _ = read_http_request(&mut s).await;
-                        sink_hit_srv.store(true, Ordering::SeqCst);
-                    }
-                }
+                tokio::select! { _ = &mut sink_rx => {} acc = sink.accept() => { let _ = read_http_request(&mut acc.unwrap().0).await; sink_hit_srv.store(true, Ordering::SeqCst); } }
             });
             let (mut s, _) = redirect.accept().await.unwrap();
             let req = read_http_request(&mut s).await;
@@ -835,8 +707,7 @@ pub(crate) mod tests {
             let _ = sink_tx.send(());
             sink_task.await.unwrap();
         });
-        let (rp, _) = ports_rx.recv().unwrap();
-        std::fs::write(&paths2.config, json!({ "daemon": { "port": rp, "authToken": "bearer-secret-token" } }).to_string()).unwrap();
+        std::fs::write(&paths2.config, json!({ "daemon": { "port": ports_rx.recv().unwrap(), "authToken": "bearer-secret-token" } }).to_string()).unwrap();
         assert!(LocalDaemonHost::with_paths(paths2).launch_state().unwrap_err().to_string().contains("302"));
         tokio_rt().block_on(h2).unwrap();
         assert!(!sink_hit.load(Ordering::SeqCst));
@@ -856,32 +727,26 @@ pub(crate) mod tests {
                 std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         };
-        let dbg = dir.join("target/debug/miumiu");
-        let dbg_desktop = dir.join("target/debug/miumiu-desktop");
+        let (dbg, dbg_desktop) = (dir.join("target/debug/miumiu"), dir.join("target/debug/miumiu-desktop"));
         write_exec(&dbg);
-        let err = host::resolve_daemon_binary_with(Some(dir.join("missing").to_str().unwrap()), None, None, None, None, None).unwrap_err();
-        assert!(err.to_string().contains("MIUMIU_BIN"));
+        let missing = dir.join("missing");
+        assert!(host::resolve_daemon_binary_with(Some(missing.to_str().unwrap()), None, None, None, None, None).unwrap_err().to_string().contains("MIUMIU_BIN"));
         assert_eq!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, Some(&dir), None, None).unwrap(), dbg);
 
         write_exec(&dbg_desktop);
-        std::fs::OpenOptions::new().write(true).open(&dbg_desktop).unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&dbg_desktop).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
         assert_eq!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, Some(&dir), None, None).unwrap(), dbg_desktop);
         std::fs::remove_file(&dbg).unwrap();
         assert_eq!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, Some(&dir), None, None).unwrap(), dbg_desktop);
 
         let (self_desktop, sibling_miumiu, path_miumiu, explicit_miumiu) = (
-            dir.join("app-bin/miumiu-desktop"),
-            dir.join("app-bin/miumiu"),
-            dir.join("path-bin/miumiu"),
-            dir.join("explicit-miumiu"),
+            dir.join("app-bin/miumiu-desktop"), dir.join("app-bin/miumiu"), dir.join("path-bin/miumiu"), dir.join("explicit-miumiu"),
         );
-        for p in [&self_desktop, &sibling_miumiu, &path_miumiu, &explicit_miumiu] {
-            write_exec(p);
-        }
-        assert_eq!(host::resolve_daemon_binary_with(None, Some(&self_desktop), None, Some(&dir), Some(dir.join("path-bin").as_os_str()), None).unwrap(), self_desktop);
-        assert_eq!(host::resolve_daemon_binary_with(None, Some(&sibling_miumiu), None, Some(&dir), Some(dir.join("path-bin").as_os_str()), None).unwrap(), sibling_miumiu);
-        assert_eq!(host::resolve_daemon_binary_with(Some(explicit_miumiu.to_str().unwrap()), Some(&self_desktop), None, Some(&dir), Some(dir.join("path-bin").as_os_str()), None).unwrap(), explicit_miumiu);
+        for p in [&self_desktop, &sibling_miumiu, &path_miumiu, &explicit_miumiu] { write_exec(p); }
+        let path_bin = dir.join("path-bin");
+        assert_eq!(host::resolve_daemon_binary_with(None, Some(&self_desktop), None, Some(&dir), Some(path_bin.as_os_str()), None).unwrap(), self_desktop);
+        assert_eq!(host::resolve_daemon_binary_with(None, Some(&sibling_miumiu), None, Some(&dir), Some(path_bin.as_os_str()), None).unwrap(), sibling_miumiu);
+        assert_eq!(host::resolve_daemon_binary_with(Some(explicit_miumiu.to_str().unwrap()), Some(&self_desktop), None, Some(&dir), Some(path_bin.as_os_str()), None).unwrap(), explicit_miumiu);
         assert!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, None, None, None).unwrap_err().to_string().contains("MIUMIU_BIN"));
         let _ = std::fs::remove_dir_all(&dir);
     }
